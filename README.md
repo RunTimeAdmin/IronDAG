@@ -154,7 +154,7 @@ IronDAG/
 │       ├── sharding/       # Horizontal sharding
 │       ├── security/       # Rule-based fraud detection
 │       └── rpc/            # JSON-RPC API
-├── irondag-explorer/       # React+Vite block explorer
+├── irondag-explorer-frontend/  # React+Vite block explorer
 ├── irondag-desktop/        # Tauri desktop wallet
 ├── contracts/              # Solidity smart contracts
 ├── brand-assets/           # Logos, banners, icons

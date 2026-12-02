@@ -30,7 +30,7 @@ services:
 
   explorer:
     build:
-      context: ./irondag-explorer
+      context: ./irondag-explorer-frontend
       dockerfile: Dockerfile
     container_name: irondag-explorer
     ports:

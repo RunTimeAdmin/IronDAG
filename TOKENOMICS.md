@@ -141,18 +141,13 @@ Tokenomics were informed by PoW L1s with similar architecture or philosophy:
 | **Fee burn** | Not implemented | 50% burned, 50% to miners |
 | **Emission curve** | Fixed reward | Chromatic monthly decay |
 
-See **IDAG_Technical_Overview.docx** and **IDAG_One_Pager.docx** for technical differentiators and **IDAG_Roadmap.docx** for milestones.
+The technical overview, one-pager and roadmap documents are kept outside this repository.
 
 ---
 
 ## 7. Reference Documents (Word)
 
-| Document | Description |
-|----------|-------------|
-| **IDAG_Tokenomics.docx** | Full tokenomics, vesting, milestones (authoritative for IKO) |
-| **IDAG_One_Pager.docx** | One-pager: differentiators, IKO structure, use of proceeds |
-| **IDAG_Technical_Overview.docx** | Technical overview and architecture |
-| **IDAG_Roadmap.docx** | Roadmap and phases |
+The Word reference documents (tokenomics, one-pager, technical overview, roadmap) are kept outside this repository.
 
 ---
 

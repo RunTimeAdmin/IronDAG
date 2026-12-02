@@ -110,4 +110,3 @@ if ($allProgressed) {
 # Summary
 Write-Host "`n=== Test Summary ===" -ForegroundColor Cyan
 Write-Host "Run this script periodically to monitor cluster health."
-Write-Host "For transaction tests, use: node test_explorer_tx.js"
