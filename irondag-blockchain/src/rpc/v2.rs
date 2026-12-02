@@ -58,6 +58,7 @@ impl BlockchainServiceV2Impl {
     }
 
     /// Acquire blockchain read lock with timeout
+    #[allow(clippy::result_large_err)] // tonic::Status is the gRPC error type by design
     async fn acquire_read(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Blockchain>, Status> {
         match tokio::time::timeout(
             std::time::Duration::from_millis(LOCK_TIMEOUT_MS),
@@ -285,7 +286,8 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         let tx: BlockchainTx = serde_json::from_slice(&raw)
             .map_err(|e| Status::invalid_argument(format!("Invalid transaction JSON: {}", e)))?;
 
-        if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
+        if !tx.verify_signature(1).unwrap_or(false) {
+            // arg is block height (never genesis here), not chain id
             return Err(Status::invalid_argument("Invalid transaction signature"));
         }
 

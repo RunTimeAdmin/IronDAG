@@ -730,10 +730,7 @@ impl Transaction {
         let derived_address = derive_eth_address(pub_key);
 
         // Verify address matches
-        if derived_address != self.from {
-            return false;
-        }
-        true
+        derived_address == self.from
     }
 
     /// Create a time-locked transaction that executes at a specific block
@@ -1434,7 +1431,11 @@ mod tests {
             .with_chain_id(11567)
             .sign(&secret_key);
 
-        assert_eq!(tx.verify_signature(1), Ok(true), "signature itself is valid");
+        assert_eq!(
+            tx.verify_signature(1),
+            Ok(true),
+            "signature itself is valid"
+        );
         assert_eq!(tx.verify_signature_for_consensus(1, true), Ok(true));
         assert_eq!(tx.verify_signature_for_consensus(1, false), Ok(false));
     }

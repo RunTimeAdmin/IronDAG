@@ -1894,14 +1894,11 @@ impl Blockchain {
                 .transactions
                 .par_iter()
                 .filter(|tx| {
-                    if tx.multisig_signatures.is_some() {
-                        return false;
-                    }
                     #[cfg(feature = "privacy")]
                     if tx.privacy_data.is_some() {
                         return false;
                     }
-                    true
+                    tx.multisig_signatures.is_none()
                 })
                 .try_for_each(|tx| {
                     Self::verify_tx_stateless(

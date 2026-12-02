@@ -2113,7 +2113,8 @@ impl RpcServer {
             tx.ecdsa_signature = Some(ecdsa_sig);
 
             // Verify signature
-            if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
+            if !tx.verify_signature(1).unwrap_or(false) {
+                // arg is block height (never genesis here), not chain id
                 return Err(JsonRpcError {
                     code: -32000,
                     message: "Invalid ECDSA signature".to_string(),
@@ -2421,7 +2422,8 @@ impl RpcServer {
         hash_array.copy_from_slice(&signed_tx_hash);
         tx.hash = Hash(hash_array);
 
-        if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
+        if !tx.verify_signature(1).unwrap_or(false) {
+            // arg is block height (never genesis here), not chain id
             return Err(JsonRpcError {
                 code: -32000,
                 message: "Invalid signature: verification failed".to_string(),
@@ -3721,7 +3723,8 @@ impl RpcServer {
             })?;
 
         // Verify signature
-        if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
+        if !tx.verify_signature(1).unwrap_or(false) {
+            // arg is block height (never genesis here), not chain id
             return Err(JsonRpcError {
                 code: -32000,
                 message: "Invalid transaction signature".to_string(),
@@ -3908,7 +3911,8 @@ impl RpcServer {
         tx = tx.sign(&test_secret_key);
 
         // Verify signature
-        if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
+        if !tx.verify_signature(1).unwrap_or(false) {
+            // arg is block height (never genesis here), not chain id
             return Err(JsonRpcError {
                 code: -32000,
                 message: "Failed to create valid signature".to_string(),

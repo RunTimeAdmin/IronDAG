@@ -6582,6 +6582,7 @@ async fn relay_block_to_peers(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)] // Kyber handshake helpers follow; moving them is a separate change
 mod tests {
     use super::*;
 
@@ -7915,6 +7916,7 @@ mod tests {
 #[cfg(feature = "kyber")]
 type KyberMessageTx = tokio::sync::mpsc::Sender<NetworkMessage>;
 #[cfg(feature = "kyber")]
+#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
 type KyberMessageRx = tokio::sync::mpsc::Receiver<NetworkMessage>;
 
 /// Global registry for pending Kyber upgrades: peer_addr -> sender channel
@@ -7932,12 +7934,14 @@ fn get_kyber_channels(
 
 /// Register a channel for receiving Kyber messages from handle_peer
 #[cfg(feature = "kyber")]
+#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
 async fn register_kyber_channel(addr: SocketAddr, tx: KyberMessageTx) {
     get_kyber_channels().lock().await.insert(addr, tx);
 }
 
 /// Unregister a channel when Kyber upgrade completes or fails
 #[cfg(feature = "kyber")]
+#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
 async fn unregister_kyber_channel(addr: &SocketAddr) {
     get_kyber_channels().lock().await.remove(addr);
 }

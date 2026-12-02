@@ -210,11 +210,7 @@ impl PqAccount {
                     rand::rngs::OsRng.fill_bytes(&mut opt_rand);
                 }
                 let sig = sk
-                    .try_sign_with_context(
-                        message_hash.as_ref(),
-                        SLH_DSA_CONTEXT,
-                        Some(&opt_rand),
-                    )
+                    .try_sign_with_context(message_hash.as_ref(), SLH_DSA_CONTEXT, Some(&opt_rand))
                     .map_err(|_| "SLH-DSA signing failed".to_string())?;
 
                 Ok(PqSignature::new(
@@ -259,7 +255,8 @@ impl PqAccount {
                     Err(_) => return false,
                 };
                 let sig =
-                    match slh_dsa::Signature::<Sha2_192s>::try_from(signature.signature.as_slice()) {
+                    match slh_dsa::Signature::<Sha2_192s>::try_from(signature.signature.as_slice())
+                    {
                         Ok(sig) => sig,
                         Err(_) => return false,
                     };
@@ -331,7 +328,10 @@ mod tests {
         let signature = account
             .sign(&message_hash)
             .expect("ML-DSA-65 signing should succeed");
-        assert!(signature.verify_size(), "ML-DSA-65 size constants are wrong");
+        assert!(
+            signature.verify_size(),
+            "ML-DSA-65 size constants are wrong"
+        );
         assert!(PqAccount::verify_signature(&message_hash, &signature));
         assert_eq!(signature.signer_address(), account.address());
 

@@ -128,7 +128,7 @@ impl KyberKeyExchange {
         let (ciphertext, shared_key) = ek.encapsulate_with_rng(&mut rng);
 
         // Convert shared key to SessionKey (32 bytes)
-        let sk_bytes: &[u8] = &*shared_key;
+        let sk_bytes: &[u8] = &shared_key;
         let shared_bytes: [u8; 32] = sk_bytes
             .try_into()
             .map_err(|_| "Shared secret conversion failed".to_string())?;
@@ -197,7 +197,7 @@ impl KyberKeyExchange {
         let shared_key = dk.decapsulate(&ct);
 
         // Convert shared key to SessionKey (32 bytes)
-        let sk_bytes: &[u8] = &*shared_key;
+        let sk_bytes: &[u8] = &shared_key;
         let shared_bytes: [u8; 32] = sk_bytes
             .try_into()
             .map_err(|_| "Shared secret conversion failed".to_string())?;
