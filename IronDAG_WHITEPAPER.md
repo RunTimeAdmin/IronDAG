@@ -65,15 +65,15 @@ IronDAG implements all three finalized NIST post-quantum cryptography standards 
 - **ML-KEM-768 (FIPS 203)** — P2P session key establishment. Pure-Rust `ml-kem` crate, works on Windows, Linux, and macOS without C bindings. Replaces pre-standard Kyber-768.
 
 **Signature Schemes:**
-- **ML-DSA-65 (FIPS 204)** — Lattice-based digital signatures for block signing and transaction authentication. Default account type. Replaces pre-standard Dilithium3.
-- **SLH-DSA-SHA2-128f (FIPS 205)** — Stateless hash-based signatures. Alternative account type for operators who want hash-only security assumptions independent of lattice hardness. Replaces pre-standard SPHINCS+.
+- **ML-DSA-65 (FIPS 204)** — Lattice-based digital signatures. Mandatory for block signing and the default account type. Consensus accepts no classical (ECDSA or Ed25519) transaction signatures.
+- **SLH-DSA-SHA2-192s (FIPS 205)** — Stateless hash-based signatures. Alternative account type for holders who want security resting only on hash functions, independent of lattice hardness.
 - **Ed25519** — Classical fallback for Ethereum wallet compatibility.
 
 **Account Types:**
 
 ```rust
 PqAccount::new_dilithium3()   // ML-DSA-65 (FIPS 204) — recommended default
-PqAccount::new_sphincsplus()  // SLH-DSA-SHA2-128f (FIPS 205) — hash-only trust
+PqAccount::new_sphincsplus()  // SLH-DSA-SHA2-192s (FIPS 205), hash-only trust
 PqAccount::new_ed25519()      // Ed25519 — Ethereum compatibility
 ```
 
@@ -555,7 +555,7 @@ With native sharding enabled (default: 10 shards), throughput scales linearly:
 
 ### Threat Resistance
 
-**Quantum Attacks:** ✅ Resistant (PQ crypto)
+**Quantum Attacks:** Transaction and block signatures are post-quantum (ML-DSA-65, SLH-DSA). Open items: P2P peer authentication, the experimental Verkle/KZG and Groth16 features (pairing-based, off by default), and the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
 **51% Attacks:** ✅ Mitigated (BraidCore)
 **MEV Exploitation:** ✅ Detected & mitigated
 **Front-Running:** ✅ Preventable (ordering policies)
@@ -566,7 +566,7 @@ With native sharding enabled (default: 10 shards), throughput scales linearly:
 ### Cryptographic Primitives
 
 - **Hashing**: Blake3, SHA-256, Keccak-256
-- **Signatures**: ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-128f (FIPS 205), Ed25519
+- **Signatures**: ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205). Ed25519 and ECDSA are not accepted by consensus.
 - **Key Exchange**: ML-KEM-768 (FIPS 203)
 - **Commitments**: KZG (for Verkle)
 
@@ -1238,11 +1238,10 @@ curl -X POST http://localhost:8546 \
 ## 23. Community & Support
 
 ### Resources
-- **Website**: https://IronDAG.io 
+- **Website**: https://IronDAG.io (currently a "development paused" notice)
 - **GitHub**: https://github.com/RunTimeAdmin/IronDAG
 - **Documentation**: https://docs.IronDAG.io 
 - **Discord**: https://discord.gg/IronDAG (Coming soon)
-- **Twitter**: @DevIronDAG (https://x.com/DevIronDAG)
 
 ### Developer Support
 - Stack Overflow: `IronDAG` tag

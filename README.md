@@ -10,9 +10,9 @@
 [![Rust](https://img.shields.io/badge/Rust-1.75+-orange.svg)](https://www.rust-lang.org/)
 [![EVM Compatible](https://img.shields.io/badge/EVM-Compatible-blue.svg)](https://ethereum.org/)
 [![Chain ID](https://img.shields.io/badge/Chain%20ID-11567-purple.svg)](https://irondag.io)
-[![Status](https://img.shields.io/badge/Status-Testnet_LIVE_%40_explorer.irondag.io-green.svg)](https://explorer.irondag.io)
+[![Status](https://img.shields.io/badge/Status-Testnet_paused%2C_relaunch_in_progress-orange.svg)](https://irondag.io)
 
-[Website](https://irondag.io) &nbsp;|&nbsp; [Explorer](https://explorer.irondag.io) &nbsp;|&nbsp; [Whitepaper](IronDAG_WHITEPAPER.md) &nbsp;|&nbsp; [Twitter](https://x.com/DevIronDAG) &nbsp;|&nbsp; [Wiki](https://github.com/RunTimeAdmin/IronDAG/wiki)
+[Website (paused notice)](https://irondag.io) &nbsp;|&nbsp; [Whitepaper](IronDAG_WHITEPAPER.md) &nbsp;|&nbsp; [Wiki](https://github.com/RunTimeAdmin/IronDAG/wiki)
 
 </div>
 
@@ -30,7 +30,7 @@
 | **Consensus** | GhostDAG (BlockDAG — parallel block production) |
 | **Mining** | BraidCore: Stream A (Blake3, ~10s, 50 IDAG) + Stream B (B3MemHash, ~5s, 25 IDAG) |
 | **Smart Contracts** | Full EVM compatibility via SputnikVM |
-| **Security** | NIST FIPS 203 ML-KEM-768 · FIPS 204 ML-DSA-65 · FIPS 205 SLH-DSA |
+| **Security** | Post-quantum signatures only: FIPS 204 ML-DSA-65 (default), FIPS 205 SLH-DSA-SHA2-192s · FIPS 203 ML-KEM-768 P2P key exchange |
 | **Fee Model** | 50% of transaction fees burned per block |
 
 ---
@@ -51,12 +51,12 @@ Both streams are actively mining on testnet. Full GPU / ASIC differentiation is 
 ## Technical Highlights
 
 - **GhostDAG Consensus** — DAG-based consensus allowing parallel block production with blue-score finality
-- **EVM Compatible** — Deploy Solidity contracts, use MetaMask, ethers.js, Foundry
+- **EVM Compatible** — Deploy and call Solidity contracts. Transactions must be signed with a post-quantum key, so MetaMask and other ECDSA wallets can read state but cannot send transactions.
 - **SIMD-Accelerated Mining** — AVX2/SSE2 optimized B3MemHash for Stream B
-- **Post-Quantum Ready** — Full NIST PQC stack: ML-KEM-768 (FIPS 203) key exchange, ML-DSA-65 (FIPS 204) signatures, SLH-DSA (FIPS 205) hash-based signatures
-- **Verkle State Proofs** — Wide 256-way branching tree with KZG polynomial commitments for O(1) stateless verification
+- **Post-Quantum Signatures** — Consensus accepts only ML-DSA-65 (FIPS 204) or SLH-DSA-SHA2-192s (FIPS 205) transaction signatures, and every block carries the miner's ML-DSA-65 signature. ML-KEM-768 (FIPS 203) is used for P2P key exchange; peer authentication is not yet post-quantum. See [the PQ threat model](docs/POST_QUANTUM_THREAT_MODEL.md) for what is and is not covered.
+- **Verkle State Proofs (experimental, off by default)** — KZG commitments on BN254. Pairing-based, so not quantum resistant; to be replaced with hash-based commitments.
 - **Account Abstraction (ERC-4337)** — Smart contract wallets with flexible signature schemes and gas sponsorship
-- **Privacy Layer** — Feature-gated confidential transactions with zk-SNARK dual commitments
+- **Privacy Layer (experimental, off by default)** — Groth16 zk-SNARKs on BN254. Not quantum resistant.
 - **Parallel EVM Execution** — Multi-threaded transaction execution with conflict detection and automatic retry
 - **Horizontal Sharding** — Phase 1–6 complete; cross-shard transaction routing and unified stream sources
 - **Gossip Protocol** — Seen-set deduplication, random fanout relay, compact blocks, latency-aware routing
@@ -101,7 +101,9 @@ To stop all IronDAG processes and free ports for rebuilds:
 .\scripts\stop_local_nodes.ps1
 ```
 
-### Connect MetaMask
+### Connect MetaMask (read-only)
+
+IronDAG accepts only post-quantum transaction signatures, so MetaMask can show balances and call view functions but cannot send transactions. Use the IronDAG wallet or CLI to sign.
 
 | Setting | Value |
 |---------|-------|
@@ -174,16 +176,16 @@ IronDAG/
 
 ---
 
-## Live Testnet
+## Testnet
 
-Two-node public testnet with both BraidCore streams active:
+The public testnet is paused and being relaunched with post-quantum-only signatures. When it ran, it was a two-node network with both BraidCore streams active:
 
 | Component | Details |
 |-----------|---------|
 | **Nodes** | Primary miner + sync node |
-| **Explorer** | https://explorer.irondag.io |
-| **Faucet** | 10 IDAG per request (enabled) |
-| **P2P Transport** | QUIC with ML-KEM-768 (FIPS 203) post-quantum key exchange |
+| **Explorer** | Offline while the testnet is paused |
+| **Faucet** | Disabled in the node; a funded-account faucet service is planned for the relaunch |
+| **P2P Transport** | QUIC with ML-KEM-768 (FIPS 203) key exchange (peer authentication not yet post-quantum) |
 
 ---
 
@@ -196,16 +198,16 @@ Two-node public testnet with both BraidCore streams active:
 | Stream B Mining (B3MemHash) | ✅ Active on testnet |
 | EVM (SputnikVM) | ✅ Full Ethereum compatibility |
 | Parallel EVM Execution | ✅ Multi-threaded with conflict detection |
-| Verkle State Proofs | ✅ KZG commitments, O(1) stateless verification |
+| Verkle State Proofs | ⚠️ Experimental, off by default; KZG on BN254 is not quantum resistant |
 | P2P (Noise Protocol XX) | ✅ Encrypted, all 6 hardening items complete |
 | JSON-RPC API | ✅ 30+ methods, irondag_ namespace, TLS |
 | gRPC API | ✅ v1 + v2 (3.3x faster binary-optimized) |
-| MetaMask / Web3 | ✅ Native compatibility |
+| MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
 | Horizontal Sharding | ✅ Phase 1–6 complete |
 | Account Abstraction (ERC-4337) | ✅ Complete |
-| Privacy Layer | ✅ Feature-flagged (--privacy-* flags) |
+| Privacy Layer | ⚠️ Feature-flagged; Groth16 on BN254 is not quantum resistant |
 | ZK Proving (Stream C) | ⚠️ Experimental — Groth16 integrated, soft verification |
-| Block Explorer | ✅ Live at explorer.irondag.io |
+| Block Explorer | ⏸️ Offline while the testnet is paused |
 | Desktop Wallet | ✅ v0.2.0 — encrypted keystore, auto-updater |
 | External Security Audit | Pending |
 
@@ -235,9 +237,8 @@ Contributions are welcome. Please see [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_
 
 ## Community
 
-- **Website**: [irondag.io](https://irondag.io)
-- **Twitter/X**: [@DevIronDAG](https://x.com/DevIronDAG)
-- **Explorer**: [explorer.irondag.io](https://explorer.irondag.io)
+- **Website**: [irondag.io](https://irondag.io) (currently a "development paused" notice)
+- **Explorer**: offline while the testnet is paused
 - **GitHub**: [RunTimeAdmin/IronDAG](https://github.com/RunTimeAdmin/IronDAG)
 
 ---
@@ -254,7 +255,7 @@ Converts to Apache License 2.0 on April 1, 2030.
 
 <div align="center">
 
-**Built with Rust** | **EVM Compatible** | **Post-Quantum Ready**
+**Built with Rust** | **EVM Compatible** | **Post-Quantum Signatures**
 
 </div>
 
