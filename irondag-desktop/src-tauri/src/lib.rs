@@ -14,12 +14,16 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use aes_gcm::aead::Aead;
 use argon2::{Algorithm, Argon2, Params, Version};
 
+mod pqkeys;
+use pqkeys::{Scheme, WalletKey};
+
 // ----------------------------------------------------------------------------
-// Key Management (simple in-memory keystore for MVP)
+// Key Management (in-memory keystore)
 // ----------------------------------------------------------------------------
 
 struct KeyStore {
-    secret_key: Option<[u8; 32]>,
+    /// Post-quantum signing key (ML-DSA-65 or SLH-DSA), derived from a 32-byte seed
+    secret_key: Option<WalletKey>,
     /// Derived AES key for encrypting data files (from keystore password)
     encryption_key: Option<[u8; 32]>,
 }
@@ -29,12 +33,13 @@ impl KeyStore {
         Self { secret_key: None, encryption_key: None }
     }
 
-    fn set_key(&mut self, key: [u8; 32]) {
+    fn set_key(&mut self, key: WalletKey) {
         self.secret_key = Some(key);
     }
 
-    fn get_key(&self) -> Option<[u8; 32]> {
-        self.secret_key
+    /// A copy of the key, so callers can sign without holding the keystore lock.
+    fn get_key(&self) -> Option<WalletKey> {
+        self.secret_key.clone()
     }
 
     fn has_key(&self) -> bool {
@@ -56,9 +61,7 @@ impl KeyStore {
     }
 
     fn clear_key(&mut self) {
-        if let Some(ref mut key) = self.secret_key {
-            key.zeroize();
-        }
+        // WalletKey wipes its seed on drop
         self.secret_key = None;
     }
 
@@ -69,23 +72,8 @@ impl KeyStore {
         self.encryption_key = None;
     }
 
-    /// Derive address from secret key (simplified: use public key hash)
     fn get_address(&self) -> Option<[u8; 20]> {
-        use ed25519_dalek::SigningKey;
-        use sha3::{Digest, Keccak256};
-
-        let secret = self.secret_key?;
-        let signing_key = SigningKey::from_bytes(&secret);
-        let verifying_key = signing_key.verifying_key();
-        let pub_bytes = verifying_key.to_bytes();
-
-        // Hash public key with Keccak256 and take last 20 bytes as address
-        let mut hasher = Keccak256::new();
-        hasher.update(&pub_bytes);
-        let result = hasher.finalize();
-        let mut addr = [0u8; 20];
-        addr.copy_from_slice(&result[12..32]);
-        Some(addr)
+        self.secret_key.as_ref().map(|k| k.address())
     }
 }
 
@@ -93,11 +81,34 @@ impl KeyStore {
 // Encrypted Keystore File Format
 // ----------------------------------------------------------------------------
 
+/// Current keystore format. Version 1 (no `version` field) held an Ed25519 key, which the
+/// post-quantum chain no longer accepts.
+const KEYSTORE_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct EncryptedKeystore {
+    #[serde(default)]
+    version: u32,
+    /// Signature scheme the encrypted seed is used with (absent in legacy Ed25519 keystores)
+    #[serde(default)]
+    scheme: Option<Scheme>,
     salt: String,      // hex-encoded 16-byte salt
     nonce: String,     // hex-encoded 12-byte nonce
-    ciphertext: String, // hex-encoded encrypted private key
+    ciphertext: String, // hex-encoded encrypted 32-byte key seed
+}
+
+/// Refuse keystores this wallet cannot use, rather than reading an old Ed25519 key as a
+/// post-quantum seed (which would silently produce a different, empty account).
+fn keystore_scheme(ks: &EncryptedKeystore) -> Result<Scheme, String> {
+    match (ks.version, ks.scheme) {
+        (v, Some(scheme)) if v >= KEYSTORE_VERSION => Ok(scheme),
+        _ => Err(concat!(
+            "This keystore holds a legacy Ed25519 key, which IronDAG no longer accepts. ",
+            "Create a new post-quantum key; the old keystore file is kept as a backup ",
+            "when you save the new one."
+        )
+        .to_string()),
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -458,28 +469,22 @@ fn find_repo_root() -> Result<PathBuf, String> {
     Err("Could not find repo root containing irondag-blockchain".to_string())
 }
 
-fn resolve_node_binary(repo_root: &PathBuf, binary_path: Option<String>) -> Result<PathBuf, String> {
-    if let Some(path) = binary_path {
-        let candidate = PathBuf::from(path);
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-        return Err("Provided node binary path does not exist".to_string());
-    }
-
+/// The node binary built in this repository. The webview cannot choose another executable.
+fn resolve_node_binary(repo_root: &PathBuf) -> Result<PathBuf, String> {
+    // Cargo builds the node as `irondagd` (see irondag-blockchain/Cargo.toml [[bin]]).
     let release = if cfg!(windows) {
-        repo_root.join("irondag-blockchain").join("target").join("release").join("node.exe")
+        repo_root.join("irondag-blockchain").join("target").join("release").join("irondagd.exe")
     } else {
-        repo_root.join("irondag-blockchain").join("target").join("release").join("node")
+        repo_root.join("irondag-blockchain").join("target").join("release").join("irondagd")
     };
     if release.exists() {
         return Ok(release);
     }
 
     let debug = if cfg!(windows) {
-        repo_root.join("irondag-blockchain").join("target").join("debug").join("node.exe")
+        repo_root.join("irondag-blockchain").join("target").join("debug").join("irondagd.exe")
     } else {
-        repo_root.join("irondag-blockchain").join("target").join("debug").join("node")
+        repo_root.join("irondag-blockchain").join("target").join("debug").join("irondagd")
     };
     if debug.exists() {
         return Ok(debug);
@@ -488,19 +493,27 @@ fn resolve_node_binary(repo_root: &PathBuf, binary_path: Option<String>) -> Resu
     Err("Node binary not found. Build irondag-blockchain first.".to_string())
 }
 
-fn resolve_data_dir(repo_root: &PathBuf, data_dir: &str) -> PathBuf {
+/// Resolve a node data directory. Only plain relative paths inside `irondag-blockchain/`
+/// are allowed: this path is later passed to `remove_dir_all`, so the webview must not be
+/// able to point it at an arbitrary directory.
+fn resolve_data_dir(repo_root: &PathBuf, data_dir: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
     let candidate = PathBuf::from(data_dir);
-    if candidate.is_absolute() {
-        candidate
-    } else {
-        repo_root.join("irondag-blockchain").join(candidate)
+    let plain = !data_dir.trim().is_empty()
+        && candidate.components().all(|c| matches!(c, Component::Normal(_)));
+    if !plain {
+        return Err(format!(
+            "Data directory must be a relative path inside irondag-blockchain/ (got '{}')",
+            data_dir
+        ));
     }
+    Ok(repo_root.join("irondag-blockchain").join(candidate))
 }
 
 #[tauri::command]
 fn reset_data_dir(data_dir: String) -> Result<(), String> {
     let repo_root = find_repo_root()?;
-    let resolved = resolve_data_dir(&repo_root, &data_dir);
+    let resolved = resolve_data_dir(&repo_root, &data_dir)?;
     if resolved.exists() {
         fs::remove_dir_all(&resolved).map_err(|e| format!("Failed to remove data dir: {}", e))?;
     }
@@ -736,11 +749,10 @@ fn start_node(
     enable_mining: bool,
     peers: Option<Vec<String>>,
     log_streaming: bool,
-    binary_path: Option<String>,
     no_test_txs: Option<bool>,
 ) -> Result<NodeProcessInfo, String> {
     let repo_root = find_repo_root()?;
-    let binary = resolve_node_binary(&repo_root, binary_path)?;
+    let binary = resolve_node_binary(&repo_root)?;
 
     let mut manager = manager.lock().map_err(|e| e.to_string())?;
     if let Some(existing) = manager.processes.get_mut(&node_id) {
@@ -763,7 +775,7 @@ fn start_node(
     }
 
     if let Some(ref dir) = data_dir {
-        let resolved = resolve_data_dir(&repo_root, dir);
+        let resolved = resolve_data_dir(&repo_root, dir)?;
         command.arg("--data-dir").arg(resolved);
     }
 
@@ -1053,16 +1065,35 @@ async fn get_mining_dashboard(state: State<'_, RpcConfig>) -> Result<Value, Stri
 // Key Management Commands
 // ----------------------------------------------------------------------------
 
+/// Parse a key backup: `0x<64 hex>` for ML-DSA-65, or `<scheme>:0x<64 hex>` (as produced
+/// by `export_private_key`). An explicit `scheme` argument applies to an unprefixed backup.
+fn parse_key_backup(backup: &str, scheme: Option<&str>) -> Result<(Scheme, [u8; 32]), String> {
+    let (prefix, hex_part) = match backup.trim().split_once(':') {
+        Some((p, h)) => (Some(p), h),
+        None => (scheme, backup.trim()),
+    };
+    let scheme = Scheme::parse(prefix)?;
+    let mut bytes = validate_private_key(hex_part)?;
+    if bytes.len() != 32 {
+        bytes.zeroize();
+        return Err("Key seed must be 32 bytes".to_string());
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&bytes);
+    bytes.zeroize();
+    Ok((scheme, seed))
+}
+
 #[tauri::command]
-fn create_new_key(keystore: State<'_, Arc<Mutex<KeyStore>>>) -> Result<String, String> {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let secret_key: [u8; 32] = rng.gen();
+fn create_new_key(
+    keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    scheme: Option<String>,
+) -> Result<String, String> {
+    let key = WalletKey::generate(Scheme::parse(scheme.as_deref())?);
+    let address = key.address();
 
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-    ks.set_key(secret_key);
-
-    let address = ks.get_address().ok_or("Failed to derive address")?;
+    ks.set_key(key);
     Ok(format!("0x{}", hex::encode(address)))
 }
 
@@ -1070,19 +1101,15 @@ fn create_new_key(keystore: State<'_, Arc<Mutex<KeyStore>>>) -> Result<String, S
 fn import_key(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     private_key_hex: String,
+    scheme: Option<String>,
 ) -> Result<String, String> {
-    let bytes = validate_private_key(&private_key_hex)?;
-    if bytes.len() != 32 {
-        return Err("Private key must be 32 bytes".to_string());
-    }
-
-    let mut secret_key = [0u8; 32];
-    secret_key.copy_from_slice(&bytes);
+    let (scheme, mut seed) = parse_key_backup(&private_key_hex, scheme.as_deref())?;
+    let key = WalletKey::from_seed(scheme, &seed);
+    seed.zeroize();
+    let address = key.address();
 
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-    ks.set_key(secret_key);
-
-    let address = ks.get_address().ok_or("Failed to derive address")?;
+    ks.set_key(key);
     Ok(format!("0x{}", hex::encode(address)))
 }
 
@@ -1096,14 +1123,24 @@ fn get_wallet_address(keystore: State<'_, Arc<Mutex<KeyStore>>>) -> Result<Strin
     Ok(format!("0x{}", hex::encode(address)))
 }
 
+/// Export the loaded key as `<scheme>:0x<seed>`. Requires the keystore password, so a script
+/// running in the webview cannot read the key from an unlocked wallet on its own.
 #[tauri::command]
-fn export_private_key(keystore: State<'_, Arc<Mutex<KeyStore>>>) -> Result<String, String> {
+fn export_private_key(
+    keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    password: String,
+) -> Result<String, String> {
+    let (_, mut derived_key, mut plaintext) = read_and_decrypt_keystore(&password)?;
+    derived_key.zeroize();
     let ks = keystore.lock().map_err(|e| e.to_string())?;
-    if let Some(key) = ks.get_key() {
-        Ok(format!("0x{}", hex::encode(key)))
-    } else {
-        Err("No key loaded".to_string())
+    let key = ks.secret_key.as_ref().ok_or("No key loaded")?;
+    // The password must belong to the keystore of the key being exported.
+    let matches = plaintext.as_slice() == key.seed();
+    plaintext.zeroize();
+    if !matches {
+        return Err("The loaded key is not the one saved in the keystore".to_string());
     }
+    Ok(format!("{}:0x{}", key.scheme().name(), hex::encode(key.seed())))
 }
 
 // ----------------------------------------------------------------------------
@@ -1116,53 +1153,88 @@ fn has_keystore() -> Result<bool, String> {
     Ok(keystore_path.exists())
 }
 
+/// Read keystore.enc and decrypt it with `password`.
+/// Returns the file contents, the derived AES key and the decrypted seed.
+fn read_and_decrypt_keystore(
+    password: &str,
+) -> Result<(EncryptedKeystore, [u8; 32], Vec<u8>), String> {
+    let keystore_path = get_keystore_path()?;
+    let json = fs::read_to_string(&keystore_path)
+        .map_err(|e| format!("Failed to read keystore: {}", e))?;
+    let encrypted: EncryptedKeystore = serde_json::from_str(&json)
+        .map_err(|e| format!("Failed to parse keystore: {}", e))?;
+
+    let salt_bytes: [u8; 16] = hex::decode(&encrypted.salt)
+        .map_err(|e| format!("Invalid salt: {}", e))?
+        .try_into()
+        .map_err(|_| "Salt must be 16 bytes")?;
+    let nonce_bytes: [u8; 12] = hex::decode(&encrypted.nonce)
+        .map_err(|e| format!("Invalid nonce: {}", e))?
+        .try_into()
+        .map_err(|_| "Nonce must be 12 bytes")?;
+    let ciphertext = hex::decode(&encrypted.ciphertext)
+        .map_err(|e| format!("Invalid ciphertext: {}", e))?;
+
+    let derived_key = derive_key_from_password(password, &salt_bytes)?;
+    let plaintext = decrypt_data(&derived_key, &nonce_bytes, &ciphertext)?;
+    Ok((encrypted, derived_key, plaintext))
+}
+
 #[tauri::command]
 fn create_keystore(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     password: String,
 ) -> Result<String, String> {
     use rand::Rng;
-    
+
     // Get the current in-memory signing key
-    let secret_key = {
+    let key = {
         let ks = keystore.lock().map_err(|e| e.to_string())?;
         ks.get_key().ok_or("No key loaded. Create or import a key first.")?
     };
-    
+
     // Generate random 16-byte salt
     let mut rng = rand::thread_rng();
     let mut salt = [0u8; 16];
     rng.fill(&mut salt);
-    
+
     // Derive 32-byte AES key from password via Argon2id
     let derived_key = derive_key_from_password(&password, &salt)?;
-    
-    // Encrypt the private key bytes with AES-256-GCM (random 12-byte nonce)
-    let (ciphertext, nonce) = encrypt_data(&derived_key, &secret_key)?;
-    
-    // Save to keystore.enc as JSON
+
+    // Encrypt the 32-byte key seed with AES-256-GCM (random 12-byte nonce)
+    let (ciphertext, nonce) = encrypt_data(&derived_key, key.seed())?;
+
     let encrypted_keystore = EncryptedKeystore {
+        version: KEYSTORE_VERSION,
+        scheme: Some(key.scheme()),
         salt: hex::encode(salt),
         nonce: hex::encode(nonce),
         ciphertext: hex::encode(&ciphertext),
     };
-    
+
+    // Never overwrite an existing keystore: it may hold the only copy of another key.
     let keystore_path = get_keystore_path()?;
+    if keystore_path.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup = keystore_path.with_file_name(format!("keystore.{}.bak.enc", stamp));
+        fs::rename(&keystore_path, &backup)
+            .map_err(|e| format!("Failed to back up existing keystore: {}", e))?;
+    }
+
     let json = serde_json::to_string_pretty(&encrypted_keystore)
         .map_err(|e| format!("Failed to serialize keystore: {}", e))?;
     fs::write(&keystore_path, json)
         .map_err(|e| format!("Failed to write keystore: {}", e))?;
-    
-    // Store the derived key for encrypting data files
+
     {
         let mut ks = keystore.lock().map_err(|e| e.to_string())?;
         ks.set_encryption_key(derived_key);
     }
-    
-    // Return the wallet address
-    let ks = keystore.lock().map_err(|e| e.to_string())?;
-    let address = ks.get_address().ok_or("Failed to derive address")?;
-    Ok(format!("0x{}", hex::encode(address)))
+
+    Ok(format!("0x{}", hex::encode(key.address())))
 }
 
 #[tauri::command]
@@ -1170,51 +1242,23 @@ fn unlock_keystore(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     password: String,
 ) -> Result<String, String> {
-    // Read keystore.enc
-    let keystore_path = get_keystore_path()?;
-    let json = fs::read_to_string(&keystore_path)
-        .map_err(|e| format!("Failed to read keystore: {}", e))?;
-    
-    let encrypted: EncryptedKeystore = serde_json::from_str(&json)
-        .map_err(|e| format!("Failed to parse keystore: {}", e))?;
-    
-    // Parse salt, nonce, ciphertext
-    let salt_bytes: [u8; 16] = hex::decode(&encrypted.salt)
-        .map_err(|e| format!("Invalid salt: {}", e))?
-        .try_into()
-        .map_err(|_| "Salt must be 16 bytes")?;
-    
-    let nonce_bytes: [u8; 12] = hex::decode(&encrypted.nonce)
-        .map_err(|e| format!("Invalid nonce: {}", e))?
-        .try_into()
-        .map_err(|_| "Nonce must be 12 bytes")?;
-    
-    let ciphertext = hex::decode(&encrypted.ciphertext)
-        .map_err(|e| format!("Invalid ciphertext: {}", e))?;
-    
-    // Derive AES key from password + salt via Argon2id
-    let derived_key = derive_key_from_password(&password, &salt_bytes)?;
-    
-    // Decrypt ciphertext
-    let plaintext = decrypt_data(&derived_key, &nonce_bytes, &ciphertext)?;
-    
+    let (encrypted, derived_key, mut plaintext) = read_and_decrypt_keystore(&password)?;
+    let scheme = keystore_scheme(&encrypted)?;
+
     if plaintext.len() != 32 {
+        plaintext.zeroize();
         return Err("Decrypted key has invalid length".to_string());
     }
-    
-    // Load the decrypted private key into in-memory key state
-    let mut secret_key = [0u8; 32];
-    secret_key.copy_from_slice(&plaintext);
-    
-    {
-        let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-        ks.set_key(secret_key);
-        ks.set_encryption_key(derived_key);
-    }
-    
-    // Return the wallet address
-    let ks = keystore.lock().map_err(|e| e.to_string())?;
-    let address = ks.get_address().ok_or("Failed to derive address")?;
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&plaintext);
+    plaintext.zeroize();
+    let key = WalletKey::from_seed(scheme, &seed);
+    seed.zeroize();
+    let address = key.address();
+
+    let mut ks = keystore.lock().map_err(|e| e.to_string())?;
+    ks.set_key(key);
+    ks.set_encryption_key(derived_key);
     Ok(format!("0x{}", hex::encode(address)))
 }
 
@@ -1744,7 +1788,9 @@ async fn irondag_create_stop_loss(
 // Transaction Signing & Sending
 // ----------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize, Clone)]
+/// A transfer in the node's transaction format (`irondag-blockchain/src/blockchain/block.rs`).
+/// Only post-quantum signatures are accepted, and every transaction commits to the chain ID.
+#[derive(Clone)]
 struct Transaction {
     from: [u8; 20],
     to: [u8; 20],
@@ -1753,46 +1799,73 @@ struct Transaction {
     nonce: u64,
     data: Vec<u8>,
     gas_limit: u64,
+    chain_id: u64,
     hash: [u8; 32],
-    signature: Vec<u8>,
-    public_key: Vec<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pq_signature: Option<Value>, // placeholder for PQ
+    pq_signature: Option<(Scheme, Vec<u8>, Vec<u8>)>, // (scheme, signature, public key)
 }
 
 impl Transaction {
+    /// Same field order and encoding as the node's `Transaction::calculate_hash`
+    /// (no EIP-1559 fields, time locks or sponsor are set by this wallet).
     fn calculate_hash(&self) -> [u8; 32] {
         use sha3::{Digest, Keccak256};
         let mut hasher = Keccak256::new();
-        hasher.update(&self.from);
-        hasher.update(&self.to);
-        hasher.update(&self.value.to_le_bytes());
-        hasher.update(&self.fee.to_le_bytes());
-        hasher.update(&self.nonce.to_le_bytes());
+        hasher.update(self.from);
+        hasher.update(self.to);
+        hasher.update(self.value.to_le_bytes());
+        hasher.update(self.fee.to_le_bytes());
+        hasher.update(self.nonce.to_le_bytes());
         hasher.update(&self.data);
-        hasher.update(&self.gas_limit.to_le_bytes());
-        let result = hasher.finalize();
+        hasher.update(self.gas_limit.to_le_bytes());
+        hasher.update(self.chain_id.to_le_bytes());
         let mut hash = [0u8; 32];
-        hash.copy_from_slice(&result[..]);
+        hash.copy_from_slice(&hasher.finalize());
         hash
     }
 
-    fn sign(mut self, secret_key: &[u8; 32]) -> Self {
-        use ed25519_dalek::{Signer, SigningKey};
-
-        let signing_key = SigningKey::from_bytes(secret_key);
-        let verifying_key = signing_key.verifying_key();
-        let public_key_bytes: [u8; 32] = verifying_key.to_bytes();
-
-        self.public_key = public_key_bytes.to_vec();
-
-        let message = &self.hash;
-        let signature = signing_key.sign(message);
-
-        self.signature = signature.to_bytes().into();
-
-        self
+    fn sign(mut self, key: &WalletKey) -> Result<Self, String> {
+        self.hash = self.calculate_hash();
+        let signature = key.sign(&self.hash)?;
+        self.pq_signature = Some((key.scheme(), signature, key.public_key().to_vec()));
+        Ok(self)
     }
+
+    /// JSON as the node's `irondag_sendRawTransaction` deserializes it: addresses and hashes
+    /// as 0x hex strings, byte vectors as arrays.
+    fn to_json(&self) -> Result<Value, String> {
+        // serde_json numbers carry at most u64; larger u128 values would be rejected or
+        // silently rounded on the way to the node.
+        let value = u64::try_from(self.value)
+            .map_err(|_| "Amount too large for one transaction (max 18.4 IDAG)".to_string())?;
+        let fee = u64::try_from(self.fee)
+            .map_err(|_| "Fee too large for one transaction".to_string())?;
+        let (scheme, signature, public_key) =
+            self.pq_signature.as_ref().ok_or("Transaction is not signed")?;
+        Ok(serde_json::json!({
+            "from": format!("0x{}", hex::encode(self.from)),
+            "to": format!("0x{}", hex::encode(self.to)),
+            "value": value,
+            "fee": fee,
+            "nonce": self.nonce,
+            "data": self.data,
+            "gas_limit": self.gas_limit,
+            "hash": format!("0x{}", hex::encode(self.hash)),
+            "signature": [],
+            "public_key": [],
+            "pq_signature": {
+                "account_type": scheme.node_account_type(),
+                "signature": signature,
+                "public_key": public_key,
+            },
+            "chain_id": self.chain_id,
+        }))
+    }
+}
+
+/// Parse a 0x-prefixed hex quantity returned by the node.
+fn parse_hex_quantity(s: &str, what: &str) -> Result<u64, String> {
+    u64::from_str_radix(s.trim_start_matches("0x"), 16)
+        .map_err(|e| format!("Invalid {} from node: {}", what, e))
 }
 
 #[tauri::command]
@@ -1821,22 +1894,23 @@ async fn send_transaction(
     let fee = u128::from_str_radix(fee_hex.trim_start_matches("0x"), 16)
         .map_err(|e| format!("Invalid fee: {}", e))?;
 
-    // Get secret key and from address (scope the lock)
-    let (secret_key, from) = {
+    // Copy the key out so signing (slow for SLH-DSA) does not hold the keystore lock
+    let key = {
         let ks = keystore.lock().map_err(|e| e.to_string())?;
-        let secret_key = ks.get_key().ok_or("No key loaded")?;
-        let from = ks.get_address().ok_or("Failed to derive address")?;
-        (secret_key, from)
-    }; // Lock is dropped here
+        ks.get_key().ok_or("No key loaded")?
+    };
+    let from = key.address();
 
-    // Get current nonce from node
+    // Current nonce and chain ID from the node
     let from_str = format!("0x{}", hex::encode(from));
-    let nonce_hex = get_nonce(rpc.clone(), from_str).await?;
-    let nonce = u64::from_str_radix(nonce_hex.trim_start_matches("0x"), 16)
-        .map_err(|e| format!("Invalid nonce: {}", e))?;
+    let nonce = parse_hex_quantity(&get_nonce(rpc.clone(), from_str).await?, "nonce")?;
+    let chain_id_value = call_rpc(&rpc, "eth_chainId", None).await?;
+    let chain_id = parse_hex_quantity(
+        chain_id_value.as_str().ok_or("Unexpected chain ID format")?,
+        "chain ID",
+    )?;
 
-    // Build transaction
-    let mut tx = Transaction {
+    let tx = Transaction {
         from,
         to,
         value,
@@ -1844,17 +1918,16 @@ async fn send_transaction(
         nonce,
         data: vec![],
         gas_limit: 21_000,
+        chain_id,
         hash: [0; 32],
-        signature: vec![],
-        public_key: vec![],
         pq_signature: None,
     };
-    tx.hash = tx.calculate_hash();
-    tx = tx.sign(&secret_key);
+    let tx = tauri::async_runtime::spawn_blocking(move || tx.sign(&key))
+        .await
+        .map_err(|e| format!("Signing task failed: {}", e))??;
 
     // Send via RPC
-    let tx_json = serde_json::to_value(&tx).map_err(|e| format!("Failed to serialize: {}", e))?;
-    let params = Some(serde_json::json!([tx_json]));
+    let params = Some(serde_json::json!([tx.to_json()?]));
     let result = call_rpc(&rpc, "irondag_sendRawTransaction", params).await?;
 
     // Extract tx hash from result
@@ -2149,4 +2222,88 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running IronDAG Desktop");
+}
+
+#[cfg(test)]
+mod node_compat_tests {
+    use super::*;
+
+    fn signed_transfer(key: &WalletKey, from: [u8; 20]) -> Transaction {
+        Transaction {
+            from,
+            to: [2u8; 20],
+            value: 1_000,
+            fee: 21_000_000_000_000,
+            nonce: 0,
+            data: vec![],
+            gas_limit: 21_000,
+            chain_id: 11567,
+            hash: [0; 32],
+            pq_signature: None,
+        }
+        .sign(key)
+        .expect("signing works")
+    }
+
+    fn to_node(tx: &Transaction) -> irondag::blockchain::Transaction {
+        serde_json::from_value(tx.to_json().unwrap()).expect("node parses the wallet's JSON")
+    }
+
+    #[test]
+    fn wallet_transactions_pass_node_consensus() {
+        let chain = irondag::blockchain::Blockchain::new();
+        for scheme in [Scheme::MlDsa65, Scheme::SlhDsaSha2_192s] {
+            let key = WalletKey::from_seed(scheme, &[42u8; 32]);
+            let tx = signed_transfer(&key, key.address());
+            let node_tx = to_node(&tx);
+
+            assert_eq!(node_tx.calculate_hash().0, tx.hash, "{:?}: hash differs", scheme);
+            assert_eq!(
+                node_tx.verify_signature_for_consensus(1, false),
+                Ok(true),
+                "{:?}: node rejects the signature",
+                scheme
+            );
+            chain
+                .precheck_transaction(&node_tx)
+                .unwrap_or_else(|e| panic!("{:?}: mempool admission failed: {}", scheme, e));
+        }
+    }
+
+    #[test]
+    fn node_rejects_wallet_signature_for_someone_elses_address() {
+        let key = WalletKey::from_seed(Scheme::MlDsa65, &[1u8; 32]);
+        let forged = signed_transfer(&key, [9u8; 20]);
+        assert_eq!(to_node(&forged).verify_signature_for_consensus(1, false), Ok(false));
+    }
+
+    #[test]
+    fn key_backup_round_trip_keeps_scheme_and_address() {
+        let key = WalletKey::from_seed(Scheme::SlhDsaSha2_192s, &[5u8; 32]);
+        let backup = format!("{}:0x{}", key.scheme().name(), hex::encode(key.seed()));
+        let (scheme, seed) = parse_key_backup(&backup, None).unwrap();
+        assert_eq!(WalletKey::from_seed(scheme, &seed).address(), key.address());
+        // An unprefixed backup defaults to ML-DSA-65
+        let (scheme, _) = parse_key_backup(&format!("0x{}", hex::encode([5u8; 32])), None).unwrap();
+        assert_eq!(scheme, Scheme::MlDsa65);
+    }
+
+    #[test]
+    fn legacy_ed25519_keystore_is_refused() {
+        let legacy: EncryptedKeystore =
+            serde_json::from_str(r#"{"salt":"00","nonce":"00","ciphertext":"00"}"#).unwrap();
+        assert!(keystore_scheme(&legacy).is_err());
+    }
+
+    #[test]
+    fn data_dir_must_stay_inside_the_repo() {
+        let root = PathBuf::from("repo");
+        assert!(resolve_data_dir(&root, "data-node1").is_ok());
+        assert!(resolve_data_dir(&root, "nodes/a").is_ok());
+        for bad in ["", "..", "../x", "a/../../x", "/etc", "./x"] {
+            assert!(resolve_data_dir(&root, bad).is_err(), "accepted {:?}", bad);
+        }
+        #[cfg(windows)]
+        assert!(resolve_data_dir(&root, r"C:\Windows").is_err());
+    }
 }

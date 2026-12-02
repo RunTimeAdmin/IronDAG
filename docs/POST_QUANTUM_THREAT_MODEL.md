@@ -73,12 +73,13 @@ Ranked by worst outcome.
 
 ### Design work before the relaunch (not done here)
 
-**D0. PQ wallet and CLI. Relaunch blocker.** The desktop wallet (`irondag-desktop`) signs only Ed25519, so under the new rule it cannot send transactions. It needs:
-- ML-DSA-65 key generation and storage, keeping the existing Argon2id + AES-GCM scheme,
-- `sign_pq` transactions with a chain ID,
-- an SLH-DSA option for cold accounts.
-
-Also: MetaMask cannot sign ML-DSA, so the README's MetaMask instructions now apply only to reading state.
+**D0. PQ wallet. Done in the desktop wallet.**
+- The wallet key is a 32-byte seed: ML-DSA-65 by default, SLH-DSA-SHA2-192s as the "hash-based" option. It is stored with the same Argon2id + AES-256-GCM scheme in keystore format version 2.
+- Transactions carry the chain ID and are signed with hedged randomness.
+- Legacy Ed25519 keystores are refused rather than reinterpreted, and saving a new keystore backs up the old file.
+- Key export requires the keystore password.
+- A test checks that wallet-signed transactions pass the node's own consensus and mempool checks.
+- Still open: a CLI signer, and amounts above about 18.4 IDAG per transaction. The node's JSON-RPC parses numbers as at most u64; it needs a string or hex encoding for u128.
 
 **D0b. Genesis allocations must be PQ addresses.** Generate allocation keys client-side with ML-DSA-65 or SLH-DSA. Any classical-derived address in `GenesisConfig.allocations` is unspendable forever. Add a genesis-loader check that refuses an allocation unless its owner has proven a PQ key, for example with a signed allocation file.
 

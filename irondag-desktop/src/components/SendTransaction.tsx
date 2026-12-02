@@ -137,7 +137,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
           <p style={{ color: "#fbbf24", marginBottom: "1rem", fontSize: "1.05rem" }}>⚠️ No wallet loaded.</p>
           <div style={{ display: "flex", gap: "0.75rem", justifyContent: "center" }}>
             <button
-              onClick={createNewKey}
+              onClick={() => createNewKey()}
               disabled={keystoreLoading}
               aria-label="Create new wallet"
               style={{
@@ -152,6 +152,24 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
               }}
             >
               {keystoreLoading ? "⏳ Creating..." : "✨ Create New Wallet"}
+            </button>
+            <button
+              onClick={() => createNewKey("slh-dsa-sha2-192s")}
+              disabled={keystoreLoading}
+              aria-label="Create hash-based wallet"
+              title="SLH-DSA (FIPS 205): security rests only on hash functions. Larger, slower signatures; suited to cold storage."
+              style={{
+                padding: "0.65rem 1.5rem",
+                borderRadius: 8,
+                border: "1px solid rgba(16, 185, 129, 0.6)",
+                background: "transparent",
+                color: "#10b981",
+                cursor: keystoreLoading ? "not-allowed" : "pointer",
+                fontWeight: "600",
+                fontSize: "0.95rem",
+              }}
+            >
+              Create Hash-Based Wallet
             </button>
             <button
               onClick={loadWalletAddress}
