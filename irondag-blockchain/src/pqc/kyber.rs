@@ -11,33 +11,8 @@ use ml_kem::kem::{Ciphertext, Decapsulate, DecapsulationKey, Encapsulate, Encaps
 #[cfg(feature = "kyber")]
 use ml_kem::{kem::Kem, KeyExport, MlKem768, TryKeyInit};
 
-/// Bridge rand 0.8 OsRng to rand_core 0.10 CryptoRng for ml-kem compatibility
 #[cfg(feature = "kyber")]
-struct OsRngCompat;
-
-#[cfg(feature = "kyber")]
-impl rand_core_09::TryRng for OsRngCompat {
-    type Error = rand_core_09::Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        use rand::RngCore;
-        Ok(rand::rngs::OsRng.next_u32())
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        use rand::RngCore;
-        Ok(rand::rngs::OsRng.next_u64())
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        use rand::RngCore;
-        rand::rngs::OsRng.fill_bytes(dst);
-        Ok(())
-    }
-}
-
-#[cfg(feature = "kyber")]
-impl rand_core_09::TryCryptoRng for OsRngCompat {}
+use super::OsRngCompat;
 
 /// Session key derived from Kyber key exchange (32 bytes)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -44,20 +44,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
-// Faucet rate limiting: max 1 request per address per 60 seconds
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::OnceLock;
-
-/// Global faucet rate limiter: maps address to last request timestamp
-fn faucet_rate_limiter() -> &'static Mutex<HashMap<[u8; 20], Instant>> {
-    static RATE_LIMITER: OnceLock<Mutex<HashMap<[u8; 20], Instant>>> = OnceLock::new();
-    RATE_LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Faucet rate limit duration (60 seconds)
-const FAUCET_RATE_LIMIT_SECONDS: u64 = 60;
-
 /// Total time to keep retrying blockchain read lock before giving up.
 /// try_read() catches brief windows between mining writes; 30 s covers worst-case bursts.
 const RPC_LOCK_TIMEOUT_MS: u64 = 30_000;
@@ -124,7 +110,6 @@ fn is_public_method(method: &str) -> bool {
             | "irondag_getTps"
             | "irondag_getBlocksByStream"
             | "irondag_getStreamCounts"
-            | "irondag_faucet"
     )
 }
 
@@ -1532,7 +1517,14 @@ impl RpcServer {
             "irondag_enableLightClientMode" => {
                 self.irondag_enable_light_client_mode(request.params).await
             }
-            "irondag_generatePqAccount" => self.irondag_generate_pq_account(request.params).await,
+            // Disabled: the node generated the key and discarded the secret, so any funds
+            // sent to the returned address were lost. Keys must be generated client-side.
+            "irondag_generatePqAccount" => Err(JsonRpcError {
+                code: -32601,
+                message: "Generate PQ keys client-side (desktop wallet or CLI);                           the node never holds account secrets"
+                    .to_string(),
+                data: None,
+            }),
             "irondag_getPqAccountType" => self.irondag_get_pq_account_type(request.params).await,
             "irondag_exportPqKey" => self.irondag_export_pq_key(request.params).await,
             "irondag_importPqKey" => self.irondag_import_pq_key(request.params).await,
@@ -1613,9 +1605,15 @@ impl RpcServer {
                     .await
             }
             // Programmable Gas Sponsorship
-            "irondag_registerSponsorPolicy" => {
-                self.irondag_register_sponsor_policy(request.params).await
-            }
+            // Disabled: registration never proved the sponsor consented, and policies were
+            // node-local, so nodes disagreed on validity. Consensus rejects sponsored txs
+            // until the sponsor signs inside the transaction.
+            "irondag_registerSponsorPolicy" => Err(JsonRpcError {
+                code: -32601,
+                message: "Gas sponsorship is disabled pending a consensus-level redesign"
+                    .to_string(),
+                data: None,
+            }),
             "irondag_deregisterSponsorPolicy" => {
                 self.irondag_deregister_sponsor_policy(request.params).await
             }
@@ -2115,7 +2113,7 @@ impl RpcServer {
             tx.ecdsa_signature = Some(ecdsa_sig);
 
             // Verify signature
-            if !tx.verify_signature(self.chain_id).unwrap_or(false) {
+            if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
                 return Err(JsonRpcError {
                     code: -32000,
                     message: "Invalid ECDSA signature".to_string(),
@@ -2423,7 +2421,7 @@ impl RpcServer {
         hash_array.copy_from_slice(&signed_tx_hash);
         tx.hash = Hash(hash_array);
 
-        if !tx.verify_signature(self.chain_id).unwrap_or(false) {
+        if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
             return Err(JsonRpcError {
                 code: -32000,
                 message: "Invalid signature: verification failed".to_string(),
@@ -3723,7 +3721,7 @@ impl RpcServer {
             })?;
 
         // Verify signature
-        if !tx.verify_signature(self.chain_id).unwrap_or(false) {
+        if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
             return Err(JsonRpcError {
                 code: -32000,
                 message: "Invalid transaction signature".to_string(),
@@ -3910,7 +3908,7 @@ impl RpcServer {
         tx = tx.sign(&test_secret_key);
 
         // Verify signature
-        if !tx.verify_signature(self.chain_id).unwrap_or(false) {
+        if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
             return Err(JsonRpcError {
                 code: -32000,
                 message: "Failed to create valid signature".to_string(),
@@ -3949,97 +3947,19 @@ impl RpcServer {
         }))
     }
 
-    /// irondag_faucet - Request testnet tokens from the faucet (FOR TESTING ONLY)
+    /// irondag_faucet - disabled.
     ///
-    /// Mints 10 IDAG tokens directly to the specified address (testnet only).
-    /// Rate limited: one request per address per 60 seconds.
-    ///
-    /// Parameters: [recipient_address]
-    /// - recipient_address: Ethereum-format address (0x prefixed, 40 hex chars)
-    ///
-    /// Returns: { amount: "10000000000000000000", recipient: "0x..." }
-    async fn irondag_faucet(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params: expected [address]".to_string(),
+    /// The old faucet wrote balances directly with `set_balance`. That mints coins
+    /// outside consensus: other nodes never see them, so spending them splits the
+    /// network. A testnet faucet must be a funded post-quantum account that sends
+    /// ordinary signed transfers through `irondag_sendRawTransaction`.
+    async fn irondag_faucet(&self, _params: Option<Value>) -> Result<Value, JsonRpcError> {
+        Err(JsonRpcError {
+            code: -32601,
+            message: "Faucet minting is disabled: request testnet IDAG from the faucet service,                       which sends signed transfers"
+                .to_string(),
             data: None,
-        })?;
-
-        let params_array = params.as_array().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params format: expected array".to_string(),
-            data: None,
-        })?;
-
-        // Parse recipient address
-        let recipient_str = params_array
-            .get(0)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing recipient address".to_string(),
-                data: None,
-            })?;
-        let recipient = parse_address(recipient_str)?;
-        let recipient_bytes: [u8; 20] = recipient.0;
-
-        // Check rate limit: max 1 request per address per 60 seconds
-        {
-            let mut rate_limiter = faucet_rate_limiter().lock().map_err(|_| JsonRpcError {
-                code: -32603,
-                message: "Failed to acquire rate limiter lock".to_string(),
-                data: None,
-            })?;
-
-            let now = Instant::now();
-            if let Some(&last_request) = rate_limiter.get(&recipient_bytes) {
-                let elapsed = now.duration_since(last_request);
-                if elapsed < Duration::from_secs(FAUCET_RATE_LIMIT_SECONDS) {
-                    let remaining = Duration::from_secs(FAUCET_RATE_LIMIT_SECONDS) - elapsed;
-                    return Err(JsonRpcError {
-                        code: RPC_RATE_LIMITED,
-                        message: format!(
-                            "Faucet rate limit exceeded. Please wait {} seconds before requesting again.",
-                            remaining.as_secs()
-                        ),
-                        data: None,
-                    });
-                }
-            }
-
-            // Update last request time
-            rate_limiter.insert(recipient_bytes, now);
-        }
-
-        // Faucet amount: 10 IDAG (10 * 10^18 wei)
-        let faucet_amount: u128 = 10_000_000_000_000_000_000;
-
-        // Directly credit balance to recipient (testnet minting)
-        let mut blockchain = self.blockchain.write().await;
-        let current_balance = blockchain.get_balance(recipient);
-        let new_balance = current_balance.saturating_add(faucet_amount);
-
-        if let Err(e) = blockchain.set_balance(recipient, new_balance) {
-            // Remove from rate limiter on failure so they can retry
-            let _ = faucet_rate_limiter()
-                .lock()
-                .map(|mut rl| rl.remove(&recipient_bytes));
-            return Err(JsonRpcError {
-                code: -32603,
-                message: format!("Failed to credit faucet balance: {}", e),
-                data: None,
-            });
-        }
-        drop(blockchain);
-
-        // Log the faucet operation
-        info!("Faucet: credited 10 IDAG to {}", recipient_str);
-
-        // Return success
-        Ok(json!({
-            "amount": faucet_amount.to_string(),
-            "recipient": recipient_str
-        }))
+        })
     }
 
     /// Get aggregated node status for desktop and monitoring clients
@@ -4380,6 +4300,7 @@ impl RpcServer {
     }
 
     /// irondag_generatePqAccount - Generate a new PQ account
+    #[allow(dead_code)] // Disabled: see the dispatch entry.
     async fn irondag_generate_pq_account(
         &self,
         params: Option<Value>,
@@ -6541,6 +6462,7 @@ impl RpcServer {
     ///   "expiresAtBlock": null | 12345,        // null = never
     ///   "dailySpendLimit": null | "5000000"    // attoIDAG per day-window
     /// }
+    #[allow(dead_code)] // Re-enabled once sponsors sign inside the transaction.
     async fn irondag_register_sponsor_policy(
         &self,
         params: Option<Value>,

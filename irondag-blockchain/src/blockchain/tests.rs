@@ -17,7 +17,36 @@ mod tests {
         let signing_key = SigningKey::from_bytes(secret_key);
         let from =
             Transaction::derive_address_from_public_key(&signing_key.verifying_key().to_bytes());
-        Transaction::new(from, to, value, fee, nonce).sign(secret_key)
+        Transaction::new(from, to, value, fee, nonce)
+            .with_chain_id(11567)
+            .sign(secret_key)
+    }
+
+    /// Make a block acceptable to peer validation: mine a nonce that meets the declared
+    /// difficulty, then add the miner's ML-DSA-65 header signature.
+    fn seal(mut block: Block) -> Block {
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        loop {
+            block.hash = block.calculate_hash();
+            if crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
+                break;
+            }
+            block.header.nonce += 1;
+        }
+        let sig = miner
+            .sign(&block.header.calculate_signing_hash())
+            .expect("ML-DSA signing");
+        block.header.pq_signature = Some(sig);
+        block.header.miner_pq_pubkey = Some(miner.public_key().to_vec());
+        block
+    }
+
+    /// A chain for tests of nonce, balance and chain-ID logic, which sign with Ed25519.
+    /// Production chains accept only post-quantum signatures.
+    fn classical_test_chain() -> Blockchain {
+        let mut blockchain = Blockchain::new();
+        blockchain.set_allow_classical_signatures(true);
+        blockchain
     }
 
     #[test]
@@ -33,7 +62,7 @@ mod tests {
 
     #[test]
     fn test_add_block_with_transaction() {
-        let mut blockchain = Blockchain::new();
+        let mut blockchain = classical_test_chain();
 
         // Create genesis
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -88,7 +117,7 @@ mod tests {
 
     #[test]
     fn test_invalid_nonce() {
-        let mut blockchain = Blockchain::new();
+        let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
@@ -237,7 +266,7 @@ mod tests {
 
     #[test]
     fn test_valid_block_passes_enhanced_validation() {
-        let mut blockchain = Blockchain::new();
+        let mut blockchain = classical_test_chain();
 
         // Create genesis
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -259,7 +288,7 @@ mod tests {
         let tx = signed_transaction(&sender_secret, receiver, 100, 10, 0);
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![tx]);
+        let block = seal(Block::new(block_header, vec![tx]));
 
         // Valid block should pass enhanced validation
         assert!(blockchain.validate_block_enhanced(&block).is_ok());
@@ -270,14 +299,19 @@ mod tests {
 
     #[test]
     fn test_genesis_block_passes_enhanced_validation() {
-        let blockchain = Blockchain::new();
+        let mut blockchain = Blockchain::new();
 
-        // Create genesis block
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
+        futures::executor::block_on(blockchain.add_block(genesis.clone())).unwrap();
 
-        // Genesis should pass enhanced validation
+        // A peer may send our own genesis back
         assert!(blockchain.validate_block_enhanced(&genesis).is_ok());
+
+        // but not a different block at height 0
+        let other_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 5, 1_000_000_000);
+        let other = Block::new(other_header, vec![]);
+        assert!(blockchain.validate_block_enhanced(&other).is_err());
     }
 
     #[test]
@@ -489,17 +523,15 @@ mod tests {
 
     #[test]
     fn test_duplicate_block_detection_via_sync() {
-        let mut blockchain = Blockchain::new();
+        let mut blockchain = classical_test_chain();
 
         // Create genesis
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
 
-        // Add genesis via add_block_for_sync
-        let result = futures::executor::block_on(blockchain.add_block_for_sync(genesis));
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), true); // Newly added
+        // Nodes build genesis locally; peers never supply it to an empty chain
+        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
 
         // Try to add the same block again
         let _genesis_header2 = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -520,7 +552,7 @@ mod tests {
         let tx = signed_transaction(&sender_secret, [2u8; 20], 100, 10, 0);
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![tx]);
+        let block = seal(Block::new(block_header, vec![tx]));
 
         // First add should succeed
         assert!(futures::executor::block_on(blockchain.add_block_for_sync(block.clone())).is_ok());
@@ -538,7 +570,7 @@ mod tests {
     #[test]
     fn test_transaction_with_correct_chain_id_accepted() {
         // Create blockchain with default chain ID (11567)
-        let mut blockchain = Blockchain::new();
+        let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
@@ -573,7 +605,7 @@ mod tests {
     #[test]
     fn test_transaction_with_wrong_chain_id_rejected() {
         // Create blockchain with default chain ID (11567)
-        let mut blockchain = Blockchain::new();
+        let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
@@ -614,7 +646,7 @@ mod tests {
     #[test]
     fn test_transaction_with_zero_chain_id_rejected() {
         // Create blockchain with default chain ID (11567)
-        let mut blockchain = Blockchain::new();
+        let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
@@ -655,7 +687,7 @@ mod tests {
     #[test]
     fn test_transaction_without_chain_id_rejected() {
         // Create blockchain with default chain ID (11567)
-        let mut blockchain = Blockchain::new();
+        let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
@@ -672,9 +704,8 @@ mod tests {
         let receiver = [2u8; 20];
         blockchain.set_balance(sender, 1000).unwrap();
 
-        // Create transaction without chain ID (legacy pre-EIP-155)
-        // Note: The current implementation accepts transactions without chain_id
-        // This test documents the current behavior - pre-EIP-155 transactions are accepted
+        // Create transaction without chain ID (legacy pre-EIP-155): it would replay
+        // across IronDAG networks, so it is rejected
         let tx = Transaction::new(sender, receiver, 100, 10, 0).sign(&sender_secret);
 
         // Create block with transaction
@@ -682,9 +713,9 @@ mod tests {
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = Block::new(block_header, vec![tx]);
 
-        // Current behavior: transactions without chain_id are accepted
-        // This may change in the future to require EIP-155
-        assert!(futures::executor::block_on(blockchain.add_block(block)).is_ok());
+        let result = futures::executor::block_on(blockchain.add_block(block));
+        assert!(result.is_err());
+        assert!(format!("{}", result.unwrap_err()).contains("chain ID"));
     }
 
     #[test]
@@ -693,7 +724,7 @@ mod tests {
         // is submitted to a different chain
 
         // Create blockchain with default chain ID (11567)
-        let mut blockchain_11567 = Blockchain::new();
+        let mut blockchain_11567 = classical_test_chain();
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash_11567 = genesis.hash;

@@ -98,6 +98,15 @@ pub enum BlockValidationError {
 
     #[error("Block already exists")]
     DuplicateBlock,
+
+    #[error("Block hash does not meet its difficulty of {difficulty} bits")]
+    InsufficientProofOfWork { difficulty: u64 },
+
+    #[error("Blocks for this stream are not accepted from peers")]
+    UnsupportedStream,
+
+    #[error("Missing or invalid miner post-quantum signature: {0}")]
+    InvalidMinerSignature(String),
 }
 
 impl From<std::io::Error> for BlockchainError {

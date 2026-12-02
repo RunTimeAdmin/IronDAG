@@ -19,6 +19,8 @@ async fn test_complete_transaction_flow() {
     let _state_store = StateStore::new(&database);
 
     let mut blockchain = Blockchain::new();
+    // This flow signs with Ed25519; production chains accept only post-quantum signatures.
+    blockchain.set_allow_classical_signatures(true);
     let mut consensus = GhostDAG::new();
     let mut tx_pool = TransactionPool::new(100);
 
@@ -32,7 +34,9 @@ async fn test_complete_transaction_flow() {
     blockchain.set_balance(sender, 10000).unwrap();
 
     // 2. Create transaction
-    let tx = Transaction::new(sender, Address([2u8; 20]), 1000, 10, 0).sign(&sender_secret);
+    let tx = Transaction::new(sender, Address([2u8; 20]), 1000, 10, 0)
+        .with_chain_id(11567)
+        .sign(&sender_secret);
 
     // 3. Add to pool
     tx_pool.add(tx.clone()).unwrap();

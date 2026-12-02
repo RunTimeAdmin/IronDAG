@@ -285,7 +285,7 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         let tx: BlockchainTx = serde_json::from_slice(&raw)
             .map_err(|e| Status::invalid_argument(format!("Invalid transaction JSON: {}", e)))?;
 
-        if !tx.verify_signature(self.chain_id).unwrap_or(false) {
+        if !tx.verify_signature(1).unwrap_or(false) { // arg is block height (never genesis here), not chain id
             return Err(Status::invalid_argument("Invalid transaction signature"));
         }
 

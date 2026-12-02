@@ -139,6 +139,10 @@ pub struct Blockchain {
 
     // Account Abstraction: Wallet registry
     wallet_registry: Option<Arc<tokio::sync::RwLock<crate::account_abstraction::WalletRegistry>>>,
+    /// Consensus rule: when false (the default), only post-quantum signatures
+    /// (ML-DSA-65 or SLH-DSA) authorize transactions. ECDSA and Ed25519 are broken
+    /// by Shor's algorithm, so they are only accepted when a test or dev chain opts in.
+    allow_classical_signatures: bool,
 
     // Oracle Network
     #[allow(dead_code)]
@@ -237,6 +241,7 @@ impl Blockchain {
             evm_executor: None,
             parallel_evm_executor: None,
             wallet_registry: None,
+            allow_classical_signatures: false,
             oracle_registry: None,
             price_feed_manager: None,
             vrf_manager: None,
@@ -289,6 +294,7 @@ impl Blockchain {
             evm_executor: None,
             parallel_evm_executor: None,
             wallet_registry: None,
+            allow_classical_signatures: false,
             oracle_registry: None,
             price_feed_manager: None,
             vrf_manager: None,
@@ -362,6 +368,7 @@ impl Blockchain {
             evm_executor: None,
             parallel_evm_executor: None,
             wallet_registry: None,
+            allow_classical_signatures: false,
             oracle_registry: None,
             price_feed_manager: None,
             vrf_manager: None,
@@ -435,6 +442,7 @@ impl Blockchain {
             evm_executor: None,
             parallel_evm_executor: None,
             wallet_registry: None,
+            allow_classical_signatures: false,
             oracle_registry: None,
             price_feed_manager: None,
             vrf_manager: None,
@@ -1708,30 +1716,29 @@ impl Blockchain {
             return Ok(());
         }
 
-        // For non-genesis blocks, verify the block number is consistent
-        // The block number should be parent's number + 1 for single-parent chains
-        // For GhostDAG with multiple parents, we check that at least one parent has block_number - 1
+        // Block numbers come from a counter shared by both mining streams: abandoned
+        // reservations leave gaps, and a number is reserved before parents are chosen, so
+        // an honest block may sit below a parent or well above n-1. Only bound it from
+        // above, within the gap the miner itself tolerates. Accepting any number let a
+        // peer poison height tracking (e.g. claim height 10^12).
+        const MAX_BLOCK_NUMBER_GAP: u64 = 50;
         let blocks_data = self.blocks_read();
-        let mut valid_parent_found = false;
+        let highest_parent = block
+            .header
+            .parent_hashes
+            .iter()
+            .filter_map(|p| blocks_data.blocks.iter().find(|b| &b.hash == p))
+            .map(|b| b.header.block_number)
+            .max();
 
-        for parent_hash in &block.header.parent_hashes {
-            if let Some(parent_block) = blocks_data.blocks.iter().find(|b| &b.hash == parent_hash) {
-                // Allow blocks to reference parents with same or previous block number
-                // This accommodates both linear chains and DAG structures
-                if parent_block.header.block_number == block.header.block_number.saturating_sub(1) {
-                    valid_parent_found = true;
-                    break;
-                }
+        if let Some(highest) = highest_parent {
+            let n = block.header.block_number;
+            if n > highest.saturating_add(MAX_BLOCK_NUMBER_GAP) {
+                return Err(BlockValidationError::InvalidBlockNumber {
+                    block_number: n,
+                    expected: highest.saturating_add(1),
+                });
             }
-        }
-
-        if !valid_parent_found && !block.header.parent_hashes.is_empty() {
-            // In GhostDAG, blocks can have multiple parents at different heights
-            // We just log a warning but don't reject - this is expected DAG behavior
-            debug!(
-                "Block #{} has parents at non-consecutive heights (expected DAG behavior)",
-                block.header.block_number
-            );
         }
 
         Ok(())
@@ -1805,45 +1812,65 @@ impl Blockchain {
         // 6. Verify transaction root (via block hash recomputation)
         self.verify_tx_root(block)?;
 
-        // 7. Verify PQ signature if present (optional, additive security)
-        self.validate_pq_signature(block);
+        // 7. Proof of work on the (now verified) block hash
+        self.validate_proof_of_work(block)?;
+
+        // 8. Miner's post-quantum signature over the header (mandatory)
+        self.validate_pq_signature(block)?;
 
         Ok(())
     }
 
-    /// Validate post-quantum signature on block header (if present)
-    /// PQ signature is OPTIONAL — blocks without PQ signatures remain valid
-    /// Verification failures are logged as warnings, not errors
-    fn validate_pq_signature(&self, block: &Block) {
-        // Check if block has a PQ signature
-        if let Some(ref pq_sig) = block.header.pq_signature {
-            // Need the miner's PQ public key
-            if let Some(ref miner_pubkey) = block.header.miner_pq_pubkey {
-                // Calculate the signing hash (header without PQ signature)
-                let signing_hash = block.header.calculate_signing_hash();
-
-                // Verify using the PqSignature verification
-                if crate::pqc::PqAccount::verify_signature(&signing_hash, pq_sig) {
-                    debug!(
-                        "Block {} has valid Dilithium3 PQ signature from miner {}",
-                        block.header.block_number,
-                        hex::encode(&miner_pubkey[..8.min(miner_pubkey.len())])
-                    );
-                } else {
-                    warn!(
-                        "Block {} PQ signature verification failed — signature invalid",
-                        block.header.block_number
-                    );
-                    // Don't reject the block — PQ is additive, not required
-                }
-            } else {
-                warn!(
-                    "Block {} has PQ signature but no miner_pq_pubkey — cannot verify",
-                    block.header.block_number
-                );
-            }
+    /// Proof-of-work and stream admission for blocks received from peers.
+    ///
+    /// Difficulty is still the value the miner declares (see the PQ design doc for the
+    /// deterministic difficulty rule); this check ensures the hash actually meets it.
+    fn validate_proof_of_work(&self, block: &Block) -> Result<(), BlockValidationError> {
+        if block.header.block_number == 0 {
+            // Each node builds genesis locally. A peer may only send that same block.
+            let ours = self.blocks_read().blocks.first().map(|b| b.hash);
+            return match ours {
+                Some(h) if h == block.hash => Ok(()),
+                _ => Err(BlockValidationError::GenesisNotFirst),
+            };
         }
-        // If no PQ signature present, that's fine — PQ is optional for backward compatibility
+        if block.header.stream_type == crate::types::StreamType::StreamC {
+            // Stream C has no proof of work and no consensus-enforced admission rule.
+            return Err(BlockValidationError::UnsupportedStream);
+        }
+        let difficulty = block.header.difficulty;
+        if difficulty == 0 || !crate::pow::meets_difficulty(&block.hash, difficulty) {
+            return Err(BlockValidationError::InsufficientProofOfWork { difficulty });
+        }
+        Ok(())
+    }
+
+    /// Validate the miner's post-quantum (ML-DSA-65 or SLH-DSA) signature on the header.
+    ///
+    /// Mandatory for every non-genesis block. The signature must verify, and the key in
+    /// the signature must be the key the header names in `miner_pq_pubkey`.
+    fn validate_pq_signature(&self, block: &Block) -> Result<(), BlockValidationError> {
+        if block.header.block_number == 0 {
+            return Ok(());
+        }
+        let pq_sig = block.header.pq_signature.as_ref().ok_or_else(|| {
+            BlockValidationError::InvalidMinerSignature("block is not signed".to_string())
+        })?;
+        let miner_pubkey = block.header.miner_pq_pubkey.as_ref().ok_or_else(|| {
+            BlockValidationError::InvalidMinerSignature("miner_pq_pubkey missing".to_string())
+        })?;
+        if &pq_sig.public_key != miner_pubkey {
+            return Err(BlockValidationError::InvalidMinerSignature(
+                "signature key does not match miner_pq_pubkey".to_string(),
+            ));
+        }
+        let signing_hash = block.header.calculate_signing_hash();
+        if !crate::pqc::PqAccount::verify_signature(&signing_hash, pq_sig) {
+            return Err(BlockValidationError::InvalidMinerSignature(
+                "signature does not verify".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Validate and process all transactions in the block
@@ -1862,6 +1889,7 @@ impl Blockchain {
             use rayon::prelude::*;
             let chain_id = self.chain_id;
             let evm_enabled = self.evm_enabled;
+            let allow_classical = self.allow_classical_signatures;
             block
                 .transactions
                 .par_iter()
@@ -1876,7 +1904,13 @@ impl Blockchain {
                     true
                 })
                 .try_for_each(|tx| {
-                    Self::verify_tx_stateless(tx, chain_id, evm_enabled, current_block)
+                    Self::verify_tx_stateless(
+                        tx,
+                        chain_id,
+                        evm_enabled,
+                        current_block,
+                        allow_classical,
+                    )
                 })?;
         }
 
@@ -1936,10 +1970,25 @@ impl Blockchain {
         chain_id: u64,
         evm_enabled: bool,
         current_block: u64,
+        allow_classical: bool,
     ) -> crate::error::BlockchainResult<()> {
-        if !tx.verify_signature(current_block).unwrap_or(false) {
+        // Checked before any signature math: the ECDSA path divides by gas_limit.
+        if tx.gas_limit == 0 {
+            return Err(crate::error::BlockchainError::Validation(
+                "Gas limit cannot be zero".to_string(),
+            ));
+        }
+
+        if !tx
+            .verify_signature_for_consensus(current_block, allow_classical)
+            .unwrap_or(false)
+        {
             return Err(crate::error::BlockchainError::InvalidTransaction(
-                "Invalid transaction signature".to_string(),
+                if tx.pq_signature.is_none() && !allow_classical {
+                    "Only post-quantum (ML-DSA-65 or SLH-DSA) signatures are accepted".to_string()
+                } else {
+                    "Invalid transaction signature".to_string()
+                },
             ));
         }
 
@@ -1976,19 +2025,29 @@ impl Blockchain {
             )));
         }
 
-        if tx.gas_limit == 0 {
-            return Err(crate::error::BlockchainError::Validation(
-                "Gas limit cannot be zero".to_string(),
+        // Sponsored fees are disabled: the sponsor never signed, and the policy registry
+        // is node-local state, so nodes would disagree on validity.
+        if tx.sponsor.is_some() {
+            return Err(crate::error::BlockchainError::InvalidTransaction(
+                "Sponsored transactions are not supported".to_string(),
             ));
         }
 
-        if let Some(tx_chain_id) = tx.chain_id {
-            if tx_chain_id != chain_id {
+        // Every signed transaction must commit to this chain's ID, otherwise a signature
+        // made for one IronDAG network replays on another.
+        match tx.chain_id {
+            Some(tx_chain_id) if tx_chain_id != chain_id => {
                 return Err(crate::error::BlockchainError::InvalidTransaction(format!(
                     "Invalid chain ID: expected {}, got {}",
                     chain_id, tx_chain_id
                 )));
             }
+            None if !tx.from.is_zero() => {
+                return Err(crate::error::BlockchainError::InvalidTransaction(
+                    "Transaction must include a chain ID".to_string(),
+                ));
+            }
+            _ => {}
         }
 
         let calculated_hash = tx.calculate_hash();
@@ -2313,11 +2372,25 @@ impl Blockchain {
                             "Multi-sig transaction from non-contract wallet".to_string(),
                         ));
                     }
+                } else {
+                    // Registry busy: never fall through to "valid" without checking signatures.
+                    return Err(crate::error::BlockchainError::InvalidTransaction(
+                        "Multi-sig wallet registry unavailable".to_string(),
+                    ));
                 }
+            } else {
+                // No registry means no way to check multi-sig signatures: reject.
+                return Err(crate::error::BlockchainError::InvalidTransaction(
+                    "Multi-sig transactions are not supported on this node".to_string(),
+                ));
             }
         } else {
             // Regular transaction - verify single signature
-            if !tx.verify_signature(_current_block).unwrap_or(false) {
+            if tx.gas_limit == 0
+                || !tx
+                    .verify_signature_for_consensus(_current_block, self.allow_classical_signatures)
+                    .unwrap_or(false)
+            {
                 return Err(crate::error::BlockchainError::InvalidTransaction(
                     "Invalid transaction signature".to_string(),
                 ));
@@ -3128,6 +3201,43 @@ impl Blockchain {
     /// Get the chain ID for EIP-155 replay protection
     pub fn chain_id(&self) -> u64 {
         self.chain_id
+    }
+
+    /// Whether ECDSA/Ed25519 transaction signatures are accepted (test and dev chains only).
+    pub fn allow_classical_signatures(&self) -> bool {
+        self.allow_classical_signatures
+    }
+
+    /// Accept ECDSA/Ed25519 signatures. Never enable on a public network: those
+    /// schemes are not quantum resistant.
+    pub fn set_allow_classical_signatures(&mut self, allow: bool) {
+        self.allow_classical_signatures = allow;
+    }
+
+    /// Stateless admission check for a transaction entering the mempool from RPC or gossip.
+    /// Rejects anything a block containing it would be rejected for, before it is relayed
+    /// or offered to miners.
+    pub fn precheck_transaction(&self, tx: &Transaction) -> crate::error::BlockchainResult<()> {
+        if tx.multisig_signatures.is_some() && self.wallet_registry.is_none() {
+            return Err(crate::error::BlockchainError::InvalidTransaction(
+                "Multi-sig transactions are not supported on this node".to_string(),
+            ));
+        }
+        #[cfg(feature = "privacy")]
+        if tx.privacy_data.is_some() {
+            return Ok(());
+        }
+        if tx.multisig_signatures.is_some() {
+            return Ok(());
+        }
+        // Height 1: a mempool transaction is never a genesis system transaction.
+        Self::verify_tx_stateless(
+            tx,
+            self.chain_id,
+            self.evm_enabled,
+            1,
+            self.allow_classical_signatures,
+        )
     }
 
     /// Clone of the lock-free accounts map for direct RPC balance/nonce queries.

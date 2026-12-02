@@ -21,7 +21,7 @@ use ark_serialize::CanonicalSerialize;
 #[cfg(feature = "privacy")]
 use ark_snark::SNARK;
 #[cfg(feature = "privacy")]
-use ark_std::rand::{rngs::StdRng, RngCore, SeedableRng};
+use ark_std::rand::{rngs::StdRng, SeedableRng};
 #[cfg(feature = "privacy")]
 use std::fs::{self, File};
 #[cfg(feature = "privacy")]
@@ -108,13 +108,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("Created output directory: {}", output_dir);
     }
 
-    // Create a deterministic RNG seeded from OsRng for testnet setup
-    // This ensures reproducibility while still being unpredictable
-    let mut os_rng = ark_std::rand::rngs::OsRng;
-    let seed = os_rng.next_u64();
-    let mut rng = StdRng::seed_from_u64(seed);
-    info!("Using seeded RNG (seed from OsRng for testnet setup)");
-    info!("Seed: {} (save for reproducibility)", seed);
+    // The RNG output here is the Groth16 "toxic waste": anyone who can reproduce it can
+    // forge proofs. Seed from the OS with full 256-bit entropy and never log or keep it.
+    let mut rng = StdRng::from_rng(ark_std::rand::rngs::OsRng)
+        .map_err(|e| format!("failed to seed RNG from the OS: {}", e))?;
 
     // Create a dummy circuit with the given batch size
     // All witnesses are set to None - this is the "shape" circuit for setup

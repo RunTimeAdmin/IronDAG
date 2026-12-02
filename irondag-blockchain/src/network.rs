@@ -5268,6 +5268,9 @@ async fn process_message(
                     Ok(false) => { /* duplicate, already had block */ }
                     Err(e) => {
                         error!("Failed to add block #{}: {}", block.header.block_number, e);
+                        // The seen-set is keyed on a hash the block itself declared. Forget it
+                        // so a mangled copy cannot make us drop the genuine block.
+                        block_seen.write().await.remove(&block.hash);
                         // Penalize peer for sending invalid block
                         let mut scores = peer_scores.write().await;
                         penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidBlock);
@@ -5481,8 +5484,12 @@ async fn process_message(
 
             // Add transaction to mining pool if mining manager is available
             if let Some(mining_mgr) = mining_manager {
+                let claimed_hash = transaction.hash;
                 if let Err(e) = mining_mgr.add_transaction(transaction).await {
                     warn!("Failed to add received transaction to pool: {}", e);
+                    // The hash was claimed by the sender, not verified. Forget it so an
+                    // invalid copy cannot block the genuine transaction with that hash.
+                    tx_seen.write().await.remove(&claimed_hash);
                     // Penalize peer for sending invalid transaction
                     let mut scores = peer_scores.write().await;
                     penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidTransaction);
