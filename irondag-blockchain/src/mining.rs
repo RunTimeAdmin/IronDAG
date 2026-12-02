@@ -780,13 +780,9 @@ impl MiningManager {
             future_txs,
             // Dilithium3 keypair for PQ block signing (None by default, set via set_dilithium_keypair)
             // Auto-generate when kyber feature is enabled
-            #[cfg(feature = "kyber")]
-            dilithium_keypair: {
-                info!("Kyber feature enabled: auto-generating Dilithium3 keypair for PQ block signing");
-                Some(crate::pqc::PqAccount::new_dilithium3())
-            },
-            #[cfg(not(feature = "kyber"))]
-            dilithium_keypair: None,
+            // ML-DSA-65 key for block signing. Always present: consensus rejects
+            // unsigned blocks.
+            dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),
         }
     }
 
@@ -947,13 +943,9 @@ impl MiningManager {
             future_txs,
             // Dilithium3 keypair for PQ block signing
             // Auto-generate when kyber feature is enabled
-            #[cfg(feature = "kyber")]
-            dilithium_keypair: {
-                info!("Kyber feature enabled: auto-generating Dilithium3 keypair for PQ block signing");
-                Some(crate::pqc::PqAccount::new_dilithium3())
-            },
-            #[cfg(not(feature = "kyber"))]
-            dilithium_keypair: None,
+            // ML-DSA-65 key for block signing. Always present: consensus rejects
+            // unsigned blocks.
+            dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),
         }
     }
 
@@ -1103,13 +1095,9 @@ impl MiningManager {
             future_txs,
             // Dilithium3 keypair for PQ block signing
             // Auto-generate when kyber feature is enabled
-            #[cfg(feature = "kyber")]
-            dilithium_keypair: {
-                info!("Kyber feature enabled: auto-generating Dilithium3 keypair for PQ block signing");
-                Some(crate::pqc::PqAccount::new_dilithium3())
-            },
-            #[cfg(not(feature = "kyber"))]
-            dilithium_keypair: None,
+            // ML-DSA-65 key for block signing. Always present: consensus rejects
+            // unsigned blocks.
+            dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),
         }
     }
 
@@ -1609,6 +1597,11 @@ impl MiningManager {
     /// Add transaction to pool
     pub async fn add_transaction(&self, tx: Transaction) -> crate::error::BlockchainResult<()> {
         // Mempool logging disabled to reduce console noise
+
+        // Admission check: signature (post-quantum only), hash, chain ID and bounds.
+        // Transactions arrive here from RPC and from gossip; nothing unchecked may be
+        // relayed or offered to miners.
+        self.blockchain.read().await.precheck_transaction(&tx)?;
 
         // QUA-003: Check pool-level deduplication before insertion
         let tx_hash = tx.hash;

@@ -56,19 +56,19 @@ We plan to launch a bug bounty program after mainnet launch. Rewards will be bas
 
 ### NIST Post-Quantum Standards
 
-IronDAG implements all three finalized NIST post-quantum cryptography standards:
+IronDAG uses the three finalized NIST post-quantum standards. Consensus accepts only ML-DSA-65 or SLH-DSA transaction signatures; ECDSA and Ed25519 are rejected. See [docs/POST_QUANTUM_THREAT_MODEL.md](docs/POST_QUANTUM_THREAT_MODEL.md) for open items.
 
 | Standard | Algorithm | Use |
 |----------|-----------|-----|
-| FIPS 203 | ML-KEM-768 | P2P session key establishment |
-| FIPS 204 | ML-DSA-65 | Block signing, transaction authentication |
-| FIPS 205 | SLH-DSA-SHA2-128f | Alternative account type (hash-only trust) |
+| FIPS 203 | ML-KEM-768 | P2P session key establishment (not yet authenticated) |
+| FIPS 204 | ML-DSA-65 | Mandatory block signatures; default transaction signatures |
+| FIPS 205 | SLH-DSA-SHA2-192s | Alternative account type (hash-only trust) |
 
 **ML-KEM-768 (FIPS 203):** Implemented via the `ml-kem` Rust crate — pure Rust, no C bindings, works identically on Windows, Linux, and macOS. Used exclusively in the P2P handshake for forward-secret session key establishment. Not involved in block or transaction data.
 
-**ML-DSA-65 (FIPS 204):** Implemented via `pqcrypto-mldsa`. The recommended default account type (`PqAccount::new_dilithium3()`). All block producer signatures use ML-DSA-65 when a PQ account is configured.
+**ML-DSA-65 (FIPS 204):** Implemented via `pqcrypto-mldsa`. The default account type (`PqAccount::new_dilithium3()`). Every non-genesis block must carry a valid ML-DSA-65 signature from the key named in `miner_pq_pubkey`. A transaction signature only counts if its public key derives to the sender address.
 
-**SLH-DSA-SHA2-128f (FIPS 205):** Implemented via `pqcrypto-sphincsplus`. Available as `PqAccount::new_sphincsplus()` for operators who prefer security assumptions based solely on hash function collision resistance, independent of lattice problem hardness.
+**SLH-DSA-SHA2-192s (FIPS 205):** Implemented via the pure-Rust `slh-dsa` crate (FIPS 205 final, NIST category 3, pinned release candidate, not yet independently audited). Available as `PqAccount::new_sphincsplus()` for accounts that want security resting only on hash functions, independent of lattice hardness. Signatures use the FIPS 205 context string `IronDAG-tx-v1` and hedged randomness.
 
 ### Crypto-Agility
 

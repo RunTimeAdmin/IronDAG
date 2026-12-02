@@ -2,6 +2,7 @@
 
 use irondag::blockchain::{Blockchain, Transaction};
 use irondag::mining::MiningManager;
+use irondag::pqc::PqAccount;
 use irondag::types::{Address, Hash};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -12,8 +13,9 @@ async fn test_mining_blockchain_integration() {
     let blockchain = Arc::new(RwLock::new(Blockchain::new()));
     let miner = Address([9u8; 20]);
 
-    // Set balance for sender
-    let sender = Address([1u8; 20]);
+    // Set balance for sender (a post-quantum account: the mempool rejects anything else)
+    let sender_key = PqAccount::new_dilithium3();
+    let sender = sender_key.address();
     {
         let mut bc = blockchain.write().await;
         bc.set_balance(sender, 10000).unwrap();
@@ -24,6 +26,8 @@ async fn test_mining_blockchain_integration() {
     // EIP-1559: Set max_fee_per_gas >= base_fee (1 gwei)
     tx.max_fee_per_gas = Some(1_000_000_000);
     tx.max_priority_fee_per_gas = Some(1_000_000_000);
+    // with_chain_id recomputes the hash after the fee fields changed
+    let tx = tx.with_chain_id(11567).sign_pq(&sender_key).unwrap();
 
     // Add transaction to mining mempool
     let mining_manager = MiningManager::new(blockchain.clone(), miner);
@@ -58,7 +62,8 @@ async fn test_transaction_inclusion() {
     let mining_manager = MiningManager::new(blockchain.clone(), miner);
     for i in 0..5 {
         // Use different sender for each transaction to avoid nonce ordering constraints
-        let sender = Address([i as u8; 20]);
+        let sender_key = PqAccount::new_dilithium3();
+        let sender = sender_key.address();
         {
             let mut bc = blockchain.write().await;
             bc.set_balance(sender, 100000).unwrap(); // Enough for the transaction
@@ -74,6 +79,7 @@ async fn test_transaction_inclusion() {
         // EIP-1559: Set max_fee_per_gas >= base_fee (1 gwei)
         tx.max_fee_per_gas = Some(1_000_000_000);
         tx.max_priority_fee_per_gas = Some(1_000_000_000);
+        let tx = tx.with_chain_id(11567).sign_pq(&sender_key).unwrap();
         mining_manager.add_transaction(tx).await.unwrap();
     }
 

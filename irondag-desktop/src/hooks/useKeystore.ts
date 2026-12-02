@@ -97,11 +97,12 @@ export function useKeystore() {
     }
   }, []);
 
-  const createNewKey = useCallback(async () => {
+  // scheme: "ml-dsa-65" (default) or "slh-dsa-sha2-192s" (hash-based, slower signing)
+  const createNewKey = useCallback(async (scheme?: "ml-dsa-65" | "slh-dsa-sha2-192s") => {
     setLoading(true);
     setError(null);
     try {
-      const addr = await invoke<string>("create_new_key");
+      const addr = await invoke<string>("create_new_key", { scheme: scheme ?? null });
       setWalletAddress(addr);
       setIsUnlocked(true);
       return addr;

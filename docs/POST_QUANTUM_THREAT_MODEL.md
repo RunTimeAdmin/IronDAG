@@ -1,0 +1,140 @@
+# IronDAG post-quantum threat model and design
+
+Status: draft for the testnet relaunch, 2026-12-02. Branch `security/critical-fixes`.
+
+Goal: IronDAG should stay secure against an attacker with a large quantum computer, as far as current public knowledge allows. No deployed system can *prove* it is quantum-proof. What we can do is (1) rely only on primitives that have no known quantum attack better than Grover's quadratic speedup, (2) prefer the most conservative assumptions where the cost is acceptable, and (3) leave no classical-only path that an attacker can use instead.
+
+The analysis follows the Four Question Framework (what are we working on, what can go wrong, what are we going to do about it, did we do a good job), applied by us to IronDAG. It uses STRIDE at each trust boundary.
+
+## 1. What are we working on?
+
+```
+ Wallet (user keys)  --signed tx-->  RPC  -->  Mempool  -->  Miner  --block-->  Peers
+        |                                         ^                              |
+        |                                         +------- gossip (QUIC) --------+
+        v
+  Explorer / light clients  <--  state proofs (Verkle, feature-gated)  <--  Node state (accounts, EVM)
+```
+
+Trust boundaries:
+
+1. **Wallet to node.** The node must never hold user secrets.
+2. **Node to node (P2P).** Peers are untrusted.
+3. **Miner to validator.** Blocks are untrusted until fully validated.
+4. **Node to light client.** Proofs must be sound against a quantum prover.
+
+Cryptographic inventory after this branch:
+
+| Use | Primitive | Hard problem | Quantum status |
+|---|---|---|---|
+| Transaction signatures (default) | ML-DSA-65, FIPS 204 | Module-LWE / Module-SIS | No known quantum attack beyond generic speedups. NIST category 3. |
+| Transaction signatures (conservative) | SLH-DSA-SHA2-192s, FIPS 205 | Hash function security only | The most conservative choice known today. Category 3. |
+| Block header signatures | ML-DSA-65 (miner key) | as above | as above |
+| Transaction and block hashes | Keccak-256 | Preimage and collision | Grover gives about 2^128 preimage. Collision stays around 2^85 or more. |
+| Proof of work | Blake3, B3MemHash | Preimage search | Grover gives quadratic mining speedup: a fairness issue, not a break |
+| Addresses | 160-bit Keccak suffix | Collision | See T7 |
+| P2P key exchange | ML-KEM-768, FIPS 203, inside QUIC/TLS 1.3 | Module-LWE | Confidential against harvest-now-decrypt-later. **Not authenticated** (T5). |
+| Verkle proofs (feature `privacy`, off) | KZG on BN254 | Discrete log, pairings | **Broken by Shor** |
+| Privacy proofs (feature `privacy`, off) | Groth16 on BN254 | Discrete log, pairings | **Broken by Shor** |
+
+## 2. What can go wrong?
+
+Ranked by worst outcome.
+
+| # | Threat (STRIDE) | Where | Inherent or accidental |
+|---|---|---|---|
+| T1 | **Spoofing:** forge any account's transaction by breaking ECDSA/Ed25519 with Shor | Tx authorization | Accidental (design choice) |
+| T2 | **Spoofing:** forge a transaction because the PQ key was not tied to `from` | Tx authorization | Accidental (bug) |
+| T3 | **Elevation:** skip signature checks entirely (multisig flag, mempool, faucet mint) | Validation | Accidental (bug) |
+| T4 | **Tampering:** inject blocks with no real work or no accountable signer | Miner to validator | Accidental |
+| T5 | **Spoofing/MITM on P2P:** unauthenticated TLS and ML-KEM let an active attacker sit between peers (eclipse, censorship) | Node to node | Accidental |
+| T6 | **Tampering with proofs:** forge Verkle or Groth16 proofs with Shor, or classically from the fixed KZG seed / logged Groth16 seed | Node to light client | Accidental |
+| T7 | **Spoofing via address collision:** two keys mapping to one 160-bit address (about 2^80 classical, about 2^53 to 2^64 with quantum collision search, attacker must control both keys) | Address scheme | Inherent to EVM 20-byte addresses |
+| T8 | **Implementation flaws in PQ libraries:** side channels, malformed-input bugs. `slh-dsa` and `ml-kem` are release candidates and unaudited; `pqcrypto-mldsa` wraps PQClean C | Crypto dependencies | Inherent to new crypto |
+| T9 | **Funds locked at relaunch:** genesis allocations or user balances on classical addresses can never be spent under PQ-only rules | Genesis, wallets | Accidental (migration) |
+| T10 | **Replay across networks** of a signature made for another IronDAG chain | Tx authorization | Accidental |
+| T11 | **Contracts that verify ECDSA in Solidity** keep a classical trust root inside a PQ chain | EVM | Inherent to EVM compatibility |
+
+## 3. What are we going to do about it?
+
+### Done on this branch
+
+| Threat | Decision | Change |
+|---|---|---|
+| T1 | **Fix** | Consensus accepts only ML-DSA-65 or SLH-DSA transaction signatures (`Transaction::verify_signature_for_consensus`, `Blockchain::allow_classical_signatures` defaults to false). ECDSA/Ed25519 verification code remains for tests and tooling only. |
+| T2 | **Fix** | The PQ public key must derive to `from` (`PqSignature::signer_address`). Regression test `test_pq_signature_not_bound_to_sender_is_rejected`. |
+| T3 | **Fix** | Multisig transactions are rejected unless a wallet registry validates them. Every transaction entering the mempool (RPC or gossip) goes through the same stateless check as block validation. Faucet minting and server-side PQ key generation are disabled. Sponsorship is disabled at consensus until sponsors sign inside the transaction. |
+| T4 | **Mitigate** | Peer blocks must meet their declared difficulty on every path. Stream C blocks and foreign genesis blocks are rejected. Block numbers must follow a known parent. Every non-genesis block must carry a valid ML-DSA-65 header signature whose key matches `miner_pq_pubkey`. **Open:** difficulty is still miner-declared (see D1). |
+| T6 | **Mitigate** | The Groth16 setup no longer logs a 64-bit seed; it seeds from full OS entropy. Verkle/KZG and Groth16 stay behind the off-by-default `privacy` feature. **Open:** replace them (D6). |
+| T8 | **Accept, contain** | Exact version pin for `slh-dsa = "=0.2.0-rc.5"`. SLH-DSA uses a FIPS 205 context string (`IronDAG-tx-v1`) and hedged signing. Secret keys are zeroized on drop. Size checks run before parsing. Plan an external audit before mainnet. |
+| T10 | **Fix** | Every non-system transaction must carry this chain's ID. |
+| SLH-DSA | **Fix** | Replaced pre-standard SPHINCS+ round 3.1 (`pqcrypto-sphincsplus`, never compiled in) with FIPS 205 SLH-DSA-SHA2-192s (`slh-dsa`, always compiled in). Corrected the ML-DSA-65 signature size. |
+| ML-KEM | **Fix** | `kyber` is now a default feature, so every build, including the Dockerfile, has ML-KEM-768. |
+
+### Design work before the relaunch (not done here)
+
+**D0. PQ wallet. Done in the desktop wallet.**
+- The wallet key is a 32-byte seed: ML-DSA-65 by default, SLH-DSA-SHA2-192s as the "hash-based" option. It is stored with the same Argon2id + AES-256-GCM scheme in keystore format version 2.
+- Transactions carry the chain ID and are signed with hedged randomness.
+- Legacy Ed25519 keystores are refused rather than reinterpreted, and saving a new keystore backs up the old file.
+- Key export requires the keystore password.
+- A test checks that wallet-signed transactions pass the node's own consensus and mempool checks.
+- Still open: a CLI signer, and amounts above about 18.4 IDAG per transaction. The node's JSON-RPC parses numbers as at most u64; it needs a string or hex encoding for u128.
+
+**D0b. Genesis allocations must be PQ addresses.** Generate allocation keys client-side with ML-DSA-65 or SLH-DSA. Any classical-derived address in `GenesisConfig.allocations` is unspendable forever. Add a genesis-loader check that refuses an allocation unless its owner has proven a PQ key, for example with a signed allocation file.
+
+**D1. Deterministic difficulty (DAA).**
+- Expected difficulty must be a pure function of a block's ancestors per stream, for example an LWMA over the selected-parent chain of the same stream.
+- Validators reject `header.difficulty != expected`.
+- Replace the leading-zero-bit difficulty (capped at 21 bits, about 2M hashes) with a 256-bit target, so honest work is meaningful and adjustments are not 2x per bit.
+
+**D2. On-chain coinbase bound to the miner's PQ key.**
+- The reward and fee share go to the address derived from `miner_pq_pubkey`, applied by every node during block execution and checked against `get_block_reward(height, stream)` plus fees actually charged.
+- Remove the local `set_balance` credit in `mining.rs`.
+- Derive the tip from `tx.fee`, not unsigned `max_*` fields.
+
+**D3. Deterministic execution in DAG order, applied atomically.**
+- Apply transactions only in GhostDAG consensus order, against a copy-on-write overlay of accounts, DB and EVM state.
+- Commit the overlay only when the whole block succeeds. Record EVM reverts as failed receipts (charge gas, keep the block valid).
+- Implement real k-cluster blue-set selection with reorg/undo.
+
+This also closes "a rejected block leaves earlier transactions applied" and "one failing tx halts a stream".
+
+**D4. Sponsored fees.** The sponsor signs (with a PQ key) a sponsorship field inside the transaction covering chain ID, sender, fee cap and expiry. Consensus checks it statelessly, with no node-local registry.
+
+**D5. Authenticated hybrid P2P (T5).**
+- Each node has a long-term ML-DSA-65 identity key.
+- The handshake signs a transcript containing both ML-KEM public keys, the ciphertext and the TLS exporter secret.
+- The session key is `HKDF(TLS exporter secret || ML-KEM shared secret)`, a hybrid that holds if either part holds.
+- Bootstrap peers are configured as `node_id@host:port` and pinned.
+- Remove the accept-any-certificate verifier.
+
+Impact if left: eclipse and censorship, not theft, since blocks and transactions are signed.
+
+**D6. Replace pairing-based proofs (T6).** Use hash-based commitments (Merkle/Poseidon2 or Keccak) for state proofs, and transparent hash-based proofs (FRI/STARK) for privacy, or drop the privacy layer. Until then, refuse to start a public network with `privacy` enabled.
+
+**D7. Proof-of-work function.** B3MemHash is not memory-hard: reads are sequential, so it runs in O(1) memory. Use data-dependent reads or a vetted memory-hard function. Grover's speedup applies to any PoW; it is a fairness issue only.
+
+**D8. Sync and timestamps.** Choose forks by verified cumulative work, not peer-claimed height. Expire attestations. Accept only hardcoded or signed checkpoints. Take the median timestamp over the block's own past.
+
+**D9. Address size (T7).** Accepted for now: 20-byte addresses are required for EVM compatibility, and the attack needs the attacker to own both colliding keys (it matters for counterfactual addresses such as CREATE2). Revisit if quantum collision search becomes practical.
+
+**D10. ECDSA inside contracts (T11).** No `ecrecover` precompile is registered, so on-chain ECDSA verification needs hand-written Solidity. Document that such contracts are not quantum resistant.
+
+## 4. Did we do a good job?
+
+- **Tests.** Library suite: 401 pass after the change. The one failure is a Windows file-lock flake in a storage test that passes when rerun alone. New tests cover:
+  - forged PQ sender rejected; owner accepted with both algorithms,
+  - classical signatures rejected by the consensus rule,
+  - SLH-DSA sizes and context separation, and algorithm relabeling rejected,
+  - peer blocks needing real PoW and a valid miner signature,
+  - foreign genesis rejected, missing chain ID rejected.
+- **Not verified.**
+  - Multi-node behavior on a live network.
+  - The `privacy`-feature build (`zk_setup`).
+  - Whether honest miners' block numbers always satisfy the "parent at n-1" rule under heavy DAG width. Watch for `InvalidBlockNumber` rejections on the relaunched testnet.
+- **Re-check triggers.**
+  - Any NIST revision to FIPS 203/204/205.
+  - `slh-dsa` / `ml-kem` leaving release-candidate status (move pins).
+  - Any change touching signature or validation paths.
+  - Before mainnet: an external audit of consensus and the PQ integration.

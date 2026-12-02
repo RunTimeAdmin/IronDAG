@@ -330,7 +330,8 @@ fn hash_b3memhash_with_buffer(
     for pass in 0..B3MEM_PASSES {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&input);
-        hasher.update(&pass.to_le_bytes());
+        // u64, not usize: the encoding must not depend on the platform word size.
+        hasher.update(&(pass as u64).to_le_bytes());
         let mut mix_seed = hasher.finalize();
 
         // Mix memory in chunks
@@ -665,35 +666,37 @@ pub fn calculate_transactions_root(transaction_hashes: &[Hash]) -> Hash {
         return Hash(result);
     }
 
-    if transaction_hashes.len() == 1 {
-        // Single transaction: root is the transaction hash itself
-        return transaction_hashes[0];
-    }
-
-    // Build binary Merkle tree
+    // Build binary Merkle tree. Interior nodes are domain-separated from leaves, an odd
+    // node is carried up unchanged (no last-leaf duplication, CVE-2012-2459), and the
+    // root commits to the leaf count, so [a, b, c] and [a, b, c, c] get different roots.
     let mut current_level: Vec<Hash> = transaction_hashes.to_vec();
 
     while current_level.len() > 1 {
         let mut next_level = Vec::with_capacity(current_level.len().div_ceil(2));
 
         for chunk in current_level.chunks(2) {
-            let mut hasher = Keccak256::new();
-            hasher.update(&chunk[0]);
-            if chunk.len() > 1 {
-                hasher.update(&chunk[1]);
-            } else {
-                // Odd count: duplicate last element
-                hasher.update(&chunk[0]);
+            if chunk.len() == 1 {
+                next_level.push(chunk[0]);
+                continue;
             }
-            let hash = hasher.finalize();
+            let mut hasher = Keccak256::new();
+            hasher.update([0x01u8]);
+            hasher.update(&chunk[0]);
+            hasher.update(&chunk[1]);
             let mut result = [0u8; 32];
-            result.copy_from_slice(&hash);
+            result.copy_from_slice(&hasher.finalize());
             next_level.push(Hash(result));
         }
         current_level = next_level;
     }
 
-    current_level.into_iter().next().unwrap()
+    let mut hasher = Keccak256::new();
+    hasher.update([0x02u8]);
+    hasher.update((transaction_hashes.len() as u64).to_le_bytes());
+    hasher.update(&current_level[0]);
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&hasher.finalize());
+    Hash(result)
 }
 
 /// Mining backend abstraction for runtime-switchable CPU/GPU mining (GPU not yet implemented)

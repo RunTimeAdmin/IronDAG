@@ -5268,6 +5268,9 @@ async fn process_message(
                     Ok(false) => { /* duplicate, already had block */ }
                     Err(e) => {
                         error!("Failed to add block #{}: {}", block.header.block_number, e);
+                        // The seen-set is keyed on a hash the block itself declared. Forget it
+                        // so a mangled copy cannot make us drop the genuine block.
+                        block_seen.write().await.remove(&block.hash);
                         // Penalize peer for sending invalid block
                         let mut scores = peer_scores.write().await;
                         penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidBlock);
@@ -5481,8 +5484,12 @@ async fn process_message(
 
             // Add transaction to mining pool if mining manager is available
             if let Some(mining_mgr) = mining_manager {
+                let claimed_hash = transaction.hash;
                 if let Err(e) = mining_mgr.add_transaction(transaction).await {
                     warn!("Failed to add received transaction to pool: {}", e);
+                    // The hash was claimed by the sender, not verified. Forget it so an
+                    // invalid copy cannot block the genuine transaction with that hash.
+                    tx_seen.write().await.remove(&claimed_hash);
                     // Penalize peer for sending invalid transaction
                     let mut scores = peer_scores.write().await;
                     penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidTransaction);
@@ -6575,6 +6582,7 @@ async fn relay_block_to_peers(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)] // Kyber handshake helpers follow; moving them is a separate change
 mod tests {
     use super::*;
 
@@ -7908,6 +7916,7 @@ mod tests {
 #[cfg(feature = "kyber")]
 type KyberMessageTx = tokio::sync::mpsc::Sender<NetworkMessage>;
 #[cfg(feature = "kyber")]
+#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
 type KyberMessageRx = tokio::sync::mpsc::Receiver<NetworkMessage>;
 
 /// Global registry for pending Kyber upgrades: peer_addr -> sender channel
@@ -7925,12 +7934,14 @@ fn get_kyber_channels(
 
 /// Register a channel for receiving Kyber messages from handle_peer
 #[cfg(feature = "kyber")]
+#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
 async fn register_kyber_channel(addr: SocketAddr, tx: KyberMessageTx) {
     get_kyber_channels().lock().await.insert(addr, tx);
 }
 
 /// Unregister a channel when Kyber upgrade completes or fails
 #[cfg(feature = "kyber")]
+#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
 async fn unregister_kyber_channel(addr: &SocketAddr) {
     get_kyber_channels().lock().await.remove(addr);
 }

@@ -21,7 +21,7 @@
 
 ✅ **Node Dashboard** — Monitor block height, transactions, peers, and mining status in real-time
 
-✅ **Integrated Wallet** — Create wallets, check balances, and send transactions with Ed25519 signing
+✅ **Integrated Wallet** — Create wallets, check balances, and send transactions with post-quantum signatures (ML-DSA-65 by default, SLH-DSA-SHA2-192s optional)
 
 ✅ **One-Click Mining** — Start/stop BraidCore Mining (ASIC, CPU, ZK proofs) with a single button (GPU planned)
 
@@ -95,7 +95,7 @@ The desktop window will open automatically.
 - Balance shown in both raw hex and human-readable IDAG format
 
 ### Send Tab
-- **Create New Wallet**: Generates a new Ed25519 key pair
+- **Create New Wallet**: Generates a new ML-DSA-65 (FIPS 204) key from a 32-byte seed. "Create Hash-Based Wallet" uses SLH-DSA-SHA2-192s (FIPS 205) instead. Older Ed25519 keystores are not accepted by the post-quantum chain
 - **Send Transaction**: Enter recipient, value (IDAG), and fee (IDAG)
 - Transaction signed locally and submitted via `irondag_sendRawTransaction`
 
@@ -278,7 +278,7 @@ The issue was lock contention - now resolved with fine-grained locking.
 - **React 18** — Frontend UI framework
 - **TypeScript** — Type-safe JavaScript
 - **Vite** — Fast build tool
-- **Ed25519-dalek** — Transaction signing
+- **ml-dsa / slh-dsa** (RustCrypto) — Post-quantum transaction signing
 - **Reqwest** — HTTP client for RPC calls
 
 ---

@@ -327,7 +327,6 @@ To verify these claims independently:
 -   **Website**: [https://irondag.io](https://irondag.io)
 -   **GitHub**: [https://github.com/RunTimeAdmin/IronDAG](https://github.com/RunTimeAdmin/IronDAG)
 -   **Email**: \[contact email\]
--   **Twitter**: \[@irondag\]
 
 * * *
 

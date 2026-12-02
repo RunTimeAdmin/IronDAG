@@ -405,6 +405,30 @@ impl Transaction {
     /// 2. ECDSA signatures (Ethereum/Metamask compatibility)
     /// 3. Ed25519 signatures (native IronDAG)
     /// 4. Unsigned transactions (only for system/genesis at block 0, from = zero address)
+    pub fn verify_signature_for_consensus(
+        &self,
+        block_height: u64,
+        allow_classical: bool,
+    ) -> Result<bool, String> {
+        if self.pq_signature.is_none() && !allow_classical {
+            // Only the unsigned genesis system transaction may lack a PQ signature;
+            // verify_signature enforces the genesis-height rule for it.
+            let is_unsigned_system = self.from.is_zero()
+                && self.ecdsa_signature.is_none()
+                && self.signature.iter().all(|&b| b == 0)
+                && self.public_key.is_empty();
+            if !is_unsigned_system {
+                return Ok(false);
+            }
+        }
+        self.verify_signature(block_height)
+    }
+
+    /// Cryptographic signature check for any supported scheme.
+    ///
+    /// This does not apply the consensus signature rule; block and mempool validation
+    /// must call `verify_signature_for_consensus`, which rejects ECDSA and Ed25519
+    /// unless a test or dev chain explicitly allows them.
     pub fn verify_signature(&self, block_height: u64) -> Result<bool, String> {
         debug!("Starting verification: from={}, has_pq={}, has_ecdsa={}, chain_id={:?}, block_height={}",
             hex::encode(self.from), self.pq_signature.is_some(), self.ecdsa_signature.is_some(), self.chain_id, block_height);
@@ -412,6 +436,11 @@ impl Transaction {
         // Check for PQ signature first
         if let Some(ref pq_sig) = self.pq_signature {
             debug!("Using PQ signature");
+            // The signing key must own the sender address, otherwise anyone could
+            // sign with a fresh key and spend from any account.
+            if pq_sig.signer_address() != self.from {
+                return Ok(false);
+            }
             return Ok(crate::pqc::PqAccount::verify_signature(&self.hash, pq_sig));
         }
 
@@ -520,7 +549,7 @@ impl Transaction {
             // EIP-155: Include chain_id, 0, 0 in RLP for signing
             let mut buf = BytesMut::new();
             self.nonce.encode(&mut buf);
-            let gas_price = self.fee / (self.gas_limit as u128);
+            let gas_price = self.fee.checked_div(self.gas_limit as u128).unwrap_or(0);
             gas_price.encode(&mut buf);
             self.gas_limit.encode(&mut buf);
             if self.to.is_zero() {
@@ -626,7 +655,7 @@ impl Transaction {
             let mut buf = BytesMut::new();
             self.nonce.encode(&mut buf);
             // gasPrice = fee / gas_limit
-            let gas_price = self.fee / (self.gas_limit as u128);
+            let gas_price = self.fee.checked_div(self.gas_limit as u128).unwrap_or(0);
             gas_price.encode(&mut buf);
             self.gas_limit.encode(&mut buf);
             // to address
@@ -701,10 +730,7 @@ impl Transaction {
         let derived_address = derive_eth_address(pub_key);
 
         // Verify address matches
-        if derived_address != self.from {
-            return false;
-        }
-        true
+        derived_address == self.from
     }
 
     /// Create a time-locked transaction that executes at a specific block
@@ -1360,6 +1386,58 @@ mod tests {
             !result.unwrap(),
             "SphincsPlus signature should fail verification (not implemented)"
         );
+    }
+
+    /// A PQ signature from a key that does not own `from` must never authorize the tx.
+    #[test]
+    fn test_pq_signature_not_bound_to_sender_is_rejected() {
+        use crate::pqc::PqAccount;
+
+        let victim = [0x11u8; 20];
+        let attacker_key = PqAccount::new_dilithium3();
+        let forged = Transaction::new(victim, [0x22u8; 20], 1_000, 21_000, 0)
+            .with_chain_id(11567)
+            .sign_pq(&attacker_key)
+            .expect("signing works");
+
+        assert_eq!(forged.verify_signature(1), Ok(false));
+        assert_eq!(forged.verify_signature_for_consensus(1, false), Ok(false));
+    }
+
+    /// The legitimate owner of a PQ address can sign, with either algorithm.
+    #[test]
+    fn test_pq_signature_from_owner_is_accepted() {
+        use crate::pqc::PqAccount;
+
+        for owner in [
+            PqAccount::new_dilithium3(),
+            PqAccount::new_sphincsplus().expect("SLH-DSA keygen"),
+        ] {
+            let tx = Transaction::new(owner.address(), [0x22u8; 20], 1_000, 21_000, 0)
+                .with_chain_id(11567)
+                .sign_pq(&owner)
+                .expect("signing works");
+            assert_eq!(tx.verify_signature_for_consensus(1, false), Ok(true));
+        }
+    }
+
+    /// Consensus rejects a valid Ed25519 signature unless classical signatures are allowed.
+    #[test]
+    fn test_classical_signature_rejected_by_consensus_rule() {
+        let secret_key = [7u8; 32];
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&secret_key);
+        let from = derive_eth_address(signing_key.verifying_key().as_bytes());
+        let tx = Transaction::new(from, [0x22u8; 20], 1_000, 21_000, 0)
+            .with_chain_id(11567)
+            .sign(&secret_key);
+
+        assert_eq!(
+            tx.verify_signature(1),
+            Ok(true),
+            "signature itself is valid"
+        );
+        assert_eq!(tx.verify_signature_for_consensus(1, true), Ok(true));
+        assert_eq!(tx.verify_signature_for_consensus(1, false), Ok(false));
     }
 }
 

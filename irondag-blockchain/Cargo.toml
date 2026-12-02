@@ -47,7 +47,7 @@ rand = "0.8"
 rand_core = "0.6"
 siphasher = "1"
 # rand_core 0.10 for ml-kem compatibility (ml-kem 0.3.0-rc.2 uses rand_core 0.10 via crypto-common 0.2)
-rand_core_09 = { package = "rand_core", version = "0.10", optional = true }
+rand_core_09 = { package = "rand_core", version = "0.10" }
 # Lock-free concurrent map for high-performance account storage
 dashmap = "6.0"
 # Cross-platform file locking (single-process DB guarantee)
@@ -64,8 +64,9 @@ pqcrypto-mldsa = "0.1"
 # Pure Rust post-quantum cryptography — all platforms, no C bindings
 # ml-kem implements FIPS 203 (ML-KEM-768) natively on Windows, Linux, macOS
 ml-kem = { version = "0.3.0-rc.2", optional = true }
-# SPHINCS+ via pqcrypto-sphincsplus (works on all platforms with rand_core 0.6)
-pqcrypto-sphincsplus = { version = "0.7", optional = true }
+# SLH-DSA (FIPS 205), pure Rust. Replaces pqcrypto-sphincsplus, which is
+# pre-standard SPHINCS+ round 3.1 and not interoperable with FIPS 205.
+slh-dsa = "=0.2.0-rc.5"
 aes-gcm = "0.10"
 crossbeam-queue = "0.3"
 # zk-SNARKs for Privacy Layer (optional, gated by privacy feature)
@@ -111,11 +112,11 @@ prost-build = "0.12"
 tonic-build = "0.11"
 
 [features]
-default = []
+# ML-KEM P2P key exchange is on by default: every node build is post-quantum.
+default = ["kyber"]
 privacy = ["ark-groth16", "ark-bn254", "ark-ff", "ark-relations", "ark-serialize", "ark-std", "ark-snark", "ark-ec", "ark-poly"]
 gpu = ["ocl"]
-sphincsplus = ["dep:pqcrypto-sphincsplus"]
-kyber = ["dep:ml-kem", "dep:rand_core_09"]
+kyber = ["dep:ml-kem"]
 
 [[bin]]
 name = "irondagd"
