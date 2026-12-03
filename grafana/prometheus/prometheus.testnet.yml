@@ -1,0 +1,23 @@
+# Prometheus config for docker-compose.testnet.yml: scrapes each node's
+# /metrics (served on the RPC port) over the testnet Docker network.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: 'irondag-testnet'
+
+scrape_configs:
+  - job_name: 'irondag-node'
+    metrics_path: '/metrics'
+    scrape_interval: 10s
+    scrape_timeout: 5s
+    static_configs:
+      - targets: ['172.29.0.11:8546']
+        labels:
+          instance: 'bootstrap1'
+      - targets: ['172.29.0.12:8546']
+        labels:
+          instance: 'bootstrap2'
+      - targets: ['172.29.0.13:8546']
+        labels:
+          instance: 'bootstrap3'

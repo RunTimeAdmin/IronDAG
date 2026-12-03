@@ -1,10 +1,11 @@
 # IronDAG Node Configuration
 # CLI flags override these values
-# Usage: node --config path/to/config.toml
+# Usage: irondagd --config path/to/config.toml   (relative paths only)
 
 # Network
 port = 8080
 rpc_port = 8546
+# rpc_bind = "127.0.0.1"   # default; 0.0.0.0 exposes RPC
 max_peers = 50
 
 # Mining
@@ -30,7 +31,7 @@ chain_id = 11567
 # tls_key = "path/to/key.pem"
 
 # CORS
-# cors_origin = "*"
+# cors_origins = ["http://localhost:3000"]
 
 # Test mode (dev only)
 # test_txs = false

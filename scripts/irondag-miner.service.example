@@ -1,21 +1,34 @@
-# Example systemd unit for IronDAG miner (VPS 1).
+# Example systemd unit for an IronDAG miner (single stream, lower CPU).
+# Setup steps are the same as deploy/irondag-node.service (irondag user,
+# /etc/irondag/node.env with IRONDAG_API_KEY, binary in /opt/irondag).
 # Install: sudo cp irondag-miner.service.example /etc/systemd/system/irondag.service
 #          sudo systemctl daemon-reload
-#          sudo systemctl enable irondag && sudo systemctl start irondag
-#
+#          sudo systemctl enable --now irondag
+# Mining is on by default; set --miner-address to receive rewards.
+
 [Unit]
 Description=IronDAG Blockchain Node (Miner, Single-Stream)
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/root/irondag/irondag-blockchain
-ExecStart=/root/irondag/irondag-blockchain/target/release/node --port 8080 --rpc-port 8546 --mine --single-stream
+User=irondag
+Group=irondag
+StateDirectory=irondag
+WorkingDirectory=/var/lib/irondag
+EnvironmentFile=/etc/irondag/node.env
+ExecStart=/opt/irondag/irondag-blockchain/target/release/irondagd --port 8080 --rpc-port 8546 --data-dir data --single-stream
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

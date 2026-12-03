@@ -1,70 +1,85 @@
-version: '3.8'
+name: irondag-testnet
+
+# Three mining nodes plus Prometheus and Grafana.
+#
+#   IRONDAG_API_KEY=<long random string> GRAFANA_ADMIN_PASSWORD=<password> \
+#     docker compose -f docker-compose.testnet.yml up --build
+#
+# Or put both variables in a .env file next to this one (never commit it).
+# Node RPC: 127.0.0.1:8546, :8547, :8548. Grafana: http://127.0.0.1:3001.
+# Prometheus scrapes each node's /metrics over the testnet network.
+# Peers are given as IP:PORT (host names are not resolved), so each node has a
+# fixed address.
+
+x-node: &node
+  build:
+    context: .
+    dockerfile: Dockerfile
+  environment:
+    IRONDAG_API_KEY: ${IRONDAG_API_KEY:?Set IRONDAG_API_KEY (for example in .env)}
+  restart: unless-stopped
 
 services:
-  # Bootstrap Node 1
   bootstrap1:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *node
     container_name: irondag-bootstrap1
     ports:
-      - "8080:8080"  # P2P
-      - "8545:8546"  # RPC
-      - "9090:9090"  # Metrics
+      - "8080:8080/udp"             # P2P (QUIC)
+      - "127.0.0.1:8546:8546"       # RPC and /metrics, host loopback only
     volumes:
-      - bootstrap1-data:/data
-    command: ["8080"]
-    restart: unless-stopped
+      - bootstrap1-data:/app/data
+    command: ["--port", "8080", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0",
+              "--data-dir", "data", "--chain-id", "11567",
+              "--advertise", "172.29.0.11:8080"]
     networks:
-      - testnet
+      testnet:
+        ipv4_address: 172.29.0.11
 
-  # Bootstrap Node 2
   bootstrap2:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *node
     container_name: irondag-bootstrap2
     ports:
-      - "8081:8080"  # P2P
-      - "8546:8546"  # RPC
-      - "9091:9090"  # Metrics
+      - "8081:8080/udp"
+      - "127.0.0.1:8547:8546"
     volumes:
-      - bootstrap2-data:/data
-    command: ["8080", "bootstrap1:8080"]
+      - bootstrap2-data:/app/data
+    command: ["--port", "8080", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0",
+              "--data-dir", "data", "--chain-id", "11567",
+              "--peer", "172.29.0.11:8080",
+              "--advertise", "172.29.0.12:8080"]
     depends_on:
       - bootstrap1
-    restart: unless-stopped
     networks:
-      - testnet
+      testnet:
+        ipv4_address: 172.29.0.12
 
-  # Bootstrap Node 3
   bootstrap3:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *node
     container_name: irondag-bootstrap3
     ports:
-      - "8082:8080"  # P2P
-      - "8547:8546"  # RPC
-      - "9092:9090"  # Metrics
+      - "8082:8080/udp"
+      - "127.0.0.1:8548:8546"
     volumes:
-      - bootstrap3-data:/data
-    command: ["8080", "bootstrap1:8080", "bootstrap2:8080"]
+      - bootstrap3-data:/app/data
+    command: ["--port", "8080", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0",
+              "--data-dir", "data", "--chain-id", "11567",
+              "--peer", "172.29.0.11:8080", "--peer", "172.29.0.12:8080",
+              "--advertise", "172.29.0.13:8080"]
     depends_on:
       - bootstrap1
       - bootstrap2
-    restart: unless-stopped
     networks:
-      - testnet
+      testnet:
+        ipv4_address: 172.29.0.13
 
   # Prometheus (metrics collection)
   prometheus:
     image: prom/prometheus:latest
     container_name: irondag-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
-      - ./grafana/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./grafana/prometheus/prometheus.testnet.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
@@ -78,9 +93,9 @@ services:
     image: grafana/grafana:latest
     container_name: irondag-grafana
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD (for example in .env)}
       - GF_USERS_ALLOW_SIGN_UP=false
     volumes:
       - grafana-data:/var/lib/grafana
@@ -102,3 +117,6 @@ volumes:
 networks:
   testnet:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24

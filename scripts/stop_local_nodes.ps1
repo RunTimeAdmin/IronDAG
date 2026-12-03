@@ -1,6 +1,6 @@
 # Kill any local IronDAG node processes (Windows).
 # Run from repo root: .\scripts\stop_local_nodes.ps1
-# Does not kill Node.js unless it was started from a path containing "irondag".
+# Only stops processes named irondagd (the node binary).
 
 Write-Host "Stopping local IronDAG nodes..." -ForegroundColor Yellow
 
@@ -23,8 +23,8 @@ if (Test-Path ".\local_node_pids.txt") {
     Remove-Item ".\local_node_pids.txt" -Force -ErrorAction SilentlyContinue
 }
 
-# 2) Any process named node.exe / node whose path contains irondag (our binary)
-Get-Process -Name "node" -ErrorAction SilentlyContinue | ForEach-Object {
+# 2) Any process named irondagd.exe whose path contains irondag (our binary)
+Get-Process -Name "irondagd" -ErrorAction SilentlyContinue | ForEach-Object {
     $path = $_.Path
     if ($path -and $path -like "*irondag*") {
         try {
@@ -37,17 +37,17 @@ Get-Process -Name "node" -ErrorAction SilentlyContinue | ForEach-Object {
     }
 }
 
-# 3) Anything listening on node ports (default + common test ports) that is named "node"
-$ports = 8080, 8545, 9090, 9091, 9092, 8546
+# 3) Anything listening on the local RPC ports that is named "irondagd"
+$ports = 8546, 8547, 8548
 foreach ($port in $ports) {
     try {
         $conn = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
             Select-Object -ExpandProperty OwningProcess -Unique
-        foreach ($pid in $conn) {
-            $p = Get-Process -Id $pid -ErrorAction SilentlyContinue
-            if ($p -and $p.ProcessName -eq "node") {
-                Stop-Process -Id $pid -Force -ErrorAction Stop
-                Write-Host "Stopped process $pid (was listening on port $port)" -ForegroundColor Green
+        foreach ($ownerPid in $conn) {
+            $p = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            if ($p -and $p.ProcessName -eq "irondagd") {
+                Stop-Process -Id $ownerPid -Force -ErrorAction Stop
+                Write-Host "Stopped process $ownerPid (was listening on port $port)" -ForegroundColor Green
                 $killed++
             }
         }

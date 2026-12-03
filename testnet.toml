@@ -1,74 +1,34 @@
-# IronDAG Testnet Configuration
-# Copy this file and modify as needed for your testnet node
+# IronDAG testnet node configuration.
+# Usage (run from the folder that holds this file; paths must be relative):
+#   irondagd --config testnet.toml
+# Keys are top-level (no [sections]); CLI flags override them.
+# Set the RPC API key with the IRONDAG_API_KEY environment variable rather than
+# writing it here.
 
-[network]
-# P2P network port
-port = 8080
-
-# JSON-RPC API port
-rpc_port = 8545
-
-# Maximum number of peers to connect to
+# Network
+port = 8080              # P2P, QUIC over UDP
+rpc_port = 8546          # JSON-RPC and /metrics (TCP)
+rpc_bind = "127.0.0.1"   # loopback only; use a TLS reverse proxy to expose RPC
 max_peers = 50
 
-# Bootstrap peers (initial nodes to connect to)
-# Add your testnet bootstrap node addresses here
+# Bootstrap peers (IP:PORT, host names are not resolved)
 bootstrap_peers = [
-    # "127.0.0.1:8080",  # Example: local bootstrap node
-    # "YOUR_IP:8080",     # Example: remote bootstrap node
+    # "203.0.113.10:8080",
 ]
+# Public IP:PORT other peers should dial, if behind NAT
+# advertise = "203.0.113.20:8080"
 
-[mining]
-# Miner address (receives block rewards)
-# Generate your own address or use default
-miner_address = "0x0101010101010101010101010101010101010101"
+# Mining (on by default; set disable_mining = true for a sync-only node)
+miner_address = "0x0101010101010101010101010101010101010101"  # replace with your address
+single_stream = false
+enable_stream_c = false  # peers reject Stream C blocks
 
-# Enable mining streams
-enable_stream_a = true  # ASIC mining (Blake3, 10s blocks)
-enable_stream_b = true  # CPU mining (KHeavyHash, 1s blocks) — GPU via OpenCL planned
-enable_stream_c = true  # ZK proofs (100ms blocks)
+# Chain
+chain_id = 11567
 
-[blockchain]
-# Testnet chain ID (IDAG in hex)
-chain_id = 0x4D534857
+# Data (relative path)
+data_dir = "testnet-data"
 
-# Data directory for blockchain storage
-data_dir = "./testnet-data"
-
-# Maximum block size (bytes)
-max_block_size = 10_000_000  # 10MB
-
-# Maximum transaction pool size
-max_tx_pool_size = 10_000
-
-[features]
-# Enable sharding
-enable_sharding = true
-shard_count = 10
-
-# Enable Verkle trees (optional, for stateless validation)
-enable_verkle = false
-
-# Enable EVM (smart contracts)
-enable_evm = true
-
-[api]
-# RPC rate limit (requests per second)
-rate_limit = 100
-
-# Enable CORS (for web explorer)
-cors_enabled = true
-cors_origins = ["*"]  # Restrict in production
-
-[metrics]
-# Enable Prometheus metrics
-enabled = true
-port = 9090
-
-[logging]
-# Log level: trace, debug, info, warn, error
-level = "info"
-
-# Log to file
-log_to_file = true
-log_file = "./testnet.log"
+# RPC rate limit per IP
+rpc_rate_limit = 1000    # requests per minute
+rpc_burst_size = 50

@@ -1,3 +1,18 @@
+# systemd unit for an IronDAG mining node.
+#
+# Setup (once):
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin irondag
+#   Build the node into /opt/irondag (cargo build --release --bin irondagd)
+#   sudo install -d -m 0750 /etc/irondag
+#   echo "IRONDAG_API_KEY=<long random string>" | sudo tee /etc/irondag/node.env
+#   sudo chmod 0640 /etc/irondag/node.env && sudo chown root:irondag /etc/irondag/node.env
+#   sudo cp irondag-node.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now irondag-node
+#
+# P2P is QUIC on UDP 8080: open that port in the firewall. JSON-RPC stays on
+# 127.0.0.1:8546; put a TLS reverse proxy in front if it must be reachable.
+# Chain data lives in /var/lib/irondag/data.
+
 [Unit]
 Description=IronDAG Blockchain Node
 After=network-online.target
@@ -5,15 +20,22 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/opt/irondag/irondag-blockchain
-ExecStartPre=-/usr/bin/fuser -k 8080/tcp
-ExecStart=/opt/irondag/irondag-blockchain/target/release/node --port 8080 --rpc-port 8546 --mine --cors-origin "*" --rpc-no-auth
+User=irondag
+Group=irondag
+StateDirectory=irondag
+WorkingDirectory=/var/lib/irondag
+EnvironmentFile=/etc/irondag/node.env
+ExecStart=/opt/irondag/irondag-blockchain/target/release/irondagd --port 8080 --rpc-port 8546 --data-dir data
 Restart=always
 RestartSec=5
-KillMode=control-group
 KillSignal=SIGTERM
-TimeoutStopSec=10
+TimeoutStopSec=30
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

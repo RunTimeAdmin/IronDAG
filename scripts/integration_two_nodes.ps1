@@ -1,6 +1,6 @@
 # Integration test: 2-node sync
 # Run from repo root: powershell -ExecutionPolicy Bypass -File .\scripts\integration_two_nodes.ps1
-# Node 1: miner on 8080/8545. Node 2: sync on 8082/8546 (8082 avoids Node 1's sync server on 8081)
+# Node 1: miner, P2P 8080 (UDP) / RPC 8546. Node 2: sync, P2P 8082 (UDP) / RPC 8547.
 
 $ErrorActionPreference = "Stop"
 
@@ -19,7 +19,7 @@ Remove-Item -Recurse -Force -ErrorAction SilentlyContinue ".\data_node2"
 # Build
 Write-Host "`nBuilding node..." -ForegroundColor Yellow
 Push-Location irondag-blockchain
-cargo build --release --bin node
+cargo build --release --bin irondagd
 if ($LASTEXITCODE -ne 0) {
     Pop-Location
     Write-Host "Build failed!" -ForegroundColor Red
@@ -27,15 +27,16 @@ if ($LASTEXITCODE -ne 0) {
 }
 Pop-Location
 
-$nodeBin = ".\irondag-blockchain\target\release\node.exe"
+$nodeBin = ".\irondag-blockchain\target\release\irondagd.exe"
 if (-not (Test-Path $nodeBin)) {
     Write-Host "Node binary not found" -ForegroundColor Red
     exit 1
 }
 
-# Node 1: miner (P2P 8080, sync 8081, RPC 8545)
-Write-Host "`nStarting Node 1 (miner) on 8080/8545..." -ForegroundColor Green
-$node1 = Start-Process -FilePath $nodeBin -ArgumentList "--port 8080 --rpc-port 8546 --data-dir data_node1 --single-stream" -WorkingDirectory (Get-Location) -PassThru -WindowStyle Normal
+# --rpc-no-auth lets this script call net_peerCount without a key (dev only, loopback RPC only).
+# Node 1: miner (P2P 8080, RPC 8546)
+Write-Host "`nStarting Node 1 (miner) on 8080/8546..." -ForegroundColor Green
+$node1 = Start-Process -FilePath $nodeBin -ArgumentList "--port 8080 --rpc-port 8546 --data-dir data_node1 --single-stream --rpc-no-auth --advertise 127.0.0.1:8080" -WorkingDirectory (Get-Location) -PassThru -WindowStyle Normal
 
 Write-Host "Waiting 15s for Node 1 genesis..." -ForegroundColor Yellow
 Start-Sleep -Seconds 15
@@ -50,27 +51,24 @@ try {
     exit 1
 }
 
-# Node 2: sync (P2P 8082 to avoid 8081, RPC 8546)
-Write-Host "`nStarting Node 2 (sync) on 8082/8546, peering to 127.0.0.1:8080..." -ForegroundColor Green
-$node2 = Start-Process -FilePath $nodeBin -ArgumentList "--port 8082 --rpc-port 8546 --data-dir data_node2 --no-mining --peer 127.0.0.1:8080" -WorkingDirectory (Get-Location) -PassThru -WindowStyle Normal
+# Node 2: sync (P2P 8082, RPC 8547)
+Write-Host "`nStarting Node 2 (sync) on 8082/8547, peering to 127.0.0.1:8080..." -ForegroundColor Green
+$node2 = Start-Process -FilePath $nodeBin -ArgumentList "--port 8082 --rpc-port 8547 --data-dir data_node2 --no-mining --peer 127.0.0.1:8080 --rpc-no-auth --advertise 127.0.0.1:8082" -WorkingDirectory (Get-Location) -PassThru -WindowStyle Normal
 
 Write-Host "Waiting 25s for Node 2 to connect and sync..." -ForegroundColor Yellow
 Start-Sleep -Seconds 25
 
+function Get-NodeStatus($port) {
+    $b = Invoke-RestMethod -Uri "http://127.0.0.1:$port" -Method Post -Body '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' -ContentType "application/json" -TimeoutSec 5
+    $p = Invoke-RestMethod -Uri "http://127.0.0.1:$port" -Method Post -Body '{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":1}' -ContentType "application/json" -TimeoutSec 5
+    @{ block = [Convert]::ToInt32($b.result, 16); peers = [Convert]::ToInt32($p.result, 16) }
+}
+
 # Check both
 Write-Host "`n=== Sync Status ===" -ForegroundColor Cyan
 $n1 = $null; $n2 = $null
-try {
-    $b = Invoke-RestMethod -Uri "http://127.0.0.1:8546" -Method Post -Body '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' -ContentType "application/json" -TimeoutSec 5
-    $p = Invoke-RestMethod -Uri "http://127.0.0.1:8546" -Method Post -Body '{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":1}' -ContentType "application/json" -TimeoutSec 5
-    $n1 = @{ block = [Convert]::ToInt32($b.result, 16); peers = [Convert]::ToInt32($p.result, 16) }
-} catch { Write-Host "Node 1: $_" -ForegroundColor Red }
-
-try {
-    $b = Invoke-RestMethod -Uri "http://127.0.0.1:8546" -Method Post -Body '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' -ContentType "application/json" -TimeoutSec 5
-    $p = Invoke-RestMethod -Uri "http://127.0.0.1:8546" -Method Post -Body '{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":1}' -ContentType "application/json" -TimeoutSec 5
-    $n2 = @{ block = [Convert]::ToInt32($b.result, 16); peers = [Convert]::ToInt32($p.result, 16) }
-} catch { Write-Host "Node 2: $_" -ForegroundColor Red }
+try { $n1 = Get-NodeStatus 8546 } catch { Write-Host "Node 1: $_" -ForegroundColor Red }
+try { $n2 = Get-NodeStatus 8547 } catch { Write-Host "Node 2: $_" -ForegroundColor Red }
 
 if ($n1) { Write-Host "Node 1 (miner): block $($n1.block) | peers $($n1.peers)" -ForegroundColor Green }
 if ($n2) { Write-Host "Node 2 (sync):  block $($n2.block) | peers $($n2.peers)" -ForegroundColor Green }
@@ -88,5 +86,5 @@ if ($n1 -and $n2) {
 "$($node1.Id)`n$($node2.Id)" | Out-File -FilePath ".\local_node_pids.txt" -Encoding utf8
 
 Write-Host "`nNode 1: http://127.0.0.1:8546  (PID $($node1.Id))"
-Write-Host "Node 2: http://127.0.0.1:8546  (PID $($node2.Id))"
+Write-Host "Node 2: http://127.0.0.1:8547  (PID $($node2.Id))"
 Write-Host "Stop: .\scripts\stop_local_nodes.ps1" -ForegroundColor Gray

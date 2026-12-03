@@ -5,7 +5,7 @@ $ErrorActionPreference = "Continue"
 
 Write-Host "=== Local Cluster Test Suite ===" -ForegroundColor Cyan
 
-$ports = @(8545, 8546, 8547)
+$ports = @(8546, 8547, 8548)
 
 # Test 1: All nodes responding
 Write-Host "`n[TEST 1] Node Health Check" -ForegroundColor Yellow
