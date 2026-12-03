@@ -8,8 +8,7 @@
 //! Both are NIST security category 3.
 
 use crate::types::{Address, Hash};
-use pqcrypto_mldsa::mldsa65;
-use pqcrypto_traits::sign::{PublicKey, SecretKey, SignedMessage};
+use ml_dsa::{MlDsa65, SigningKey as MlDsaSigningKey};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use slh_dsa::Sha2_192s;
@@ -27,9 +26,10 @@ const SLH_DSA_192S_SIG: usize = 16224;
 const SLH_DSA_192S_N: usize = 24;
 
 /// ML-DSA-65 sizes (FIPS 204, Table 2). Signatures are stored in attached form
-/// (signature followed by the 32-byte message hash), as produced by `mldsa65::sign`.
+/// (signature followed by the 32-byte message hash). The secret key is stored as the
+/// 32-byte FIPS 204 seed, the format the desktop wallet also uses.
 const ML_DSA_65_PK: usize = 1952;
-const ML_DSA_65_SK: usize = 4032;
+const ML_DSA_65_SEED: usize = 32;
 const ML_DSA_65_SIG: usize = 3309;
 
 /// PQ account type
@@ -65,7 +65,7 @@ impl PqAccountType {
     /// Secret key size in bytes
     pub fn secret_key_size(&self) -> usize {
         match self {
-            PqAccountType::Dilithium3 => ML_DSA_65_SK,
+            PqAccountType::Dilithium3 => ML_DSA_65_SEED,
             PqAccountType::SphincsPlus => SLH_DSA_192S_SK,
             PqAccountType::Ed25519 => 32,
         }
@@ -126,9 +126,18 @@ impl Drop for PqAccount {
 impl PqAccount {
     /// Generate a new ML-DSA-65 account (the default account type)
     pub fn new_dilithium3() -> Self {
-        let (pk, sk) = mldsa65::keypair();
-        let public_key = pk.as_bytes().to_vec();
-        let secret_key = sk.as_bytes().to_vec();
+        let mut seed = [0u8; ML_DSA_65_SEED];
+        {
+            use rand::RngCore;
+            rand::rngs::OsRng.fill_bytes(&mut seed);
+        }
+        let public_key = Self::ml_dsa_key(&seed)
+            .expanded_key()
+            .verifying_key()
+            .encode()
+            .to_vec();
+        let secret_key = seed.to_vec();
+        seed.zeroize();
         let address = Self::derive_address(&public_key, PqAccountType::Dilithium3);
 
         Self {
@@ -173,6 +182,23 @@ impl PqAccount {
             ));
         }
 
+        if account_type == PqAccountType::Dilithium3 {
+            let seed: [u8; ML_DSA_65_SEED] = secret_key.as_slice().try_into().map_err(|_| {
+                format!(
+                    "Invalid ML-DSA-65 secret key size: expected a {}-byte seed, got {} bytes",
+                    ML_DSA_65_SEED,
+                    secret_key.len()
+                )
+            })?;
+            let derived = Self::ml_dsa_key(&seed)
+                .expanded_key()
+                .verifying_key()
+                .encode();
+            if derived.as_slice() != public_key.as_slice() {
+                return Err("ML-DSA-65 secret key does not match the public key".to_string());
+            }
+        }
+
         let address = Self::derive_address(&public_key, account_type);
 
         Ok(Self {
@@ -187,11 +213,20 @@ impl PqAccount {
     pub fn sign(&self, message_hash: &Hash) -> Result<PqSignature, String> {
         match self.account_type {
             PqAccountType::Dilithium3 => {
-                let sk = mldsa65::SecretKey::from_bytes(&self.secret_key)
+                let seed: [u8; ML_DSA_65_SEED] = self
+                    .secret_key
+                    .as_slice()
+                    .try_into()
                     .map_err(|_| "Invalid or corrupted ML-DSA-65 secret key".to_string())?;
+                let sk = Self::ml_dsa_key(&seed);
 
-                let signed_msg = mldsa65::sign(message_hash.as_ref(), &sk);
-                let signature = signed_msg.as_bytes().to_vec();
+                // Hedged signing (FIPS 204 section 3.4), empty context string.
+                let sig = sk
+                    .expanded_key()
+                    .sign_randomized(message_hash.as_ref(), &[], &mut super::OsRngCompat)
+                    .map_err(|_| "ML-DSA-65 signing failed".to_string())?;
+                let mut signature = sig.encode().to_vec();
+                signature.extend_from_slice(message_hash.as_ref());
 
                 Ok(PqSignature::new(
                     self.account_type,
@@ -232,20 +267,25 @@ impl PqAccount {
         }
         match signature.account_type {
             PqAccountType::Dilithium3 => {
-                let pk = match mldsa65::PublicKey::from_bytes(&signature.public_key) {
-                    Ok(pk) => pk,
-                    Err(_) => return false,
-                };
-
-                let signed_msg = match mldsa65::SignedMessage::from_bytes(&signature.signature) {
-                    Ok(sm) => sm,
-                    Err(_) => return false,
-                };
-
-                match mldsa65::open(&signed_msg, &pk) {
-                    Ok(msg) => msg.as_slice() == message_hash.as_ref(),
-                    Err(_) => false,
+                // Attached form: the signed message hash follows the signature.
+                let (sig_bytes, attached) = signature.signature.split_at(ML_DSA_65_SIG);
+                if attached != message_hash.as_ref() {
+                    return false;
                 }
+                let pk_enc = match ml_dsa::EncodedVerifyingKey::<MlDsa65>::try_from(
+                    signature.public_key.as_slice(),
+                ) {
+                    Ok(enc) => enc,
+                    Err(_) => return false,
+                };
+                let vk = ml_dsa::VerifyingKey::<MlDsa65>::decode(&pk_enc);
+                // Signature decoding rejects malformed hints and out-of-range z (FIPS 204
+                // sigDecode), so every node accepts exactly the same set of signatures.
+                let sig = match ml_dsa::Signature::<MlDsa65>::try_from(sig_bytes) {
+                    Ok(sig) => sig,
+                    Err(_) => return false,
+                };
+                vk.verify_with_context(message_hash.as_ref(), &[], &sig)
             }
             PqAccountType::SphincsPlus => {
                 let vk = match slh_dsa::VerifyingKey::<Sha2_192s>::try_from(
@@ -268,6 +308,11 @@ impl PqAccount {
                 false
             }
         }
+    }
+
+    /// Expand an ML-DSA-65 seed into a signing key (FIPS 204 KeyGen_internal)
+    fn ml_dsa_key(seed: &[u8; ML_DSA_65_SEED]) -> MlDsaSigningKey<MlDsa65> {
+        MlDsaSigningKey::<MlDsa65>::from_seed(&(*seed).into())
     }
 
     /// Derive address from public key, domain-separated by algorithm
@@ -337,6 +382,44 @@ mod tests {
 
         let wrong_message = Hash([2u8; 32]);
         assert!(!PqAccount::verify_signature(&wrong_message, &signature));
+    }
+
+    #[test]
+    fn test_ml_dsa_malformed_hint_is_rejected() {
+        // RUSTSEC-2026-0586: a signature whose hint encoding is non-canonical must be
+        // rejected. The last K (= 6) bytes of the encoded signature hold the hint
+        // counters; 0xFF exceeds OMEGA and is never a valid encoding.
+        let account = PqAccount::new_dilithium3();
+        let message_hash = Hash([3u8; 32]);
+        let mut signature = account.sign(&message_hash).expect("ML-DSA-65 signing");
+        signature.signature[ML_DSA_65_SIG - 1] = 0xFF;
+        assert!(!PqAccount::verify_signature(&message_hash, &signature));
+    }
+
+    #[test]
+    fn test_ml_dsa_from_keypair_checks_seed() {
+        let account = PqAccount::new_dilithium3();
+        let restored = PqAccount::from_keypair(
+            PqAccountType::Dilithium3,
+            account.secret_key().to_vec(),
+            account.public_key().to_vec(),
+        )
+        .expect("matching seed and public key");
+        assert_eq!(restored.address(), account.address());
+
+        let other = PqAccount::new_dilithium3();
+        assert!(PqAccount::from_keypair(
+            PqAccountType::Dilithium3,
+            other.secret_key().to_vec(),
+            account.public_key().to_vec(),
+        )
+        .is_err());
+        assert!(PqAccount::from_keypair(
+            PqAccountType::Dilithium3,
+            vec![0u8; 4032],
+            account.public_key().to_vec(),
+        )
+        .is_err());
     }
 
     #[test]

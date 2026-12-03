@@ -50,7 +50,7 @@ Ranked by worst outcome.
 | T5 | **Spoofing/MITM on P2P:** unauthenticated TLS and ML-KEM let an active attacker sit between peers (eclipse, censorship) | Node to node | Accidental |
 | T6 | **Tampering with proofs:** forge Verkle or Groth16 proofs with Shor, or classically from the fixed KZG seed / logged Groth16 seed | Node to light client | Accidental |
 | T7 | **Spoofing via address collision:** two keys mapping to one 160-bit address (about 2^80 classical, about 2^53 to 2^64 with quantum collision search, attacker must control both keys) | Address scheme | Inherent to EVM 20-byte addresses |
-| T8 | **Implementation flaws in PQ libraries:** side channels, malformed-input bugs. `slh-dsa` and `ml-kem` are release candidates and unaudited; `pqcrypto-mldsa` wraps PQClean C | Crypto dependencies | Inherent to new crypto |
+| T8 | **Implementation flaws in PQ libraries:** side channels, malformed-input bugs. `slh-dsa` and `ml-kem` are release candidates and `ml-dsa` is new; none is audited | Crypto dependencies | Inherent to new crypto |
 | T9 | **Funds locked at relaunch:** genesis allocations or user balances on classical addresses can never be spent under PQ-only rules | Genesis, wallets | Accidental (migration) |
 | T10 | **Replay across networks** of a signature made for another IronDAG chain | Tx authorization | Accidental |
 | T11 | **Contracts that verify ECDSA in Solidity** keep a classical trust root inside a PQ chain | EVM | Inherent to EVM compatibility |
@@ -65,6 +65,7 @@ Ranked by worst outcome.
 | T2 | **Fix** | The PQ public key must derive to `from` (`PqSignature::signer_address`). Regression test `test_pq_signature_not_bound_to_sender_is_rejected`. |
 | T3 | **Fix** | Multisig transactions are rejected unless a wallet registry validates them. Every transaction entering the mempool (RPC or gossip) goes through the same stateless check as block validation. Faucet minting and server-side PQ key generation are disabled. Sponsorship is disabled at consensus until sponsors sign inside the transaction. |
 | T4 | **Mitigate** | Peer blocks must meet their declared difficulty on every path. Stream C blocks and foreign genesis blocks are rejected. Block numbers must follow a known parent. Every non-genesis block must carry a valid ML-DSA-65 header signature whose key matches `miner_pq_pubkey`. **Open:** difficulty is still miner-declared (see D1). |
+| T8 | **Mitigate** | ML-DSA-65 moved from `pqcrypto-mldsa` (unmaintained PQClean C; its AVX2 backend accepted non-conforming signatures, RUSTSEC-2026-0586, a consensus-split risk) to RustCrypto `ml-dsa`, the same pinned version the wallet uses. Its signature decoding rejects malformed hints, and a test covers that. Node ML-DSA secret keys are now the 32-byte FIPS 204 seed. **Open:** an external audit of the PQ crates. |
 | T6 | **Mitigate** | The Groth16 setup no longer logs a 64-bit seed; it seeds from full OS entropy. Verkle/KZG and Groth16 stay behind the off-by-default `privacy` feature. **Open:** replace them (D6). |
 | T8 | **Accept, contain** | Exact version pin for `slh-dsa = "=0.2.0-rc.5"`. SLH-DSA uses a FIPS 205 context string (`IronDAG-tx-v1`) and hedged signing. Secret keys are zeroized on drop. Size checks run before parsing. Plan an external audit before mainnet. |
 | T10 | **Fix** | Every non-system transaction must carry this chain's ID. |

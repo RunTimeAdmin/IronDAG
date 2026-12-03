@@ -59,10 +59,9 @@ parking_lot = "0.12"
 # SYNC-001: Scopeguard for RAII-style cleanup (ensures mining resumes on sync error)
 scopeguard = "1.2"
 # Post-Quantum Cryptography
-pqcrypto-traits = "0.3.5"
-# No default features: the AVX2 backend accepts non-conforming ML-DSA signatures
-# (RUSTSEC-2026-0586), which would let AVX2 and non-AVX2 nodes disagree on validity.
-pqcrypto-mldsa = { version = "0.1", default-features = false, features = ["std"] }
+# ML-DSA (FIPS 204), pure Rust. Same version as the desktop wallet. Replaces
+# pqcrypto-mldsa (unmaintained; its AVX2 backend accepted non-conforming signatures).
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize", "rand_core"] }
 # Pure Rust post-quantum cryptography — all platforms, no C bindings
 # ml-kem implements FIPS 203 (ML-KEM-768) natively on Windows, Linux, macOS
 ml-kem = { version = "0.3.0-rc.2", optional = true }
@@ -82,9 +81,9 @@ ark-poly = { version = "0.5", optional = true }
 ark-serialize = { version = "0.5", optional = true }
 ark-snark = { version = "0.5", optional = true }
 # gRPC (Tonic) for high-performance RPC with HTTP/2
-tonic = "0.11"
-prost = "0.12"
-prost-types = "0.12"
+tonic = "0.12"
+prost = "0.13"
+prost-types = "0.13"
 # HTTP/2 support
 hyper = { version = "1.0", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
@@ -101,7 +100,7 @@ socket2 = "0.5"
 x509-parser = "0.16"
 time = "0.3"
 # Protobuf compilation (tonic-build in build-dependencies only)
-tonic-build = "0.11"
+tonic-build = "0.12"
 # OpenCL for GPU mining (optional)
 ocl = { version = "0.19", optional = true }
 # CPU count for mining thread configuration
@@ -110,8 +109,8 @@ num_cpus = "1.16"
 rayon = "1"
 
 [build-dependencies]
-prost-build = "0.12"
-tonic-build = "0.11"
+prost-build = "0.13"
+tonic-build = "0.12"
 
 [features]
 # ML-KEM P2P key exchange is on by default: every node build is post-quantum.
