@@ -28,6 +28,7 @@ struct TomlConfig {
     // Network
     port: Option<u16>,
     rpc_port: Option<u16>,
+    rpc_bind: Option<String>,
     p2p_port: Option<u16>,
     http_api_port: Option<u16>,
     max_peers: Option<u32>,
@@ -156,6 +157,21 @@ fn validate_path_within(
 }
 
 /// Print help text to stdout
+/// Parse an RPC listen address, exiting on a bad value rather than falling back
+/// to a different exposure than the operator asked for.
+fn parse_rpc_bind(value: &str) -> std::net::IpAddr {
+    match value.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => {
+            eprintln!(
+                "Invalid RPC bind address '{}': expected an IP address such as 127.0.0.1 or 0.0.0.0",
+                value
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 fn print_help() {
     println!("IronDAG Blockchain Node v0.1.0");
     println!();
@@ -168,6 +184,7 @@ fn print_help() {
     println!("    --port <PORT>                    P2P network port - UDP/QUIC (default: 8080)");
     println!("    --p2p-port <PORT>                Alias for --port");
     println!("    --rpc-port <PORT>                JSON-RPC port (default: 8546)");
+    println!("    --rpc-bind <IP>                  JSON-RPC listen address (default: 127.0.0.1; 0.0.0.0 exposes it)");
     println!("    --http-api-port <PORT>           HTTP API port (default: derived from P2P port)");
     println!("    --data-dir <PATH>                Blockchain data directory");
     println!("    --peer <ADDR>                    Connect to peer at startup (IP:PORT)");
@@ -420,6 +437,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.disable_tls_warning = true;
             info!("[config] disable_tls_warning = true");
         }
+        if let Some(ref bind) = cfg.rpc_bind {
+            config.rpc_bind = parse_rpc_bind(bind);
+            info!("[config] rpc_bind = {}", config.rpc_bind);
+        }
         #[cfg(debug_assertions)]
         if let Some(true) = cfg.test_txs {
             generate_test_txs = true;
@@ -540,6 +561,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     warn!("port {} is in the privileged range (< 1024), may require elevated permissions", rpc_port);
                 }
             }
+            skip_indices.insert(idx + 1);
+            skip_next = true;
+        } else if arg == "--rpc-bind" && idx + 1 < args.len() {
+            config.rpc_bind = parse_rpc_bind(&args[idx + 1]);
+            info!("Using RPC bind address: {}", config.rpc_bind);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--http-api-port" && idx + 1 < args.len() {
@@ -1135,6 +1161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--port",
         "--p2p-port",
         "--rpc-port",
+        "--rpc-bind",
         "--http-api-port",
         "--data-dir",
         "--peer",
@@ -1163,6 +1190,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--port",
         "--p2p-port",
         "--rpc-port",
+        "--rpc-bind",
         "--http-api-port",
         "--data-dir",
         "--peer",

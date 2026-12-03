@@ -23,6 +23,9 @@ use tracing::{debug, error, info, warn};
 pub struct NodeConfig {
     pub port: u16,
     pub rpc_port: u16,
+    /// Address the JSON-RPC server listens on. Loopback by default; set to 0.0.0.0
+    /// (or a specific interface) only to expose RPC, ideally behind TLS or a reverse proxy.
+    pub rpc_bind: std::net::IpAddr,
     pub http_api_port: u16,
     pub miner_address: Address,
     pub data_dir: String,
@@ -116,6 +119,7 @@ impl Default for NodeConfig {
         Self {
             port: 8080,
             rpc_port: 8546,
+            rpc_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             http_api_port: 8081,
             miner_address: Address([1u8; 20]), // Default miner address
             data_dir: "data".to_string(),
@@ -534,6 +538,13 @@ impl Node {
             rate_limit_tokens_per_second,
         ));
         rpc_server.set_per_ip_rate_limiter(per_ip_limiter);
+        // Separate, tighter budget for raw transaction submission per IP.
+        rpc_server.set_tx_submission_rate_limiter(Arc::new(
+            crate::rpc::rate_limit::PerIpRateLimiter::new(
+                TX_SUBMIT_BURST,
+                TX_SUBMIT_PER_MINUTE as f64 / 60.0,
+            ),
+        ));
         info!(
             "RPC rate limiter configured: {} requests/min per IP, burst size {}",
             config.rpc_rate_limit, config.rpc_burst_size
@@ -610,6 +621,7 @@ impl Node {
 
     /// Start the node
     pub async fn start(&self) -> Result<(), String> {
+        check_rpc_exposure(self.config.rpc_bind, self.config.rpc_no_auth)?;
         info!("Starting IronDAG Node...");
         info!(
             "  Miner Address: {}",
@@ -808,9 +820,11 @@ impl Node {
         let blockchain_for_rpc = self.blockchain.clone();
         let data_dir_for_rpc = self.config.data_dir.clone();
 
+        let rpc_bind = self.config.rpc_bind;
+
         // Warn if RPC is bound to non-localhost without TLS
-        if !is_tls && !disable_tls_warning {
-            warn!("RPC server bound to 0.0.0.0:{} without TLS. This is insecure for production. Use --tls-cert and --tls-key for HTTPS, or use --disable-tls-warning if running behind a reverse proxy.", rpc_port);
+        if !rpc_bind.is_loopback() && !is_tls && !disable_tls_warning {
+            warn!("RPC server bound to {}:{} without TLS. This is insecure for production. Use --tls-cert and --tls-key for HTTPS, or use --disable-tls-warning if running behind a reverse proxy.", rpc_bind, rpc_port);
         }
 
         // Log CORS configuration at startup
@@ -826,6 +840,7 @@ impl Node {
 
         tokio::spawn(async move {
             start_rpc_server(
+                rpc_bind,
                 rpc_port,
                 rpc_server,
                 metrics,
@@ -842,8 +857,9 @@ impl Node {
         });
         let scheme = if is_tls { "https" } else { "http" };
         info!(
-            "JSON-RPC API starting on {}://127.0.0.1:{}",
-            scheme, rpc_port
+            "JSON-RPC API starting on {}://{}",
+            scheme,
+            SocketAddr::new(rpc_bind, rpc_port)
         );
 
         // Start gRPC server (on port + 1000 for default)
@@ -1243,8 +1259,34 @@ impl Node {
     }
 }
 
+/// Raw transaction submissions allowed per IP per minute, and the burst allowance.
+const TX_SUBMIT_PER_MINUTE: u32 = 100;
+const TX_SUBMIT_BURST: u32 = 20;
+/// Largest JSON-RPC request body accepted (large contract deployments fit).
+const RPC_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Total time a client gets to send its headers, and then its body.
+const RPC_HEADER_DEADLINE_SECS: u64 = 10;
+const RPC_BODY_DEADLINE_SECS: u64 = 30;
+/// Open RPC connections at once; further connections are closed on accept.
+const RPC_MAX_CONNECTIONS: usize = 256;
+
+/// Refuse to serve an unauthenticated RPC on a non-loopback address: every
+/// method, including key export, would be open to anyone who can reach it.
+fn check_rpc_exposure(rpc_bind: std::net::IpAddr, rpc_no_auth: bool) -> Result<(), String> {
+    if rpc_no_auth && !rpc_bind.is_loopback() {
+        return Err(format!(
+            "Refusing to start: --rpc-no-auth with --rpc-bind {} would expose every RPC method \
+             without authentication. Use a loopback bind address or remove --rpc-no-auth.",
+            rpc_bind
+        ));
+    }
+    Ok(())
+}
+
 /// Start JSON-RPC HTTP server with port conflict detection and automatic fallback
+#[allow(clippy::too_many_arguments)]
 async fn start_rpc_server(
+    rpc_bind: std::net::IpAddr,
     initial_port: u16,
     rpc_server: Arc<crate::rpc::RpcServer>,
     metrics: Option<crate::metrics::MetricsHandle>,
@@ -1294,8 +1336,8 @@ async fn start_rpc_server(
     let mut listener = None;
 
     for attempt in 0..max_attempts {
-        let addr = format!("0.0.0.0:{}", port);
-        match TcpListener::bind(&addr).await {
+        let addr = SocketAddr::new(rpc_bind, port);
+        match TcpListener::bind(addr).await {
             Ok(l) => {
                 info!("JSON-RPC server listening on http://{}", addr);
                 listener = Some((l, port));
@@ -1424,8 +1466,9 @@ async fn start_rpc_server(
         "http"
     };
     info!(
-        "JSON-RPC server ready on {}://0.0.0.0:{}",
-        scheme, actual_port
+        "JSON-RPC server ready on {}://{}",
+        scheme,
+        SocketAddr::new(rpc_bind, actual_port)
     );
 
     // Log CORS configuration
@@ -1441,6 +1484,7 @@ async fn start_rpc_server(
 
     // Clone CORS allowed origins for use in request handler
     let cors_allowed_origins_clone = cors_allowed_origins.clone();
+    let connection_slots = Arc::new(tokio::sync::Semaphore::new(RPC_MAX_CONNECTIONS));
 
     loop {
         // Accept TCP connection
@@ -1449,6 +1493,19 @@ async fn start_rpc_server(
             Ok((s, addr)) => (s, addr),
             Err(e) => {
                 warn!("Error accepting connection: {}", e);
+                continue;
+            }
+        };
+
+        // Cap open connections so slow or idle clients cannot exhaust memory and sockets.
+        let connection_slot = match connection_slots.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                warn!(
+                    "RPC connection limit ({}) reached, dropping connection from {}",
+                    RPC_MAX_CONNECTIONS, peer_addr
+                );
+                drop(tcp_stream);
                 continue;
             }
         };
@@ -1464,6 +1521,8 @@ async fn start_rpc_server(
         let blockchain_clone = blockchain.clone();
 
         tokio::spawn(async move {
+            // Held until this connection's task ends, then the slot is released.
+            let _connection_slot = connection_slot;
             // Wrap with TLS if enabled, otherwise use plain TCP
             use std::pin::Pin;
             use std::task::{Context, Poll};
@@ -1536,12 +1595,14 @@ async fn start_rpc_server(
                 Stream::Plain(tcp_stream)
             };
 
-            // Increase buffer size to 1MB to handle large contract deployments
-            let mut buffer = vec![0u8; 1048576];
+            // Body buffer, sized once the request length is known (at most RPC_MAX_BODY_BYTES)
+            let mut buffer: Vec<u8> = Vec::new();
 
-            // Read HTTP headers efficiently (read in chunks, not byte-by-byte)
-            // Add per-connection read timeout for header reading phase (30 seconds)
-            const HEADER_READ_TIMEOUT_SECS: u64 = 30;
+            // Read HTTP headers efficiently (read in chunks, not byte-by-byte).
+            // One deadline covers all header reads, so a client trickling bytes cannot
+            // hold the connection open indefinitely.
+            let header_deadline = tokio::time::Instant::now()
+                + tokio::time::Duration::from_secs(RPC_HEADER_DEADLINE_SECS);
             let mut header_buffer = vec![0u8; 8192];
             let mut total_read = 0;
             let mut header_end = 0;
@@ -1552,12 +1613,7 @@ async fn start_rpc_server(
                 let chunk_size = (header_buffer.len() - total_read).min(512); // Read 512 bytes at a time
                 let read_future =
                     stream.read(&mut header_buffer[total_read..total_read + chunk_size]);
-                match tokio::time::timeout(
-                    tokio::time::Duration::from_secs(HEADER_READ_TIMEOUT_SECS),
-                    read_future,
-                )
-                .await
-                {
+                match tokio::time::timeout_at(header_deadline, read_future).await {
                     Ok(Ok(0)) => {
                         // Connection closed
                         return;
@@ -1588,7 +1644,7 @@ async fn start_rpc_server(
                     Err(_) => {
                         warn!(
                             "HTTP header read timeout ({}s) exceeded from {}",
-                            HEADER_READ_TIMEOUT_SECS, peer_addr
+                            RPC_HEADER_DEADLINE_SECS, peer_addr
                         );
                         return;
                     }
@@ -1664,14 +1720,17 @@ async fn start_rpc_server(
 
             // Read body based on Content-Length (more efficient than reading until newline)
             let body = if let Some(len) = content_length {
-                if len > buffer.len() {
+                if len > RPC_MAX_BODY_BYTES {
                     warn!(
-                        "Content-Length {} exceeds buffer size {}",
-                        len,
-                        buffer.len()
+                        "Content-Length {} exceeds limit {} from {}",
+                        len, RPC_MAX_BODY_BYTES, peer_addr
                     );
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
                     return;
                 }
+                buffer.resize(len, 0);
 
                 // Check if we already have body bytes in the header buffer
                 // total_read contains the total bytes read into header_buffer
@@ -1714,9 +1773,12 @@ async fn start_rpc_server(
                         Ok(bytes_read)
                     };
 
-                    // 30 second timeout for large contract deployments
-                    match tokio::time::timeout(std::time::Duration::from_secs(30), read_future)
-                        .await
+                    // Generous deadline for large contract deployments
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(RPC_BODY_DEADLINE_SECS),
+                        read_future,
+                    )
+                    .await
                     {
                         Ok(Ok(_)) => &buffer[..len],
                         Ok(Err(_)) => {
@@ -1732,15 +1794,10 @@ async fn start_rpc_server(
                     &buffer[..len]
                 }
             } else {
-                // No Content-Length header - read until connection closes (legacy support)
-                // But limit to buffer size for safety
-                match stream.read(&mut buffer).await {
-                    Ok(n) if n > 0 => &buffer[..n],
-                    _ => {
-                        warn!("No Content-Length header and empty body");
-                        return;
-                    }
-                }
+                // No Content-Length: per HTTP/1.1 the request has no body beyond what
+                // arrived with the headers (GET /health, /ready, /metrics). Waiting for
+                // more would stall until the client gave up.
+                &header_buffer[header_end..total_read]
             };
 
             // Parse JSON body directly from bytes (more efficient)
@@ -1969,18 +2026,13 @@ async fn start_rpc_server(
 
             match parse_result {
                 Ok(JsonRpcRequestType::Single(request)) => {
-                    // Only log method name for performance (avoid full debug output)
+                    // Per-method timeout, then serialize with the response size limit
+                    let method = request.method.clone();
                     let response = rpc_server_clone
-                        .handle_request(request, api_key.as_deref(), client_ip)
+                        .handle_request_with_timeout(request, api_key.as_deref(), client_ip)
                         .await;
-
-                    // Serialize response directly to buffer (avoid intermediate string allocation)
-                    let mut response_buffer = Vec::with_capacity(512); // Pre-allocate for common responses
-                    serde_json::to_writer(&mut response_buffer, &response).unwrap_or_else(|_| {
-                            // Fallback if serialization fails
-                            response_buffer.clear();
-                            response_buffer.extend_from_slice(r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#.as_bytes());
-                        });
+                    let response_buffer =
+                        rpc_server_clone.serialize_response_checked(response, &method);
 
                     // Pre-format HTTP response (more efficient than format! macro)
                     let content_len = response_buffer.len();
@@ -2000,27 +2052,10 @@ async fn start_rpc_server(
                     let _ = stream.write_all(&http_response).await;
                 }
                 Ok(JsonRpcRequestType::Batch(requests)) => {
-                    let api_key_clone = api_key.clone();
-                    let rpc_server_for_batch = rpc_server_clone.clone();
-                    let responses: Vec<_> =
-                        futures::future::join_all(requests.into_iter().map(move |req| {
-                            let rpc_server = rpc_server_for_batch.clone();
-                            let api_key_for_req = api_key_clone.clone();
-                            let client_ip_for_req = client_ip;
-                            async move {
-                                rpc_server
-                                    .handle_request(
-                                        req,
-                                        api_key_for_req.as_deref(),
-                                        client_ip_for_req,
-                                    )
-                                    .await
-                            }
-                        }))
+                    // Batch size limit, per-request timeouts and response size limit
+                    let response_json = rpc_server_clone
+                        .handle_batch_serialized(requests, api_key.as_deref(), client_ip)
                         .await;
-
-                    let response_json =
-                        serde_json::to_string(&responses).unwrap_or_else(|_| "[]".to_string());
                     let content_len = response_json.len();
                     let cors_header_bytes = cors_allow_origin
                         .as_ref()
@@ -2033,7 +2068,7 @@ async fn start_rpc_server(
                     http_response.extend_from_slice(b"Content-Length: ");
                     http_response.extend_from_slice(content_len.to_string().as_bytes());
                     http_response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
-                    http_response.extend_from_slice(response_json.as_bytes());
+                    http_response.extend_from_slice(&response_json);
 
                     let _ = stream.write_all(&http_response).await;
                 }
@@ -2150,4 +2185,102 @@ fn create_deterministic_genesis(config: &GenesisConfig) -> crate::blockchain::Bl
 
     // Create genesis block with no transactions (balances set separately)
     Block::new(header, vec![])
+}
+
+#[cfg(test)]
+mod rpc_exposure_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn rpc_binds_to_loopback_by_default() {
+        assert!(NodeConfig::default().rpc_bind.is_loopback());
+    }
+
+    #[test]
+    fn unauthenticated_rpc_only_allowed_on_loopback() {
+        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let lan: IpAddr = "192.168.1.10".parse().unwrap();
+        assert!(check_rpc_exposure(IpAddr::V4(Ipv4Addr::LOCALHOST), true).is_ok());
+        assert!(check_rpc_exposure("::1".parse().unwrap(), true).is_ok());
+        assert!(check_rpc_exposure(any, true).is_err());
+        assert!(check_rpc_exposure(lan, true).is_err());
+        // With authentication on, exposing RPC is the operator's choice.
+        assert!(check_rpc_exposure(any, false).is_ok());
+    }
+
+    async fn exchange(port: u16, request: &[u8]) -> String {
+        let mut stream = None;
+        for _ in 0..50 {
+            if let Ok(s) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                stream = Some(s);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let mut stream = stream.expect("RPC server did not start");
+        stream.write_all(request).await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut reply),
+        )
+        .await
+        .expect("RPC server did not answer within 5s")
+        .unwrap();
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    #[tokio::test]
+    async fn http_layer_answers_get_and_rejects_oversized_body() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+        let rpc_server = Arc::new(RpcServer::without_auth(blockchain));
+        let data_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        tokio::spawn(start_rpc_server(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            rpc_server,
+            None,
+            Arc::new(RwLock::new(true)),
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            data_dir,
+        ));
+
+        // A GET has no Content-Length; the server must answer, not wait for a body.
+        let reply = exchange(port, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{}", reply);
+
+        let reply = exchange(
+            port,
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n",
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 413"), "{}", reply);
+
+        let body = br#"{"jsonrpc":"2.0","method":"eth_chainId","id":7}"#;
+        let mut request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        let reply = exchange(port, &request).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{}", reply);
+        assert!(
+            reply.contains(r#""id":7"#) && reply.contains("result"),
+            "{}",
+            reply
+        );
+    }
 }

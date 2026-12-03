@@ -143,6 +143,7 @@ CLI flags override values from the file. Paths for `--config`, `--data-dir` and 
 | `--data-dir` | Data directory | `data` |
 | `--port` (alias `--p2p-port`) | P2P port (UDP/QUIC) | 8080 |
 | `--rpc-port` | JSON-RPC port | 8546 |
+| `--rpc-bind` | JSON-RPC listen address | 127.0.0.1 |
 | `--disable-mining` (alias `--no-mining`) | Run without mining | mining on |
 | `--single-stream` | Mine Stream A only | off |
 | `--miner-address` | Reward address (40 hex chars) | placeholder `0x0101...01` |
@@ -156,7 +157,7 @@ Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG
 | Port | Service | Bind |
 |------|---------|------|
 | 8080 (UDP) | P2P (QUIC) | all interfaces |
-| 8546 (TCP) | JSON-RPC and `/metrics` | all interfaces |
+| 8546 (TCP) | JSON-RPC and `/metrics` | localhost (loopback) unless `--rpc-bind` is set |
 | 9546 (TCP) | gRPC v1 (RPC port + 1000) | localhost (loopback) only |
 
 If the RPC port is taken, the node tries the next ports (up to 10 attempts) and logs the one it bound.
