@@ -432,14 +432,12 @@ RELEASE_READY.md
 FEATURE_WORK_SUMMARY.md
 USER_CAPABILITIES.md
 
-# Development scripts (except essential deployment scripts)
-*.ps1
-!grafana/start-grafana.ps1  # Keep Grafana deployment script
-!scripts/local_two_nodes.ps1
-!scripts/integration_two_nodes.ps1
-*.sh
-*.cmd
-*.bat
+# One-off development scripts at the repository root only. Scripts in
+# scripts/, deploy/ and other folders are tracked.
+/*.ps1
+/*.sh
+/*.cmd
+/*.bat
 
 # POC and internal implementations
 mondoshawan_poc/
