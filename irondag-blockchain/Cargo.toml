@@ -60,7 +60,9 @@ parking_lot = "0.12"
 scopeguard = "1.2"
 # Post-Quantum Cryptography
 pqcrypto-traits = "0.3.5"
-pqcrypto-mldsa = "0.1"
+# No default features: the AVX2 backend accepts non-conforming ML-DSA signatures
+# (RUSTSEC-2026-0586), which would let AVX2 and non-AVX2 nodes disagree on validity.
+pqcrypto-mldsa = { version = "0.1", default-features = false, features = ["std"] }
 # Pure Rust post-quantum cryptography — all platforms, no C bindings
 # ml-kem implements FIPS 203 (ML-KEM-768) natively on Windows, Linux, macOS
 ml-kem = { version = "0.3.0-rc.2", optional = true }

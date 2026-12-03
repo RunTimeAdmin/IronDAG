@@ -465,23 +465,14 @@ mondoshawan-desktop/src-tauri/address_book.json
 *.txt
 !README.txt
 !LICENSE.txt
-p e r f _ d a t a 3 / 
- 
- c a n a r y _ t e s t _ d a t a / 
- 
- p e r f _ d a t a 3 / 
- 
- p e r f _ t e s t _ d a t a 2 / 
- 
- d a t a _ n o d e 1 / 
- 
- d a t a _ n o d e 2 / 
- 
- p e r f _ d a t a / 
- 
- p e r f _ t e s t _ d a t a / 
- 
- 
+perf_data3/
+canary_test_data/
+perf_test_data2/
+data_node1/
+data_node2/
+perf_data/
+perf_test_data/
+
 # Test/perf data directories
 data_node*/
 data_test*/
@@ -494,10 +485,12 @@ mondoshawan-blockchain/perf_test_data*/
 mondoshawan-blockchain/data_node*/
 mondoshawan-blockchain/data1/
 mondoshawan-blockchain/data2/
-V P S _ A C C E S S . m d 
- 
- 
+VPS_ACCESS.md
+
 # Generated security tool outputs (contain local absolute paths)
 slither-report.json
 slither-report*
 *.pdf
+
+# TypeScript incremental build info
+*.tsbuildinfo
