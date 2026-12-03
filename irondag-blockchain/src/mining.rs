@@ -641,6 +641,20 @@ pub struct MiningManager {
 }
 
 impl MiningManager {
+    /// D8: a block may not be stamped before the median time past of its ancestors.
+    /// When peers' clocks run slightly ahead, use that median instead of "now" so the
+    /// block is not rejected.
+    async fn stamp_not_before_median_time_past(&self, header: &mut BlockHeader) {
+        let median = self
+            .blockchain
+            .read()
+            .await
+            .median_time_past(&header.parent_hashes);
+        if let Some(median) = median {
+            header.timestamp = header.timestamp.max(median);
+        }
+    }
+
     pub fn new(blockchain: Arc<RwLock<Blockchain>>, miner_address: Address) -> Self {
         // Create channel for block submissions (serializes block additions)
         let (block_sender, block_receiver) = mpsc::unbounded_channel();
@@ -2383,6 +2397,8 @@ impl MiningManager {
                 base_fee,
             );
             header_template.hash_version = hash_version;
+            self.stamp_not_before_median_time_past(&mut header_template)
+                .await;
             let header_template_clone = header_template.clone(); // preserve timestamp for final header
 
             debug!(
@@ -2808,6 +2824,8 @@ impl MiningManager {
                 base_fee,
             );
             header_template.hash_version = hash_version;
+            self.stamp_not_before_median_time_past(&mut header_template)
+                .await;
             let header_template_clone = header_template.clone();
 
             // Pre-PoW block size validation - prevent wasted mining on oversized blocks

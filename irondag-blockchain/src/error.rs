@@ -78,6 +78,11 @@ pub enum BlockValidationError {
     #[error("Block timestamp too old: {timestamp} (minimum: {minimum})")]
     TimestampTooOld { timestamp: u64, minimum: u64 },
 
+    #[error(
+        "Block timestamp {timestamp} is before the median time past {median} of its ancestors"
+    )]
+    TimestampBeforeMedianTimePast { timestamp: u64, median: u64 },
+
     #[error("Invalid block number: {block_number} (expected: {expected})")]
     InvalidBlockNumber { block_number: u64, expected: u64 },
 

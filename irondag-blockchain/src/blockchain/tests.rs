@@ -390,6 +390,72 @@ mod tests {
     }
 
     #[test]
+    fn test_median_time_past_follows_ancestry() {
+        let mut blockchain = Blockchain::new();
+        let base = chrono::Utc::now().timestamp() as u64 - 1_000;
+
+        // Genesis then ten blocks, one every 10 seconds.
+        let genesis = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, base);
+        let mut tip = genesis;
+        for i in 1..=10 {
+            tip = local_block(
+                &mut blockchain,
+                vec![tip],
+                i,
+                StreamType::StreamA,
+                base + 10 * i,
+            );
+        }
+        // Median of base, base+10, ..., base+100.
+        assert_eq!(blockchain.median_time_past(&[tip]), Some(base + 50));
+
+        // Newer blocks on a side branch do not move this chain's median. (The old rule
+        // used the last 11 blocks this node received, whatever their ancestry.)
+        let mut side = genesis;
+        for i in 1..=11 {
+            side = local_block(
+                &mut blockchain,
+                vec![side],
+                i,
+                StreamType::StreamB,
+                base + 500 + i,
+            );
+        }
+        assert_eq!(blockchain.median_time_past(&[tip]), Some(base + 50));
+        assert_eq!(
+            blockchain.median_time_past(&[crate::types::Hash([9u8; 32])]),
+            None
+        );
+
+        // Local path: a child stamped before the median is rejected; at the median it is not.
+        let child = |timestamp: u64| {
+            let mut header = BlockHeader::new(
+                vec![tip],
+                11,
+                StreamType::StreamA,
+                crate::pow::initial_difficulty(StreamType::StreamA),
+                1_000_000_000,
+            );
+            header.timestamp = timestamp;
+            Block::new(header, vec![])
+        };
+        assert!(futures::executor::block_on(blockchain.add_block(child(base + 49))).is_err());
+
+        // Peer path reports the typed error.
+        let early = seal(&blockchain, child(base + 49));
+        assert_eq!(
+            blockchain.validate_block_enhanced(&early),
+            Err(BlockValidationError::TimestampBeforeMedianTimePast {
+                timestamp: base + 49,
+                median: base + 50
+            })
+        );
+        let on_time = seal(&blockchain, child(base + 50));
+        assert!(blockchain.validate_block_enhanced(&on_time).is_ok());
+        assert!(futures::executor::block_on(blockchain.add_block(child(base + 50))).is_ok());
+    }
+
+    #[test]
     fn test_genesis_block_passes_enhanced_validation() {
         let mut blockchain = Blockchain::new();
 
