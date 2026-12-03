@@ -930,16 +930,11 @@ mod tests {
         );
         let (nonce, hash) = result.unwrap();
 
-        // Verify the hash actually meets difficulty
+        // Verify the hash actually meets difficulty. (With difficulty 8, about one hash in
+        // eight is valid, so nonce 0 may already succeed.)
         assert!(
             meets_difficulty(&hash, 8),
             "Mined hash should meet difficulty"
-        );
-
-        // Verify nonce is not zero (proves we actually iterated)
-        assert!(
-            nonce > 0 || hash[0] == 0,
-            "Nonce should be > 0 or hash should meet difficulty"
         );
 
         println!(
