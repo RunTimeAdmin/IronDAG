@@ -1127,7 +1127,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 - **Language**: Rust 1.75+
 - **Database**: Sled (embedded)
 - **Networking**: Tokio async runtime
-- **Cryptography**: RustCrypto, pqcrypto
+- **Cryptography**: RustCrypto (including `ml-dsa`, `slh-dsa`, `ml-kem`)
 - **EVM**: SputnikVM (evm 0.41)
 - **Monitoring**: Prometheus
 

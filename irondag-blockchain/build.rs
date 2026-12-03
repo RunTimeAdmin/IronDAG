@@ -5,7 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
         .build_server(true)
         .build_client(false) // We only need server
-        .compile(&["proto/rpc.proto", "proto/rpc_v2.proto"], &["proto/"])?;
+        .compile_protos(&["proto/rpc.proto", "proto/rpc_v2.proto"], &["proto/"])?;
 
     // Re-run if proto files change
     println!("cargo:rerun-if-changed=proto/rpc.proto");
