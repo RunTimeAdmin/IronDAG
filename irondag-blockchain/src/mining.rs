@@ -2107,9 +2107,6 @@ impl MiningManager {
         // Stagger startup to avoid lock contention
         sleep(Duration::from_millis(100)).await;
 
-        // Track difficulty for adjustment
-        let mut current_difficulty = pow::INITIAL_DIFFICULTY_A;
-
         while *self.is_mining.read().await {
             // BPR-004: Check for shutdown signal
             if self.shutdown_token.load(Ordering::Relaxed) {
@@ -2138,7 +2135,6 @@ impl MiningManager {
             self.evict_expired_transactions().await;
 
             // eprintln!("🔄 Stream Loop iteration");
-            let mining_start = Instant::now();
 
             // Extract transactions from shard manager (when sharding) or tx_pool (fallback)
             let mut txs = if let (Some(shard_manager), Some(local_shard_id)) =
@@ -2335,11 +2331,19 @@ impl MiningManager {
                 sleep(Duration::from_millis(200)).await;
                 continue;
             }
+            // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here.
+            // None means an ancestor is not available locally; retry like invalid parents.
+            let expected_difficulty = self
+                .blockchain
+                .read()
+                .await
+                .expected_difficulty(&parent_hashes, StreamType::StreamA);
             if !parent_hashes.is_empty() {
                 let valid = self
                     .parent_coordinator
                     .are_parents_valid(&self.blockchain, &parent_hashes)
-                    .await;
+                    .await
+                    && expected_difficulty.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream A's pool before retrying
                     {
@@ -2360,7 +2364,9 @@ impl MiningManager {
                     continue;
                 }
             }
-            let difficulty = current_difficulty;
+            let Some(difficulty) = expected_difficulty else {
+                continue; // unreachable: checked with the parents above
+            };
 
             // Reserve block number BEFORE creating the block to ensure hash stability
             let block_number = self.block_allocator.reserve(StreamType::StreamA).await;
@@ -2442,16 +2448,6 @@ impl MiningManager {
                         }
                     }
 
-                    // Calculate actual block time
-                    let actual_time = mining_start.elapsed().as_secs().max(1);
-
-                    // Adjust difficulty for next block
-                    current_difficulty = pow::adjust_difficulty(
-                        current_difficulty,
-                        pow::STREAM_A_TARGET_TIME,
-                        actual_time,
-                    );
-
                     // Send block to processor
                     let _ = self.block_sender.send(BlockSubmission {
                         block,
@@ -2530,13 +2526,6 @@ impl MiningManager {
         debug!("Stream B: Starting mining loop");
         // Stagger startup to avoid lock contention
         sleep(Duration::from_millis(200)).await;
-
-        // Track difficulty for adjustment
-        let mut current_difficulty = pow::INITIAL_DIFFICULTY_B;
-        // Use wall-clock time between successful B blocks for DAA — not per-batch time.
-        // Per-batch time is floored at 1s by .max(1), causing difficulty to always
-        // increase on fast solves regardless of the true inter-block interval.
-        let mut last_b_block_time = Instant::now();
 
         while *self.is_mining.read().await {
             // BPR-004: Check for shutdown signal
@@ -2767,11 +2756,19 @@ impl MiningManager {
                 sleep(Duration::from_millis(200)).await;
                 continue;
             }
+            // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here.
+            // None means an ancestor is not available locally; retry like invalid parents.
+            let expected_difficulty = self
+                .blockchain
+                .read()
+                .await
+                .expected_difficulty(&parent_hashes, StreamType::StreamB);
             if !parent_hashes.is_empty() {
                 let valid = self
                     .parent_coordinator
                     .are_parents_valid(&self.blockchain, &parent_hashes)
-                    .await;
+                    .await
+                    && expected_difficulty.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream B's pool before retrying
                     {
@@ -2792,7 +2789,9 @@ impl MiningManager {
                     continue;
                 }
             }
-            let difficulty = current_difficulty;
+            let Some(difficulty) = expected_difficulty else {
+                continue; // unreachable: checked with the parents above
+            };
 
             // Reserve block number BEFORE creating the block to ensure hash stability
             let block_number = self.block_allocator.reserve(StreamType::StreamB).await;
@@ -2857,19 +2856,6 @@ impl MiningManager {
                         }
                     }
 
-                    // Use inter-block wall time, not per-batch time.
-                    // Per-batch time is floored at 1s by as_secs(), causing the DAA
-                    // to see every fast solve as "1s < 5s target" and increase
-                    // difficulty toward MAX. Inter-block time includes all Ok(None)
-                    // retry cycles, giving the DAA the true signal it needs.
-                    let actual_time = last_b_block_time.elapsed().as_secs().max(1);
-                    last_b_block_time = Instant::now();
-                    current_difficulty = pow::adjust_difficulty(
-                        current_difficulty,
-                        pow::STREAM_B_TARGET_TIME,
-                        actual_time,
-                    );
-
                     let _ = self.block_sender.send(BlockSubmission {
                         block,
                         stream_type: StreamType::StreamB,
@@ -2886,17 +2872,11 @@ impl MiningManager {
                     sleep(Duration::from_millis(100)).await;
                 }
                 Ok(None) => {
-                    // 8 000-nonce batch found no solution — difficulty is too high.
-                    // Reduce difficulty now so the next batch is likely to succeed,
-                    // then refresh the header timestamp.
-                    current_difficulty = pow::adjust_difficulty(
-                        current_difficulty,
-                        pow::STREAM_B_TARGET_TIME,
-                        pow::STREAM_B_TARGET_TIME * 6, // 30s virtual → 0.667× per miss
-                    );
+                    // 8 000-nonce batch found no solution. Retry with a fresh template
+                    // (new parents and timestamp, so the required difficulty is recomputed).
                     debug!(
-                        "Stream B: No solution, reducing difficulty to {} for block #{}",
-                        current_difficulty, block_number
+                        "Stream B: no solution in this batch for block #{} (difficulty {})",
+                        block_number, difficulty
                     );
                     self.block_allocator
                         .release(block_number, StreamType::StreamB)

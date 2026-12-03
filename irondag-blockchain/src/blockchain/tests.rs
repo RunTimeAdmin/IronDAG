@@ -22,10 +22,13 @@ mod tests {
             .sign(secret_key)
     }
 
-    /// Make a block acceptable to peer validation: mine a nonce that meets the declared
-    /// difficulty, then add the miner's ML-DSA-65 header signature.
-    fn seal(mut block: Block) -> Block {
+    /// Make a block acceptable to peer validation: set the consensus difficulty for its
+    /// parents, mine a nonce that meets it, then add the miner's ML-DSA-65 signature.
+    fn seal(chain: &Blockchain, mut block: Block) -> Block {
         let miner = crate::pqc::PqAccount::new_dilithium3();
+        block.header.difficulty = chain
+            .expected_difficulty(&block.header.parent_hashes, block.header.stream_type)
+            .expect("parents known");
         loop {
             block.hash = block.calculate_hash();
             if crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
@@ -288,13 +291,102 @@ mod tests {
         let tx = signed_transaction(&sender_secret, receiver, 100, 10, 0);
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = seal(Block::new(block_header, vec![tx]));
+        let block = seal(&blockchain, Block::new(block_header, vec![tx]));
 
         // Valid block should pass enhanced validation
         assert!(blockchain.validate_block_enhanced(&block).is_ok());
 
         // And should be addable via add_block_for_sync
         assert!(futures::executor::block_on(blockchain.add_block_for_sync(block)).is_ok());
+    }
+
+    /// Block added through the local path with a chosen timestamp (no PoW needed there).
+    fn local_block(
+        chain: &mut Blockchain,
+        parents: Vec<crate::types::Hash>,
+        number: u64,
+        stream: StreamType,
+        timestamp: u64,
+    ) -> crate::types::Hash {
+        let mut header = BlockHeader::new(
+            parents,
+            number,
+            stream,
+            crate::pow::initial_difficulty(stream),
+            1_000_000_000,
+        );
+        header.timestamp = timestamp;
+        let block = Block::new(header, vec![]);
+        let hash = block.hash;
+        futures::executor::block_on(chain.add_block(block)).unwrap();
+        hash
+    }
+
+    #[test]
+    fn test_difficulty_is_fixed_by_ancestry() {
+        let mut blockchain = Blockchain::new();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let g = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, now - 100);
+        // Two Stream A blocks one second apart, then a Stream B block on top.
+        let a1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamA, now - 50);
+        let a2 = local_block(&mut blockchain, vec![a1], 2, StreamType::StreamA, now - 49);
+        let b1 = local_block(&mut blockchain, vec![a2], 3, StreamType::StreamB, now - 48);
+
+        // LWMA over (a1, a2): 512 * 10 * 2 / (2 * 1) = 5120.
+        let expected = blockchain.expected_difficulty(&[b1], StreamType::StreamA);
+        assert_eq!(expected, Some(5_120));
+        // Listing the Stream A parent, or reordering parents, changes nothing.
+        assert_eq!(
+            blockchain.expected_difficulty(&[a2, b1], StreamType::StreamA),
+            expected
+        );
+        assert_eq!(
+            blockchain.expected_difficulty(&[b1, a2], StreamType::StreamA),
+            expected
+        );
+        // Stream B has a single block in this past, so it starts at its initial value.
+        assert_eq!(
+            blockchain.expected_difficulty(&[b1], StreamType::StreamB),
+            Some(crate::pow::INITIAL_DIFFICULTY_B)
+        );
+        // Unknown ancestry cannot be evaluated.
+        assert_eq!(
+            blockchain.expected_difficulty(&[crate::types::Hash([9u8; 32])], StreamType::StreamA),
+            None
+        );
+
+        // A peer block declaring the consensus difficulty passes.
+        let header = BlockHeader::new(vec![b1], 4, StreamType::StreamA, 0, 1_000_000_000);
+        let block = seal(&blockchain, Block::new(header, vec![]));
+        assert_eq!(block.header.difficulty, 5_120);
+        assert!(blockchain.validate_block_enhanced(&block).is_ok());
+
+        // Declaring the old (easier) difficulty is rejected even with valid work for it.
+        let mut easy = Block::new(
+            BlockHeader::new(vec![b1], 4, StreamType::StreamA, 512, 1_000_000_000),
+            vec![],
+        );
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        loop {
+            easy.hash = easy.calculate_hash();
+            if crate::pow::meets_difficulty(&easy.hash, 512) {
+                break;
+            }
+            easy.header.nonce += 1;
+        }
+        easy.header.pq_signature = Some(
+            miner
+                .sign(&easy.header.calculate_signing_hash())
+                .expect("ML-DSA signing"),
+        );
+        easy.header.miner_pq_pubkey = Some(miner.public_key().to_vec());
+        assert_eq!(
+            blockchain.validate_block_enhanced(&easy),
+            Err(BlockValidationError::UnexpectedDifficulty {
+                declared: 512,
+                expected: 5_120
+            })
+        );
     }
 
     #[test]
@@ -552,7 +644,7 @@ mod tests {
         let tx = signed_transaction(&sender_secret, [2u8; 20], 100, 10, 0);
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = seal(Block::new(block_header, vec![tx]));
+        let block = seal(&blockchain, Block::new(block_header, vec![tx]));
 
         // First add should succeed
         assert!(futures::executor::block_on(blockchain.add_block_for_sync(block.clone())).is_ok());

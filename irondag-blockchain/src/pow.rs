@@ -24,83 +24,61 @@ pub const STREAM_A_TARGET_TIME: u64 = 10;
 /// Stream B: 5s target (reduces B3MemHash CPU/memory pressure on 4-core nodes)
 pub const STREAM_B_TARGET_TIME: u64 = 5;
 
-/// Initial difficulty values
-/// Difficulty = number of leading zero bits required
-/// Difficulty 8 = 1 leading zero byte (8 bits) - reasonable for testing
-/// Difficulty 16 = 2 leading zero bytes (16 bits) - harder
-/// Difficulty 24 = 3 leading zero bytes (24 bits) - very hard
-pub const INITIAL_DIFFICULTY_A: u64 = 9; // Stream A: starts in sweet spot, less oscillation
-pub const INITIAL_DIFFICULTY_B: u64 = 5; // Stream B: 1 zero byte (reasonable)
+/// Difficulty is the expected number of hashes needed to find a block. A block hash
+/// is valid when, read as a big-endian 256-bit number, it is at most
+/// `(2^256 - 1) / difficulty`. The work a block proves is its difficulty.
+///
+/// Every block's difficulty is fixed by consensus (`lwma_next_difficulty` over its
+/// ancestors); a miner cannot choose it. These starting values are also the floor.
+pub const INITIAL_DIFFICULTY_A: u64 = 512;
+pub const INITIAL_DIFFICULTY_B: u64 = 32;
 
-/// Maximum difficulty cap (prevents runaway difficulty)
-/// 21 = ~2.6 zero bytes — 25% lower than previous 28 cap
-/// This can be made configurable via node configuration
-pub const MAX_DIFFICULTY: u64 = 21;
+/// Number of solve times the difficulty adjustment averages (per stream).
+pub const DAA_WINDOW: usize = 60;
+
+/// Solve times are clamped to [1, DAA_MAX_SOLVETIME_FACTOR * target time] so a single
+/// block's timestamp can only move the average a bounded amount.
+pub const DAA_MAX_SOLVETIME_FACTOR: u64 = 6;
 
 /// Maximum nonce value (2^64 - 1)
 pub const MAX_NONCE: u64 = u64::MAX;
 
-/// Calculate difficulty target from difficulty value
-/// Difficulty target = 2^256 / (difficulty + 1)
-/// Lower difficulty = higher target (easier to mine)
-/// Higher difficulty = lower target (harder to mine)
+/// Target block time for a mining stream, in seconds
+pub fn target_block_time(stream_type: StreamType) -> u64 {
+    match stream_type {
+        StreamType::StreamB => STREAM_B_TARGET_TIME,
+        _ => STREAM_A_TARGET_TIME,
+    }
+}
+
+/// Starting (and minimum) difficulty for a mining stream
+pub fn initial_difficulty(stream_type: StreamType) -> u64 {
+    match stream_type {
+        StreamType::StreamB => INITIAL_DIFFICULTY_B,
+        _ => INITIAL_DIFFICULTY_A,
+    }
+}
+
+/// Target for a difficulty: the largest valid hash, as big-endian bytes.
+/// `(2^256 - 1) / difficulty`. Returns an all-zero target for difficulty 0;
+/// `meets_difficulty` rejects 0 outright.
 pub fn difficulty_to_target(difficulty: u64) -> [u8; 32] {
-    // For simplicity, we'll use a simpler approach:
-    // Target = leading zeros required in hash
-    // Difficulty 1 = 1 leading zero, Difficulty 1000 = 1000 leading zeros (but that's too many)
-    // Instead: Target = 2^(256 - difficulty_bits)
-    // We'll use difficulty as "number of leading zero bits required"
-
-    // More practical: difficulty represents how many leading zero bytes we need
-    // Difficulty 1 = 1 leading zero byte (8 bits)
-    // Difficulty 10 = 10 leading zero bits (1.25 bytes)
-
-    // For now, use a simpler approach: difficulty = number of leading zero bits
-    // Target hash must have at least `difficulty/8` bytes are zero
-
-    // Return a target hash where first `difficulty/8` bytes are zero
-    let mut target = [0xFFu8; 32];
-    let zero_bytes = (difficulty / 8) as usize;
-    let zero_bits_in_last_byte = difficulty % 8;
-
-    // Set leading bytes to zero
-    for item in target.iter_mut().take(zero_bytes.min(32)) {
-        *item = 0;
+    let mut target = [0u8; 32];
+    if difficulty == 0 {
+        return target;
     }
-
-    // Set partial bits in the next byte
-    if zero_bytes < 32 && zero_bits_in_last_byte > 0 {
-        target[zero_bytes] = 0xFF >> zero_bits_in_last_byte;
-    }
-
+    let t = primitive_types::U256::MAX / primitive_types::U256::from(difficulty);
+    t.to_big_endian(&mut target);
     target
 }
 
-/// Check if hash meets difficulty target
-/// Optimized with early termination - checks leading bytes first
+/// Check if a hash meets a difficulty (expected number of hashes). Difficulty 0 never does.
 pub fn meets_difficulty(hash: &Hash, difficulty: u64) -> bool {
-    // Early termination optimization: check required zero bytes first
-    let zero_bytes = (difficulty / 8) as usize;
-
-    // Fast path: check leading zero bytes directly (most common rejection)
-    for i in 0..zero_bytes.min(32) {
-        if hash[i] != 0 {
-            return false; // Early exit - doesn't meet difficulty
-        }
+    if difficulty == 0 {
+        return false;
     }
-
-    // Check partial bits in the boundary byte
-    if zero_bytes < 32 {
-        let zero_bits_in_last_byte = difficulty % 8;
-        if zero_bits_in_last_byte > 0 {
-            let mask = 0xFF >> zero_bits_in_last_byte;
-            if hash[zero_bytes] > mask {
-                return false;
-            }
-        }
-    }
-
-    true
+    // Big-endian byte comparison equals numeric comparison of 256-bit values.
+    hash.0 <= difficulty_to_target(difficulty)
 }
 
 /// Hash block header using Blake3 (Stream A - ASIC)
@@ -559,97 +537,36 @@ pub fn mine_block_parallel(
     }
 }
 
-/// Calculate difficulty adjustment with damping to prevent oscillation
+/// Next difficulty for a stream: a linearly weighted moving average (LWMA) of the
+/// stream's recent blocks.
 ///
-/// Uses a damping factor to prevent wild swings:
-/// - Max change per adjustment: 4x (doubles or halves at most)
-/// - Smooths out variance from lucky/unlucky blocks
+/// `window` holds `(timestamp, difficulty)` of the stream's most recent blocks in the new
+/// block's ancestry, oldest first (at most `DAA_WINDOW + 1` entries). More recent solve
+/// times get larger weights. With fewer than two blocks, the stream's initial difficulty
+/// applies. The result never drops below the initial difficulty.
 ///
-/// Formula: new_difficulty = old_difficulty * min(max(target_time / actual_time, 0.25), 4.0)
-///
-/// This ensures:
-/// - Blocks too fast (1/10th time) → difficulty increases by max 4x
-/// - Blocks too slow (10x time) → difficulty decreases by max 4x
-/// - Prevents oscillation from single lucky/unlucky blocks
-pub fn adjust_difficulty(current_difficulty: u64, target_time: u64, actual_time: u64) -> u64 {
-    // Prevent division by zero
-    if actual_time == 0 {
-        return current_difficulty;
+/// This is consensus code: every node must compute the same value from the same window.
+pub fn lwma_next_difficulty(stream_type: StreamType, window: &[(u64, u64)]) -> u64 {
+    let floor = initial_difficulty(stream_type);
+    if window.len() < 2 {
+        return floor;
+    }
+    let target = target_block_time(stream_type) as u128;
+    let max_solvetime = target * DAA_MAX_SOLVETIME_FACTOR as u128;
+    let n = (window.len() - 1) as u128;
+
+    let mut weighted_solvetimes: u128 = 0;
+    let mut sum_difficulty: u128 = 0;
+    for (i, pair) in window.windows(2).enumerate() {
+        let solvetime = (pair[1].0.saturating_sub(pair[0].0) as u128).clamp(1, max_solvetime);
+        weighted_solvetimes += (i as u128 + 1) * solvetime;
+        sum_difficulty += pair[1].1 as u128;
     }
 
-    // Calculate raw adjustment factor
-    // Use fixed-point arithmetic: multiply by 1000 for precision
-    let raw_adjustment = (target_time as u128 * 1000).saturating_div(actual_time as u128);
-
-    // Apply damping: clamp adjustment between 0.667x and 1.5x
-    // This prevents wild swings from single lucky/unlucky blocks
-    let min_adjustment = 667u128; // 0.667x (in thousandths)
-    let max_adjustment = 1500u128; // 1.5x (in thousandths)
-
-    let clamped_adjustment = raw_adjustment.max(min_adjustment).min(max_adjustment);
-
-    // Apply adjustment: new_difficulty = current * (adjustment / 1000)
-    let new_difficulty = (current_difficulty as u128)
-        .saturating_mul(clamped_adjustment)
-        .saturating_div(1000);
-
-    // Clamp to absolute bounds
-    let min_difficulty = 1u64;
-    let max_difficulty = MAX_DIFFICULTY; // Use cap for dev/testnet
-
-    new_difficulty
-        .min(max_difficulty as u128)
-        .max(min_difficulty as u128) as u64
-}
-
-/// Calculate difficulty adjustment using moving average (more stable)
-///
-/// This is the preferred method for production - uses average of last N blocks
-/// to smooth out variance and prevent oscillation.
-///
-/// # Arguments
-/// * `current_difficulty` - Current difficulty
-/// * `target_time` - Target block time in seconds
-/// * `recent_block_times` - Vector of recent block times (should be last 10-20 blocks)
-///
-/// # Returns
-/// Adjusted difficulty based on moving average
-pub fn adjust_difficulty_moving_average(
-    current_difficulty: u64,
-    target_time: u64,
-    recent_block_times: &[u64],
-) -> u64 {
-    if recent_block_times.is_empty() {
-        return current_difficulty;
-    }
-
-    // Calculate average block time from recent blocks
-    let sum: u128 = recent_block_times.iter().map(|&t| t as u128).sum();
-    let count = recent_block_times.len() as u128;
-    let avg_time = sum / count;
-
-    if avg_time == 0 {
-        return current_difficulty;
-    }
-
-    // Use the same damping as single-block adjustment
-    let raw_adjustment = (target_time as u128 * 1000).saturating_div(avg_time as u128);
-
-    let min_adjustment = 667u128; // 0.667x
-    let max_adjustment = 1500u128; // 1.5x
-
-    let clamped_adjustment = raw_adjustment.max(min_adjustment).min(max_adjustment);
-
-    let new_difficulty = (current_difficulty as u128)
-        .saturating_mul(clamped_adjustment)
-        .saturating_div(1000);
-
-    let min_difficulty = 1u64;
-    let max_difficulty = MAX_DIFFICULTY; // Use cap for dev/testnet
-
-    new_difficulty
-        .min(max_difficulty as u128)
-        .max(min_difficulty as u128) as u64
+    // next = average difficulty * target / weighted average solve time
+    //      = sum_difficulty * target * (n + 1) / (2 * weighted_solvetimes)
+    let next = sum_difficulty * target * (n + 1) / (2 * weighted_solvetimes);
+    next.clamp(floor as u128, u64::MAX as u128) as u64
 }
 
 /// Calculate transactions root using binary Merkle tree
@@ -875,106 +792,126 @@ mod tests {
 
     #[test]
     fn test_difficulty_target() {
-        let target = difficulty_to_target(8);
-        assert_eq!(target[0], 0); // First byte should be zero for difficulty 8
+        // Difficulty 1: every hash is valid.
+        assert_eq!(difficulty_to_target(1), [0xFFu8; 32]);
+        // Difficulty 2: top bit must be clear.
+        let t = difficulty_to_target(2);
+        assert_eq!(t[0], 0x7F);
+        assert!(t[1..].iter().all(|b| *b == 0xFF));
+        // Difficulty 256: first byte must be zero.
+        let t = difficulty_to_target(256);
+        assert_eq!(t[0], 0x00);
+        assert!(t[1..].iter().all(|b| *b == 0xFF));
     }
 
     #[test]
     fn test_meets_difficulty() {
-        let hash = Hash([0u8; 32]);
-        assert!(meets_difficulty(&hash, 8)); // All zeros meets any difficulty
-
-        let hash = Hash([0xFFu8; 32]);
-        assert!(!meets_difficulty(&hash, 8)); // All 0xFF does not meet difficulty
+        assert!(meets_difficulty(&Hash([0u8; 32]), 8));
+        assert!(!meets_difficulty(&Hash([0xFFu8; 32]), 8));
+        assert!(meets_difficulty(&Hash([0xFFu8; 32]), 1));
     }
 
     #[test]
-    fn test_adjust_difficulty() {
-        // Note: MAX_DIFFICULTY is capped at 16 for dev/testnet
-        // Use difficulty values that work within that cap
-
-        // If blocks are coming too fast, difficulty should increase
-        let new_diff = adjust_difficulty(8, 10, 5); // Target 10s, actual 5s
+    fn test_meets_difficulty_boundary() {
+        // Difficulty 256: target is 0x00FF..FF.
+        let mut h = [0xFFu8; 32];
+        h[0] = 0x00;
         assert!(
-            new_diff > 8,
-            "Difficulty should increase from 8, got {}",
-            new_diff
+            meets_difficulty(&Hash(h), 256),
+            "the target itself is valid"
         );
-
-        // If blocks are coming too slow, difficulty should decrease
-        let new_diff = adjust_difficulty(8, 10, 20); // Target 10s, actual 20s
-        assert!(
-            new_diff < 8,
-            "Difficulty should decrease from 8, got {}",
-            new_diff
-        );
-
-        // If blocks are on target, difficulty should stay similar
-        let new_diff = adjust_difficulty(8, 10, 10); // Target 10s, actual 10s
-        assert_eq!(new_diff, 8);
+        let mut h = [0u8; 32];
+        h[0] = 0x01;
+        assert!(!meets_difficulty(&Hash(h), 256), "target + 1 is not");
     }
 
     #[test]
-    fn test_difficulty_damping_no_oscillation() {
-        // Note: MAX_DIFFICULTY is capped at 28 for dev/testnet
-        // Test damping behavior within those constraints
+    fn test_meets_difficulty_at_u64_max() {
+        // (2^256 - 1) / (2^64 - 1) = 2^192 + 2^128 + 2^64 + 1, so byte 7 of the target is 1.
+        assert!(meets_difficulty(&Hash([0u8; 32]), u64::MAX));
+        let mut h = [0u8; 32];
+        h[7] = 1;
+        assert!(meets_difficulty(&Hash(h), u64::MAX));
+        h[7] = 2;
+        assert!(!meets_difficulty(&Hash(h), u64::MAX));
+    }
 
-        // Test that damping prevents wild swings (before hitting MAX cap)
-        // Damping limits adjustment to 1.5x max, so 4 * 1.5 = 6 (not 8)
-        let new_diff = adjust_difficulty(4, 10, 5); // Target 10s, actual 5s (2x too fast)
-        assert!(new_diff > 4, "Difficulty should increase");
-        assert_eq!(new_diff, 6, "With 2x speedup, damping limits to 1.5x = 6");
+    #[test]
+    fn test_difficulty_zero_never_meets() {
+        assert!(!meets_difficulty(&Hash([0u8; 32]), 0));
+        assert!(!meets_difficulty(&Hash([0xFFu8; 32]), 0));
+    }
 
-        // Even if block is 2x too slow, difficulty should decrease
-        // Damping limits decrease to 0.667x min, so 8 * 0.667 = 5 (rounded)
-        let new_diff = adjust_difficulty(8, 10, 20); // Target 10s, actual 20s (2x too slow)
-        assert!(new_diff < 8, "Difficulty should decrease");
+    /// Window of `len` blocks, `step` seconds apart, all at `difficulty`.
+    fn steady_window(len: usize, step: u64, difficulty: u64) -> Vec<(u64, u64)> {
+        (0..len as u64)
+            .map(|i| (1_700_000_000 + i * step, difficulty))
+            .collect()
+    }
+
+    #[test]
+    fn test_lwma_short_window_uses_initial_difficulty() {
         assert_eq!(
-            new_diff, 5,
-            "With 2x slowdown, damping limits to 0.667x = 5"
+            lwma_next_difficulty(StreamType::StreamA, &[]),
+            INITIAL_DIFFICULTY_A
         );
-
-        // Test extreme case: division by zero protection
-        let new_diff = adjust_difficulty(8, 10, 0); // Division by zero protection
-        assert_eq!(new_diff, 8, "Should return current difficulty on zero time");
-
-        // Test damping limit (max 1.5x increase due to damping)
-        let new_diff = adjust_difficulty(4, 10, 1); // Target 10s, actual 1s (10x too fast)
-                                                    // Damping limits to 1.5x: 4 * 1.5 = 6
-        assert_eq!(new_diff, 6, "Should hit 1.5x damping limit");
+        assert_eq!(
+            lwma_next_difficulty(StreamType::StreamB, &[(1_700_000_000, 999_999)]),
+            INITIAL_DIFFICULTY_B
+        );
     }
 
     #[test]
-    fn test_difficulty_moving_average() {
-        // Note: MAX_DIFFICULTY is capped at 16 for dev/testnet
-        // Test moving average adjustment (smoother than single-block)
-        let recent_times = vec![8, 9, 10, 11, 12]; // Average = 10s (on target)
-        let new_diff = adjust_difficulty_moving_average(8, 10, &recent_times);
-        assert_eq!(new_diff, 8, "On-target average should keep difficulty same");
+    fn test_lwma_on_target_keeps_difficulty() {
+        let w = steady_window(DAA_WINDOW + 1, STREAM_A_TARGET_TIME, 10_000);
+        assert_eq!(lwma_next_difficulty(StreamType::StreamA, &w), 10_000);
+        let w = steady_window(DAA_WINDOW + 1, STREAM_B_TARGET_TIME, 10_000);
+        assert_eq!(lwma_next_difficulty(StreamType::StreamB, &w), 10_000);
+    }
 
-        // Test with fast blocks
-        let recent_times = vec![1, 2, 3, 4, 5]; // Average = 3s (too fast)
-        let new_diff = adjust_difficulty_moving_average(4, 10, &recent_times);
-        assert!(
-            new_diff > 4,
-            "Fast blocks should increase difficulty, got {}",
-            new_diff
+    #[test]
+    fn test_lwma_tracks_hashrate() {
+        // Blocks twice as fast as target: difficulty doubles.
+        let w = steady_window(DAA_WINDOW + 1, STREAM_A_TARGET_TIME / 2, 10_000);
+        assert_eq!(lwma_next_difficulty(StreamType::StreamA, &w), 20_000);
+        // Blocks twice as slow: difficulty halves.
+        let w = steady_window(DAA_WINDOW + 1, STREAM_A_TARGET_TIME * 2, 10_000);
+        assert_eq!(lwma_next_difficulty(StreamType::StreamA, &w), 5_000);
+    }
+
+    #[test]
+    fn test_lwma_clamps_a_single_long_gap() {
+        // One timestamp jumps 10^6 seconds ahead. Its solve time counts as 6 x target,
+        // so the drop is bounded: 600000 * 10 * 61 / (2 * (10 * 1770 + 60 * 60)) = 8591.
+        let mut w = steady_window(DAA_WINDOW + 1, STREAM_A_TARGET_TIME, 10_000);
+        w.last_mut().unwrap().0 += 1_000_000;
+        assert_eq!(lwma_next_difficulty(StreamType::StreamA, &w), 8_591);
+    }
+
+    #[test]
+    fn test_lwma_never_below_initial() {
+        let w = steady_window(DAA_WINDOW + 1, 10_000, INITIAL_DIFFICULTY_A);
+        assert_eq!(
+            lwma_next_difficulty(StreamType::StreamA, &w),
+            INITIAL_DIFFICULTY_A
         );
-        assert!(new_diff <= 32, "Should be clamped by MAX_DIFFICULTY");
+    }
 
-        // Test with slow blocks
-        let recent_times = vec![20, 21, 22, 23, 24]; // Average = 22s (too slow)
-        let new_diff = adjust_difficulty_moving_average(8, 10, &recent_times);
-        assert!(
-            new_diff < 8,
-            "Slow blocks should decrease difficulty, got {}",
-            new_diff
+    #[test]
+    fn test_lwma_equal_timestamps_count_as_one_second() {
+        // All blocks in the same second: each solve time is 1, so difficulty rises by
+        // the full factor target / 1.
+        let w = steady_window(DAA_WINDOW + 1, 0, 1_000);
+        assert_eq!(
+            lwma_next_difficulty(StreamType::StreamA, &w),
+            1_000 * STREAM_A_TARGET_TIME
         );
-        assert!(new_diff >= 1, "Should have minimum difficulty of 1");
+    }
 
-        // Test empty vector
-        let new_diff = adjust_difficulty_moving_average(8, 10, &[]);
-        assert_eq!(new_diff, 8, "Empty vector should return current difficulty");
+    #[test]
+    fn test_lwma_saturates_at_u64_max() {
+        let w = steady_window(DAA_WINDOW + 1, 0, u64::MAX);
+        assert_eq!(lwma_next_difficulty(StreamType::StreamA, &w), u64::MAX);
     }
 
     #[test]
@@ -993,16 +930,11 @@ mod tests {
         );
         let (nonce, hash) = result.unwrap();
 
-        // Verify the hash actually meets difficulty
+        // Verify the hash actually meets difficulty. (With difficulty 8, about one hash in
+        // eight is valid, so nonce 0 may already succeed.)
         assert!(
             meets_difficulty(&hash, 8),
             "Mined hash should meet difficulty"
-        );
-
-        // Verify nonce is not zero (proves we actually iterated)
-        assert!(
-            nonce > 0 || hash[0] == 0,
-            "Nonce should be > 0 or hash should meet difficulty"
         );
 
         println!(
@@ -1164,89 +1096,6 @@ mod tests {
     }
 
     #[test]
-    fn test_max_difficulty_boundary() {
-        // Test MAX_DIFFICULTY boundary (difficulty = 21)
-        assert_eq!(MAX_DIFFICULTY, 21);
-
-        // Test difficulty target calculation at max difficulty
-        let target = difficulty_to_target(MAX_DIFFICULTY);
-
-        // At difficulty 21 = 2 full zero bytes + 5 bits in the 3rd byte
-        for (i, item) in target.iter().enumerate().take(2) {
-            assert_eq!(*item, 0, "Byte {} should be zero at max difficulty", i);
-        }
-
-        // The 3rd byte should have the top 5 bits cleared (0xFF >> 5 = 0x07)
-        assert_eq!(target[2], 0xFF >> 5);
-    }
-
-    #[test]
-    fn test_meets_difficulty_at_max() {
-        // Test that an all-zero hash meets MAX_DIFFICULTY (21)
-        let hash = Hash([0u8; 32]);
-        assert!(meets_difficulty(&hash, MAX_DIFFICULTY));
-
-        // Test that a hash with 2 zero bytes but a failing 3rd byte fails at difficulty 21
-        // MAX_DIFFICULTY = 21 = 2 full bytes (16 bits) + 5 bits in 3rd byte
-        // The 3rd byte must be <= 0x07 (0xFF >> 5); 0x08 exceeds that
-        let mut hash_inner = [0u8; 32];
-        hash_inner[2] = 0x08; // top 5 bits check: 0x08 > 0x07 -> fails
-        let hash = Hash(hash_inner);
-        assert!(!meets_difficulty(&hash, MAX_DIFFICULTY));
-
-        // Verify that 0x07 (0000 0111) passes - top 5 bits are zero
-        hash_inner[2] = 0x07;
-        let hash = Hash(hash_inner);
-        assert!(meets_difficulty(&hash, MAX_DIFFICULTY));
-    }
-
-    #[test]
-    fn test_meets_difficulty_partial_bits() {
-        // Test partial bit difficulty (e.g., 12 bits = 1.5 bytes)
-        let mut hash_inner = [0u8; 32];
-
-        // Difficulty 12 = 1 full zero byte + 4 bits in second byte
-        // 4 bits = 0xF0 mask, so value must be <= 0x0F
-        hash_inner[0] = 0;
-        hash_inner[1] = 0x0F; // 0000 1111 - should pass (4 zero bits)
-        let hash = Hash(hash_inner);
-        assert!(meets_difficulty(&hash, 12));
-
-        hash_inner[1] = 0x10; // 0001 0000 - should fail (only 3 zero bits)
-        let hash = Hash(hash_inner);
-        assert!(!meets_difficulty(&hash, 12));
-    }
-
-    #[test]
-    fn test_difficulty_zero() {
-        // Test that difficulty 0 always passes
-        let hash = Hash([0xFFu8; 32]);
-        assert!(meets_difficulty(&hash, 0));
-
-        let hash = Hash([0u8; 32]);
-        assert!(meets_difficulty(&hash, 0));
-    }
-
-    #[test]
-    fn test_difficulty_target_consistency() {
-        // Test that difficulty_to_target and meets_difficulty are consistent
-        for difficulty in [1, 8, 16, 24, 32, 40, 48, 56, 64] {
-            let _target = difficulty_to_target(difficulty);
-
-            // A hash of all zeros should always meet difficulty
-            let zero_hash = Hash([0u8; 32]);
-            assert!(
-                meets_difficulty(&zero_hash, difficulty),
-                "Zero hash should meet difficulty {}",
-                difficulty
-            );
-
-            // The target itself (if interpreted as a hash) should meet difficulty
-            // Note: This is a conceptual test - target is not a hash but a threshold
-        }
-    }
-
-    #[test]
     fn test_parallel_mining_with_max_difficulty() {
         // Test parallel mining at max difficulty - should still work correctly
         use crate::blockchain::BlockHeader;
@@ -1285,7 +1134,7 @@ mod tests {
             vec![Hash([0u8; 32])],
             1,
             StreamType::StreamA,
-            64, // Very high difficulty - unlikely to find solution
+            u64::MAX, // Very high difficulty - unlikely to find solution
             1_000_000_000,
         );
         let tx_root = calculate_transactions_root(&[]);

@@ -64,7 +64,7 @@ Ranked by worst outcome.
 | T1 | **Fix** | Consensus accepts only ML-DSA-65 or SLH-DSA transaction signatures (`Transaction::verify_signature_for_consensus`, `Blockchain::allow_classical_signatures` defaults to false). ECDSA/Ed25519 verification code remains for tests and tooling only. |
 | T2 | **Fix** | The PQ public key must derive to `from` (`PqSignature::signer_address`). Regression test `test_pq_signature_not_bound_to_sender_is_rejected`. |
 | T3 | **Fix** | Multisig transactions are rejected unless a wallet registry validates them. Every transaction entering the mempool (RPC or gossip) goes through the same stateless check as block validation. Faucet minting and server-side PQ key generation are disabled. Sponsorship is disabled at consensus until sponsors sign inside the transaction. |
-| T4 | **Mitigate** | Peer blocks must meet their declared difficulty on every path. Stream C blocks and foreign genesis blocks are rejected. Block numbers must follow a known parent. Every non-genesis block must carry a valid ML-DSA-65 header signature whose key matches `miner_pq_pubkey`. **Open:** difficulty is still miner-declared (see D1). |
+| T4 | **Mitigate** | Peer blocks must meet their declared difficulty on every path. Stream C blocks and foreign genesis blocks are rejected. Block numbers must follow a known parent. Every non-genesis block must carry a valid ML-DSA-65 header signature whose key matches `miner_pq_pubkey`. Difficulty is set by consensus (D1): a peer block must declare exactly the difficulty its ancestry requires. **Open:** fork choice still uses blue score, not cumulative work (D8). |
 | T8 | **Mitigate** | ML-DSA-65 moved from `pqcrypto-mldsa` (unmaintained PQClean C; its AVX2 backend accepted non-conforming signatures, RUSTSEC-2026-0586, a consensus-split risk) to RustCrypto `ml-dsa`, the same pinned version the wallet uses. Its signature decoding rejects malformed hints, and a test covers that. Node ML-DSA secret keys are now the 32-byte FIPS 204 seed. **Open:** an external audit of the PQ crates. |
 | T6 | **Mitigate** | The Groth16 setup no longer logs a 64-bit seed; it seeds from full OS entropy. Verkle/KZG and Groth16 stay behind the off-by-default `privacy` feature. **Open:** replace them (D6). |
 | T8 | **Accept, contain** | Exact version pin for `slh-dsa = "=0.2.0-rc.5"`. SLH-DSA uses a FIPS 205 context string (`IronDAG-tx-v1`) and hedged signing. Secret keys are zeroized on drop. Size checks run before parsing. Plan an external audit before mainnet. |
@@ -84,10 +84,11 @@ Ranked by worst outcome.
 
 **D0b. Genesis allocations must be PQ addresses.** Generate allocation keys client-side with ML-DSA-65 or SLH-DSA. Any classical-derived address in `GenesisConfig.allocations` is unspendable forever. Add a genesis-loader check that refuses an allocation unless its owner has proven a PQ key, for example with a signed allocation file.
 
-**D1. Deterministic difficulty (DAA).**
-- Expected difficulty must be a pure function of a block's ancestors per stream, for example an LWMA over the selected-parent chain of the same stream.
-- Validators reject `header.difficulty != expected`.
-- Replace the leading-zero-bit difficulty (capped at 21 bits, about 2M hashes) with a 256-bit target, so honest work is meaningful and adjustments are not 2x per bit.
+**D1. Deterministic difficulty (DAA). Done.**
+- `difficulty` is the expected number of hashes; a hash is valid when it is at most (2^256 - 1) / difficulty. The 21-bit leading-zero cap is gone, and work per block equals its difficulty.
+- Required difficulty is an LWMA over the 61 most recent same-stream blocks in the block's past (`Blockchain::expected_difficulty`, `pow::lwma_next_difficulty`). The past is walked newest first by (timestamp, hash), so parent order and omitted same-stream parents do not change it. Solve times are clamped to 1 to 6 times the target, and difficulty never falls below the stream's initial value.
+- Peer blocks are rejected unless `header.difficulty` equals the required value. Miners compute the same value instead of adjusting their own.
+- Limits: a node that synced from a checkpoint without the window's ancestry cannot evaluate the rule for those blocks and only checks the work (logged). Timestamps are still only bounded by the drift rule; median-time-past is part of D8. A miner can still build on old parents to reach an old, lower difficulty; fork choice by cumulative work (D8) is what makes that useless.
 
 **D2. On-chain coinbase bound to the miner's PQ key.**
 - The reward and fee share go to the address derived from `miner_pq_pubkey`, applied by every node during block execution and checked against `get_block_reward(height, stream)` plus fees actually charged.

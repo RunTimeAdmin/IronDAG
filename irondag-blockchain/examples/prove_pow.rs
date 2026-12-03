@@ -102,25 +102,30 @@ fn main() {
     println!();
 
     // Test 4: Difficulty adjustment
-    println!("Test 4: Difficulty adjustment algorithm");
+    println!("Test 4: Difficulty adjustment algorithm (LWMA)");
     println!("─────────────────────────────────────────────────────");
-    let diff1 = irondag::pow::adjust_difficulty(100, 10, 5); // Blocks too fast
-    let diff2 = irondag::pow::adjust_difficulty(100, 10, 20); // Blocks too slow
-    let diff3 = irondag::pow::adjust_difficulty(100, 10, 10); // Blocks on target
+    let window = |step: u64| -> Vec<(u64, u64)> {
+        (0..=irondag::pow::DAA_WINDOW as u64)
+            .map(|i| (1_700_000_000 + i * step, 100_000))
+            .collect()
+    };
+    let diff1 = irondag::pow::lwma_next_difficulty(StreamType::StreamA, &window(5)); // Blocks too fast
+    let diff2 = irondag::pow::lwma_next_difficulty(StreamType::StreamA, &window(20)); // Blocks too slow
+    let diff3 = irondag::pow::lwma_next_difficulty(StreamType::StreamA, &window(10)); // Blocks on target
 
-    println!("   Initial difficulty: 100");
+    println!("   Window difficulty: 100000");
     println!("   If blocks are 5s (target 10s): {}", diff1);
     println!("   If blocks are 20s (target 10s): {}", diff2);
     println!("   If blocks are 10s (target 10s): {}", diff3);
     assert!(
-        diff1 > 100,
+        diff1 > 100_000,
         "Difficulty should increase when blocks are too fast"
     );
     assert!(
-        diff2 < 100,
+        diff2 < 100_000,
         "Difficulty should decrease when blocks are too slow"
     );
-    assert_eq!(diff3, 100, "Difficulty should stay same when on target");
+    assert_eq!(diff3, 100_000, "Difficulty should stay same when on target");
     println!("   ✅ Difficulty adjustment: PASSED");
     println!();
 

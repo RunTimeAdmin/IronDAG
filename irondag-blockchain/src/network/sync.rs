@@ -2437,26 +2437,10 @@ fn verify_block_pow(block: &crate::blockchain::Block) -> bool {
         return true;
     }
 
-    // Check difficulty is non-zero
-    if block.header.difficulty == 0 {
-        return false;
-    }
-
-    // Count leading zeros in hash
-    let hash_bytes = &block.hash;
-    let mut leading_zeros = 0u64;
-
-    for byte in hash_bytes.iter() {
-        if *byte == 0 {
-            leading_zeros += 8;
-        } else {
-            leading_zeros += byte.leading_zeros() as u64;
-            break;
-        }
-    }
-
-    // Hash must have at least `difficulty` leading zero bits
-    leading_zeros >= block.header.difficulty
+    // Hash must meet the declared difficulty (expected hashes; 0 never passes). Whether
+    // that difficulty is the consensus value is checked when the block is validated
+    // against its ancestry.
+    crate::pow::meets_difficulty(&block.hash, block.header.difficulty)
 }
 
 /// Topological sort (Kahn's algorithm) for a batch of DAG blocks.
