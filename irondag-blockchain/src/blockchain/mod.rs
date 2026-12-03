@@ -36,6 +36,19 @@ pub const MAX_TIMESTAMP_DRIFT: u64 = 15;
 /// Prevents obviously invalid timestamps from early blockchain era
 pub const MIN_TIMESTAMP: u64 = 1577836800;
 
+/// Number of most recent ancestors whose median timestamp a new block may not
+/// precede (median time past, design item D8).
+pub const MEDIAN_TIME_PAST_WINDOW: usize = 11;
+
+/// An ancestor as seen by `walk_past_newest_first`.
+struct PastBlock {
+    hash: crate::types::Hash,
+    timestamp: u64,
+    stream_type: crate::types::StreamType,
+    difficulty: u64,
+    is_genesis: bool,
+}
+
 /// Maximum parent block age (in blocks) for parent hash validation.
 /// Prevents referencing truly ancient blocks as parents in GhostDAG.
 /// Set high enough that snapshot-checkpoint blocks (installed during pruned-peer
@@ -685,63 +698,6 @@ impl Blockchain {
         spent.insert((tx.from, tx.nonce), (block_hash, block_number));
     }
 
-    /// Clear blockchain for resync - used when adopting a peer's chain
-    ///
-    /// This clears BOTH in-memory blocks AND storage to allow syncing a completely
-    /// new chain from genesis. This is necessary when a node detects it's on a fork
-    /// and needs to adopt the peer's chain.
-    pub fn clear_for_resync(&mut self) {
-        debug!("Clearing local chain for full resync...");
-
-        // 1. Clear in-memory data
-        let mut blocks_data = self.blocks_write();
-        let old_count = blocks_data.blocks.len();
-        blocks_data.blocks.clear();
-        blocks_data.block_hashes.clear();
-        drop(blocks_data);
-
-        // 2. Clear storage (CRITICAL: remove old genesis to accept peer's genesis)
-        if let Some(ref db) = self.database {
-            use crate::storage::BlockStore;
-            let block_store = BlockStore::new(db);
-
-            // Clear all blockchain data from storage
-            match block_store.clear_all() {
-                Ok(cleared) => {
-                    debug!("Cleared {} total entries from persistent storage (blocks, DAG metadata, account state)", cleared);
-                }
-                Err(e) => {
-                    error!("Failed to clear storage: {}", e);
-                }
-            }
-
-            // Force sled flush to ensure blocks are purged from disk before new blocks arrive
-            // Without this, sled may keep stale data in its write buffer, causing
-            // blocks from the old fork to reappear after restart or during sync.
-            if let Err(e) = db.flush() {
-                error!("Failed to flush database after clearing: {}", e);
-            }
-        }
-
-        // 3. Reset cached block number and tx count
-        self.cached_latest_block_number.store(0, Ordering::Release);
-        self.cached_total_tx_count.store(0, Ordering::Release);
-
-        // 4. Clear GhostDAG state
-        self.with_ghostdag_write(|g| g.clear());
-
-        // 5. Clear spent_outputs (double-spend detection state)
-        {
-            let mut spent = self.spent_outputs_write();
-            let spent_count = spent.len();
-            spent.clear();
-            debug!("Cleared {} spent output entries", spent_count);
-        }
-
-        debug!("Cleared {} blocks from memory", old_count);
-        debug!("Chain cleared - ready for full resync");
-    }
-
     /// Load blocks and state from storage
     fn load_from_storage(&mut self) -> crate::error::BlockchainResult<()> {
         if let Some(ref db) = self.database {
@@ -1301,45 +1257,6 @@ impl Blockchain {
         Ok(true)
     }
 
-    /// Install a block as a trusted sync checkpoint, bypassing all validation.
-    /// Used when a peer has pruned block history — registers the block's hash
-    /// so subsequent blocks can resolve it as their parent without needing the
-    /// full historical chain.
-    pub fn install_sync_checkpoint(&mut self, block: Block) -> bool {
-        let block_hash = block.hash;
-        let block_number = block.header.block_number;
-
-        let already_known = {
-            let blocks_data = self.blocks_read();
-            blocks_data.block_hashes.contains(&block_hash)
-        };
-        if already_known {
-            return false;
-        }
-
-        if let Some(ref db) = self.database {
-            use crate::storage::BlockStore;
-            let block_store = BlockStore::new(db);
-            let _ = block_store.put(&block);
-        }
-
-        let mut blocks_data = self.blocks_write();
-        let block_idx = blocks_data.blocks.len();
-        blocks_data.block_hashes.insert(block_hash);
-        blocks_data.block_by_hash.insert(block_hash, block_idx);
-        blocks_data.block_by_number.insert(block_number, block_idx);
-        let block_tx_count = block.transactions.len() as u64;
-        blocks_data.blocks.push(block);
-        drop(blocks_data);
-
-        self.cached_latest_block_number
-            .fetch_max(block_number, Ordering::Release);
-        self.cached_total_tx_count
-            .fetch_add(block_tx_count, Ordering::Relaxed);
-
-        true
-    }
-
     /// Validate block structure for sync - skips median timestamp check
     #[allow(dead_code)]
     fn validate_block_structure_for_sync(
@@ -1475,34 +1392,9 @@ impl Blockchain {
             ));
         }
 
-        // CRITICAL: Validate timestamp against median of last 11 blocks
-        // This prevents miners from manipulating timestamps to game difficulty
-        let blocks_data = self.blocks_read();
-        if !blocks_data.blocks.is_empty() {
-            // Get timestamps from recent blocks (up to last 11)
-            let recent_blocks: Vec<&Block> = blocks_data.blocks.iter().rev().take(11).collect();
-
-            if !recent_blocks.is_empty() {
-                let mut timestamps: Vec<u64> =
-                    recent_blocks.iter().map(|b| b.header.timestamp).collect();
-
-                // Calculate median timestamp
-                timestamps.sort();
-                let median_idx = timestamps.len() / 2;
-                let median_timestamp = timestamps[median_idx];
-
-                // New block timestamp must be >= median (with 2s tolerance for out-of-order / clock skew)
-                const MEDIAN_TOLERANCE_SECS: u64 = 2;
-                if block.header.timestamp + MEDIAN_TOLERANCE_SECS < median_timestamp {
-                    return Err(crate::error::BlockchainError::Validation(format!(
-                        "Block timestamp {} is before median timestamp {} of recent blocks",
-                        block.header.timestamp, median_timestamp
-                    )));
-                }
-            }
-        }
-
-        Ok(())
+        // Not before the median time past of the block's own ancestors (D8)
+        self.check_median_time_past(block)
+            .map_err(|e| crate::error::BlockchainError::Validation(e.to_string()))
     }
 
     /// Validate parent hashes exist in the blockchain (DAG support)
@@ -1706,7 +1598,35 @@ impl Blockchain {
             });
         }
 
-        Ok(())
+        self.check_median_time_past(block)
+    }
+
+    /// Reject a block timestamped before the median time past of its own ancestors
+    /// (D8). Skipped, with a warning, when the ancestry is not available locally.
+    fn check_median_time_past(&self, block: &Block) -> Result<(), BlockValidationError> {
+        if block.header.block_number == 0 || block.header.parent_hashes.is_empty() {
+            return Ok(());
+        }
+        match self.median_time_past(&block.header.parent_hashes) {
+            Some(median) if block.header.timestamp < median => {
+                warn!(
+                    "Block #{} rejected: timestamp {} is before median time past {}",
+                    block.header.block_number, block.header.timestamp, median
+                );
+                Err(BlockValidationError::TimestampBeforeMedianTimePast {
+                    timestamp: block.header.timestamp,
+                    median,
+                })
+            }
+            Some(_) => Ok(()),
+            None => {
+                warn!(
+                    "Block #{}: ancestry not available locally, median time past not checked",
+                    block.header.block_number
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Validate block number consistency with parent
@@ -1837,29 +1757,69 @@ impl Blockchain {
         parent_hashes: &[crate::types::Hash],
         stream_type: crate::types::StreamType,
     ) -> Option<u64> {
-        use crate::types::Hash;
-        use std::collections::{BinaryHeap, HashMap, HashSet};
-
-        struct Ancestor {
-            stream_type: crate::types::StreamType,
-            difficulty: u64,
-            is_genesis: bool,
-            parents: Vec<Hash>,
-        }
         // Bounds the walk; deterministic because the visit order is.
         const MAX_VISITS: usize = 8 * (crate::pow::DAA_WINDOW + 1);
 
+        let mut window: Vec<(u64, crate::types::Hash, u64)> =
+            Vec::with_capacity(crate::pow::DAA_WINDOW + 1);
+        self.walk_past_newest_first(parent_hashes, MAX_VISITS, |b| {
+            if b.stream_type == stream_type && !b.is_genesis {
+                window.push((b.timestamp, b.hash, b.difficulty));
+                if window.len() > crate::pow::DAA_WINDOW {
+                    return false;
+                }
+            }
+            true
+        })?;
+
+        // Oldest first; ties broken by hash so every node orders the window the same way.
+        window.sort_unstable_by_key(|a| (a.0, a.1));
+        let window: Vec<(u64, u64)> = window.into_iter().map(|(ts, _, d)| (ts, d)).collect();
+        Some(crate::pow::lwma_next_difficulty(stream_type, &window))
+    }
+
+    /// Median timestamp of the `MEDIAN_TIME_PAST_WINDOW` most recent blocks in the past
+    /// of `parent_hashes` (design item D8). A new block's timestamp must not be earlier.
+    /// Like `expected_difficulty`, it depends only on the ancestry, not on which blocks
+    /// this node happened to receive last. Returns `None` when an ancestor is missing.
+    pub fn median_time_past(&self, parent_hashes: &[crate::types::Hash]) -> Option<u64> {
+        let mut times = Vec::with_capacity(MEDIAN_TIME_PAST_WINDOW);
+        self.walk_past_newest_first(parent_hashes, MEDIAN_TIME_PAST_WINDOW, |b| {
+            times.push(b.timestamp);
+            times.len() < MEDIAN_TIME_PAST_WINDOW
+        })?;
+        if times.is_empty() {
+            return None;
+        }
+        times.sort_unstable();
+        Some(times[times.len() / 2])
+    }
+
+    /// Walk the past of `parent_hashes` newest first by (timestamp, hash), calling
+    /// `visit` for each ancestor until it returns false or `max_visits` ancestors
+    /// have been visited. The order depends only on the ancestry, so every node
+    /// walks the same blocks. Returns `None` if an ancestor is not available locally.
+    fn walk_past_newest_first(
+        &self,
+        parent_hashes: &[crate::types::Hash],
+        max_visits: usize,
+        mut visit: impl FnMut(&PastBlock) -> bool,
+    ) -> Option<()> {
+        use crate::types::Hash;
+        use std::collections::{BinaryHeap, HashMap, HashSet};
+
         let data = self.blocks_read();
-        let lookup = |hash: &Hash| -> Option<(u64, Ancestor)> {
+        let lookup = |hash: &Hash| -> Option<(PastBlock, Vec<Hash>)> {
             let from = |b: &Block| {
                 (
-                    b.header.timestamp,
-                    Ancestor {
+                    PastBlock {
+                        hash: *hash,
+                        timestamp: b.header.timestamp,
                         stream_type: b.header.stream_type,
                         difficulty: b.header.difficulty,
                         is_genesis: b.header.block_number == 0,
-                        parents: b.header.parent_hashes.clone(),
                     },
+                    b.header.parent_hashes.clone(),
                 )
             };
             if let Some(&idx) = data.block_by_hash.get(hash) {
@@ -1871,45 +1831,36 @@ impl Blockchain {
         };
 
         let mut frontier: BinaryHeap<(u64, Hash)> = BinaryHeap::new();
-        let mut pending: HashMap<Hash, Ancestor> = HashMap::new();
+        let mut pending: HashMap<Hash, (PastBlock, Vec<Hash>)> = HashMap::new();
         let mut seen: HashSet<Hash> = HashSet::new();
         for parent in parent_hashes {
             if seen.insert(*parent) {
-                let (ts, ancestor) = lookup(parent)?;
-                frontier.push((ts, *parent));
-                pending.insert(*parent, ancestor);
+                let entry = lookup(parent)?;
+                frontier.push((entry.0.timestamp, *parent));
+                pending.insert(*parent, entry);
             }
         }
 
-        let mut window: Vec<(u64, Hash, u64)> = Vec::with_capacity(crate::pow::DAA_WINDOW + 1);
         let mut visits = 0usize;
-        while let Some((ts, hash)) = frontier.pop() {
-            let ancestor = pending.remove(&hash)?;
-            if ancestor.stream_type == stream_type && !ancestor.is_genesis {
-                window.push((ts, hash, ancestor.difficulty));
-                if window.len() > crate::pow::DAA_WINDOW {
-                    break;
-                }
-            }
-            visits += 1;
-            if visits >= MAX_VISITS {
+        while let Some((_, hash)) = frontier.pop() {
+            let (block, parents) = pending.remove(&hash)?;
+            if !visit(&block) {
                 break;
             }
-            for parent in &ancestor.parents {
+            visits += 1;
+            if visits >= max_visits {
+                break;
+            }
+            for parent in &parents {
                 if seen.insert(*parent) {
-                    let (pts, p) = lookup(parent)?;
-                    frontier.push((pts, *parent));
-                    pending.insert(*parent, p);
+                    let entry = lookup(parent)?;
+                    frontier.push((entry.0.timestamp, *parent));
+                    pending.insert(*parent, entry);
                 }
             }
         }
-
-        // Oldest first; ties broken by hash so every node orders the window the same way.
-        window.sort_unstable_by_key(|a| (a.0, a.1));
-        let window: Vec<(u64, u64)> = window.into_iter().map(|(ts, _, d)| (ts, d)).collect();
-        Some(crate::pow::lwma_next_difficulty(stream_type, &window))
+        Some(())
     }
-
     /// Proof-of-work and stream admission for blocks received from peers.
     ///
     /// The declared difficulty must equal the consensus difficulty for the block's

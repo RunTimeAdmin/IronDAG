@@ -18,86 +18,13 @@ use crate::blockchain::{Block, BlockHeader, Blockchain};
 use crate::types::{Hash, StreamType};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 // SYNC-001: Used to ensure mining is always resumed, even on error
 use scopeguard;
-
-/// Minimum number of independent peers that must agree on a superior height
-/// before triggering a full chain resync.
-const RESYNC_QUORUM: usize = 3;
-
-/// Get the effective resync quorum, allowing override via RESYNC_QUORUM env var.
-/// Minimum value is 2 to prevent single-peer chain wipe attacks.
-fn get_resync_quorum() -> usize {
-    std::env::var("RESYNC_QUORUM")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|v| v.max(2)) // never allow below 2
-        .unwrap_or(RESYNC_QUORUM)
-}
-
-/// Cooldown period between resyncs (30 minutes)
-const RESYNC_COOLDOWN_SECS: u64 = 1800;
-/// Last time a resync was triggered
-static LAST_RESYNC_TIME: OnceLock<Mutex<u64>> = OnceLock::new();
-
-/// Peer height attestations for multi-peer consensus before chain wipe.
-/// Maps peer IP addresses to their reported chain heights.
-static PEER_HEIGHT_ATTESTATIONS: OnceLock<Mutex<HashMap<IpAddr, u64>>> = OnceLock::new();
-
-/// Check if enough independent peers attest to a height significantly above ours.
-/// Records this peer's attestation and returns true only if quorum is met.
-fn should_trigger_resync(peer_ip: IpAddr, peer_height: u64, local_height: u64) -> bool {
-    // Enforce cooldown between resyncs
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last_resync = LAST_RESYNC_TIME.get_or_init(|| Mutex::new(0));
-    {
-        let last = last_resync.lock().unwrap_or_else(|e| e.into_inner());
-        if now - *last < RESYNC_COOLDOWN_SECS {
-            return false;
-        }
-    }
-
-    // If peer isn't significantly ahead or we're at genesis, no need for resync
-    if peer_height <= local_height + 50 || local_height == 0 {
-        return false;
-    }
-
-    // Get or initialize the attestation map
-    let attestations = PEER_HEIGHT_ATTESTATIONS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut attestations = attestations.lock().unwrap_or_else(|e| e.into_inner());
-    attestations.insert(peer_ip, peer_height);
-
-    // Count how many unique peers report height significantly above ours
-    let agreeing_peers = attestations
-        .values()
-        .filter(|&&h| h > local_height + 50)
-        .count();
-
-    let quorum = get_resync_quorum();
-    if agreeing_peers >= quorum {
-        // Update last resync time
-        if let Some(last_resync) = LAST_RESYNC_TIME.get() {
-            let mut last = last_resync.lock().unwrap_or_else(|e| e.into_inner());
-            *last = now;
-        }
-        // Clear attestations after triggering (one-shot)
-        attestations.clear();
-        true
-    } else {
-        warn!(peer = %peer_ip, peer_height = peer_height, local_height = local_height,
-              peers_needed = quorum - agreeing_peers,
-              "Waiting for more peers to confirm before resync");
-        false
-    }
-}
 
 /// Block header for fast sync (lightweight, no transaction data)
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1911,7 +1838,6 @@ impl SyncClient {
         expected_pubkey: &[u8; 32],
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
         let peer_desc = transport.peer_description();
-        let peer_ip = transport.peer_ip();
 
         // Wait for blockchain to be fully loaded before syncing
         {
@@ -1971,50 +1897,10 @@ impl SyncClient {
             }
         });
 
-        // CRITICAL: If peer is significantly ahead, this indicates independent chain growth
-        // (e.g., two nodes started separately). Clear local chain to prevent DAG tip contamination
-        // from orphaned local blocks. Threshold: peer has 50+ more blocks than us.
-        // This prevents locally-mined blocks from becoming DAG tips that corrupt future mining.
-        // VULN-002: Multi-peer consensus required before chain wipe.
-        let needs_full_resync = should_trigger_resync(peer_ip, peer_height, local_height);
-        let start_from = if needs_full_resync {
-            // Safety check: verify sled storage isn't still loading before clearing
-            // If sled has significantly more blocks than in-memory reports, skip fork recovery
-            let sled_block_count = {
-                let bc = blockchain.read().await;
-                bc.get_storage_block_count()
-            };
-
-            if sled_block_count > local_height as usize + 10 {
-                // Sled has more blocks than in-memory — still loading, don't wipe
-                warn!(
-                    sled_count = sled_block_count,
-                    local_height = local_height,
-                    "Fork detection skipped: storage still loading"
-                );
-                info!("Waiting 5 seconds for storage to finish loading");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                return Ok(0);
-            }
-
-            info!(
-                peer_height = peer_height,
-                local_height = local_height,
-                "Chain fork detected"
-            );
-            info!("Clearing local chain and starting full resync");
-
-            // Clear the local chain before syncing
-            {
-                let mut bc = blockchain.write().await;
-                bc.clear_for_resync();
-            }
-
-            0 // Start from genesis
-        } else {
-            local_height + 1 // Request blocks AFTER the highest we have
-        };
-
+        // D8: a peer's claimed height is never a reason to discard local blocks.
+        // The old quorum-of-peers chain wipe let a few hostile peers force a resync.
+        // Sync only adds blocks that pass full validation, after the highest we have.
+        let start_from = local_height + 1;
         debug!(
             blocks_to_sync = peer_height - start_from,
             from = start_from,
@@ -2064,18 +1950,13 @@ impl SyncClient {
             };
 
             if blocks.is_empty() {
-                // If we're far behind and got no blocks, the peer has likely
-                // pruned this range.  Jump toward the peer's available window
-                // rather than stalling forever at the pruned start.
+                // The peer may have pruned this range. Blocks beyond it could not be
+                // validated without their ancestry, so stop syncing from this peer.
                 if peer_height > current + 1000 {
-                    let jump_to = peer_height.saturating_sub(500);
                     warn!(
                         from = current,
-                        jump_to,
-                        "No blocks returned (peer pruned this range) — jumping to peer's available window"
+                        peer_height, "No blocks returned; peer may have pruned this range"
                     );
-                    current = jump_to;
-                    continue;
                 }
                 break;
             }
@@ -2106,38 +1987,13 @@ impl SyncClient {
             // the time blockchain.write() is held.
             remaining_blocks = topological_sort_blocks(remaining_blocks);
 
-            // PRUNED-PEER CATCHUP: when the first block in this batch has a very high
-            // number relative to our local tip, install it as a trusted checkpoint so
-            // subsequent blocks can resolve their parents without needing the full
-            // pruned history. Triggers at genesis (local_tip==0) OR when there's a
-            // large gap (e.g. peer pruned the range between our tip and available blocks).
-            const CHECKPOINT_GAP_THRESHOLD: u64 = 500;
-            let mut checkpoint_installed = false;
-            if !remaining_blocks.is_empty() {
-                let local_tip = {
-                    let bc_r = blockchain.read().await;
-                    bc_r.latest_block_number()
-                };
-                let first_num = remaining_blocks[0].header.block_number;
-                let large_gap = first_num > local_tip + CHECKPOINT_GAP_THRESHOLD;
-                if (local_tip == 0 || large_gap) && first_num > 100 {
-                    let checkpoint = remaining_blocks.remove(0);
-                    let checkpoint_num = checkpoint.header.block_number;
-                    let mut bc_w = blockchain.write().await;
-                    if bc_w.install_sync_checkpoint(checkpoint) {
-                        checkpoint_installed = true;
-                        info!(
-                            block_number = checkpoint_num,
-                            local_tip, "Installed pruned-peer sync checkpoint"
-                        );
-                    }
-                }
-            }
+            // D8: no unvalidated "checkpoint" blocks from peers. Only hardcoded or
+            // signed checkpoints may ever bypass validation, and none exist yet.
 
             // Multi-pass insertion for BlockDAG: parents must exist before children.
             // The write lock is acquired and released once per pass (not held for all passes)
             // so that process_blocks can commit mined blocks between passes.
-            let mut total_added = if checkpoint_installed { 1 } else { 0 };
+            let mut total_added = 0;
             let mut pass = 0;
             const MAX_PASSES: usize = 50; // Increased from 10 for deeper DAG chains
 
