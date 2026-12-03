@@ -1,6 +1,8 @@
 # API Reference
 
-IronDAG implements an Ethereum-compatible JSON-RPC API on port 8546.
+IronDAG implements an Ethereum-style JSON-RPC 2.0 API over HTTP on port 8546. Reads work with standard Ethereum tooling. Transactions must carry a post-quantum signature, so Ethereum wallets cannot send them (see [Sending Transactions](#sending-transactions)).
+
+There is no public RPC endpoint while the testnet is being relaunched. All examples assume a node running on your own machine.
 
 ---
 
@@ -12,19 +14,80 @@ IronDAG implements an Ethereum-compatible JSON-RPC API on port 8546.
 http://localhost:8546
 ```
 
+Send JSON-RPC requests as `POST` with `Content-Type: application/json`. A JSON array of requests is accepted as a batch. Request bodies larger than 1 MiB are dropped.
+
+| Setting | Default | Flag |
+|---------|---------|------|
+| JSON-RPC port | 8546 | `--rpc-port <PORT>` |
+| HTTPS | Off | `--tls-cert <PATH>` and `--tls-key <PATH>` (both required) |
+| Allowed CORS origins | `http://localhost:3000`, `http://localhost:8080`, `http://127.0.0.1:3000`, `http://127.0.0.1:8080` | `--cors-origin <ORIGIN>` (repeatable, adds to the defaults; `*` allows any origin) |
+
+The JSON-RPC server listens on all network interfaces, not only localhost. Without TLS the node logs a warning at startup; `--disable-tls-warning` silences it when the node sits behind a TLS reverse proxy. If port 8546 is already in use, the node tries the next ports and logs the one it picked.
+
+### HTTP Endpoints
+
+| Path | Description |
+|------|-------------|
+| `GET /health` | Returns `{"status":"healthy","timestamp":...}` |
+| `GET /ready` | Readiness check. Returns HTTP 503 until the node has finished starting |
+| `GET /metrics` | Prometheus metrics |
+
+Until the node is ready, JSON-RPC calls get HTTP 503 with error `-32000` "Node is initializing, please try again in a few seconds".
+
 ### Chain ID
 
 ```
-11567 (0x2D2F)
+11567 (0x2d2f)
 ```
+
+Set with `--chain-id <N>`. Every transaction must include this chain ID; transactions without one, or with a different one, are rejected.
+
+---
+
+## Authentication
+
+Authentication is on by default. At startup the node generates a random API key and prints it to stdout. That key changes on every restart unless you set a static one.
+
+| Option | Effect |
+|--------|--------|
+| `--rpc-api-key <KEY>` or `IRONDAG_API_KEY` env var | Use a static API key |
+| `--rpc-no-auth` | Disable authentication (local development only) |
+
+Send the key in the `X-API-Key` HTTP header. The node matches the header name only as `X-API-Key` or `x-api-key`, and does not accept the key inside `params`.
+
+These methods are public and never need a key:
+
+- `eth_blockNumber`
+- `eth_chainId`
+- `net_version`
+- `eth_syncing`
+- `irondag_getDagStats`
+- `irondag_getTps`
+- `irondag_getBlocksByStream`
+- `irondag_getStreamCounts`
+
+Every other method returns error `-32001` "Unauthorized: Invalid or missing API key" when auth is on and the key is missing or wrong.
+
+### Rate Limits
+
+Requests are rate limited per client IP with a token bucket. Each request in a batch counts separately.
+
+| Flag | Default |
+|------|---------|
+| `--rpc-rate-limit <N>` | 1000 requests per minute per IP (max 100000) |
+| `--rpc-burst-size <N>` | 50 (max 10000) |
+
+Over the limit, the node returns error `-32005` "Rate limit exceeded".
 
 ---
 
 ## Standard Ethereum Methods
 
+The block parameter on `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` and `eth_call` is accepted but ignored: these methods always read the latest state.
+
 ### eth_chainId
 
-Returns the chain ID.
+Returns the chain ID as lowercase hex.
 
 **Request:**
 ```json
@@ -41,7 +104,7 @@ Returns the chain ID.
 {
   "jsonrpc": "2.0",
   "id": 1,
-  "result": "0x2D2F"
+  "result": "0x2d2f"
 }
 ```
 
@@ -74,11 +137,11 @@ Returns the current block number.
 
 ### eth_getBalance
 
-Returns the balance of an address.
+Returns the balance of an address in base units (1 IDAG = 10^18 base units).
 
 **Parameters:**
 1. `address` - 20-byte address
-2. `block` - Block number or "latest"
+2. `block` - Ignored (latest state is returned)
 
 **Request:**
 ```json
@@ -107,7 +170,7 @@ Returns the nonce of an address.
 
 **Parameters:**
 1. `address` - 20-byte address
-2. `block` - Block number or "latest"
+2. `block` - Ignored (latest state is returned)
 
 **Request:**
 ```json
@@ -132,39 +195,21 @@ Returns the nonce of an address.
 
 ### eth_sendRawTransaction
 
-Submits a signed transaction.
+Accepts an RLP-encoded Ethereum transaction (legacy or EIP-1559) signed with ECDSA.
 
-**Parameters:**
-1. `data` - Signed transaction data (RLP encoded)
+**Not usable on IronDAG.** Consensus accepts only post-quantum signatures. An ECDSA-signed transaction that passes the node's nonce and balance checks is then rejected at mempool admission with error `-32603` "Failed to add transaction: Invalid transaction: Only post-quantum (ML-DSA-65 or SLH-DSA) signatures are accepted". Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction) instead.
 
-**Request:**
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "eth_sendRawTransaction",
-  "params": ["0xf86c..."],
-  "id": 1
-}
-```
-
-**Response:**
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "result": "0x..."
-}
-```
+`eth_sendTransaction` is also not usable. Release builds reject unsigned requests with error `-32602`, and a request carrying `r`, `s`, `v` is ECDSA and is rejected the same way as above.
 
 ---
 
 ### eth_call
 
-Executes a read-only contract call.
+Executes a read-only contract call against the latest state.
 
 **Parameters:**
-1. `transaction` - Transaction object
-2. `block` - Block number or "latest"
+1. `transaction` - Call object (`from`, `to`, `value`, `data`; quantities as hex strings)
+2. `block` - Ignored
 
 **Request:**
 ```json
@@ -189,15 +234,17 @@ Executes a read-only contract call.
 }
 ```
 
+If execution fails, the error is `-32000` "Contract call failed: ...".
+
 ---
 
 ### eth_getCode
 
-Returns contract bytecode.
+Returns contract bytecode, or `0x` if there is none.
 
 **Parameters:**
 1. `address` - Contract address
-2. `block` - Block number or "latest"
+2. `block` - Ignored
 
 **Request:**
 ```json
@@ -226,8 +273,8 @@ Returns contract storage at a slot.
 
 **Parameters:**
 1. `address` - Contract address
-2. `slot` - Storage slot (32 bytes)
-3. `block` - Block number or "latest"
+2. `slot` - Storage slot (hex, up to 32 bytes)
+3. `block` - Ignored
 
 **Request:**
 ```json
@@ -256,23 +303,23 @@ Returns contract storage at a slot.
 
 ### eth_getBlockByNumber
 
-Returns block by number.
+Returns a block by number, or `null` if it does not exist.
 
 **Parameters:**
-1. `block` - Block number or "latest"
-2. `fullTransactions` - Include full transaction objects
+1. `block` - Hex block number, `"latest"`, `"pending"`, `"finalized"` or `"safe"`
+2. `fullTransactions` - Ignored. `transactions` always holds transaction hashes
 
 **Request:**
 ```json
 {
   "jsonrpc": "2.0",
   "method": "eth_getBlockByNumber",
-  "params": ["latest", true],
+  "params": ["latest", false],
   "id": 1
 }
 ```
 
-**Response:**
+**Response (abridged):**
 ```json
 {
   "jsonrpc": "2.0",
@@ -281,37 +328,76 @@ Returns block by number.
     "number": "0x10",
     "hash": "0x...",
     "parentHash": "0x...",
+    "parentHashes": ["0x...", "0x..."],
+    "streamType": "A",
+    "miner": "0x...",
+    "difficulty": "0x0",
+    "totalDifficulty": "0x0",
+    "gasUsed": "0x5208",
     "timestamp": "0x...",
-    "transactions": [...]
+    "transactions": ["0x..."],
+    "transactionCount": 1
   }
 }
 ```
+
+IronDAG-specific fields:
+
+- `parentHashes` lists every DAG parent. `parentHash` is the first of them.
+- `streamType` is `"A"`, `"B"` or `"C"`.
+
+Fields to treat with care:
+
+- `difficulty` and `totalDifficulty` are placeholders and always `0x0`. The consensus difficulty in the block header is not returned here.
+- `miner` is the miner address configured on the node answering the call, not the block's producer.
+- `stateRoot`, `receiptsRoot` and `transactionsRoot` are derived values, not Ethereum trie roots. `gasUsed` is estimated (21000 per plain transfer, the gas limit for calls).
 
 ---
 
 ### eth_getBlockByHash
 
-Returns block by hash.
+Returns a block by hash, in the same shape as `eth_getBlockByNumber`, or `null`.
 
 **Parameters:**
 1. `hash` - Block hash
-2. `fullTransactions` - Include full transaction objects
+2. `fullTransactions` - Ignored
 
 **Request:**
 ```json
 {
   "jsonrpc": "2.0",
   "method": "eth_getBlockByHash",
-  "params": ["0x...", true],
+  "params": ["0x...", false],
   "id": 1
 }
 ```
 
 ---
 
+### eth_getTransactionByHash
+
+Returns a transaction, or `null` if it is not in a block.
+
+**Parameters:**
+1. `hash` - Transaction hash
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "eth_getTransactionByHash",
+  "params": ["0x..."],
+  "id": 1
+}
+```
+
+The result includes `hash`, `from`, `to`, `value`, `gas`, `gasPrice`, `nonce`, `blockNumber` and `input`. `gasPrice` holds the transaction's total fee, not a per-gas price.
+
+---
+
 ### eth_getTransactionReceipt
 
-Returns transaction receipt.
+Returns a transaction receipt.
 
 **Parameters:**
 1. `hash` - Transaction hash
@@ -326,18 +412,23 @@ Returns transaction receipt.
 }
 ```
 
-**Response:**
+**Response (abridged):**
 ```json
 {
   "jsonrpc": "2.0",
   "id": 1,
   "result": {
     "transactionHash": "0x...",
+    "transactionIndex": "0x0",
     "blockNumber": "0x10",
     "blockHash": "0x...",
+    "from": "0x...",
+    "to": "0x...",
     "status": "0x1",
     "gasUsed": "0x5208",
-    "contractAddress": null
+    "cumulativeGasUsed": "0x5208",
+    "contractAddress": null,
+    "logs": []
   }
 }
 ```
@@ -346,7 +437,7 @@ Returns transaction receipt.
 
 ### eth_estimateGas
 
-Estimates gas for a transaction.
+Estimates gas for a transaction. Without `data` it returns `0x5208` (21000). With `data` it simulates the call in the EVM.
 
 **Parameters:**
 1. `transaction` - Transaction object
@@ -379,7 +470,7 @@ Estimates gas for a transaction.
 
 ### eth_gasPrice
 
-Returns current gas price.
+Returns the latest block's base fee plus a fixed 0.1 Gwei priority fee. At the initial base fee of 1 Gwei this is `0x4190ab00`.
 
 **Request:**
 ```json
@@ -396,9 +487,20 @@ Returns current gas price.
 {
   "jsonrpc": "2.0",
   "id": 1,
-  "result": "0x3b9aca00"
+  "result": "0x4190ab00"
 }
 ```
+
+---
+
+### Other eth_ Methods
+
+| Method | Behavior |
+|--------|----------|
+| `eth_syncing` | Always returns `false` |
+| `eth_maxPriorityFeePerGas` | Always returns `0x5f5e100` (0.1 Gwei) |
+| `eth_feeHistory` | Base fees and gas-used ratios for the last 10 blocks. Parameters are ignored |
+| `eth_getBlockTransactionCountByNumber` | Number of transactions in a block |
 
 ---
 
@@ -406,7 +508,7 @@ Returns current gas price.
 
 ### net_version
 
-Returns network ID.
+Returns the chain ID as a decimal string.
 
 **Request:**
 ```json
@@ -429,24 +531,9 @@ Returns network ID.
 
 ---
 
-### net_listening
-
-Returns if node is listening.
-
-**Response:**
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "result": true
-}
-```
-
----
-
 ### net_peerCount
 
-Returns peer count.
+Returns the number of connected peers.
 
 **Response:**
 ```json
@@ -459,34 +546,80 @@ Returns peer count.
 
 ---
 
-## Web3 Methods
+## Sending Transactions
 
-### web3_clientVersion
+### irondag_sendRawTransaction
 
-Returns client version.
+Submits a transaction signed with ML-DSA-65 or SLH-DSA-SHA2-192s. Keys are generated and transactions are signed on the client (for example, the IronDAG desktop wallet). The node never holds account secrets.
+
+**Parameters:**
+1. `transaction` - Signed transaction object
+
+| Field | Format |
+|-------|--------|
+| `from`, `to` | `0x`-prefixed 20-byte address |
+| `value`, `fee` | JSON number in base units |
+| `nonce`, `gas_limit`, `chain_id` | JSON number. `chain_id` must be 11567 |
+| `data` | Array of byte values |
+| `hash` | `0x`-prefixed 32-byte transaction hash that was signed |
+| `signature`, `public_key` | Empty arrays (classical signature fields, unused) |
+| `pq_signature` | `{"account_type": "Dilithium3" or "SphincsPlus", "signature": [...], "public_key": [...]}` |
+
+`Dilithium3` means ML-DSA-65 and `SphincsPlus` means SLH-DSA-SHA2-192s; the names are kept for wire compatibility.
+
+**Amount limit:** the node parses JSON numbers as at most a u64, so `value` and `fee` can each be at most 18446744073709551615 base units (about 18.4 IDAG) per transaction.
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "irondag_sendRawTransaction",
+  "params": [{
+    "from": "0x...",
+    "to": "0x...",
+    "value": 1000000000000000000,
+    "fee": 21000000000000,
+    "nonce": 0,
+    "data": [],
+    "gas_limit": 21000,
+    "hash": "0x...",
+    "signature": [],
+    "public_key": [],
+    "pq_signature": {
+      "account_type": "Dilithium3",
+      "signature": [...],
+      "public_key": [...]
+    },
+    "chain_id": 11567
+  }],
+  "id": 1
+}
+```
 
 **Response:**
 ```json
 {
   "jsonrpc": "2.0",
   "id": 1,
-  "result": "IronDAG/v0.1.0"
+  "result": { "hash": "0x..." }
 }
 ```
+
+Common errors: `-32000` "Invalid transaction signature", "Invalid nonce: expected N, got M" or "Insufficient balance", and `-32603` "Failed to add transaction: ..." when mempool admission rejects it (wrong chain ID, fee below the base fee, duplicate).
 
 ---
 
 ## IronDAG-Specific Methods
 
-### mshw_getMiningStats
+### irondag_getDagStats
 
-Returns mining statistics.
+Returns DAG statistics. Public. Results are cached for up to 10 seconds.
 
 **Request:**
 ```json
 {
   "jsonrpc": "2.0",
-  "method": "mshw_getMiningStats",
+  "method": "irondag_getDagStats",
   "params": [],
   "id": 1
 }
@@ -498,26 +631,105 @@ Returns mining statistics.
   "jsonrpc": "2.0",
   "id": 1,
   "result": {
-    "hashrate": "1000000",
-    "blocksFound": 100,
-    "streamA": { "blocks": 40, "hashrate": "300000" },
-    "streamB": { "blocks": 35, "hashrate": "400000" },
-    "streamC": { "blocks": 25, "hashrate": "300000" }
+    "total_blocks": 1000,
+    "blue_blocks": 990,
+    "red_blocks": 10,
+    "total_transactions": 250,
+    "total_size_bytes": 512000,
+    "avg_block_size": 512,
+    "avg_txs_per_block": 0.25
   }
 }
 ```
 
 ---
 
-### mshw_getShardStats
+### irondag_getStreamCounts
 
-Returns sharding statistics.
+Returns the number of blocks mined on each stream. Public.
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": { "A": 2500, "B": 1200, "C": 0 }
+}
+```
+
+---
+
+### irondag_getBlocksByStream
+
+Returns the most recent blocks of one stream, newest first, in the `eth_getBlockByNumber` shape. Public.
+
+**Parameters:**
+1. `stream` - `"A"`, `"B"` or `"C"` (default `"A"`)
+2. `count` - Number of blocks, at most 100 (default 10)
+
+---
+
+### irondag_getTps
+
+Returns transactions per second over a time window, as a decimal string such as `"1.25"`. Public.
+
+**Parameters:**
+1. `seconds` - Window length (number or hex string, default 60)
+
+---
+
+### irondag_getMiningStatus
+
+Returns whether the node is mining, the pending transaction count, and each stream's block time, transaction cap and reward.
+
+**Response (abridged):**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "is_mining": true,
+    "pending_txs": 3,
+    "streams": {
+      "streamA": { "block_time_ms": ..., "max_txs": ..., "reward": "0x..." },
+      "streamB": { "block_time_ms": ..., "max_txs": ..., "reward": "0x..." },
+      "streamC": { "block_time_ms": ..., "max_txs": ..., "reward": "0x..." }
+    }
+  }
+}
+```
+
+---
+
+### irondag_getNodeStatus
+
+Returns a node summary.
+
+**Response:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "height": 1000,
+    "tx_count": 250,
+    "peer_count": 5,
+    "is_mining": true
+  }
+}
+```
+
+---
+
+### irondag_getShardStats
+
+Returns sharding statistics. With sharding off (the default), returns `{"shard_count": 0, "shards": []}`.
 
 **Request:**
 ```json
 {
   "jsonrpc": "2.0",
-  "method": "mshw_getShardStats",
+  "method": "irondag_getShardStats",
   "params": [],
   "id": 1
 }
@@ -529,10 +741,10 @@ Returns sharding statistics.
   "jsonrpc": "2.0",
   "id": 1,
   "result": {
-    "shardCount": 4,
+    "shard_count": 2,
     "shards": [
-      { "id": 0, "blockCount": 100, "txPoolSize": 50 },
-      { "id": 1, "blockCount": 98, "txPoolSize": 45 }
+      { "shard_id": 0, "block_count": 100, "transaction_pool_size": 50, "cross_shard_outgoing": 2, "cross_shard_incoming": 1 },
+      { "shard_id": 1, "block_count": 98, "transaction_pool_size": 45, "cross_shard_outgoing": 1, "cross_shard_incoming": 2 }
     ]
   }
 }
@@ -540,9 +752,9 @@ Returns sharding statistics.
 
 ---
 
-### mshw_getRiskScore
+### irondag_getRiskScore
 
-Returns risk score for an address.
+Returns a risk score for an address.
 
 **Parameters:**
 1. `address` - Address to analyze
@@ -551,7 +763,7 @@ Returns risk score for an address.
 ```json
 {
   "jsonrpc": "2.0",
-  "method": "mshw_getRiskScore",
+  "method": "irondag_getRiskScore",
   "params": ["0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B"],
   "id": 1
 }
@@ -564,11 +776,26 @@ Returns risk score for an address.
   "id": 1,
   "result": {
     "score": 0.15,
-    "label": "Low Risk",
-    "factors": ["new_address", "small_transactions"]
+    "confidence": 0.5,
+    "labels": []
   }
 }
 ```
+
+`score` and `confidence` range from 0.0 to 1.0. A higher score means higher risk.
+
+---
+
+### Disabled Methods
+
+These methods still exist but always return error `-32601`:
+
+| Method | Error message | Reason |
+|--------|---------------|--------|
+| `irondag_faucet` | "Faucet minting is disabled: request testnet IDAG from the faucet service, which sends signed transfers" | The old faucet wrote balances directly, minting coins outside consensus that other nodes never saw |
+| `irondag_registerSponsorPolicy` | "Gas sponsorship is disabled pending a consensus-level redesign" | Registration never proved the sponsor consented, and policies were node-local. Consensus rejects sponsored transactions until the sponsor signs inside the transaction |
+| `irondag_generatePqAccount` | "Generate PQ keys client-side (desktop wallet or CLI); the node never holds account secrets" | The node generated the key and discarded the secret, so funds sent to the returned address were lost |
+| `irondag_addTestBlock`, `irondag_createTestTransaction` | "Method not available in production build" | Test-only |
 
 ---
 
@@ -576,16 +803,35 @@ Returns risk score for an address.
 
 | Code | Message | Description |
 |------|---------|-------------|
-| -32700 | Parse error | Invalid JSON |
-| -32600 | Invalid request | Invalid request object |
-| -32601 | Method not found | Unknown method |
-| -32602 | Invalid params | Invalid parameters |
-| -32603 | Internal error | Internal server error |
-| -32000 | Server error | Generic server error |
+| -32700 | Parse error | Invalid JSON or empty body |
+| -32600 | Invalid Request | `jsonrpc` is not `"2.0"` |
+| -32601 | Method not found | Unknown method, or a disabled method |
+| -32602 | Invalid params | Missing or malformed parameters |
+| -32603 | Internal error | For example "Failed to add transaction: ..." or "EVM is not enabled" |
+| -32000 | Server error | Invalid nonce, insufficient balance, failed contract call, node still initializing, or "Node busy (mining in progress), please retry" |
+| -32001 | Unauthorized: Invalid or missing API key | Auth is on and `X-API-Key` is missing or wrong |
+| -32005 | Rate limit exceeded | Per-IP rate limit hit |
+
+---
+
+## gRPC
+
+The node also serves gRPC (tonic 0.12, HTTP/2, protobuf). Both servers bind to `127.0.0.1` only. The definitions are in `irondag-blockchain/proto/`.
+
+| Service | Port | Enabled | Auth |
+|---------|------|---------|------|
+| `irondag.rpc.BlockchainService` (`rpc.proto`) | RPC port + 1000 (9546 by default) | Always | Same API key, sent as `x-api-key` metadata, and the same rate limit |
+| `irondag.rpc.v2.BlockchainServiceV2` (`rpc_v2.proto`) | RPC port + 1001 (9547 by default) | Only with `--enable-grpc-v2` (experimental) | None |
+
+v1 forwards each call to the matching JSON-RPC method, so its `SendRawTransaction` goes through `eth_sendRawTransaction` and cannot submit transactions. v2 `SendRawTransaction` takes the JSON-encoded signed transaction as bytes. v2 adds `GetStorageAt` and `GetBlocksBatch` (at most 100 blocks per call).
 
 ---
 
 ## MetaMask Configuration
+
+MetaMask is read-only on IronDAG. It signs with ECDSA, which consensus rejects, so it can show balances but cannot send transactions.
+
+MetaMask cannot send an `X-API-Key` header. Start the node with `--rpc-no-auth` to use it, and only on a node that is not reachable from other machines.
 
 ### Network Settings
 
@@ -595,18 +841,21 @@ Returns risk score for an address.
 | RPC URL | http://localhost:8546 |
 | Chain ID | 11567 |
 | Currency Symbol | IDAG |
-| Block Explorer | http://localhost:3000 |
 
 ---
 
 ## Code Examples
 
-### JavaScript (ethers.js)
+Replace `YOUR_API_KEY` with the key the node printed at startup, or with your `--rpc-api-key` value.
+
+### JavaScript (ethers.js v6)
 
 ```javascript
 const { ethers } = require('ethers');
 
-const provider = new ethers.JsonRpcProvider('http://localhost:8546');
+const req = new ethers.FetchRequest('http://localhost:8546');
+req.setHeader('X-API-Key', 'YOUR_API_KEY');
+const provider = new ethers.JsonRpcProvider(req, 11567, { staticNetwork: true });
 
 // Get balance
 const balance = await provider.getBalance('0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B');
@@ -615,22 +864,19 @@ console.log('Balance:', ethers.formatEther(balance));
 // Get block number
 const blockNumber = await provider.getBlockNumber();
 console.log('Block:', blockNumber);
-
-// Send transaction
-const wallet = new ethers.Wallet(privateKey, provider);
-const tx = await wallet.sendTransaction({
-  to: '0x1234567890123456789012345678901234567890',
-  value: ethers.parseEther('1.0')
-});
-await tx.wait();
 ```
+
+Do not use `ethers.Wallet` to send transactions. It signs with ECDSA and the node will reject the transaction.
 
 ### Python (web3.py)
 
 ```python
 from web3 import Web3
 
-w3 = Web3(Web3.HTTPProvider('http://localhost:8546'))
+w3 = Web3(Web3.HTTPProvider(
+    'http://localhost:8546',
+    request_kwargs={'headers': {'X-API-Key': 'YOUR_API_KEY'}},
+))
 
 # Get balance
 balance = w3.eth.get_balance('0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B')
@@ -644,9 +890,16 @@ print(f'Block: {block}')
 ### curl
 
 ```bash
+# Public method, no key needed
 curl -X POST http://localhost:8546 \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
+
+# Authenticated method
+curl -X POST http://localhost:8546 \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -d '{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B","latest"],"id":1}'
 ```
 
 ---

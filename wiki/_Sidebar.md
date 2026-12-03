@@ -3,7 +3,6 @@
 ### Overview
 - [Home](Home)
 - [Architecture Overview](Architecture-Overview)
-- [Technical Status](Technical-Status)
 
 ### Reference
 - [Module Reference](Module-Reference)
@@ -18,7 +17,7 @@
 - [GhostDAG Consensus](Module-Reference#consensus---ghostdag-consensus)
 - [EVM Integration](Module-Reference#evm---ethereum-virtual-machine)
 - [Sharding](Module-Reference#sharding---horizontal-sharding)
-- [Mining](Module-Reference#mining---tristream-mining)
+- [Mining](Module-Reference#mining---braidcore-mining)
 - [Storage](Module-Reference#storage---persistent-storage)
 
 ### Advanced
@@ -26,9 +25,12 @@
 - [Privacy Layer](Module-Reference#privacy---zk-snark-privacy-layer)
 - [Post-Quantum Crypto](Module-Reference#pqc---post-quantum-cryptography)
 - [Oracles](Module-Reference#oracles---built-in-oracle-network)
-- [Security](Module-Reference#security---ai-security)
+- [Security](Module-Reference#security---security)
 
 ### Links
 - [GitHub Repository](https://github.com/RunTimeAdmin/IronDAG)
-- [Website](https://irondag.io)
-- [Whitepaper](https://irondag.io/IronDAG_WHITEPAPER.html)
+- [Website (paused)](https://irondag.io)
+- [Whitepaper](https://github.com/RunTimeAdmin/IronDAG/blob/main/IronDAG_WHITEPAPER.md)
+- [PQ Threat Model](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md)
+- [Security Policy](https://github.com/RunTimeAdmin/IronDAG/blob/main/SECURITY.md)
+- [Issues (contact)](https://github.com/RunTimeAdmin/IronDAG/issues)

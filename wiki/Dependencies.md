@@ -1,6 +1,6 @@
 # Dependencies
 
-Complete list of external crates and libraries used by IronDAG.
+Complete list of external crates and libraries used by IronDAG. "Requirement" is what `irondag-blockchain/Cargo.toml` asks for; "Locked" is the version in `irondag-blockchain/Cargo.lock`.
 
 ---
 
@@ -8,152 +8,211 @@ Complete list of external crates and libraries used by IronDAG.
 
 ### Core Async Runtime
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `tokio` | 1.35 | Async runtime with full features |
-| `futures` | 0.3 | Future combinators and utilities |
-| `async-trait` | 0.1 | Async trait support |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `tokio` | 1 | 1.54.1 | Async runtime with full features |
+| `futures` | 0.3 | 0.3.34 | Future combinators and utilities |
+| `async-trait` | 0.1 | 0.1.92 | Async trait support |
+| `rayon` | 1 | 1.12.0 | Parallel signature pre-pass during block validation |
+| `num_cpus` | 1.16 | 1.17.0 | Mining thread count |
 
 ### Serialization
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `serde` | 1.0 | Serialization framework |
-| `serde_json` | 1.0 | JSON serialization |
-| `bincode` | 1.3 | Binary serialization |
-| `toml` | 0.8 | TOML configuration files |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `serde` | 1.0 | 1.0.229 | Serialization framework |
+| `serde_json` | 1.0 | 1.0.154 | JSON serialization |
+| `bincode` | 1.3 | 1.3.3 | Binary serialization |
+| `toml` | 0.8 | 0.8.23 | TOML configuration files |
+| `alloy-rlp` | 0.3 | 0.3.17 | RLP decoding for Ethereum-format transactions (replaced `rlp` 0.5) |
 
 ### Cryptography
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `sha3` | 0.10 | Keccak256 hashing |
-| `blake3` | 1.5 | Blake3 hashing |
-| `ed25519-dalek` | 2.1 | Ed25519 signatures |
-| `k256` | 0.13 | secp256k1 ECDSA |
-| `rlp` | 0.5 | RLP encoding (Ethereum) |
-| `rand` | 0.8 | Random number generation |
-| `rand_core` | 0.6 | RNG traits |
-| `aes-gcm` | 0.10 | AES-GCM encryption |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `sha3` | 0.10 | 0.10.9 | Keccak256 hashing (Merkle root, addresses) |
+| `sha2` | 0.10 | 0.10.9 | SHA-256 for HKDF |
+| `hkdf` | 0.12 | 0.12.4 | Key derivation from ML-KEM session keys |
+| `blake3` | 1.5 | 1.8.9 | Stream A and B3MemHash proof of work |
+| `aes-gcm` | 0.10 | 0.10.3 | AES-256-GCM P2P message encryption |
+| `zeroize` | 1 | 1.9.2 | Wiping key material from memory |
+| `siphasher` | 1 | 1.0.4 | Compact block short IDs |
+| `ed25519-dalek` | 2.1 | 2.2.0 | Ed25519 verification paths and tests; rejected by consensus |
+| `k256` | 0.13 | 0.13.4 | secp256k1 ECDSA verification paths and tests; rejected by consensus |
+| `rand` | 0.8 | 0.8.8 | Random number generation |
+| `rand_core` | 0.6 | 0.6.4 | RNG traits |
+| `rand_core` (as `rand_core_09`) | 0.10 | 0.10.1 | RNG traits expected by `ml-kem` and `slh-dsa` |
 
 ### Post-Quantum Cryptography
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `pqcrypto-traits` | 0.3.5 | PQC traits |
-| `pqcrypto-mldsa` | 0.1 | ML-DSA-65 signatures (FIPS 204) |
-| `ml-kem` | 0.3 | ML-KEM-768 key encapsulation (FIPS 203) — pure Rust, all platforms |
-| `pqcrypto-sphincsplus` | 0.7 | SLH-DSA-SHA2-128f signatures (FIPS 205) |
+All pure Rust (RustCrypto). No `pqcrypto-*` crates remain.
+
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signatures (FIPS 204); replaced `pqcrypto-mldsa`. Same pin as the desktop wallet |
+| `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signatures (FIPS 205); replaced pre-standard SPHINCS+ `pqcrypto-sphincsplus` |
+| `ml-kem` | 0.3.0-rc.2 (optional, feature `kyber`) | 0.3.4 | ML-KEM-768 key encapsulation (FIPS 203) |
 
 ### EVM Integration
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `evm` | 0.41 | SputnikVM - Rust EVM implementation (Berlin/Shanghai config) |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `evm` | 0.41 | 0.41.1 | SputnikVM, Rust EVM implementation (run with `Config::shanghai()`) |
+| `primitive-types` | 0.12 | 0.12.2 | H160, H256, U256 for SputnikVM |
+| `alloy-primitives` | 0.8 | 0.8.26 | Declared; no direct use in `src/` |
 
 ### Zero-Knowledge Proofs (arkworks)
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `ark-bn254` | 0.4 | BN254 curve |
-| `ark-groth16` | 0.4 | Groth16 proof system |
-| `ark-relations` | 0.4 | Constraint relations |
-| `ark-ec` | 0.4 | Elliptic curves |
-| `ark-ff` | 0.4 | Finite fields |
-| `ark-std` | 0.4 | Standard utilities |
-| `ark-poly` | 0.4 | Polynomials |
-| `ark-serialize` | 0.4 | Serialization |
-| `ark-snark` | 0.4 | SNARK traits |
+All optional, enabled only by the `privacy` feature. Pairing-based, so not post-quantum; replacement is design item D6 in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md).
+
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `ark-bn254` | 0.5 | 0.5.0 | BN254 curve |
+| `ark-groth16` | 0.5 | 0.5.0 | Groth16 proof system |
+| `ark-relations` | 0.5 | 0.5.1 | Constraint relations |
+| `ark-ec` | 0.5 | 0.5.0 | Elliptic curves |
+| `ark-ff` | 0.5 | 0.5.0 | Finite fields |
+| `ark-std` | 0.5 | 0.5.0 | Standard utilities |
+| `ark-poly` | 0.5 | 0.5.0 | Polynomials (KZG) |
+| `ark-serialize` | 0.5 | 0.5.0 | Serialization |
+| `ark-snark` | 0.5 | 0.5.1 | SNARK traits |
 
 ### Storage
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `sled` | 0.34 | Embedded database |
-| `tempfile` | 3.8 | Temporary files for testing |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `sled` | 0.34 | 0.34.7 | Embedded database |
+| `zstd` | 0.13 | 0.13.6 | Compression for contract code and snapshots |
+| `fs2` | 0.4 | 0.4.3 | Exclusive database lock file |
+| `tempfile` | 3 | 3.27.0 | Temporary files (also a dev dependency) |
 
 ### Concurrency
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `dashmap` | 6.0 | Lock-free concurrent HashMap |
-| `crossbeam-queue` | 0.3 | Concurrent queues |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `dashmap` | 6.0 | 6.2.1 | Lock-free concurrent HashMap |
+| `parking_lot` | 0.12 | 0.12.5 | Locks in the sharding module |
+| `scopeguard` | 1.2 | 1.2.0 | Resume mining when sync exits on error |
+| `crossbeam-queue` | 0.3 | 0.3.14 | Declared; no direct use in `src/` |
 
-### Networking (gRPC)
+### Networking (gRPC and HTTP)
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `tonic` | 0.11 | gRPC framework |
-| `prost` | 0.12 | Protocol Buffers |
-| `prost-types` | 0.12 | Protobuf well-known types |
-| `hyper` | 1.0 | HTTP/2 support |
-| `hyper-util` | 0.1 | Hyper utilities |
-| `h2` | 0.4 | HTTP/2 protocol |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `tonic` | 0.12 | 0.12.3 | gRPC framework |
+| `prost` | 0.13 | 0.13.5 | Protocol Buffers |
+| `prost-types` | 0.13 | 0.13.5 | Declared; no direct use in `src/` |
+| `hyper` | 1.0 | 1.13.0 | Declared; no direct use in `src/` |
+| `hyper-util` | 0.1 | 0.1.21 | Declared; no direct use in `src/` |
+| `h2` | 0.4 | 0.4.21 | HTTP/2 used by tonic (only h2 0.4 is in the lockfile) |
+| `rustls` | 0.23 | 0.23.47 | TLS for HTTPS RPC and QUIC |
+| `tokio-rustls` | 0.26 | 0.26.6 | HTTPS for the JSON-RPC server |
+| `rustls-pki-types` | 1 | 1.16.0 | Certificate types (used through `rustls::pki_types`) |
+| `reqwest` | 0.12 | 0.12.28 | HTTP client for the `load_test` binary and examples |
+
+### Networking (P2P)
+
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `quinn` | 0.11 | 0.11.12 | QUIC transport |
+| `rcgen` | 0.13 | 0.13.2 | Self-signed node certificates |
+| `x509-parser` | 0.16 | 0.16.0 | Peer certificate parsing |
+| `time` | 0.3 | 0.3.55 | Certificate validity dates |
+| `socket2` | 0.5 | 0.5.10 | `SO_REUSEADDR` on the UDP socket |
+
+### Mining
+
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `ocl` | 0.19 (optional, feature `gpu`) | 0.19.7 | OpenCL for a GPU backend that is not implemented yet |
 
 ### Observability
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `tracing` | 0.1 | Structured logging |
-| `tracing-subscriber` | 0.3 | Log subscribers |
-| `prometheus` | 0.13 | Metrics collection |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `tracing` | 0.1 | 0.1.44 | Structured logging |
+| `tracing-subscriber` | 0.3 | 0.3.23 | Log subscribers |
+| `prometheus` | 0.14 | 0.14.0 | Metrics collection |
 
 ### Error Handling
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `anyhow` | 1.0 | Flexible error handling |
-| `thiserror` | 1.0 | Error derive macros |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `thiserror` | 1.0 | 1.0.69 | Error derive macros |
+| `anyhow` | 1.0 | 1.0.105 | Declared; no direct use in `src/` |
 
 ### Utilities
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `hex` | 0.4 | Hex encoding/decoding |
-| `chrono` | 0.4 | Date/time handling |
-| `config` | 0.14 | Configuration loading |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `hex` | 0.4 | 0.4.3 | Hex encoding/decoding |
+| `chrono` | 0.4 | 0.4.45 | Date/time handling |
+| `config` | 0.14 | 0.14.1 | Declared; no direct use in `src/` (config is parsed with `toml`) |
 
 ---
 
 ## Build Dependencies
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `prost-build` | 0.12 | Protobuf code generation |
-| `tonic-build` | 0.11 | gRPC code generation |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `prost-build` | 0.13 | 0.13.5 | Protobuf code generation |
+| `tonic-build` | 0.12 | 0.12.3 | gRPC server code generation from `proto/rpc.proto` and `proto/rpc_v2.proto` (also listed under `[dependencies]`) |
 
 ---
 
 ## Dev Dependencies
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `tokio-test` | 0.4 | Async test utilities |
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `tokio-test` | 0.4 | 0.4.6 | Async test utilities |
+| `criterion` | 0.5 | 0.5.1 | Benchmarks (`benches/storage_bench`) |
+| `proptest` | 1.4 | 1.12.0 | Property tests |
+| `tempfile` | 3 | 3.27.0 | Temporary directories in tests |
+
+---
+
+## Desktop Wallet
+
+`irondag-desktop/src-tauri/Cargo.toml` (crate `irondag-desktop`), versions from its own `Cargo.lock`:
+
+| Crate | Requirement | Locked | Purpose |
+|-------|-------------|--------|---------|
+| `tauri` | 2 | 2.13.0 | Desktop app framework |
+| `tauri-plugin-opener`, `-updater`, `-process`, `-dialog`, `-fs` | 2 | 2.7.3, 2.14.1, 2.4.0, 2.9.0, 2.8.0 | Tauri plugins |
+| `tauri-build` (build) | 2 | 2.8.0 | Tauri build script |
+| `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signing; pinned to match the node |
+| `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signing; pinned to match the node |
+| `argon2` | 0.5 | 0.5.3 | Argon2id key derivation for the keystore |
+| `aes-gcm` | 0.10 | 0.10.3 | AES-256-GCM keystore encryption |
+| `reqwest` | 0.12 (`rustls-tls`) | 0.12.28 | RPC calls to the node |
+| `sha3`, `hex`, `rand`, `zeroize` | 0.10, 0.4, 0.8, 1 | 0.10.9, 0.4.3, 0.8.8, 1.9.2 | Hashing, encoding, RNG, key wiping |
+| `tokio`, `ctrlc`, `dirs`, `serde`, `serde_json` | 1, 3.4, 5, 1, 1 | 1.54.1, 3.5.3, 5.0.1, 1.0.229, 1.0.154 | Runtime and utilities |
+
+The wallet's dev dependency on `irondag` (path `../../irondag-blockchain`) lets its tests check wallet-signed transactions against the node's consensus checks.
 
 ---
 
 ## Dependency Tree
 
 ```
-irondag-blockchain
+irondag-blockchain (crate name: irondag)
 ├── tokio (async runtime)
 │   └── full features
 ├── evm (SputnikVM 0.41)
-│   ├── core
-│   └── runtime
-├── ark-* (zk-SNARKs)
-│   ├── ark-bn254
-│   ├── ark-groth16
-│   └── ...
+│   └── primitive-types
+├── ml-dsa / slh-dsa / ml-kem (PQC, pure Rust)
+├── quinn (QUIC P2P)
+│   └── rustls
 ├── sled (storage)
+├── zstd (value compression)
 ├── dashmap (concurrency)
 ├── tonic (gRPC)
 │   ├── prost
-│   └── hyper
-├── k256 (ECDSA)
-│   └── secp256k1
-├── pqcrypto-* (PQC)
-│   └── dilithium
+│   └── h2 0.4
+├── ark-* (zk-SNARKs, privacy feature only)
+│   ├── ark-bn254
+│   ├── ark-groth16
+│   └── ...
 └── tracing (logging)
 ```
 
@@ -165,8 +224,16 @@ irondag-blockchain
 
 ```toml
 [features]
-reqwest = []  # HTTP client support
+# ML-KEM P2P key exchange is on by default: every node build is post-quantum.
+default = ["kyber"]
+privacy = ["ark-groth16", "ark-bn254", "ark-ff", "ark-relations", "ark-serialize", "ark-std", "ark-snark", "ark-ec", "ark-poly"]
+gpu = ["ocl"]
+kyber = ["dep:ml-kem"]
 ```
+
+- `kyber` (default): ML-KEM-768 key exchange for P2P sessions
+- `privacy` (off): `privacy` module, Groth16 state-transition proofs, real KZG in `verkle`, and the `zk_setup` binary
+- `gpu` (off): pulls in `ocl`; the GPU mining backend still falls back to CPU
 
 ---
 
@@ -174,7 +241,7 @@ reqwest = []  # HTTP client support
 
 ### Rust Version
 
-- **Minimum**: Rust 1.92.0
+- **Toolchain**: stable (CI uses `dtolnay/rust-toolchain@stable`; no `rust-version` is set in `Cargo.toml`)
 - **Edition**: 2021
 
 ### Build Tools
@@ -182,83 +249,48 @@ reqwest = []  # HTTP client support
 | Platform | Requirements |
 |----------|--------------|
 | Windows | Visual Studio Build Tools 2022 with C++ tools |
-| Linux | clang, cmake, pkg-config |
+| Linux | C compiler, `pkg-config`, OpenSSL headers (`libssl-dev`), as in the `Dockerfile` |
 | macOS | Xcode Command Line Tools |
 
 ### External Tools
 
 | Tool | Purpose |
 |------|---------|
-| `protoc` | Protocol Buffers compiler (for gRPC) |
+| `protoc` | Protocol Buffers compiler (for gRPC code generation in `build.rs`) |
 
 ---
 
 ## Cargo.toml
 
+The full manifest is `irondag-blockchain/Cargo.toml`; every dependency in it is listed in the tables above. Package, binaries and profiles:
+
 ```toml
 [package]
-name = "irondag-blockchain"
-version = "0.1.0"
+name = "irondag"
+version = "1.0.0"
 edition = "2021"
 authors = ["IronDAG Team"]
-description = "IronDAG Protocol (IDAG) - High-performance sharded blockchain"
-license = "MIT OR Apache-2.0"
+description = "IronDAG Protocol ($IDAG) - Dual-stream GhostDAG blockchain with post-quantum P2P and EVM"
+license = "BUSL-1.1"
 
-[dependencies]
-tokio = { version = "1.35", features = ["full"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha3 = "0.10"
-blake3 = "1.5"
-hex = "0.4"
-anyhow = "1.0"
-thiserror = "1.0"
-async-trait = "0.1"
-evm = { version = "0.41", features = ["tracing"] }
-sled = "0.34"
-tempfile = "3.8"
-bincode = "1.3"
-futures = "0.3"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-config = "0.14"
-toml = "0.8"
-chrono = { version = "0.4", features = ["serde"] }
-prometheus = "0.13"
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
-k256 = { version = "0.13", features = ["ecdsa", "ecdsa-core"] }
-rlp = "0.5"
-rand = "0.8"
-rand_core = "0.6"
-dashmap = "6.0"
-pqcrypto-traits = "0.3.5"
-pqcrypto-dilithium = "0.5"
-aes-gcm = "0.10"
-crossbeam-queue = "0.3"
-ark-bn254 = "0.4"
-ark-groth16 = "0.4"
-ark-relations = "0.4"
-ark-ec = "0.4"
-ark-ff = "0.4"
-ark-std = "0.4"
-ark-poly = "0.4"
-ark-serialize = "0.4"
-ark-snark = "0.4"
-tonic = "0.11"
-prost = "0.12"
-prost-types = "0.12"
-hyper = { version = "1.0", features = ["full"] }
-hyper-util = { version = "0.1", features = ["full"] }
-h2 = "0.4"
-prost-build = "0.12"
-tonic-build = "0.11"
+[[bin]]
+name = "irondagd"
+path = "src/bin/node.rs"
 
-[build-dependencies]
-prost-build = "0.12"
-tonic-build = "0.11"
+[[bin]]
+name = "zk_setup"
+path = "src/bin/zk_setup.rs"
+required-features = ["privacy"]
 
-[dev-dependencies]
-tokio-test = "0.4"
+[[bin]]
+name = "load_test"
+path = "src/bin/load_test.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
 ```
 
 ---
@@ -267,21 +299,19 @@ tokio-test = "0.4"
 
 ### Cryptographic Libraries
 
-All cryptographic libraries are well-audited:
-
-| Library | Audit Status |
-|---------|--------------|
-| `k256` | Audited by NCC Group |
-| `ed25519-dalek` | Audited by Quarkslab |
-| `arkworks` | Academic peer review |
-| `evm` (SputnikVM) | Production tested |
-| `blake3` | IETF standardization |
+| Library | Notes |
+|---------|-------|
+| `ml-dsa`, `slh-dsa` | Pinned with `=` so the node and wallet produce and verify identical signatures. Both are pre-1.0 (`slh-dsa` is a release candidate) |
+| `ml-kem` | Pre-1.0; behind the default `kyber` feature |
+| `k256`, `ed25519-dalek` | Kept for verification code paths and tests only; consensus rejects classical transaction signatures |
+| `arkworks` | Optional (`privacy` feature); pairing-based, not post-quantum |
+| `evm` (SputnikVM) | Pinned to 0.41 |
 
 ### Supply Chain Security
 
 - All dependencies from crates.io
-- Cargo.lock committed for reproducible builds
-- Regular dependency updates via `cargo audit`
+- `Cargo.lock` committed for both the node and the desktop wallet
+- `cargo audit` runs in CI (`.github/workflows/ci.yml`); accepted advisories and their reasons are listed in `irondag-blockchain/.cargo/audit.toml`
 
 ---
 

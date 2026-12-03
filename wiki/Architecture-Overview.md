@@ -4,60 +4,62 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                           IronDAG Node                               │
+│                              IronDAG Node                               │
 ├─────────────────────────────────────────────────────────────────────────┤
-│                                                                          │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐    │
-│  │  JSON-RPC   │  │   gRPC      │  │   P2P       │  │  Metrics    │    │
-│  │  Server     │  │   Server    │  │   Network   │  │  (Prometheus)│    │
-│  │  (8545)     │  │   (50051)   │  │             │  │  (9090)     │    │
-│  └──────┬──────┘  └──────┬──────┘  └──────┬──────┘  └─────────────┘    │
-│         │                │                │                              │
-│         └────────────────┴────────────────┘                              │
-│                          │                                               │
-│  ┌───────────────────────▼───────────────────────────────────────────┐  │
-│  │                     Transaction Pool                               │  │
-│  │  - Pending transactions                                            │  │
-│  │  - Gas price ordering                                              │  │
-│  │  - MEV protection                                                  │  │
-│  └───────────────────────┬───────────────────────────────────────────┘  │
-│                          │                                               │
-│  ┌───────────────────────▼───────────────────────────────────────────┐  │
-│  │                    BraidCore Mining                                │  │
-│  │  ┌──────────┐  ┌──────────┐  ┌──────────┐                         │  │
-│  │  │ Stream A │  │ Stream B │  │ Stream C │                         │  │
-│  │  │ (Blake3) │  │(KHeavyHash)│ │(Keccak256)│                        │  │
-│  │  └────┬─────┘  └────┬─────┘  └────┬─────┘                         │  │
-│  │       └─────────────┼─────────────┘                                │  │
-│  └─────────────────────┼─────────────────────────────────────────────┘  │
-│                        │                                                 │
-│  ┌─────────────────────▼─────────────────────────────────────────────┐  │
-│  │                    GhostDAG Consensus                              │  │
-│  │  - Blue/Red block classification                                   │  │
-│  │  - Block ordering by blue score                                    │  │
-│  │  - Hybrid storage (hot cache + disk)                               │  │
-│  └─────────────────────┬─────────────────────────────────────────────┘  │
-│                        │                                                 │
-│  ┌─────────────────────▼─────────────────────────────────────────────┐  │
-│  │                      Blockchain Core                               │  │
-│  │  - Block validation                                                │  │
-│  │  - Transaction processing                                          │  │
-│  │  - State management (DashMap for lock-free reads)                  │  │
-│  └─────────────────────┬─────────────────────────────────────────────┘  │
-│                        │                                                 │
-│  ┌─────────────────────▼─────────────────────────────────────────────┐  │
-│  │                   EVM Executor (SputnikVM 0.41)                     │  │
-│  │  - Contract deployment                                             │  │
-│  │  - Contract calls                                                  │  │
-│  │  - Storage management                                              │  │
-│  └─────────────────────┬─────────────────────────────────────────────┘  │
-│                        │                                                 │
-│  ┌─────────────────────▼─────────────────────────────────────────────┐  │
-│  │                    Persistent Storage (sled)                       │  │
-│  │  - Blocks        - Accounts        - Contract code                 │  │
-│  │  - Transactions  - Nonces          - Contract storage              │  │
+│                                                                         │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌────────────┐   │
+│  │  JSON-RPC    │  │  gRPC v1/v2  │  │  P2P (QUIC)  │  │  Metrics   │   │
+│  │  Server      │  │  127.0.0.1   │  │  + ML-KEM    │  │  /metrics  │   │
+│  │  (8546)      │  │  (9546/9547) │  │  (8080/udp)  │  │  on 8546   │   │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘  └────────────┘   │
+│         │                 │                 │                           │
+│         └─────────────────┴─────────────────┘                           │
+│                           │                                             │
+│  ┌────────────────────────▼──────────────────────────────────────────┐  │
+│  │                Transaction Pools (MiningManager)                  │  │
+│  │  - One pool per stream (A/B/C), 100,000 transactions max          │  │
+│  │  - Ordering policy (FIFO by default; fee-based and others)        │  │
+│  │  - EIP-1559 base fee                                              │  │
+│  └────────────────────────┬──────────────────────────────────────────┘  │
+│                           │                                             │
+│  ┌────────────────────────▼──────────────────────────────────────────┐  │
+│  │                     BraidCore Mining                              │  │
+│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────┐     │  │
+│  │  │  Stream A    │  │  Stream B    │  │  Stream C            │     │  │
+│  │  │  Blake3, 10s │  │  B3MemHash,  │  │  no PoW; rejected    │     │  │
+│  │  │              │  │  5s          │  │  from peers          │     │  │
+│  │  └──────┬───────┘  └──────┬───────┘  └──────────────────────┘     │  │
+│  │         └─────────────────┘                                       │  │
+│  │  Header signed by the miner's ML-DSA-65 key                       │  │
+│  └────────────────────────┬──────────────────────────────────────────┘  │
+│                           │                                             │
+│  ┌────────────────────────▼──────────────────────────────────────────┐  │
+│  │                     GhostDAG Consensus                            │  │
+│  │  - Blue/Red block classification (K = 4 by default)               │  │
+│  │  - Block ordering by blue score                                   │  │
+│  │  - Hybrid storage (1,000-block hot cache + sled)                  │  │
+│  └────────────────────────┬──────────────────────────────────────────┘  │
+│                           │                                             │
+│  ┌────────────────────────▼──────────────────────────────────────────┐  │
+│  │                      Blockchain Core                              │  │
+│  │  - Block validation (PoW, difficulty, PQ header signature)        │  │
+│  │  - Transaction processing (PQ signatures required)                │  │
+│  │  - State management (DashMap cache in front of sled)              │  │
+│  └────────────────────────┬──────────────────────────────────────────┘  │
+│                           │                                             │
+│  ┌────────────────────────▼──────────────────────────────────────────┐  │
+│  │              EVM Executor (SputnikVM 0.41, Shanghai config)       │  │
+│  │  - Contract deployment                                            │  │
+│  │  - Contract calls                                                 │  │
+│  │  - Storage management                                             │  │
+│  └────────────────────────┬──────────────────────────────────────────┘  │
+│                           │                                             │
+│  ┌────────────────────────▼──────────────────────────────────────────┐  │
+│  │                   Persistent Storage (sled)                       │  │
+│  │  - Blocks        - Balances        - Contract code (zstd)         │  │
+│  │  - Transactions  - Nonces          - Contract storage             │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
-│                                                                          │
+│                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -91,29 +93,43 @@ Transaction → Pool → Mining → Block → Consensus → Blockchain → Stora
      │                   │                      │
      └───────────────────┴──────────────────────┘
                          │
-         ┌───────────────┼───────────────┐
-         │               │               │
-         ▼               ▼               ▼
-    ┌─────────┐    ┌──────────┐    ┌──────────┐
-    │ storage │    │blockchain│    │   pow    │
-    └────┬────┘    └────┬─────┘    └────┬─────┘
-         │              │               │
-         └──────────────┼───────────────┘
-                        │
-              ┌─────────┼─────────┐
-              │         │         │
-              ▼         ▼         ▼
-         ┌────────┐ ┌────────┐ ┌────────┐
-         │  evm   │ │consensus│ │ mining │
-         └────────┘ └────────┘ └────────┘
-                        │
-              ┌─────────┼─────────┐
-              │         │         │
-              ▼         ▼         ▼
-         ┌────────┐ ┌────────┐ ┌────────┐
-         │sharding│ │ network│ │  rpc   │
-         └────────┘ └────────┘ └────────┘
+     ┌───────────────┬───┴───────────┬───────────────┐
+     │               │               │               │
+     ▼               ▼               ▼               ▼
+┌─────────┐    ┌──────────┐    ┌──────────┐    ┌──────────┐
+│ storage │    │blockchain│    │   pow    │    │   pqc    │
+└────┬────┘    └────┬─────┘    └────┬─────┘    └────┬─────┘
+     │              │               │               │
+     └──────────────┴───────┬───────┴───────────────┘
+                            │
+              ┌─────────────┼─────────────┐
+              │             │             │
+              ▼             ▼             ▼
+         ┌────────┐    ┌─────────┐    ┌────────┐
+         │  evm   │    │consensus│    │ mining │
+         └────────┘    └─────────┘    └────────┘
+                            │
+              ┌─────────────┼─────────────┐
+              │             │             │
+              ▼             ▼             ▼
+         ┌────────┐    ┌─────────┐    ┌────────┐
+         │sharding│    │ network │    │  rpc   │
+         └────────┘    └─────────┘    └────────┘
 ```
+
+---
+
+## Consensus Rules
+
+These rules are enforced on every block received from a peer (`validate_block_enhanced` in `src/blockchain/mod.rs`):
+
+- **Proof of work.** Stream A blocks hash with Blake3 (10 s target), Stream B blocks with B3MemHash (5 s target). Stream C blocks have no proof of work and are rejected from peers.
+- **Difficulty.** `difficulty` is the expected number of hashes: the target is `(2^256 - 1) / difficulty`. The required value is a linearly weighted moving average (LWMA) over the 61 most recent same-stream blocks in the block's own ancestry (`Blockchain::expected_difficulty`, `pow::lwma_next_difficulty`). Miners cannot choose it; a block declaring any other value is rejected.
+- **Header signature.** Every non-genesis block must carry the miner's post-quantum signature over the header (nodes sign with ML-DSA-65; validation also accepts SLH-DSA), and the signing key must match `miner_pq_pubkey`.
+- **Transaction root.** The Merkle root is domain separated (interior nodes and the root use distinct prefixes, odd nodes are carried up without duplication) and commits to the leaf count (`pow::calculate_transactions_root`).
+- **Transaction signatures.** Consensus accepts only post-quantum signatures (ML-DSA-65 or SLH-DSA-SHA2-192s). ECDSA and Ed25519 verification code remains, but transactions signed only with them are rejected unless a test or dev chain sets `allow_classical_signatures`.
+
+Open design items are tracked in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md): fork choice by cumulative work (D8), on-chain coinbase (D2), DAG-order atomic execution (D3), authenticated hybrid P2P (D5), and replacing KZG/Groth16 behind the `privacy` feature (D6).
 
 ---
 
@@ -125,23 +141,22 @@ The blockchain uses a fine-grained locking strategy to maximize concurrency:
 
 | Data | Lock Type | Purpose |
 |------|-----------|---------|
-| Blocks | `RwLock` | Coordinated block updates |
-| Accounts | `DashMap` | Lock-free concurrent reads |
+| Blocks | `tokio::sync::RwLock` | Coordinated block updates |
+| Accounts | `DashMap` | Lock-free concurrent reads (cache in front of sled) |
 | Block Height | `AtomicU64` | Lock-free height queries |
-| GhostDAG | Hybrid | Hot cache + disk storage |
+| GhostDAG | `Arc<RwLock<GhostDAG>>` | Shared with `MiningManager` for parent selection; hot cache + disk |
 
 ### Lock-Free Operations
 
 ```rust
-// Account balance reads are lock-free (DashMap)
-pub fn get_balance(&self, address: Address) -> u128 {
-    self.accounts.get(&address)
-        .map(|state| state.balance)
-        .unwrap_or(0)
+// Account balance reads take no lock. With a database attached, sled is the
+// source of truth and the DashMap is refreshed from it.
+pub fn get_balance<A: Into<Address>>(&self, address: A) -> u128 {
+    // Verkle state (if enabled) → sled → DashMap cache → 0
 }
 
 // Block height is atomic (no lock needed)
-pub fn get_latest_block_number(&self) -> u64 {
+pub fn latest_block_number(&self) -> u64 {
     self.cached_latest_block_number.load(Ordering::Acquire)
 }
 ```
@@ -154,28 +169,35 @@ pub fn get_latest_block_number(&self) -> u64 {
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│                   Hot Cache (RAM)                    │
-│  - Recent 1000 blocks                               │
-│  - Active accounts                                  │
-│  - Pending transactions                             │
+│                   Hot Cache (RAM)                   │
+│  - Recent 1,000 DAG blocks (HybridDagStorage)       │
+│  - Account cache (DashMap)                          │
+│  - Pending transactions (per-stream pools)          │
 ├─────────────────────────────────────────────────────┤
-│                 Cold Storage (sled)                  │
-│  - Finalized blocks (depth > 500)                   │
-│  - Historical state                                 │
-│  - Contract code and storage                        │
+│                 Cold Storage (sled)                 │
+│  - Blocks checkpointed after 100 confirmations      │
+│  - Balances, nonces, receipts                       │
+│  - Contract code (zstd above 512 bytes) and storage │
 └─────────────────────────────────────────────────────┘
 ```
 
 ### Database Keys
 
-| Prefix | Data Type |
-|--------|-----------|
-| `block:` | Block data |
-| `tx:` | Transaction data |
-| `state:balance:` | Account balances |
-| `state:nonce:` | Account nonces |
-| `state:code:` | Contract bytecode |
-| `state:storage:` | Contract storage |
+Keys are binary: `[STORAGE_VERSION = 1][type byte][entity key]` (`storage::key_prefix`).
+
+| Type byte | Data Type | Entity key |
+|-----------|-----------|------------|
+| `0x01` | Account balance | 20-byte address |
+| `0x02` | Account nonce | 20-byte address |
+| `0x03` | Contract bytecode | 20-byte address |
+| `0x04` | Contract storage | address + 32-byte slot |
+| `0x05` / `0x06` | DAG children / parents | 32-byte block hash |
+| `0x07` | Block | 32-byte block hash |
+| `0x08` | Block height index | 8-byte height |
+| `0x09` | Transaction | 32-byte tx hash |
+| `0x0C` | Receipt | 32-byte tx hash |
+
+GhostDAG state (blue scores, blue set, ordering, checkpoint) uses its own prefixes `0x10` to `0x12` in `consensus::storage`.
 
 ---
 
@@ -183,20 +205,20 @@ pub fn get_latest_block_number(&self) -> u64 {
 
 ### P2P Protocol
 
-- **Transport**: TCP with noise encryption
-- **Discovery**: Kademlia DHT
-- **Gossip**: Block and transaction propagation
-- **Sync**: Request/response for missing blocks
+- **Transport**: QUIC (`quinn`) with TLS 1.3 on self-signed node certificates
+- **Key exchange**: ML-KEM-768 on a separate QUIC stream after connecting (`kyber` feature, on by default). Once a session key exists, messages are encrypted with AES-256-GCM under an HKDF-SHA256 key. Peers are not yet authenticated with post-quantum keys (design item D5)
+- **Discovery**: bootstrap peers plus `RequestPeers` / `Peers` exchange; optional STUN lookup of the public IP
+- **Gossip**: full blocks, compact blocks (6-byte short IDs), and transactions
+- **Sync**: block-range and by-hash requests, plus missing-parent requests for DAG gaps
 
 ### Ports
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| 8545 | HTTP | JSON-RPC API |
-| 8546 | WebSocket | JSON-RPC subscriptions |
-| 50051 | gRPC | Internal RPC |
-| 30303 | TCP | P2P network |
-| 9090 | HTTP | Prometheus metrics |
+| 8546 | HTTP (HTTPS with `--tls-cert` and `--tls-key`) | JSON-RPC API and Prometheus `/metrics`. Binds 0.0.0.0; tries the next port if busy |
+| 9546 | gRPC | gRPC v1 (`--rpc-port` + 1000), bound to 127.0.0.1 |
+| 9547 | gRPC | gRPC v2 (`--rpc-port` + 1001), bound to 127.0.0.1, off unless `--enable-grpc-v2` |
+| 8080 | UDP (QUIC) | P2P network |
 
 ---
 
@@ -204,23 +226,24 @@ pub fn get_latest_block_number(&self) -> u64 {
 
 ```
 ┌─────────────────────────────────────────┐
-│           Rate Limiting                  │
-│  - Per-IP request limits                │
-│  - Burst protection                     │
+│           Rate Limiting                 │
+│  - Per-IP token bucket (1000/min,       │
+│    burst 50 by default)                 │
+│  - Auto-ban after repeated violations   │
 ├─────────────────────────────────────────┤
-│           IP Filtering                   │
-│  - Whitelist/blacklist                  │
-│  - Geographic restrictions              │
+│           Access Control                │
+│  - API-key auth on by default           │
+│  - IP whitelist/blacklist               │
+│  - CORS origin list                     │
 ├─────────────────────────────────────────┤
-│         Fraud Detection                  │
+│         Risk Analysis (RPC only)        │
 │  - Pattern matching                     │
 │  - Risk scoring                         │
 │  - Anomaly detection                    │
 ├─────────────────────────────────────────┤
-│        Transaction Validation            │
-│  - Signature verification               │
-│  - Balance checks                       │
-│  - Nonce validation                     │
+│        Transaction Validation           │
+│  - Post-quantum signature verification  │
+│  - Chain ID, balance and nonce checks   │
 └─────────────────────────────────────────┘
 ```
 
@@ -231,4 +254,3 @@ pub fn get_latest_block_number(&self) -> u64 {
 - [Module Reference](Module-Reference) - Detailed module documentation
 - [Dependencies](Dependencies) - External libraries used
 - [API Reference](API-Reference) - JSON-RPC API guide
-
