@@ -1967,37 +1967,15 @@ impl MiningManager {
                 // Step 3: Sled disk pruning - delete red blocks below finality
                 // Only if keep_red is false
                 if !keep_red {
-                    // Collect block hashes to check (from storage, in batches)
-                    // We scan blocks between last_pruned_height and finalized_height
-                    let blocks_to_check: Vec<(crate::types::Hash, u64, usize)> = {
+                    // Blocks between last_pruned_height and finalized_height that
+                    // GhostDAG marks red (never blue blocks that left its memory window)
+                    let red_blocks = {
                         let blockchain = blockchain_prune.read().await;
-                        blockchain.with_blocks(|all_blocks| {
-                            all_blocks
-                                .iter()
-                                .filter(|b| {
-                                    b.header.block_number > last_pruned_height
-                                        && b.header.block_number <= finalized_height
-                                })
-                                .map(|b| {
-                                    let estimated_size = b.transactions.len() * 300 + 300;
-                                    (b.hash, b.header.block_number, estimated_size)
-                                })
-                                .collect()
-                        })
+                        blockchain.red_blocks_to_prune(last_pruned_height, finalized_height)
                     };
 
-                    // Check each block: if NOT blue, delete from sled
-                    for chunk in blocks_to_check.chunks(batch_size) {
-                        let mut hashes_to_delete: Vec<(crate::types::Hash, usize)> = Vec::new();
-
-                        {
-                            let blockchain = blockchain_prune.read().await;
-                            for (hash, _block_num, size) in chunk {
-                                if !blockchain.is_blue_block(hash) {
-                                    hashes_to_delete.push((*hash, *size));
-                                }
-                            }
-                        }
+                    for chunk in red_blocks.chunks(batch_size) {
+                        let hashes_to_delete = chunk.to_vec();
 
                         // Delete in spawn_blocking to avoid starving tokio
                         if !hashes_to_delete.is_empty() {

@@ -4061,6 +4061,40 @@ impl Blockchain {
         self.database.clone()
     }
 
+    /// Blocks numbered in `(after, up_to]` that red-block pruning may delete from
+    /// storage, each with an estimated size in bytes.
+    ///
+    /// Only blocks GhostDAG positively marks red qualify. "Not in the blue set" is
+    /// not enough: GhostDAG drops blue blocks from memory once they are about 200
+    /// deep, so that test selected most of the chain on the first cycle after start.
+    pub fn red_blocks_to_prune(&self, after: u64, up_to: u64) -> Vec<(crate::types::Hash, usize)> {
+        let candidates: Vec<(crate::types::Hash, usize)> = self.with_blocks(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.header.block_number > after && b.header.block_number <= up_to)
+                .map(|b| (b.hash, b.transactions.len() * 300 + 300))
+                .collect()
+        });
+        let Some(ref ghostdag) = self.ghostdag else {
+            return Vec::new();
+        };
+        let dag = match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if matches!(
+                    handle.runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::MultiThread
+                ) =>
+            {
+                tokio::task::block_in_place(|| ghostdag.blocking_read())
+            }
+            _ => ghostdag.blocking_read(),
+        };
+        candidates
+            .into_iter()
+            .filter(|(hash, _)| dag.is_red(hash) && !dag.is_blue(hash))
+            .collect()
+    }
+
     /// Delete a block from sled storage by hash (for red block pruning)
     /// Returns Ok(true) if block was deleted, Ok(false) if not found
     pub fn delete_block_from_storage(
