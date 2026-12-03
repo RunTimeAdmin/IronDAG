@@ -223,7 +223,7 @@ Consensus rejects ECDSA and Ed25519 transaction signatures. Tools that sign with
 
 Sign transactions with the desktop wallet in `irondag-desktop/`. It signs with ML-DSA-65 by default or SLH-DSA, stores keys as 32-byte seeds in an encrypted keystore (format v2), and talks to a local node on RPC port 8546 by default.
 
-The node does not generate keys for you: `irondag_generatePqAccount` is disabled, and so are the faucet and sponsor-policy registration.
+The node does not generate, store or sign with your keys: `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey` and `irondag_createPqTransaction` are disabled, and so are the faucet and sponsor-policy registration.
 
 ---
 

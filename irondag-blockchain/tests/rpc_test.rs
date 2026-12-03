@@ -44,3 +44,35 @@ async fn test_all_rpc_methods() {
         .await;
     assert_eq!(response.result, Some(json!(false)));
 }
+
+/// The node never handles account keys: every key method is refused with a
+/// pointer to client-side signing, whatever params are sent.
+#[tokio::test]
+async fn test_key_rpcs_are_refused() {
+    let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+    let rpc_server = RpcServer::without_auth(blockchain);
+
+    for method in [
+        "irondag_generatePqAccount",
+        "irondag_exportPqKey",
+        "irondag_importPqKey",
+        "irondag_createPqTransaction",
+    ] {
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: method.to_string(),
+            params: Some(json!(["0x0000000000000000000000000000000000000001", "pw"])),
+            id: Some(json!(1)),
+        };
+        let response = rpc_server.handle_request(request, None, None).await;
+        assert!(response.result.is_none(), "{} returned a result", method);
+        let error = response.error.expect("key method must return an error");
+        assert_eq!(error.code, -32601, "{}", method);
+        assert!(
+            error.message.contains("irondag_sendRawTransaction"),
+            "{}: {}",
+            method,
+            error.message
+        );
+    }
+}
