@@ -1821,10 +1821,99 @@ impl Blockchain {
         Ok(())
     }
 
+    /// Required difficulty for a new block of `stream_type` with these parents.
+    ///
+    /// Consensus rule (design item D1 in docs/POST_QUANTUM_THREAT_MODEL.md): an LWMA over
+    /// the `DAA_WINDOW + 1` most recent blocks of the same stream in the new block's past.
+    /// The past is walked newest first by (timestamp, hash), so the result depends only
+    /// on the ancestry of the parents: not on parent order, on which parents a miner chose
+    /// to list, or on local node state. Leaving out same-stream parents does not help,
+    /// because their blocks are still found through the other parents.
+    ///
+    /// Returns `None` when an ancestor is not available locally (a node that synced from
+    /// a checkpoint without full history).
+    pub fn expected_difficulty(
+        &self,
+        parent_hashes: &[crate::types::Hash],
+        stream_type: crate::types::StreamType,
+    ) -> Option<u64> {
+        use crate::types::Hash;
+        use std::collections::{BinaryHeap, HashMap, HashSet};
+
+        struct Ancestor {
+            stream_type: crate::types::StreamType,
+            difficulty: u64,
+            is_genesis: bool,
+            parents: Vec<Hash>,
+        }
+        // Bounds the walk; deterministic because the visit order is.
+        const MAX_VISITS: usize = 8 * (crate::pow::DAA_WINDOW + 1);
+
+        let data = self.blocks_read();
+        let lookup = |hash: &Hash| -> Option<(u64, Ancestor)> {
+            let from = |b: &Block| {
+                (
+                    b.header.timestamp,
+                    Ancestor {
+                        stream_type: b.header.stream_type,
+                        difficulty: b.header.difficulty,
+                        is_genesis: b.header.block_number == 0,
+                        parents: b.header.parent_hashes.clone(),
+                    },
+                )
+            };
+            if let Some(&idx) = data.block_by_hash.get(hash) {
+                return Some(from(&data.blocks[idx]));
+            }
+            let db = self.database.as_ref()?;
+            let block = crate::storage::BlockStore::new(db).get(hash).ok()??;
+            Some(from(&block))
+        };
+
+        let mut frontier: BinaryHeap<(u64, Hash)> = BinaryHeap::new();
+        let mut pending: HashMap<Hash, Ancestor> = HashMap::new();
+        let mut seen: HashSet<Hash> = HashSet::new();
+        for parent in parent_hashes {
+            if seen.insert(*parent) {
+                let (ts, ancestor) = lookup(parent)?;
+                frontier.push((ts, *parent));
+                pending.insert(*parent, ancestor);
+            }
+        }
+
+        let mut window: Vec<(u64, Hash, u64)> = Vec::with_capacity(crate::pow::DAA_WINDOW + 1);
+        let mut visits = 0usize;
+        while let Some((ts, hash)) = frontier.pop() {
+            let ancestor = pending.remove(&hash)?;
+            if ancestor.stream_type == stream_type && !ancestor.is_genesis {
+                window.push((ts, hash, ancestor.difficulty));
+                if window.len() > crate::pow::DAA_WINDOW {
+                    break;
+                }
+            }
+            visits += 1;
+            if visits >= MAX_VISITS {
+                break;
+            }
+            for parent in &ancestor.parents {
+                if seen.insert(*parent) {
+                    let (pts, p) = lookup(parent)?;
+                    frontier.push((pts, *parent));
+                    pending.insert(*parent, p);
+                }
+            }
+        }
+
+        // Oldest first; ties broken by hash so every node orders the window the same way.
+        window.sort_unstable_by_key(|a| (a.0, a.1));
+        let window: Vec<(u64, u64)> = window.into_iter().map(|(ts, _, d)| (ts, d)).collect();
+        Some(crate::pow::lwma_next_difficulty(stream_type, &window))
+    }
+
     /// Proof-of-work and stream admission for blocks received from peers.
     ///
-    /// Difficulty is still the value the miner declares (see the PQ design doc for the
-    /// deterministic difficulty rule); this check ensures the hash actually meets it.
+    /// The declared difficulty must equal the consensus difficulty for the block's
+    /// ancestry (`expected_difficulty`), and the hash must meet it.
     fn validate_proof_of_work(&self, block: &Block) -> Result<(), BlockValidationError> {
         if block.header.block_number == 0 {
             // Each node builds genesis locally. A peer may only send that same block.
@@ -1839,7 +1928,21 @@ impl Blockchain {
             return Err(BlockValidationError::UnsupportedStream);
         }
         let difficulty = block.header.difficulty;
-        if difficulty == 0 || !crate::pow::meets_difficulty(&block.hash, difficulty) {
+        match self.expected_difficulty(&block.header.parent_hashes, block.header.stream_type) {
+            Some(expected) if expected != difficulty => {
+                return Err(BlockValidationError::UnexpectedDifficulty {
+                    declared: difficulty,
+                    expected,
+                });
+            }
+            Some(_) => {}
+            None => warn!(
+                "Block #{}: ancestry not fully available locally (checkpoint sync); \
+                 difficulty rule not checked, proof of work still is",
+                block.header.block_number
+            ),
+        }
+        if !crate::pow::meets_difficulty(&block.hash, difficulty) {
             return Err(BlockValidationError::InsufficientProofOfWork { difficulty });
         }
         Ok(())

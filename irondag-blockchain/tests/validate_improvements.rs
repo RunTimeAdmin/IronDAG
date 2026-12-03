@@ -5,123 +5,36 @@ use irondag::blockchain::{Block, BlockHeader, Transaction};
 use irondag::pow;
 use irondag::types::{Address, Hash, StreamType};
 
-#[tokio::test]
-async fn test_difficulty_damping_prevents_oscillation() {
-    println!("\n🧪 Testing difficulty adjustment damping...");
-    // NOTE: MAX_DIFFICULTY is capped at 16 for dev/testnet, so use values within that range
-
-    // Test 1: Extreme speedup (10x too fast) should increase difficulty
-    let new_diff = pow::adjust_difficulty(4, 10, 1); // Target 10s, actual 1s (10x too fast)
-    assert!(new_diff > 4, "Difficulty should increase");
-    assert!(new_diff <= 16, "Difficulty capped at MAX_DIFFICULTY=16");
-    println!(
-        "✅ Test 1 passed: 10x speedup → difficulty increase (capped at {})",
-        new_diff
-    );
-
-    // Test 2: Extreme slowdown (10x too slow) should decrease difficulty
-    let new_diff = pow::adjust_difficulty(8, 10, 100); // Target 10s, actual 100s (10x too slow)
-    assert!(new_diff < 8, "Difficulty should decrease");
-    assert!(new_diff >= 1, "Difficulty must be at least 1");
-    println!(
-        "✅ Test 2 passed: 10x slowdown → difficulty decrease to {}",
-        new_diff
-    );
-
-    // Test 3: Normal adjustment (2x speedup) should work normally
-    let new_diff = pow::adjust_difficulty(4, 10, 5); // Target 10s, actual 5s (2x too fast)
-    assert!(new_diff > 4, "Difficulty should increase");
-    println!(
-        "✅ Test 3 passed: 2x speedup → difficulty increase to {}",
-        new_diff
-    );
-
-    // Test 4: On-target should stay same
-    let new_diff = pow::adjust_difficulty(8, 10, 10); // Target 10s, actual 10s (on target)
-    assert_eq!(new_diff, 8, "On-target should keep difficulty same");
-    println!("✅ Test 4 passed: On-target → no change");
-
-    println!("✅ All damping tests passed! Difficulty adjustment prevents oscillation.\n");
-}
-
-#[tokio::test]
-async fn test_difficulty_moving_average() {
-    println!("\n🧪 Testing moving average difficulty adjustment...");
-    // NOTE: MAX_DIFFICULTY is capped at 16 for dev/testnet
-
-    // Test 1: On-target average
-    let recent_times = vec![8, 9, 10, 11, 12]; // Average = 10s (on target)
-    let new_diff = pow::adjust_difficulty_moving_average(8, 10, &recent_times);
-    assert_eq!(new_diff, 8, "On-target average should keep difficulty same");
-    println!("✅ Test 1 passed: On-target average → no change");
-
-    // Test 2: Fast blocks (average 3s, target 10s)
-    let recent_times = vec![1, 2, 3, 4, 5]; // Average = 3s (too fast)
-    let new_diff = pow::adjust_difficulty_moving_average(4, 10, &recent_times);
-    assert!(new_diff > 4, "Fast blocks should increase difficulty");
-    assert!(new_diff <= 16, "Should be capped at MAX_DIFFICULTY=16");
-    println!(
-        "✅ Test 2 passed: Fast blocks → difficulty increase to {}",
-        new_diff
-    );
-
-    // Test 3: Slow blocks (average 22s, target 10s)
-    let recent_times = vec![20, 21, 22, 23, 24]; // Average = 22s (too slow)
-    let new_diff = pow::adjust_difficulty_moving_average(8, 10, &recent_times);
-    assert!(new_diff < 8, "Slow blocks should decrease difficulty");
-    assert!(new_diff >= 1, "Difficulty must be at least 1");
-    println!(
-        "✅ Test 3 passed: Slow blocks → difficulty decrease to {}",
-        new_diff
-    );
-
-    // Test 4: Empty vector
-    let new_diff = pow::adjust_difficulty_moving_average(8, 10, &[]);
-    assert_eq!(new_diff, 8, "Empty vector should return current difficulty");
-    println!("✅ Test 4 passed: Empty vector → no change");
-
-    println!("✅ All moving average tests passed!\n");
-}
-
-#[tokio::test]
-async fn test_difficulty_adjustment_stability() {
-    println!("\n🧪 Testing difficulty adjustment stability (no oscillation)...");
-
-    // Simulate a sequence of blocks with varying times
-    // This tests that damping prevents wild swings
-    let mut difficulty = 8u64; // Within MAX_DIFFICULTY=16 cap
-    let target_time = 10u64;
-
-    // Sequence: fast, fast, slow, slow, on-target
-    let block_times = [5, 5, 20, 20, 10];
-
-    for (i, &actual_time) in block_times.iter().enumerate() {
-        let old_diff = difficulty;
-        difficulty = pow::adjust_difficulty(difficulty, target_time, actual_time);
-
-        println!(
-            "  Block {}: {}s (target: {}s) → difficulty {} → {}",
-            i + 1,
-            actual_time,
-            target_time,
-            old_diff,
-            difficulty
-        );
-
-        // Verify damping: difficulty should never change by more than 4x
-        let ratio = if old_diff > 0 {
-            (difficulty as f64) / (old_diff as f64)
-        } else {
-            1.0
-        };
+/// The LWMA difficulty adjustment converges to the target block time for a constant
+/// hashrate, starting from the initial difficulty. Solve times are the expected
+/// values (difficulty / hashrate), so the run is deterministic.
+#[test]
+fn test_lwma_converges_to_target_block_time() {
+    for (stream, hashrate) in [
+        (StreamType::StreamA, 2_000_000u64),
+        (StreamType::StreamB, 20_000u64),
+    ] {
+        let target = pow::target_block_time(stream);
+        let mut window: Vec<(u64, u64)> = Vec::new();
+        let mut now = 1_700_000_000u64;
+        let mut last_solvetime = 0u64;
+        for _ in 0..400 {
+            let difficulty = pow::lwma_next_difficulty(stream, &window);
+            last_solvetime = (difficulty / hashrate).max(1);
+            now += last_solvetime;
+            window.push((now, difficulty));
+            if window.len() > pow::DAA_WINDOW + 1 {
+                window.remove(0);
+            }
+        }
         assert!(
-            (0.25..=4.0).contains(&ratio),
-            "Difficulty change ratio {} should be between 0.25 and 4.0",
-            ratio
+            last_solvetime + 1 >= target && last_solvetime <= target + 1,
+            "{:?}: solve time {}s after 400 blocks, target {}s",
+            stream,
+            last_solvetime,
+            target
         );
     }
-
-    println!("✅ Stability test passed! Difficulty changes are bounded.\n");
 }
 
 // =============================================================================

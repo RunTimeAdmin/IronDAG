@@ -99,8 +99,11 @@ pub enum BlockValidationError {
     #[error("Block already exists")]
     DuplicateBlock,
 
-    #[error("Block hash does not meet its difficulty of {difficulty} bits")]
+    #[error("Block hash does not meet its difficulty of {difficulty}")]
     InsufficientProofOfWork { difficulty: u64 },
+
+    #[error("Block declares difficulty {declared}, consensus requires {expected}")]
+    UnexpectedDifficulty { declared: u64, expected: u64 },
 
     #[error("Blocks for this stream are not accepted from peers")]
     UnsupportedStream,
