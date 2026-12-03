@@ -1,31 +1,50 @@
 name: irondag
 
+# Local two-node network (miner + sync) plus the block explorer.
+#
+#   IRONDAG_API_KEY=<long random string> docker compose up --build
+#
+# Or put IRONDAG_API_KEY in a .env file next to this one (never commit it).
+# RPC is published on 127.0.0.1 only; send the key in the X-API-Key header:
+#   curl -H "X-API-Key: $IRONDAG_API_KEY" -H "Content-Type: application/json" \
+#        -d '{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":1}' http://127.0.0.1:8546
+#
+# Peers are given as IP:PORT (host names are not resolved), so each node has a
+# fixed address on the irondag network.
+
+x-node-env: &node-env
+  IRONDAG_API_KEY: ${IRONDAG_API_KEY:?Set IRONDAG_API_KEY (for example in .env)}
+
 services:
   miner:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: irondag-miner
+    container_name: irondag-miner   # the explorer's nginx proxies /rpc to this name
     ports:
-      - "8080:8080"   # P2P
-      - "8546:8546"   # RPC  →  curl http://localhost:8546
+      - "8080:8080/udp"             # P2P (QUIC)
+      - "127.0.0.1:8546:8546"       # RPC, host loopback only
     volumes:
-      - miner-data:/data
+      - miner-data:/app/data
+    environment: *node-env
     command:
       - "--port"
       - "8080"
       - "--rpc-port"
       - "8546"
+      - "--rpc-bind"
+      - "0.0.0.0"
       - "--data-dir"
-      - "/data"
-      - "--mine"
+      - "data"
       - "--chain-id"
       - "11567"
       - "--miner-address"
       - "6fbEAdBE02D54fC1e61f15A193b7D23cDF6e56a7"
-      - "--rpc-no-auth"
+      - "--advertise"
+      - "172.28.0.10:8080"
     networks:
-      - irondag
+      irondag:
+        ipv4_address: 172.28.0.10
     restart: unless-stopped
 
   explorer:
@@ -34,7 +53,7 @@ services:
       dockerfile: Dockerfile
     container_name: irondag-explorer
     ports:
-      - "3000:80"
+      - "127.0.0.1:3000:80"
     depends_on:
       - miner
     networks:
@@ -47,29 +66,32 @@ services:
       dockerfile: Dockerfile
     container_name: irondag-sync
     ports:
-      - "8081:8080"   # P2P
-      - "8547:8546"   # RPC  →  curl http://localhost:8547
+      - "8081:8080/udp"             # P2P (QUIC)
+      - "127.0.0.1:8547:8546"       # RPC, host loopback only
     volumes:
-      - sync-data:/data
+      - sync-data:/app/data
+    environment: *node-env
     command:
       - "--port"
       - "8080"
       - "--rpc-port"
       - "8546"
+      - "--rpc-bind"
+      - "0.0.0.0"
       - "--data-dir"
-      - "/data"
+      - "data"
       - "--no-mining"
       - "--chain-id"
       - "11567"
-      - "--miner-address"
-      - "6fbEAdBE02D54fC1e61f15A193b7D23cDF6e56a7"
       - "--peer"
-      - "miner:8080"
-      - "--rpc-no-auth"
+      - "172.28.0.10:8080"
+      - "--advertise"
+      - "172.28.0.11:8080"
+    networks:
+      irondag:
+        ipv4_address: 172.28.0.11
     depends_on:
       - miner
-    networks:
-      - irondag
     restart: unless-stopped
 
 volumes:
@@ -79,3 +101,6 @@ volumes:
 networks:
   irondag:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

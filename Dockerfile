@@ -30,12 +30,15 @@ WORKDIR /app
 
 COPY --from=builder /app/irondag-blockchain/target/release/irondagd /app/irondagd
 
-RUN mkdir -p /data
+# --data-dir only accepts relative paths, so data lives in /app/data (mount a volume there).
+RUN mkdir -p /app/data
 
-EXPOSE 8080 8546 9090
+# P2P is QUIC over UDP; JSON-RPC (and /metrics) is TCP. Start the node with
+# --rpc-bind 0.0.0.0 to reach RPC from outside the container.
+EXPOSE 8080/udp 8546/tcp
 
 RUN addgroup --system irondag && adduser --system --ingroup irondag irondag
-RUN chown -R irondag:irondag /app /data
+RUN chown -R irondag:irondag /app
 USER irondag
 
 ENTRYPOINT ["/app/irondagd"]
