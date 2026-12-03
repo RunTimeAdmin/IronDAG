@@ -64,6 +64,9 @@ const RPC_MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024;
 /// Maximum batch request size (100 requests)
 const RPC_MAX_BATCH_SIZE: usize = 100;
 
+/// Reply for the removed key-handling methods. The node never holds account secrets.
+const CLIENT_SIDE_KEYS_MESSAGE: &str = "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction";
+
 /// Hex address length constant (0x + 40 hex chars = 42 chars)
 /// Used for Ethereum address validation: 2 (0x prefix) + 20 bytes * 2 (hex) = 42
 const HEX_ADDRESS_LEN: usize = 42;
@@ -504,8 +507,6 @@ pub struct RpcServer {
         Option<Arc<tokio::sync::RwLock<crate::recurring::RecurringTransactionManager>>>,
     /// Stop-loss manager
     stop_loss_manager: Option<Arc<tokio::sync::RwLock<crate::stop_loss::StopLossManager>>>,
-    /// PQ keystore for post-quantum transaction signing (maps address to PQ account)
-    pq_keystore: Option<std::collections::HashMap<Address, crate::pqc::PqAccountExport>>,
     /// Privacy manager
     #[cfg(feature = "privacy")]
     privacy_manager: RwLock<Option<Arc<tokio::sync::RwLock<crate::privacy::PrivacyManager>>>>,
@@ -621,7 +622,6 @@ impl RpcServer {
             vrf_manager: None,
             recurring_manager: None,
             stop_loss_manager: None,
-            pq_keystore: None,
             #[cfg(feature = "privacy")]
             privacy_manager: RwLock::new(None),
             #[cfg(feature = "privacy")]
@@ -727,7 +727,6 @@ impl RpcServer {
             vrf_manager: None,
             recurring_manager: None,
             stop_loss_manager: None,
-            pq_keystore: None,
             #[cfg(feature = "privacy")]
             privacy_manager: RwLock::new(None),
             #[cfg(feature = "privacy")]
@@ -817,7 +816,6 @@ impl RpcServer {
             vrf_manager: None,
             recurring_manager: None,
             stop_loss_manager: None,
-            pq_keystore: None,
             #[cfg(feature = "privacy")]
             privacy_manager: RwLock::new(None),
             #[cfg(feature = "privacy")]
@@ -919,7 +917,6 @@ impl RpcServer {
             vrf_manager: None,
             recurring_manager: None,
             stop_loss_manager: None,
-            pq_keystore: None,
             #[cfg(feature = "privacy")]
             privacy_manager: RwLock::new(None),
             #[cfg(feature = "privacy")]
@@ -1571,20 +1568,17 @@ impl RpcServer {
             "irondag_enableLightClientMode" => {
                 self.irondag_enable_light_client_mode(request.params).await
             }
-            // Disabled: the node generated the key and discarded the secret, so any funds
-            // sent to the returned address were lost. Keys must be generated client-side.
-            "irondag_generatePqAccount" => Err(JsonRpcError {
+            // Removed: the node never holds account secrets. Keys are generated and
+            // transactions signed client-side, then submitted as raw transactions.
+            "irondag_generatePqAccount"
+            | "irondag_exportPqKey"
+            | "irondag_importPqKey"
+            | "irondag_createPqTransaction" => Err(JsonRpcError {
                 code: -32601,
-                message: "Generate PQ keys client-side (desktop wallet or CLI);                           the node never holds account secrets"
-                    .to_string(),
+                message: CLIENT_SIDE_KEYS_MESSAGE.to_string(),
                 data: None,
             }),
             "irondag_getPqAccountType" => self.irondag_get_pq_account_type(request.params).await,
-            "irondag_exportPqKey" => self.irondag_export_pq_key(request.params).await,
-            "irondag_importPqKey" => self.irondag_import_pq_key(request.params).await,
-            "irondag_createPqTransaction" => {
-                self.irondag_create_pq_transaction(request.params).await
-            }
             "irondag_addSecurityPolicy" => self.irondag_add_security_policy(request.params).await,
             "irondag_removeSecurityPolicy" => {
                 self.irondag_remove_security_policy(request.params).await
@@ -4357,43 +4351,6 @@ impl RpcServer {
         }))
     }
 
-    /// irondag_generatePqAccount - Generate a new PQ account
-    #[allow(dead_code)] // Disabled: see the dispatch entry.
-    async fn irondag_generate_pq_account(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-        let algorithm = params
-            .as_array()
-            .and_then(|arr| arr.get(0))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid algorithm parameter".to_string(),
-                data: None,
-            })?;
-
-        let account =
-            crate::pqc::tooling::generate_pq_account(algorithm).map_err(|e| JsonRpcError {
-                code: -32603,
-                message: format!("Failed to generate PQ account: {}", e),
-                data: None,
-            })?;
-        // CRIT-01 FIX: Secret key is NOT returned in response to prevent leaks.
-        // The secret key must be stored securely by the caller immediately after generation.
-        Ok(serde_json::json!({
-            "address": format!("0x{}", hex::encode(account.address())),
-            "public_key": format!("0x{}", hex::encode(account.public_key())),
-            "account_type": format!("{:?}", account.account_type()),
-            "message": "Secret key must be stored securely by the caller immediately after generation. It is NOT returned in this response for security reasons.",
-        }))
-    }
-
     /// irondag_getPqAccountType - Get PQ account type from a transaction
     async fn irondag_get_pq_account_type(
         &self,
@@ -4425,147 +4382,6 @@ impl RpcServer {
             }
         }
         Ok(Value::Null)
-    }
-
-    /// irondag_exportPqKey - Export PQ account keys (disabled for security)
-    async fn irondag_export_pq_key(&self, _params: Option<Value>) -> Result<Value, JsonRpcError> {
-        Err(JsonRpcError {
-            code: -32603,
-            message: "Key export disabled for security reasons".to_string(),
-            data: None,
-        })
-    }
-
-    /// irondag_importPqKey - Import PQ account keys (disabled for security)
-    async fn irondag_import_pq_key(&self, _params: Option<Value>) -> Result<Value, JsonRpcError> {
-        Err(JsonRpcError {
-            code: -32603,
-            message: "Key import disabled for security reasons".to_string(),
-            data: None,
-        })
-    }
-
-    /// irondag_createPqTransaction - Create a PQ-signed transaction
-    async fn irondag_create_pq_transaction(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let params_array = params.as_array().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params format".to_string(),
-            data: None,
-        })?;
-
-        // Parse transaction parameters
-        let from_str = params_array
-            .get(0)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid from address".to_string(),
-                data: None,
-            })?;
-        let from = parse_address(from_str)?;
-
-        let to_str = params_array
-            .get(1)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid to address".to_string(),
-                data: None,
-            })?;
-        let to = parse_address(to_str)?;
-
-        let value_str = params_array
-            .get(2)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid value".to_string(),
-                data: None,
-            })?;
-        let value = parse_hex_number(value_str)? as u128;
-
-        let fee_str = params_array
-            .get(3)
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x0");
-        let fee = parse_hex_number(fee_str)? as u128;
-
-        let nonce = params_array.get(4).and_then(|v| v.as_u64()).unwrap_or(0);
-
-        let _algorithm = params_array
-            .get(5)
-            .and_then(|v| v.as_str())
-            .unwrap_or("Dilithium3");
-
-        // Get current nonce
-        let current_nonce = self.accounts_cache.get(&from).map(|s| s.nonce).unwrap_or(0);
-        let final_nonce = if current_nonce > nonce {
-            current_nonce
-        } else {
-            nonce
-        };
-
-        // Look up PQ keypair from keystore using the from address
-        // TODO: Implement PQ keystore integration
-        // For now, return an error indicating the key must be pre-generated
-        let account_export = self
-            .pq_keystore
-            .as_ref()
-            .and_then(|keystore| keystore.get(&from))
-            .ok_or_else(|| JsonRpcError {
-                code: -32000,
-                message: format!(
-                    "PQ keypair not found for address {}. Generate via irondag_generatePqAccount first",
-                    hex::encode(from)
-                ),
-                data: None,
-            })?;
-
-        // Convert PqAccountExport to PqAccount for transaction creation
-        let account = crate::pqc::accounts::PqAccount::from_keypair(
-            account_export.account_type,
-            account_export.secret_key.clone(),
-            account_export.public_key.clone(),
-        )
-        .map_err(|e| JsonRpcError {
-            code: -32603,
-            message: format!("Failed to reconstruct PQ account: {}", e),
-            data: None,
-        })?;
-
-        // Create transaction using the looked-up account
-        let tx = crate::pqc::tooling::create_pq_transaction(
-            &account,
-            to,
-            value,
-            fee,
-            final_nonce,
-            vec![], // Empty data
-        )
-        .map_err(|e| JsonRpcError {
-            code: -32603,
-            message: format!("Failed to create PQ transaction: {}", e),
-            data: None,
-        })?;
-
-        Ok(serde_json::json!({
-            "hash": format!("0x{}", hex::encode(tx.hash)),
-            "from": format!("0x{}", hex::encode(tx.from)),
-            "to": format!("0x{}", hex::encode(tx.to)),
-            "value": format!("0x{:x}", tx.value),
-            "fee": format!("0x{:x}", tx.fee),
-            "nonce": format!("0x{:x}", tx.nonce),
-            "has_pq_signature": tx.pq_signature.is_some(),
-        }))
     }
 
     /// irondag_getCrossShardTransaction - Get cross-shard transaction details

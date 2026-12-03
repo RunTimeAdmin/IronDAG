@@ -807,7 +807,7 @@ These methods still exist but always return error `-32601`:
 |--------|---------------|--------|
 | `irondag_faucet` | "Faucet minting is disabled: request testnet IDAG from the faucet service, which sends signed transfers" | The old faucet wrote balances directly, minting coins outside consensus that other nodes never saw |
 | `irondag_registerSponsorPolicy` | "Gas sponsorship is disabled pending a consensus-level redesign" | Registration never proved the sponsor consented, and policies were node-local. Consensus rejects sponsored transactions until the sponsor signs inside the transaction |
-| `irondag_generatePqAccount` | "Generate PQ keys client-side (desktop wallet or CLI); the node never holds account secrets" | The node generated the key and discarded the secret, so funds sent to the returned address were lost |
+| `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey`, `irondag_createPqTransaction` | "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction" | The node never holds account secrets. Key generation discarded the secret (funds sent to the address were lost), and signing would have needed user keys on the node |
 | `irondag_addTestBlock`, `irondag_createTestTransaction` | "Method not available in production build" | Test-only |
 
 ---

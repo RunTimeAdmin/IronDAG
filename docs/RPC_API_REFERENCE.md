@@ -527,13 +527,7 @@ Enables light client mode.
 
 ### Post-Quantum Account Methods
 
-#### irondag_generatePqAccount
-Generates a post-quantum secure account.
-
-**Parameters**:
-- `accountType`: String ("dilithium", "falcon", "sphincs")
-
-**Returns**: `Object` - Address and public key
+The node does not generate, store, export, import or sign with account keys. `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey` and `irondag_createPqTransaction` return error `-32601`. Generate keys and sign in the IronDAG desktop wallet, then submit with `irondag_sendRawTransaction`.
 
 #### irondag_getPqAccountType
 Returns PQ account type.
@@ -542,35 +536,6 @@ Returns PQ account type.
 - `address`: String
 
 **Returns**: `String` - Account type or null
-
-#### irondag_exportPqKey
-Exports PQ private key (encrypted).
-
-**Parameters**:
-- `address`: String
-- `password`: String
-
-**Returns**: `String` - Encrypted key
-
-#### irondag_importPqKey
-Imports PQ private key.
-
-**Parameters**:
-- `encryptedKey`: String
-- `password`: String
-
-**Returns**: `Object` - Import result
-
-#### irondag_createPqTransaction
-Creates a PQ-signed transaction.
-
-**Parameters**:
-- `from`: String
-- `to`: String
-- `value`: String (hex)
-- `data`: String (hex, optional)
-
-**Returns**: `Object` - Signed transaction
 
 ### Security Policy Methods
 
