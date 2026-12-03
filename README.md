@@ -4,15 +4,15 @@
 
 ![IronDAG Logo](brand-assets/logos/irondag_project_logo.png)
 
-**Post-Quantum AI-Native Layer 1 Blockchain**
+**Post-Quantum Layer 1 BlockDAG**
 
 [![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL--1.1-lightgrey.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.75+-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.90+-orange.svg)](https://www.rust-lang.org/)
 [![EVM Compatible](https://img.shields.io/badge/EVM-Compatible-blue.svg)](https://ethereum.org/)
 [![Chain ID](https://img.shields.io/badge/Chain%20ID-11567-purple.svg)](https://irondag.io)
-[![Status](https://img.shields.io/badge/Status-Testnet_paused%2C_relaunch_in_progress-orange.svg)](https://irondag.io)
+[![Status](https://img.shields.io/badge/Status-Testnet_retired%2C_relaunch_in_progress-orange.svg)](https://irondag.io)
 
-[Website (paused notice)](https://irondag.io) &nbsp;|&nbsp; [Whitepaper](IronDAG_WHITEPAPER.md) &nbsp;|&nbsp; [Wiki](https://github.com/RunTimeAdmin/IronDAG/wiki)
+[Website (paused notice)](https://irondag.io) &nbsp;|&nbsp; [Whitepaper](IronDAG_WHITEPAPER.md) &nbsp;|&nbsp; [Wiki](wiki/Home.md)
 
 </div>
 
@@ -20,18 +20,18 @@
 
 ## Overview
 
-**IronDAG** is an industrial-strength Layer 1 blockchain built for the post-quantum era — combining GhostDAG parallel consensus with BraidCore dual-stream mining and full EVM compatibility.
+**IronDAG** is a Layer 1 blockchain that accepts only post-quantum transaction signatures. It combines GhostDAG parallel consensus with BraidCore dual-stream mining and an EVM.
 
 | Field | Value |
 |-------|-------|
 | **Ticker** | $IDAG |
-| **Max Supply** | 10,000,000,000 IDAG (10B); 70% mining, 30% genesis (vested) |
+| **Max Supply** | 10,000,000,000 IDAG (10B, hard cap in code); planned split 70% mining, 30% genesis (vested) |
 | **Chain ID** | 11567 |
-| **Consensus** | GhostDAG (BlockDAG — parallel block production) |
+| **Consensus** | GhostDAG (BlockDAG, parallel block production) |
 | **Mining** | BraidCore: Stream A (Blake3, ~10s, 50 IDAG) + Stream B (B3MemHash, ~5s, 25 IDAG) |
-| **Smart Contracts** | Full EVM compatibility via SputnikVM |
+| **Smart Contracts** | EVM via SputnikVM (evm 0.41, Shanghai rules) |
 | **Security** | Post-quantum signatures only: FIPS 204 ML-DSA-65 (default), FIPS 205 SLH-DSA-SHA2-192s · FIPS 203 ML-KEM-768 P2P key exchange |
-| **Fee Model** | 50% of transaction fees burned per block |
+| **Fee Model** | Base fee fully burned; priority fee split 50% burned, 50% to the miner |
 
 ---
 
@@ -41,26 +41,26 @@ BraidCore is IronDAG's dual-stream parallel mining architecture. Two independent
 
 | Stream | Algorithm | Target Block Time | Reward | Hardware |
 |--------|-----------|-------------------|--------|----------|
-| **Stream A** | Blake3 | ~10 seconds | 50 IDAG | CPU / GPU |
-| **Stream B** | B3MemHash (SIMD, 256KB memory-hard) | ~5 seconds | 25 IDAG | CPU (memory-bound) |
+| **Stream A** | Blake3 | ~10 seconds | 50 IDAG | CPU |
+| **Stream B** | B3MemHash (SIMD, 256 KB buffer) | ~5 seconds | 25 IDAG | CPU |
 
-Both streams are actively mining on testnet. Full GPU / ASIC differentiation is planned for mainnet.
+Both streams run by default; `--single-stream` mines Stream A only. Block difficulty is a consensus rule (design item D1): difficulty is the expected number of hashes, set by an LWMA over the stream's recent blocks in the block's ancestry, so miners cannot choose it. B3MemHash is not yet memory-hard (open item D7). Stream C blocks are rejected from peers. Block rewards halve every 12,614,400 blocks.
 
 ---
 
 ## Technical Highlights
 
-- **GhostDAG Consensus** — DAG-based consensus allowing parallel block production with blue-score finality
-- **EVM Compatible** — Deploy and call Solidity contracts. Transactions must be signed with a post-quantum key, so MetaMask and other ECDSA wallets can read state but cannot send transactions.
-- **SIMD-Accelerated Mining** — AVX2/SSE2 optimized B3MemHash for Stream B
-- **Post-Quantum Signatures** — Consensus accepts only ML-DSA-65 (FIPS 204) or SLH-DSA-SHA2-192s (FIPS 205) transaction signatures, and every block carries the miner's ML-DSA-65 signature. ML-KEM-768 (FIPS 203) is used for P2P key exchange; peer authentication is not yet post-quantum. See [the PQ threat model](docs/POST_QUANTUM_THREAT_MODEL.md) for what is and is not covered.
-- **Verkle State Proofs (experimental, off by default)** — KZG commitments on BN254. Pairing-based, so not quantum resistant; to be replaced with hash-based commitments.
-- **Account Abstraction (ERC-4337)** — Smart contract wallets with flexible signature schemes and gas sponsorship
-- **Privacy Layer (experimental, off by default)** — Groth16 zk-SNARKs on BN254. Not quantum resistant.
-- **Parallel EVM Execution** — Multi-threaded transaction execution with conflict detection and automatic retry
-- **Horizontal Sharding** — Phase 1–6 complete; cross-shard transaction routing and unified stream sources
-- **Gossip Protocol** — Seen-set deduplication, random fanout relay, compact blocks, latency-aware routing
-- **Desktop Wallet** — Tauri-based native wallet for Windows, macOS, and Linux
+- **GhostDAG Consensus**: DAG-based consensus allowing parallel block production with blue-score ordering
+- **EVM Compatible**: Deploy and call Solidity contracts. Transactions must be signed with a post-quantum key, so MetaMask and other ECDSA wallets can read state but cannot send transactions.
+- **SIMD-Accelerated Mining**: AVX2/SSE2 optimized B3MemHash for Stream B
+- **Post-Quantum Signatures**: Consensus accepts only ML-DSA-65 (FIPS 204) or SLH-DSA-SHA2-192s (FIPS 205) transaction signatures; ECDSA and Ed25519 are rejected. Every non-genesis block carries the miner's post-quantum signature (nodes sign with ML-DSA-65). ML-KEM-768 (FIPS 203) is used for P2P key exchange, but P2P peers are not yet authenticated (open item D5). See [the PQ threat model](docs/POST_QUANTUM_THREAT_MODEL.md) for what is and is not covered.
+- **Verkle State Proofs (experimental, off by default)**: KZG commitments on BN254. Pairing-based, so not quantum resistant; to be replaced with hash-based commitments.
+- **Account Abstraction (native, not ERC-4337)**: Smart contract wallets with multisig, social recovery and batched transactions. Gas sponsorship is disabled pending a consensus-level redesign.
+- **Privacy Layer (experimental, off by default)**: Groth16 zk-SNARKs on BN254, behind the `privacy` cargo feature. Not quantum resistant.
+- **Parallel EVM Execution**: Multi-threaded transaction execution with conflict detection and automatic retry
+- **Horizontal Sharding (off by default)**: Shard assignment and cross-shard transaction routing; `irondagd` does not enable it
+- **Gossip Protocol**: Seen-set deduplication, random fanout relay, compact blocks, latency-aware routing
+- **Desktop Wallet**: Tauri-based native wallet for Windows, macOS, and Linux; signs with ML-DSA-65 (default) or SLH-DSA
 
 ---
 
@@ -68,14 +68,14 @@ Both streams are actively mining on testnet. Full GPU / ASIC differentiation is 
 
 ### Prerequisites
 
-- **Rust** 1.75+ ([Install](https://rustup.rs))
+- **Rust** 1.90+ ([Install](https://rustup.rs))
 - **protoc** (Protocol Buffers compiler): [Install on Windows](docs/INSTALL_PROTOC.md)
-- **Node.js** 18+ (for the explorer and tooling)
+- **Node.js** 20.19+ (optional, for the explorer and desktop wallet front ends)
 - **Foundry** (optional, for Solidity tests): [Install Forge on Windows](docs/INSTALL_FORGE.md)
 
 ### Dev Setup
 
-After cloning, run the setup script to enable git hooks (prevents accidental IP leaks in docs):
+After cloning, run the setup script to enable git hooks (the pre-commit hook blocks IP addresses in staged Markdown files):
 
 ```bash
 # Linux/macOS
@@ -92,22 +92,28 @@ git clone https://github.com/RunTimeAdmin/IronDAG.git
 cd IronDAG/irondag-blockchain
 
 cargo build --release
-cargo run --release --bin node -- --port 9090
+cargo run --release --bin irondagd
 ```
 
-To stop all IronDAG processes and free ports for rebuilds:
+Mining is on by default (`--disable-mining` turns it off). The node prints an RPC API key at startup; send it in the `X-API-Key` header for every RPC method except a few public reads such as `eth_chainId` and `eth_blockNumber`. Set a fixed key with `--rpc-api-key` or `IRONDAG_API_KEY`.
 
-```powershell
-.\scripts\stop_local_nodes.ps1
+To stop the node and free its ports:
+
+```bash
+# Windows (PowerShell)
+Stop-Process -Name irondagd
+
+# Linux/macOS
+pkill irondagd
 ```
 
 ### Connect MetaMask (read-only)
 
-IronDAG accepts only post-quantum transaction signatures, so MetaMask can show balances and call view functions but cannot send transactions. Use the IronDAG wallet or CLI to sign.
+IronDAG accepts only post-quantum transaction signatures, so MetaMask can show balances and call view functions but cannot send transactions. Use the IronDAG desktop wallet to sign. MetaMask cannot send the API key header, so it only reads from a local node started with `--rpc-no-auth` (development only).
 
 | Setting | Value |
 |---------|-------|
-| Network Name | IronDAG Testnet |
+| Network Name | IronDAG Local |
 | RPC URL | `http://localhost:8546` |
 | Chain ID | `11567` |
 | Currency Symbol | `IDAG` |
@@ -115,28 +121,31 @@ IronDAG accepts only post-quantum transaction signatures, so MetaMask can show b
 ### CLI Reference
 
 **Network & Discovery:**
-- `--port <PORT>` — P2P port (default: 8080)
-- `--rpc-port <PORT>` — JSON-RPC port (default: 8546)
-- `--bootstrap-peer <ADDR>` — Initial peer (IP:PORT)
-- `--advertise <ADDR>` — Public address for P2P handshake
-- `--max-peers <N>` — Peer limit (default: 50)
+- `--port <PORT>`: P2P port, UDP/QUIC (default: 8080)
+- `--rpc-port <PORT>`: JSON-RPC port (default: 8546)
+- `--bootstrap-peer <ADDR>`: Initial peer (IP:PORT)
+- `--advertise <ADDR>`: Public address for P2P handshake
+- `--max-peers <N>`: Peer limit (default: 50)
 
 **Mining:**
-- `--miner-address <HEX>` — Reward address (40 hex chars, optional 0x prefix)
-- `--disable-mining` — Start without mining
-- `--single-stream` — Mine Stream A only
-- `--enable-stream-c` — Enable ZK proving stream (experimental)
+- `--miner-address <HEX>`: Reward address (40 hex chars, optional 0x prefix)
+- `--disable-mining` (alias `--no-mining`): Start without mining (mining is on by default)
+- `--single-stream`: Mine Stream A only
+- `--enable-stream-c`: Enable the ZK proving stream (experimental; peers reject Stream C blocks)
 
 **Security & TLS:**
-- `--tls-cert <PATH>` — TLS certificate for HTTPS RPC
-- `--tls-key <PATH>` — TLS private key
-- `--data-dir <PATH>` — Blockchain data directory
+- `--tls-cert <PATH>`: TLS certificate for HTTPS RPC
+- `--tls-key <PATH>`: TLS private key
+- `--rpc-api-key <KEY>`: Fixed RPC API key (also `IRONDAG_API_KEY`)
+- `--rpc-no-auth`: Disable RPC authentication (development only)
+- `--data-dir <PATH>`: Blockchain data directory (default: `data`; relative paths only)
 
 **Chain Configuration:**
-- `--chain-id <ID>` — EIP-155 chain ID (default: 11567)
-- `--genesis-file <PATH>` — Custom genesis allocations (JSON)
+- `--chain-id <ID>`: EIP-155 chain ID (default: 11567)
+- `--genesis-file <PATH>`: Custom genesis allocations (JSON)
+- `--config <PATH>`: Load settings from a TOML file
 
-Run `irondag-node --help` for the full reference.
+Run `irondagd --help` for the full reference.
 
 ---
 
@@ -146,14 +155,16 @@ Run `irondag-node --help` for the full reference.
 IronDAG/
 ├── irondag-blockchain/     # Rust blockchain node
 │   └── src/
+│       ├── bin/node.rs     # irondagd node binary
 │       ├── blockchain/     # Core blockchain logic
 │       ├── consensus/      # GhostDAG consensus
 │       ├── evm/            # EVM integration (SputnikVM)
-│       ├── mining/         # BraidCore mining (Stream A + B)
-│       ├── network/        # P2P networking (QUIC + Noise)
+│       ├── mining.rs       # BraidCore mining (Stream A + B)
+│       ├── pow.rs          # Blake3 and B3MemHash proof of work
+│       ├── network/        # P2P networking (QUIC, TLS 1.3, ML-KEM-768)
 │       ├── sharding/       # Horizontal sharding
 │       ├── security/       # Rule-based fraud detection
-│       └── rpc/            # JSON-RPC API
+│       └── rpc/            # gRPC servers and RPC rate limiting (JSON-RPC is rpc.rs)
 ├── irondag-explorer-frontend/  # React+Vite block explorer
 ├── irondag-desktop/        # Tauri desktop wallet
 ├── contracts/              # Solidity smart contracts
@@ -169,23 +180,24 @@ IronDAG/
 |----------|-------------|
 | [Whitepaper](IronDAG_WHITEPAPER.md) | Technical vision and architecture |
 | [Tokenomics](TOKENOMICS.md) | $IDAG economics: 10B supply, 70/30 split, BraidCore emission, fee burn |
-| [API Reference](JSON_RPC_API_GUIDE.md) | JSON-RPC API (30+ methods, irondag_ namespace) |
-| [Node Setup](NODE_QUICK_START.md) | Running a node |
-| [MetaMask Guide](METAMASK_CONNECTION_GUIDE.md) | Wallet connection |
-| [Wiki](https://github.com/RunTimeAdmin/IronDAG/wiki) | Full documentation |
+| [API Reference](wiki/API-Reference.md) | JSON-RPC API (`eth_` and `irondag_` namespaces) |
+| [Getting Started](wiki/Getting-Started.md) | Building and running a node |
+| [PQ Threat Model](docs/POST_QUANTUM_THREAT_MODEL.md) | Post-quantum coverage and open design items |
+| [Security Policy](SECURITY.md) | Reporting vulnerabilities |
+| [Wiki](wiki/Home.md) | Full documentation |
 
 ---
 
 ## Testnet
 
-The public testnet is paused and being relaunched with post-quantum-only signatures. When it ran, it was a two-node network with both BraidCore streams active:
+The public testnet is retired and a relaunch with post-quantum-only signatures is in progress. There is no public RPC endpoint or explorer right now. When it ran, it was a two-node network with both BraidCore streams active:
 
 | Component | Details |
 |-----------|---------|
 | **Nodes** | Primary miner + sync node |
-| **Explorer** | Offline while the testnet is paused |
-| **Faucet** | Disabled in the node; a funded-account faucet service is planned for the relaunch |
-| **P2P Transport** | QUIC with ML-KEM-768 (FIPS 203) key exchange (peer authentication not yet post-quantum) |
+| **Explorer** | Offline while the testnet is retired |
+| **Faucet** | Disabled in the node |
+| **P2P Transport** | QUIC with ML-KEM-768 (FIPS 203) key exchange; peers are not yet authenticated |
 
 ---
 
@@ -193,25 +205,26 @@ The public testnet is paused and being relaunched with post-quantum-only signatu
 
 | Component | Status |
 |-----------|--------|
-| Core Blockchain (GhostDAG + BraidCore) | ✅ Operational |
-| Stream A Mining (Blake3) | ✅ Active on testnet |
-| Stream B Mining (B3MemHash) | ✅ Active on testnet |
-| EVM (SputnikVM) | ✅ Full Ethereum compatibility |
+| Core Blockchain (GhostDAG + BraidCore) | ✅ Operational on local nodes |
+| Stream A Mining (Blake3) | ✅ Implemented, 10s target |
+| Stream B Mining (B3MemHash) | ✅ Implemented, 5s target; not yet memory-hard (D7) |
+| Consensus Difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
+| EVM (SputnikVM) | ✅ evm 0.41, Shanghai rules |
 | Parallel EVM Execution | ✅ Multi-threaded with conflict detection |
 | Verkle State Proofs | ⚠️ Experimental, off by default; KZG on BN254 is not quantum resistant |
-| P2P (Noise Protocol XX) | ✅ Encrypted, all 6 hardening items complete |
-| JSON-RPC API | ✅ 30+ methods, irondag_ namespace, TLS |
-| gRPC API | ✅ v1 + v2 (3.3x faster binary-optimized) |
+| P2P (QUIC, TLS 1.3 + ML-KEM-768) | ⚠️ Encrypted; peers not yet authenticated (D5) |
+| JSON-RPC API | ✅ 30+ methods, irondag_ namespace, API key auth, optional TLS; faucet, sponsor-policy registration and server-side key generation disabled |
+| gRPC API | ⚠️ v1 binds localhost (loopback) only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
-| Horizontal Sharding | ✅ Phase 1–6 complete |
-| Account Abstraction (ERC-4337) | ✅ Complete |
+| Horizontal Sharding | ⚠️ Implemented, off by default |
+| Account Abstraction (native) | ✅ Wallets, multisig, social recovery, batches; gas sponsorship disabled |
 | Privacy Layer | ⚠️ Feature-flagged; Groth16 on BN254 is not quantum resistant |
-| ZK Proving (Stream C) | ⚠️ Experimental — Groth16 integrated, soft verification |
-| Block Explorer | ⏸️ Offline while the testnet is paused |
-| Desktop Wallet | ✅ v0.2.0 — encrypted keystore, auto-updater |
+| ZK Proving (Stream C) | ⚠️ Experimental, off by default; peers reject Stream C blocks |
+| Block Explorer | ⏸️ No public explorer while the testnet is retired |
+| Desktop Wallet | ✅ v0.2.0: ML-DSA-65 or SLH-DSA signing, encrypted keystore (format v2), auto-updater |
 | External Security Audit | Pending |
 
-> **Note:** This is alpha/testnet software. Not production-ready.
+> **Note:** This is alpha software. Not production-ready. Open security items are tracked in [docs/POST_QUANTUM_THREAT_MODEL.md](docs/POST_QUANTUM_THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -219,11 +232,11 @@ The public testnet is paused and being relaunched with post-quantum-only signatu
 
 | Metric | Value |
 |--------|-------|
-| **Max Supply** | 10,000,000,000 IDAG |
-| **Mining Emission** | 70% (~30-year smooth decay) |
-| **Genesis (vested)** | 30% — Ecosystem 8%, IKO 7%, Team 5%, Dev 4%, Liquidity 3%, Marketing 2%, Treasury 1% |
+| **Max Supply** | 10,000,000,000 IDAG (enforced in code) |
+| **Mining Emission** | 70% planned. The current node halves block rewards every 12,614,400 blocks; [TOKENOMICS.md](TOKENOMICS.md) describes a smooth monthly decay planned for mainnet |
+| **Genesis (vested)** | 30%: Ecosystem 8%, IKO 7%, Team 5%, Dev 4%, Liquidity 3%, Marketing 2%, Treasury 1% |
 | **TGE Circulating** | ~1.4% of supply |
-| **Fee Burn** | 50% of transaction fees per block |
+| **Fee Burn** | Base fee fully burned; 50% of the priority fee burned |
 
 See [TOKENOMICS.md](TOKENOMICS.md) for full allocations, vesting schedule, and IKO details.
 
@@ -237,19 +250,20 @@ Contributions are welcome. Please see [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_
 
 ## Community
 
-- **Website**: [irondag.io](https://irondag.io) (currently a "development paused" notice)
-- **Explorer**: offline while the testnet is paused
+- **Website**: [irondag.io](https://irondag.io) (currently a "paused, relaunch coming" notice)
+- **Explorer**: offline while the testnet is retired
 - **GitHub**: [RunTimeAdmin/IronDAG](https://github.com/RunTimeAdmin/IronDAG)
+- **Contact**: [GitHub issues](https://github.com/RunTimeAdmin/IronDAG/issues)
 
 ---
 
 ## License
 
-Business Source License 1.1 — see [LICENSE](LICENSE).
+Business Source License 1.1. See [LICENSE](LICENSE).
 
-Converts to Apache License 2.0 on April 1, 2030.
+Converts to Apache License 2.0 on April 1, 2030 (or four years after a version's first public release, if that comes first).
 
-**Copyright © 2024–2026 IronDAG**
+**Copyright © 2024-2026 IronDAG**
 
 ---
 
@@ -261,4 +275,4 @@ Converts to Apache License 2.0 on April 1, 2030.
 
 ---
 
-*Created by David Cooper — CCIE #14019*
+*Created by David Cooper, CCIE #14019*

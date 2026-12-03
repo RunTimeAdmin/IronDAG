@@ -1,6 +1,6 @@
 # Module Reference
 
-Complete documentation for all IronDAG blockchain modules.
+Complete documentation for all IronDAG blockchain modules. Paths are relative to `irondag-blockchain/`; the module tree is declared in `src/lib.rs`.
 
 ---
 
@@ -17,20 +17,21 @@ The core blockchain implementation with fine-grained locking for high concurrenc
 | Type | Description |
 |------|-------------|
 | `Blockchain` | Main blockchain struct with state management |
-| `Block` | Block structure with header and transactions |
-| `BlockHeader` | Block metadata (number, timestamp, parent hashes) |
-| `Transaction` | Transaction with signature and optional privacy data |
+| `Block` | Header, transactions, hash, optional `zk_proof` |
+| `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `hash_version`, miner PQ signature and `miner_pq_pubkey` |
+| `Transaction` | Transfer or contract call with a PQ signature (`pq_signature`); optional sponsor, multisig, time lock and (with `privacy`) privacy data |
 
 #### Architecture
 
 ```rust
 pub struct Blockchain {
-    database: Option<Arc<Database>>,           // Persistent storage
-    ghostdag: GhostDAG,                        // Consensus engine
-    blocks: Arc<RwLock<BlocksData>>,           // Block storage
-    accounts: Arc<DashMap<Address, AccountState>>, // Lock-free accounts
-    cached_latest_block_number: Arc<AtomicU64>,    // Atomic height cache
-    evm_executor: Option<EvmTransactionExecutor>,  // EVM integration
+    database: Option<Arc<Database>>,                   // Persistent storage
+    ghostdag: Option<Arc<RwLock<GhostDAG>>>,           // Consensus engine, shared with MiningManager
+    blocks: Arc<RwLock<BlocksData>>,                   // Block storage (tokio RwLock)
+    accounts: Arc<DashMap<Address, AccountState>>,     // Lock-free account cache
+    cached_latest_block_number: Arc<AtomicU64>,        // Atomic height cache
+    pub evm_executor: Option<EvmTransactionExecutor>,  // EVM integration
+    allow_classical_signatures: bool,                  // false: only PQ signatures authorize txs
     // ... additional components
 }
 ```
@@ -38,10 +39,18 @@ pub struct Blockchain {
 #### Key Methods
 
 - `add_block(block)` - Add and validate a new block
-- `get_balance(address)` - Get account balance (lock-free)
+- `precheck_transaction(tx)` - Stateless mempool admission check (same signature rule as blocks)
+- `get_balance(address)` - Get account balance (no lock)
 - `get_nonce(address)` - Get account nonce
 - `get_blocks()` - Get all blocks
 - `get_latest_block()` - Get the most recent block
+- `expected_difficulty(parent_hashes, stream_type)` - Difficulty a new block must declare (LWMA over its ancestry)
+
+#### Block Validation
+
+Blocks from peers must pass, in order: timestamp, parent hashes, block number, duplicate transactions, transaction root, proof of work, and the miner's post-quantum header signature. Every non-genesis block must be signed; nodes sign with ML-DSA-65 (`PqAccount::new_dilithium3`), and the key in the signature must equal `miner_pq_pubkey`. Stream C blocks from peers are rejected.
+
+Transactions without a post-quantum signature are rejected unless `allow_classical_signatures` is set, which only test and dev chains do (`Transaction::verify_signature_for_consensus`).
 
 ---
 
@@ -49,7 +58,7 @@ pub struct Blockchain {
 
 **Location**: `src/consensus/`
 
-Full GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
+GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
 
 #### Key Types
 
@@ -57,15 +66,18 @@ Full GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
 |------|-------------|
 | `GhostDAG` | Main consensus engine |
 | `DAGStats` | Statistics about the DAG |
-| `HybridDagStorage` | Hot cache + disk storage |
+| `HybridDagStorage` | Hot cache (1,000 blocks) + sled storage |
+| `DagStorageConfig` | Hot cache size and checkpoint depth (100 confirmations) |
 
 #### Blue Score Calculation
 
-Blocks are classified as "blue" (selected) or "red" (not selected) based on their connectivity to previous blue blocks:
+Blocks are classified as "blue" (selected) or "red" (not selected) based on their connectivity to previous blue blocks. K defaults to 4 (`--ghostdag-k`, range 1 to 64).
 
 ```
 Blue Score = max(blue scores of blue parents) + 1
 ```
+
+Fork choice by verified cumulative work is open (design item D8 in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md)).
 
 #### Key Methods
 
@@ -74,6 +86,7 @@ Blue Score = max(blue scores of blue parents) + 1
 - `get_blue_set()` - Get blue (selected) blocks
 - `get_blue_score(hash)` - Get blue score for a block
 - `is_blue(hash)` - Check if block is in blue set
+- `get_tips()` - Current DAG tips
 
 ---
 
@@ -81,7 +94,7 @@ Blue Score = max(blue scores of blue parents) + 1
 
 **Location**: `src/evm/`
 
-Full EVM integration using SputnikVM (evm 0.41) for smart contract execution.
+EVM integration using SputnikVM (`evm` 0.41) with `Config::shanghai()` (PUSH0 supported).
 
 #### Key Types
 
@@ -90,6 +103,7 @@ Full EVM integration using SputnikVM (evm 0.41) for smart contract execution.
 | `EvmTransactionExecutor` | Main EVM executor |
 | `EvmState` | In-memory EVM state |
 | `ExecutionResult` | Result of EVM execution |
+| `ParallelEvmExecutor` | Groups independent transactions into parallel batches (`evm/parallel.rs`) |
 
 #### Supported Operations
 
@@ -126,13 +140,15 @@ pub fn call_contract(
 ) -> Result<ExecutionResult, String>
 ```
 
+Execution is not yet applied atomically in DAG order (design item D3).
+
 ---
 
 ### `sharding` - Horizontal Sharding
 
 **Location**: `src/sharding/`
 
-Horizontal sharding for blockchain scalability with cross-shard transaction support.
+Horizontal sharding with cross-shard transaction support. Off by default.
 
 #### Key Types
 
@@ -140,7 +156,7 @@ Horizontal sharding for blockchain scalability with cross-shard transaction supp
 |------|-------------|
 | `ShardManager` | Manages all shards |
 | `Shard` | Individual shard with its own blockchain |
-| `ShardConfig` | Shard configuration |
+| `ShardConfig` | Shard count, strategy, optional WAL path, pending-tx timeout |
 | `CrossShardTransaction` | Cross-shard transaction data |
 | `AssignmentStrategy` | How addresses map to shards |
 
@@ -149,16 +165,16 @@ Horizontal sharding for blockchain scalability with cross-shard transaction supp
 | Strategy | Description |
 |----------|-------------|
 | `ConsistentHashing` | Blake3 hash of address mod shard count |
-| `RoundRobin` | Distributed evenly |
-| `AddressBased` | Based on address bytes |
+| `RoundRobin` | Currently uses the same Blake3 hashing as `ConsistentHashing` |
+| `AddressBased` | First 8 address bytes mod shard count |
 
 #### Cross-Shard Flow
 
 ```
 1. Source shard validates and deducts funds
-2. Receipt created and sent via async channel
-3. Target shard processes receipt and credits funds
-4. All operations are non-blocking
+2. Message sent via async channel (optionally logged to a WAL and replayed on startup)
+3. Target shard credits funds once the source block is confirmed
+4. Pending transactions that time out are marked Failed and refunded
 ```
 
 ---
@@ -167,24 +183,27 @@ Horizontal sharding for blockchain scalability with cross-shard transaction supp
 
 **Location**: `src/mining.rs`, `src/mining/`
 
-BraidCore Mining with three parallel hash streams.
+BraidCore mining with two proof-of-work streams and a third stream that is not accepted from peers.
 
 #### Mining Streams
 
-| Stream | Algorithm | Purpose |
-|--------|-----------|---------|
-| Stream A | Blake3 | Fast software mining |
-| Stream B | KHeavyHash | GPU-optimized |
-| Stream C | Keccak256 | ASIC-resistant |
+| Stream | Algorithm | Target | Reward | Max txs |
+|--------|-----------|--------|--------|---------|
+| Stream A | Blake3 | 10 s | 50 IDAG | 10,000 |
+| Stream B | B3MemHash (CPU; GPU backend not implemented) | 5 s | 25 IDAG | 5,000 |
+| Stream C | None (no PoW) | n/a | 0 | 1,000 |
+
+Rewards halve every 12,614,400 blocks (`HALVING_INTERVAL`). Rewards are credited by each node, not through an on-chain coinbase (design item D2). B3MemHash is not memory-hard (design item D7).
 
 #### Key Types
 
 | Type | Description |
 |------|-------------|
-| `Miner` | Main mining coordinator |
-| `MiningConfig` | Mining configuration |
-| `MiningStats` | Mining statistics |
-| `FairnessScore` | MEV fairness metrics |
+| `MiningManager` | Main mining coordinator and per-stream transaction pools |
+| `BlockNumberAllocator` | Assigns block numbers across streams |
+| `ParentHashCoordinator` | Parent selection across streams |
+| `OrderingPolicy` | Transaction ordering: `Fifo` (default), `Random`, `FeeBased`, `Hybrid`, `TimeWeighted` |
+| `FairnessAnalyzer` / `FairnessMetrics` | Reordering distance and front-run, back-run and sandwich detection |
 
 ---
 
@@ -192,21 +211,25 @@ BraidCore Mining with three parallel hash streams.
 
 **Location**: `src/pow.rs`
 
-Proof of work implementation with multiple hash algorithms.
+Proof of work hash functions, difficulty, and the transaction Merkle root.
 
 #### Hash Functions
 
 ```rust
-pub fn hash_blake3(header: &BlockHeader, tx_root: &[u8; 32]) -> Hash
-pub fn hash_kheavy(header: &BlockHeader, tx_root: &[u8; 32]) -> Hash
-pub fn hash_keccak256(header: &BlockHeader, tx_root: &[u8; 32]) -> Hash
+pub fn hash_blake3(header: &BlockHeader, transactions_root: &Hash) -> Hash      // Stream A
+pub fn hash_b3memhash(header: &BlockHeader, transactions_root: &Hash) -> Hash   // Stream B, 256 KB buffer, 2 passes
+pub fn calculate_transactions_root(transaction_hashes: &[Hash]) -> Hash        // Keccak256 Merkle root
 ```
 
-#### Difficulty Adjustment
+The Merkle root is domain separated: interior nodes hash with prefix `0x01`, odd nodes are carried up unchanged, and the root hashes prefix `0x02` with the leaf count.
 
-- Target block time: 10 seconds
-- Adjustment window: 2016 blocks
-- Max adjustment: 4x up or down
+#### Difficulty
+
+- `difficulty` is the expected number of hashes; the target is `(2^256 - 1) / difficulty`
+- Target block time: 10 seconds (Stream A), 5 seconds (Stream B)
+- Required difficulty: LWMA over the 61 most recent same-stream blocks in the block's ancestry (`pow::lwma_next_difficulty`, `Blockchain::expected_difficulty`)
+- Solve times are clamped to 1 to 6 times the target; the starting values (512 for Stream A, 32 for Stream B) are also the floor
+- Miners cannot choose the value; a block declaring any other difficulty is rejected. When a node lacks the block's ancestry after checkpoint sync, it logs a warning and checks only the proof of work
 
 ---
 
@@ -214,7 +237,7 @@ pub fn hash_keccak256(header: &BlockHeader, tx_root: &[u8; 32]) -> Hash
 
 **Location**: `src/storage.rs`
 
-Persistent storage using sled embedded database.
+Persistent storage using the sled embedded database. Keys are binary `[version][type][entity]`; contract code above 512 bytes is zstd-compressed. An exclusive `db.lock` file prevents two processes opening the same database.
 
 #### Key Types
 
@@ -223,20 +246,23 @@ Persistent storage using sled embedded database.
 | `Database` | Main database wrapper |
 | `BlockStore` | Block storage operations |
 | `StateStore` | Account state storage |
+| `ParentChildStore` | DAG parent and child links |
+| `SnapshotManager` | zstd-compressed state snapshots |
+| `StorageMigrator` | Migrates legacy string keys to the binary format |
 
 #### Storage Operations
 
 ```rust
-// Block storage
-pub fn put(&self, block: &Block) -> Result<()>
-pub fn get(&self, hash: &Hash) -> Result<Option<Block>>
-pub fn get_all_blocks(&self) -> Result<Vec<Block>>
+// Block storage (BlockStore)
+pub fn put(&self, block: &Block) -> BlockchainResult<()>
+pub fn get(&self, hash: &Hash) -> BlockchainResult<Option<Block>>
+pub fn get_all_blocks(&self) -> BlockchainResult<Vec<Block>>
 
-// State storage
-pub fn put_balance(&self, address: &Address, balance: u128) -> Result<()>
-pub fn get_balance(&self, address: &Address) -> Result<Option<u128>>
-pub fn put_contract_code(&self, address: &Address, code: Vec<u8>) -> Result<()>
-pub fn get_contract_code(&self, address: &Address) -> Result<Option<Vec<u8>>>
+// State storage (StateStore)
+pub fn put_balance(&self, address: &Address, balance: u128) -> BlockchainResult<()>
+pub fn get_balance(&self, address: &Address) -> ...
+pub fn put_contract_code(&self, address: &Address, code: Vec<u8>) -> BlockchainResult<()>
+pub fn get_contract_code(&self, address: &Address) -> BlockchainResult<Option<Vec<u8>>>
 ```
 
 ---
@@ -255,7 +281,6 @@ ERC-4337 style account abstraction with smart contract wallets.
 - **Social recovery**: Guardian-based account recovery
 - **Spending limits**: Daily/transaction limits
 - **Batch transactions**: Multiple operations in one tx
-- **Gasless transactions**: Sponsor pays gas
 
 #### Key Types
 
@@ -267,6 +292,14 @@ ERC-4337 style account abstraction with smart contract wallets.
 | `MultiSigManager` | Multi-sig transaction handling |
 | `SocialRecoveryManager` | Recovery operations |
 | `BatchManager` | Batch transaction handling |
+
+---
+
+### `gas_sponsorship` - Sponsored Fees
+
+**Location**: `src/gas_sponsorship.rs`
+
+`SponsorRegistry` holds `SponsorPolicy` entries (which senders, how much per transaction, for how long). The registry is node-local; a consensus-checked sponsorship field is design item D4.
 
 ---
 
@@ -302,7 +335,7 @@ pub struct OracleConfig {
 
 **Location**: `src/privacy/`
 
-Native privacy transactions using zero-knowledge proofs.
+Compiled only with the off-by-default `privacy` feature. The pairing-based primitives below are not post-quantum and are due to be replaced (design item D6 in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md)).
 
 #### Components
 
@@ -316,10 +349,12 @@ Native privacy transactions using zero-knowledge proofs.
 
 #### Cryptographic Primitives
 
-- **Curve**: BN254 (alt_bn128)
+- **Curve**: BN254 (arkworks 0.5)
 - **Proof System**: Groth16
 - **Commitment**: Pedersen
-- **Merkle Tree**: 20 levels (1M notes)
+- **Merkle Tree**: 20 levels (about 1M notes)
+
+Related modules: `zk` (`src/zk/`, Groth16 state-transition circuit, gated on `privacy`) and `privacy_pool` (`src/privacy_pool.rs`, fixed-denomination pool that runs in stub mode with no proof and no on-chain privacy).
 
 ---
 
@@ -327,24 +362,26 @@ Native privacy transactions using zero-knowledge proofs.
 
 **Location**: `src/pqc/`
 
-Quantum-resistant cryptographic operations.
+Quantum-resistant cryptographic operations, all pure Rust (RustCrypto crates).
 
 #### Algorithms
 
-| Algorithm | FIPS Standard | Purpose |
-|-----------|--------------|---------|
-| ML-DSA-65 | FIPS 204 | Digital signatures (block signing, transaction auth) |
-| SLH-DSA-SHA2-128f | FIPS 205 | Hash-based signatures (alternative trust model) |
-| ML-KEM-768 | FIPS 203 | Key encapsulation (P2P session key establishment) |
+| Algorithm | FIPS Standard | Crate | Purpose |
+|-----------|--------------|-------|---------|
+| ML-DSA-65 | FIPS 204 | `ml-dsa` =0.1.2 | Block header signing, transaction auth. Secret keys are 32-byte seeds |
+| SLH-DSA-SHA2-192s | FIPS 205 | `slh-dsa` =0.2.0-rc.5 | Hash-based transaction signatures (context `IronDAG-tx-v1`) |
+| ML-KEM-768 | FIPS 203 | `ml-kem` (feature `kyber`, default) | P2P session key establishment |
+
+The enum variants keep their old names for wire compatibility: `PqAccountType::Dilithium3` is ML-DSA-65 and `PqAccountType::SphincsPlus` is SLH-DSA-SHA2-192s. `PqAccountType::Ed25519` is never a valid PQ signature.
 
 #### Key Types
 
 | Type | Description |
 |------|-------------|
 | `PqAccount` | Post-quantum account (ML-DSA-65 or SLH-DSA) |
-| `PqSignature` | ML-DSA-65 or SLH-DSA signature |
+| `PqSignature` | ML-DSA-65 or SLH-DSA signature with public key |
 | `KyberKeyExchange` | ML-KEM-768 key exchange |
-| `PqEncryption` | Hybrid encryption (ML-KEM-768 + AES-256-GCM) |
+| `PqEncryption` | AES-256-GCM with an HKDF-SHA256 key derived from the ML-KEM session key |
 
 ---
 
@@ -352,7 +389,7 @@ Quantum-resistant cryptographic operations.
 
 **Location**: `src/verkle/`
 
-Verkle tree implementation for stateless clients.
+Verkle tree implementation for stateless clients. Off by default (`enable_verkle`). Real KZG commitments need the `privacy` feature; without it `KzgCommitment` and `KzgProof` are 32-byte placeholders.
 
 #### Key Types
 
@@ -379,27 +416,28 @@ Rule-based security and fraud detection.
 | `RiskScorer` | Address and transaction risk scoring |
 | `ForensicAnalyzer` | Fund tracing and analysis |
 | `SecurityPolicyManager` | Dynamic security policies |
-| `SecurityHardening` | DoS protection, rate limiting |
+| `SecurityHardening` | Per-IP rate limits, whitelist/blacklist, auto-ban |
 
-#### Risk Labels
+#### Pattern Rules
 
-| Label | Description |
-|-------|-------------|
-| `Honeypot` | Known scam contract |
-| `Mixer` | Coin mixing service |
-| `Phishing` | Known phishing address |
-| `Sanctioned` | Regulatory sanctioned |
-| `Clean` | No risk detected |
+`FraudDetector` checks each transaction against `PatternRule` heuristics:
+
+| Rule | Matches |
+|------|---------|
+| `HoneypotPattern` | Contract deployment with small value |
+| `MixerPattern` | Round-value transfers with no data |
+| `PhishingPattern` | Zero-value calls with short data |
+| `SuspiciousValuePattern` | Zero or very large values |
 
 ---
 
-### `rpc` - JSON-RPC Server
+### `rpc` - JSON-RPC and gRPC Servers
 
 **Location**: `src/rpc.rs`, `src/rpc/`
 
-Ethereum-compatible JSON-RPC API.
+Ethereum-compatible JSON-RPC API, plus gRPC v1 (`rpc/grpc.rs`) and the optional binary gRPC v2 (`rpc/v2.rs`). Both gRPC servers bind 127.0.0.1. `rpc/rate_limit.rs` holds the token-bucket limiters.
 
-#### Supported Methods
+#### Supported Methods (excerpt)
 
 | Method | Description |
 |--------|-------------|
@@ -417,34 +455,35 @@ Ethereum-compatible JSON-RPC API.
 
 ---
 
-### `governance` - On-Chain Governance
+### `governance` - Governance and Node Longevity
 
 **Location**: `src/governance/`
 
-Decentralized governance system.
+Node identity, longevity tracking, and scheduled protocol upgrades.
 
 #### Components
 
 | Component | Purpose |
 |-----------|---------|
-| `GovernanceRegistry` | Proposal tracking |
-| `NodeIdentity` | Node registration |
-| `Longevity` | Voting power based on stake age |
+| `NodeRegistry` / `LongevityTracker` | Node registration and longevity records |
+| `NodeIdentity` | Node identity with hardware fingerprint |
+| `NodeLongevity` | Active days, blocks mined, uptime index |
+| `GovernanceScheduler` | Activates `GovernanceAction::SetHashAlgorithm` at a set block height |
 
 ---
 
 ### `network` - P2P Networking
 
-**Location**: `src/network.rs`, `src/network/`
+**Location**: `src/network.rs`, `src/network/`, `src/quic_transport.rs`
 
-Peer-to-peer networking layer.
+Peer-to-peer networking over QUIC with an ML-KEM-768 key exchange. Peers are not yet authenticated with post-quantum keys (design item D5).
 
 #### Features
 
-- Block propagation
+- Block propagation (full and compact blocks)
 - Transaction gossip
-- Peer discovery
-- Chain synchronization
+- Peer discovery (bootstrap peers, peer exchange, optional STUN in `network/stun.rs`)
+- Chain synchronization (`network/sync.rs`, orphan pool)
 
 ---
 
@@ -452,12 +491,15 @@ Peer-to-peer networking layer.
 
 | Module | Location | Purpose |
 |--------|----------|---------|
-| `types` | `src/types.rs` | Common type definitions |
+| `types` | `src/types.rs` | Common type definitions (chain ID 11567) |
 | `error` | `src/error.rs` | Error types |
 | `config` | `src/config.rs` | Configuration loading |
+| `node` | `src/node/` | Node startup and wiring (`Node`, `NodeConfig`) |
 | `metrics` | `src/metrics.rs` | Prometheus metrics |
-| `reputation` | `src/reputation.rs` | Peer reputation |
-| `light_client` | `src/light_client.rs` | Light client support |
+| `reputation` | `src/reputation.rs` | Address reputation |
+| `light_client` | `src/light_client.rs` | Light client verification against Verkle state roots |
+| `quic_transport` | `src/quic_transport.rs` | QUIC endpoint and TLS certificates |
+| `noise` | `src/noise.rs` | Empty; Noise was replaced by QUIC |
 | `recurring` | `src/recurring/` | Recurring transactions |
 | `stop_loss` | `src/stop_loss/` | Stop-loss orders |
 
@@ -468,4 +510,3 @@ Peer-to-peer networking layer.
 - [Dependencies](Dependencies) - External libraries
 - [API Reference](API-Reference) - JSON-RPC documentation
 - [Getting Started](Getting-Started) - Setup guide
-

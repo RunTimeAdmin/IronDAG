@@ -1,6 +1,8 @@
 # Getting Started
 
-Guide to setting up and running a IronDAG node.
+Guide to setting up and running an IronDAG node.
+
+The public testnet is retired and a relaunch is in progress, so there is no public RPC endpoint or explorer. This guide runs a local node.
 
 ---
 
@@ -19,9 +21,9 @@ Guide to setting up and running a IronDAG node.
 
 | Software | Version | Purpose |
 |----------|---------|---------|
-| Rust | 1.92.0+ | Compilation |
-| Node.js | v22.19.0+ | Frontend/tools |
-| Python | 3.12+ | POC/scripts |
+| Rust | 1.90+ | Compilation |
+| protoc | any recent | gRPC code generation at build time |
+| Node.js | 20.19+ | Explorer and desktop wallet front ends (optional) |
 
 ### Platform-Specific
 
@@ -57,7 +59,17 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ```bash
 git clone https://github.com/RunTimeAdmin/IronDAG.git
-cd irondag
+cd IronDAG
+```
+
+Enable the repository's git hooks (the pre-commit hook blocks IP addresses in staged Markdown files):
+
+```bash
+# Linux/macOS
+bash scripts/setup-dev.sh
+
+# Windows (PowerShell)
+.\scripts\setup-dev.ps1
 ```
 
 ### 3. Install Protocol Buffers (for gRPC)
@@ -85,6 +97,8 @@ cd irondag-blockchain
 cargo build --release
 ```
 
+The node binary is `irondagd` (`target/release/irondagd`).
+
 ---
 
 ## Running a Node
@@ -93,48 +107,59 @@ cargo build --release
 
 ```bash
 cd irondag-blockchain
-cargo run --release --bin node
+cargo run --release --bin irondagd
 ```
+
+Mining is on by default. Pass `--disable-mining` (or `--no-mining`) to run without mining, or `--single-stream` to mine Stream A only.
+
+At startup the node prints an RPC API key. Send it in the `X-API-Key` header for every RPC method except a few public reads such as `eth_chainId` and `eth_blockNumber`. The key changes on every restart unless you set one with `--rpc-api-key <KEY>` or the `IRONDAG_API_KEY` environment variable. `--rpc-no-auth` turns authentication off; use it for local development only.
 
 ### With Configuration
 
-Create `config.toml`:
+Create `config.toml`. Keys sit at the top level (no sections) and use the same names as the CLI flags, with underscores:
 
 ```toml
-[node]
-data_dir = "./data"
-log_level = "info"
-
-[rpc]
-host = "127.0.0.1"
-port = 8546
-cors_origins = ["*"]
-
-[mining]
-enabled = true
-threads = 4
-
-[network]
-listen_port = 30303
-bootstrap_nodes = []
+data_dir = "data"
+port = 8080
+rpc_port = 8546
+cors_origins = ["http://localhost:3000"]
+disable_mining = false
+bootstrap_peers = []
 ```
 
 Run with config:
 
 ```bash
-cargo run --release --bin node -- --config config.toml
+cargo run --release --bin irondagd -- --config config.toml
 ```
+
+CLI flags override values from the file. Paths for `--config`, `--data-dir` and other file options must be relative and may not contain `..`.
 
 ### Command Line Options
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--config` | Config file path | None |
-| `--data-dir` | Data directory | `./data` |
+| `--config` | TOML config file path | None |
+| `--data-dir` | Data directory | `data` |
+| `--port` (alias `--p2p-port`) | P2P port (UDP/QUIC) | 8080 |
 | `--rpc-port` | JSON-RPC port | 8546 |
-| `--p2p-port` | P2P network port | 30303 |
-| `--mining` | Enable mining | false |
-| `--log-level` | Log verbosity | info |
+| `--disable-mining` (alias `--no-mining`) | Run without mining | mining on |
+| `--single-stream` | Mine Stream A only | off |
+| `--miner-address` | Reward address (40 hex chars) | placeholder `0x0101...01` |
+| `--bootstrap-peer` | Peer to connect to at startup (IP:PORT, repeatable) | none |
+| `--rpc-api-key` | Fixed RPC API key | random per start |
+
+Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG` environment variable (default `irondag=info`).
+
+### Ports
+
+| Port | Service | Bind |
+|------|---------|------|
+| 8080 (UDP) | P2P (QUIC) | all interfaces |
+| 8546 (TCP) | JSON-RPC and `/metrics` | all interfaces |
+| 9546 (TCP) | gRPC v1 (RPC port + 1000) | localhost (loopback) only |
+
+If the RPC port is taken, the node tries the next ports (up to 10 attempts) and logs the one it bound.
 
 ---
 
@@ -150,7 +175,7 @@ curl -X POST http://localhost:8546 \
 
 Expected response:
 ```json
-{"jsonrpc":"2.0","id":1,"result":"0x2D2F"}
+{"jsonrpc":"2.0","result":"0x2d2f","id":1}
 ```
 
 ### Check Block Height
@@ -161,9 +186,20 @@ curl -X POST http://localhost:8546 \
   -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
 ```
 
+Other methods need the API key:
+
+```bash
+curl -X POST http://localhost:8546 \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <key printed at startup>" \
+  -d '{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":1}'
+```
+
 ---
 
-## Connect MetaMask
+## Connect MetaMask (read-only)
+
+IronDAG accepts only post-quantum transaction signatures (ML-DSA-65 or SLH-DSA). MetaMask signs with ECDSA, so it can read state but cannot send transactions. MetaMask also cannot send the API key header, so it only works against a local node started with `--rpc-no-auth`.
 
 1. Open MetaMask
 2. Click network dropdown → "Add Network"
@@ -171,7 +207,7 @@ curl -X POST http://localhost:8546 \
 
 | Setting | Value |
 |---------|-------|
-| Network Name | IronDAG Testnet |
+| Network Name | IronDAG Local |
 | RPC URL | http://localhost:8546 |
 | Chain ID | 11567 |
 | Currency Symbol | IDAG |
@@ -180,50 +216,13 @@ curl -X POST http://localhost:8546 \
 
 ---
 
-## Test Account
+## Sending Transactions
 
-A pre-funded test account is available:
+Consensus rejects ECDSA and Ed25519 transaction signatures. Tools that sign with secp256k1 keys (ethers.js wallets, Foundry `--private-key`, MetaMask) can call view functions through `eth_call`, but their transactions are rejected.
 
-| Field | Value |
-|-------|-------|
-| Address | `0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B` |
-| Balance | 100 IDAG |
+Sign transactions with the desktop wallet in `irondag-desktop/`. It signs with ML-DSA-65 by default or SLH-DSA, stores keys as 32-byte seeds in an encrypted keystore (format v2), and talks to a local node on RPC port 8546 by default.
 
-> Note: Private key available in testnet configuration. Do not use for mainnet.
-
----
-
-## Deploy a Contract
-
-### Using JavaScript
-
-```javascript
-const { ethers } = require('ethers');
-
-const provider = new ethers.JsonRpcProvider('http://localhost:8546');
-const wallet = new ethers.Wallet(PRIVATE_KEY, provider);
-
-// SimpleStorage contract
-const abi = [
-  "function setValue(uint256 _value) public",
-  "function getValue() public view returns (uint256)"
-];
-const bytecode = "0x608060405234801561001057600080fd5b50...";
-
-const factory = new ethers.ContractFactory(abi, bytecode, wallet);
-const contract = await factory.deploy();
-await contract.waitForDeployment();
-
-console.log('Contract deployed at:', await contract.getAddress());
-```
-
-### Using Foundry
-
-```bash
-forge create src/SimpleStorage.sol:SimpleStorage \
-  --rpc-url http://localhost:8546 \
-  --private-key $PRIVATE_KEY
-```
+The node does not generate keys for you: `irondag_generatePqAccount` is disabled, and so are the faucet and sponsor-policy registration.
 
 ---
 
@@ -242,19 +241,13 @@ cargo test
 cargo test --test integration_test
 ```
 
-### With Timeout (Windows)
-
-```powershell
-.\run_with_timeout.ps1 "cargo test" 300
-```
-
 ---
 
 ## Monitoring
 
 ### Prometheus Metrics
 
-Metrics available at `http://localhost:9090/metrics`
+Metrics are served on the RPC port at `http://localhost:8546/metrics`.
 
 ### Grafana Dashboards
 
@@ -263,6 +256,7 @@ Pre-built dashboards in `grafana/dashboards/`:
 - `irondag-overview.json` - System overview
 - `irondag-mining.json` - Mining stats
 - `irondag-network.json` - Network stats
+- `irondag-sharding.json` - Sharding stats
 - `irondag-transactions.json` - Transaction metrics
 
 ```bash
@@ -270,7 +264,7 @@ cd grafana
 docker-compose up -d
 ```
 
-Access Grafana at `http://localhost:3000`
+Access Grafana at `http://localhost:3001` and Prometheus at `http://localhost:9090`.
 
 ---
 
@@ -278,7 +272,7 @@ Access Grafana at `http://localhost:3000`
 
 ### Port Already in Use
 
-The node automatically tries alternative ports if the default is occupied.
+The node tries alternative RPC ports if the default is occupied (see [Ports](#ports)).
 
 Check what's using a port:
 ```bash
@@ -291,13 +285,13 @@ lsof -i :8546
 
 ### Node Won't Start
 
-1. **Kill zombie processes:**
+1. **Kill leftover node processes:**
    ```bash
    # Windows
-   taskkill /F /IM node.exe
+   taskkill /F /IM irondagd.exe
    
    # Linux/macOS
-   pkill -9 node
+   pkill irondagd
    ```
 
 2. **Clear data:**
@@ -316,7 +310,7 @@ lsof -i :8546
 The node uses fine-grained locking. If you experience timeouts:
 
 1. Check CPU/memory usage
-2. Reduce mining threads
+2. Reduce mining load with `--single-stream` or `--disable-mining`
 3. Check for network issues
 
 ### Build Errors
@@ -334,15 +328,15 @@ sudo apt install build-essential libssl-dev pkg-config
 
 ## Directory Structure
 
-After running, the node creates:
+After running, the data directory (default `data/`) holds:
 
 ```
 data/
-├── blocks/          # Block storage
-├── state/           # Account state
-├── contracts/       # Contract code
-├── storage/         # Contract storage
-└── node.log         # Log file
+├── (sled database files)  # Blocks, state, contracts and storage in one sled database
+├── db.lock                # Lock file that stops two nodes sharing a directory
+├── peers.json             # Known peers
+├── node_key               # P2P node identity key
+└── node.err               # Error log (normal logs go to stdout)
 ```
 
 ---
