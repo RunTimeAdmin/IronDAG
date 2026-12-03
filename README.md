@@ -31,7 +31,7 @@
 | **Mining** | BraidCore: Stream A (Blake3, ~10s, 50 IDAG) + Stream B (B3MemHash, ~5s, 25 IDAG) |
 | **Smart Contracts** | EVM via SputnikVM (evm 0.41, Shanghai rules) |
 | **Security** | Post-quantum signatures only: FIPS 204 ML-DSA-65 (default), FIPS 205 SLH-DSA-SHA2-192s · FIPS 203 ML-KEM-768 P2P key exchange |
-| **Fee Model** | Base fee fully burned; priority fee split 50% burned, 50% to the miner |
+| **Fee Model** | Of the fee a sender pays, the base-fee part is burned and the rest is split 50% burned, 50% to the block's coinbase |
 
 ---
 
@@ -129,7 +129,7 @@ IronDAG accepts only post-quantum transaction signatures, so MetaMask can show b
 - `--max-peers <N>`: Peer limit (default: 50)
 
 **Mining:**
-- `--miner-address <HEX>`: Reward address (40 hex chars, optional 0x prefix)
+- `--miner-address <HEX>`: Coinbase for mined blocks; every node pays block rewards here, so use your wallet's post-quantum address (40 hex chars, optional 0x prefix)
 - `--disable-mining` (alias `--no-mining`): Start without mining (mining is on by default)
 - `--single-stream`: Mine Stream A only
 - `--enable-stream-c`: Enable the ZK proving stream (experimental; peers reject Stream C blocks)
@@ -237,7 +237,7 @@ The public testnet is retired and a relaunch with post-quantum-only signatures i
 | **Mining Emission** | 70% planned. The current node halves block rewards every 12,614,400 blocks; [TOKENOMICS.md](TOKENOMICS.md) describes a smooth monthly decay planned for mainnet |
 | **Genesis (vested)** | 30%: Ecosystem 8%, IKO 7%, Team 5%, Dev 4%, Liquidity 3%, Marketing 2%, Treasury 1% |
 | **TGE Circulating** | ~1.4% of supply |
-| **Fee Burn** | Base fee fully burned; 50% of the priority fee burned |
+| **Fee Burn** | Base-fee part of each fee burned; 50% of the remainder burned |
 
 See [TOKENOMICS.md](TOKENOMICS.md) for full allocations, vesting schedule, and IKO details.
 

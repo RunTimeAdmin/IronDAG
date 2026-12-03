@@ -146,7 +146,7 @@ CLI flags override values from the file. Paths for `--config`, `--data-dir` and 
 | `--rpc-bind` | JSON-RPC listen address | 127.0.0.1 |
 | `--disable-mining` (alias `--no-mining`) | Run without mining | mining on |
 | `--single-stream` | Mine Stream A only | off |
-| `--miner-address` | Reward address (40 hex chars) | placeholder `0x0101...01` |
+| `--miner-address` | Coinbase for mined blocks: every node pays rewards here, so use your wallet's post-quantum address (40 hex chars) | placeholder `0x0101...01`, which no one controls |
 | `--bootstrap-peer` | Peer to connect to at startup (IP:PORT, repeatable) | none |
 | `--rpc-api-key` | Fixed RPC API key | random per start |
 

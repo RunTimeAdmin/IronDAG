@@ -81,26 +81,31 @@ pub fn meets_difficulty(hash: &Hash, difficulty: u64) -> bool {
     hash.0 <= difficulty_to_target(difficulty)
 }
 
+/// Bytes every proof-of-work hash commits to, and the offset of the nonce in them.
+/// They cover each header field consensus depends on, including the coinbase that
+/// is paid (D2) and the base fee that sets the fee split, so changing either one
+/// invalidates the work. Mining loops patch the nonce in place at the offset.
+pub fn pow_preimage(header: &BlockHeader, transactions_root: &Hash) -> (Vec<u8>, usize) {
+    let mut bytes = Vec::with_capacity(256);
+    for parent in &header.parent_hashes {
+        bytes.extend_from_slice(parent);
+    }
+    bytes.extend_from_slice(&header.block_number.to_le_bytes());
+    bytes.extend_from_slice(&header.difficulty.to_le_bytes());
+    bytes.extend_from_slice(&header.timestamp.to_le_bytes());
+    let nonce_offset = bytes.len();
+    bytes.extend_from_slice(&header.nonce.to_le_bytes());
+    bytes.extend_from_slice(&header.stream_type.to_bytes());
+    bytes.extend_from_slice(transactions_root);
+    bytes.extend_from_slice(&[header.hash_version]);
+    bytes.extend_from_slice(&header.coinbase.0);
+    bytes.extend_from_slice(&header.base_fee_per_gas.to_le_bytes());
+    (bytes, nonce_offset)
+}
+
 /// Hash block header using Blake3 (Stream A - ASIC)
 pub fn hash_blake3(header: &BlockHeader, transactions_root: &Hash) -> Hash {
-    let mut hasher = blake3::Hasher::new();
-
-    // Hash all header fields
-    for parent in &header.parent_hashes {
-        hasher.update(parent);
-    }
-    hasher.update(&header.block_number.to_le_bytes());
-    hasher.update(&header.difficulty.to_le_bytes());
-    hasher.update(&header.timestamp.to_le_bytes());
-    hasher.update(&header.nonce.to_le_bytes());
-    hasher.update(&header.stream_type.to_bytes());
-    hasher.update(transactions_root);
-    hasher.update(&[header.hash_version]);
-
-    let hash = hasher.finalize();
-    let mut result = [0u8; 32];
-    result.copy_from_slice(hash.as_bytes());
-    Hash(result)
+    hash_blake3_from_bytes(&pow_preimage(header, transactions_root).0)
 }
 
 /// Blake3-based memory-hard hash function for Stream B mining.
@@ -276,18 +281,7 @@ fn hash_b3memhash_with_buffer(
     transactions_root: &Hash,
     memory: &mut [u8],
 ) -> Hash {
-    // Prepare input data (reuse allocation pattern)
-    let mut input = Vec::with_capacity(256);
-    for parent in &header.parent_hashes {
-        input.extend_from_slice(parent);
-    }
-    input.extend_from_slice(&header.block_number.to_le_bytes());
-    input.extend_from_slice(&header.difficulty.to_le_bytes());
-    input.extend_from_slice(&header.timestamp.to_le_bytes());
-    input.extend_from_slice(&header.nonce.to_le_bytes());
-    input.extend_from_slice(&header.stream_type.to_bytes());
-    input.extend_from_slice(transactions_root);
-    input.extend_from_slice(&[header.hash_version]);
+    let (input, _) = pow_preimage(header, transactions_root);
 
     // First pass: Fill memory with Blake3 hashes
     let mut hasher = blake3::Hasher::new();
@@ -350,19 +344,7 @@ pub fn mine_block(
 
     // Optimization: Pre-compute static parts of header for faster hashing
     // Only nonce changes during mining, so we can cache everything else
-    let mut header_bytes = Vec::with_capacity(256);
-    for parent in &header_template.parent_hashes {
-        header_bytes.extend_from_slice(parent);
-    }
-    header_bytes.extend_from_slice(&header_template.block_number.to_le_bytes());
-    header_bytes.extend_from_slice(&header_template.difficulty.to_le_bytes());
-    header_bytes.extend_from_slice(&header_template.timestamp.to_le_bytes());
-    // Nonce position marker - we'll update this inline
-    let nonce_offset = header_bytes.len();
-    header_bytes.extend_from_slice(&0u64.to_le_bytes()); // Placeholder
-    header_bytes.extend_from_slice(&header_template.stream_type.to_bytes());
-    header_bytes.extend_from_slice(transactions_root);
-    header_bytes.extend_from_slice(&[header_template.hash_version]);
+    let (mut header_bytes, nonce_offset) = pow_preimage(header_template, transactions_root);
 
     // Mining loop with optimizations
     let mut nonce = 0u64;
@@ -473,18 +455,7 @@ pub fn mine_block_parallel(
                 let mut thread_header = header_template.clone();
 
                 // Pre-compute header bytes for Stream A/C (zero-allocation loop)
-                let mut header_bytes = Vec::with_capacity(256);
-                for parent in &header_template.parent_hashes {
-                    header_bytes.extend_from_slice(parent);
-                }
-                header_bytes.extend_from_slice(&header_template.block_number.to_le_bytes());
-                header_bytes.extend_from_slice(&header_template.difficulty.to_le_bytes());
-                header_bytes.extend_from_slice(&header_template.timestamp.to_le_bytes());
-                let nonce_offset = header_bytes.len();
-                header_bytes.extend_from_slice(&0u64.to_le_bytes());
-                header_bytes.extend_from_slice(&header_template.stream_type.to_bytes());
-                header_bytes.extend_from_slice(&tx_root);
-                header_bytes.extend_from_slice(&[header_template.hash_version]);
+                let (mut header_bytes, nonce_offset) = pow_preimage(header_template, &tx_root);
 
                 s.spawn(move || {
                     for nonce in start..end {

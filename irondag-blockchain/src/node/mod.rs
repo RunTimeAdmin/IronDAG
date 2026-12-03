@@ -630,6 +630,12 @@ impl Node {
         info!("  Data Directory: {}", self.config.data_dir);
         if self.config.enable_mining {
             info!("  Mining: ON");
+            if self.config.miner_address == Address([1u8; 20]) {
+                warn!(
+                    "No --miner-address set: block rewards are paid to the placeholder 0x{}, which no one controls. Set it to your wallet's post-quantum address.",
+                    hex::encode(self.config.miner_address)
+                );
+            }
         } else {
             info!("  Mining: OFF (sync-only / RPC-only node)");
         }

@@ -65,6 +65,20 @@ pub fn get_block_reward(block_height: u64, stream: StreamType) -> u128 {
     base_reward >> era
 }
 
+/// Split a transaction's charged fee between the block's coinbase and burning (D2).
+///
+/// Only `tx.fee`, which the sender actually paid, is split. The base-fee part (base fee
+/// per gas times the gas limit, capped at the fee) is burned; the remaining tip is split
+/// 50/50 between the coinbase and burning. Returns `(coinbase_share, burned)`, which
+/// always sum to `fee`, so fees never mint new coins.
+pub fn split_transaction_fee(fee: u128, base_fee_per_gas: u128, gas_limit: u64) -> (u128, u128) {
+    let base = base_fee_per_gas
+        .saturating_mul(u128::from(gas_limit))
+        .min(fee);
+    let coinbase_share = (fee - base) / 2;
+    (coinbase_share, fee - coinbase_share)
+}
+
 /// Maximum transactions per block for each stream
 pub const STREAM_A_MAX_TXS: usize = 10_000;
 pub const STREAM_B_MAX_TXS: usize = 5_000;
@@ -151,39 +165,6 @@ pub fn calculate_base_fee(
             / parent_gas_target as u128
             / BASE_FEE_MAX_CHANGE_DENOMINATOR;
         parent_base_fee.saturating_sub(base_fee_delta)
-    }
-}
-
-/// Calculate effective priority fee (tip) for a transaction given the base fee.
-///
-/// For EIP-1559 transactions:
-/// - effective_tip = min(max_priority_fee, max_fee_per_gas - base_fee)
-///
-/// For legacy transactions:
-/// - effective_tip = gas_price - base_fee (saturating)
-///
-/// # Arguments
-/// * `tx` - The transaction
-/// * `base_fee` - The current base fee per gas
-///
-/// # Returns
-/// The effective priority fee (tip) that goes to the miner
-pub fn calculate_effective_tip(tx: &Transaction, base_fee: u128) -> u128 {
-    if let Some(max_fee) = tx.max_fee_per_gas {
-        // EIP-1559 transaction
-        let max_priority = tx.max_priority_fee_per_gas.unwrap_or(0);
-        // Tip is capped by what the user is willing to pay above base fee
-        let available_tip = max_fee.saturating_sub(base_fee);
-        std::cmp::min(max_priority, available_tip)
-    } else {
-        // Legacy transaction: fee = gas_price * gas_limit
-        // So gas_price = fee / gas_limit
-        let gas_price = if tx.gas_limit > 0 {
-            tx.fee / tx.gas_limit as u128
-        } else {
-            0
-        };
-        gas_price.saturating_sub(base_fee)
     }
 }
 
@@ -661,7 +642,6 @@ impl MiningManager {
 
         // Start block processor task
         let blockchain_processor = blockchain.clone();
-        let miner_address_processor = miner_address;
         let fairness_analyzer_processor =
             Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
         let metrics_processor = None::<crate::metrics::MetricsHandle>;
@@ -723,7 +703,6 @@ impl MiningManager {
             process_blocks(
                 block_receiver,
                 blockchain_processor,
-                miner_address_processor,
                 fairness_analyzer_processor,
                 metrics_processor,
                 node_registry_processor,
@@ -825,7 +804,6 @@ impl MiningManager {
 
         // Start block processor task
         let blockchain_processor = blockchain.clone();
-        let miner_address_processor = miner_address;
         let fairness_analyzer_processor =
             Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
         let metrics_processor = None::<crate::metrics::MetricsHandle>;
@@ -886,7 +864,6 @@ impl MiningManager {
             process_blocks(
                 block_receiver,
                 blockchain_processor,
-                miner_address_processor,
                 fairness_analyzer_processor,
                 metrics_processor,
                 node_registry_processor,
@@ -975,7 +952,6 @@ impl MiningManager {
 
         // Start block processor task
         let blockchain_processor = blockchain.clone();
-        let miner_address_processor = miner_address;
         let fairness_analyzer_processor =
             Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
         let metrics_processor = None::<crate::metrics::MetricsHandle>;
@@ -1038,7 +1014,6 @@ impl MiningManager {
             process_blocks(
                 block_receiver,
                 blockchain_processor,
-                miner_address_processor,
                 fairness_analyzer_processor,
                 metrics_processor,
                 node_registry_processor,
@@ -2375,6 +2350,7 @@ impl MiningManager {
                 base_fee,
             );
             header_template.hash_version = hash_version;
+            header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             self.stamp_not_before_median_time_past(&mut header_template)
                 .await;
             let header_template_clone = header_template.clone(); // preserve timestamp for final header
@@ -2802,6 +2778,7 @@ impl MiningManager {
                 base_fee,
             );
             header_template.hash_version = hash_version;
+            header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             self.stamp_not_before_median_time_past(&mut header_template)
                 .await;
             let header_template_clone = header_template.clone();
@@ -3194,6 +3171,7 @@ impl MiningManager {
                 base_fee,
             );
             header.hash_version = hash_version;
+            header.coinbase = self.miner_address;
 
             // Pre-submission block size validation (Stream C has no PoW, but still enforce size limit)
             // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
@@ -3416,7 +3394,6 @@ const MAX_BLOCK_NUMBER_GAP: u64 = 50;
 async fn process_blocks(
     mut receiver: mpsc::UnboundedReceiver<BlockSubmission>,
     blockchain: Arc<RwLock<Blockchain>>,
-    miner_address: Address,
     fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>,
     metrics: Option<crate::metrics::MetricsHandle>,
     node_registry: Option<Arc<tokio::sync::RwLock<crate::governance::NodeRegistry>>>,
@@ -3513,36 +3490,8 @@ async fn process_blocks(
             continue;
         }
 
-        // MED-17: Calculate fees outside the lock to minimize lock hold time
-        // EIP-1559: Enhanced fee distribution with base fee burn + priority fee split
-        let base_fee = block.header.base_fee_per_gas;
-
-        // Calculate fees using EIP-1559 model (outside lock)
-        let mut total_base_fee: u128 = 0;
-        let mut total_priority_fee: u128 = 0;
-
-        for tx in &block.transactions {
-            // Calculate base fee portion (100% burned)
-            let tx_base_fee = base_fee * tx.gas_limit as u128;
-            total_base_fee += tx_base_fee;
-
-            // Calculate priority fee (tip) portion
-            let effective_tip = calculate_effective_tip(tx, base_fee);
-            let tx_priority_fee = effective_tip * tx.gas_limit as u128;
-            total_priority_fee += tx_priority_fee;
-        }
-
-        // Priority fee split: 50% to miner, 50% burned (IronDAG policy)
-        let miner_priority_share = total_priority_fee / 2;
-        let burned_priority_share = total_priority_fee - miner_priority_share;
-
-        // Total burned = base fee (100%) + 50% of priority fee
-        let total_burned = total_base_fee + burned_priority_share;
-
-        // Total miner reward = block reward + 50% of priority fee
-        let total_miner_reward = actual_reward.saturating_add(miner_priority_share);
-
-        // Log halving era if we're past era 0
+        // The reward and fee split are paid to block.header.coinbase by every node
+        // while executing the block (D2, Blockchain::credit_coinbase), not here.
         let era = block_number / HALVING_INTERVAL;
         if era > 0 {
             info!(
@@ -3551,15 +3500,6 @@ async fn process_blocks(
                 actual_reward as f64 / 1e18,
                 era
             );
-        }
-
-        // Log fee distribution
-        if total_burned > 0 || total_priority_fee > 0 {
-            info!("EIP-1559 fees: base_fee={} Gwei, total_burned={} IDAG, miner_priority_share={} IDAG, txs={}",
-                  base_fee / 1_000_000_000,
-                  total_burned as f64 / 1e18,
-                  miner_priority_share as f64 / 1e18,
-                  block.transactions.len());
         }
 
         // Finding 5: Verify PoW hash BEFORE acquiring the blockchain write lock.
@@ -3617,16 +3557,6 @@ async fn process_blocks(
             let add_result = blockchain.add_block_pre_verified(block.clone()).await;
 
             if add_result.is_ok() {
-                // Track cumulative burned fees
-                blockchain.add_burned_fees(total_burned).await;
-
-                let current_balance = blockchain.get_balance(miner_address);
-                if let Err(e) = blockchain.set_balance(
-                    miner_address,
-                    current_balance.saturating_add(total_miner_reward),
-                ) {
-                    warn!("Failed to persist reward: {}", e);
-                }
                 true
             } else {
                 if let Err(e) = add_result {

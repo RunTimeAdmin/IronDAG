@@ -456,6 +456,97 @@ mod tests {
     }
 
     #[test]
+    fn test_fee_split_never_mints() {
+        use crate::mining::split_transaction_fee as split;
+        assert_eq!(split(0, 1_000_000_000, 21_000), (0, 0));
+        // A fee below the base-fee part is all burned.
+        assert_eq!(split(1_000, 1_000_000_000, 21_000), (0, 1_000));
+        // The tip is split 50/50; an odd unit is burned.
+        assert_eq!(split(21_000 + 101, 1, 21_000), (50, 21_051));
+        for fee in [0u128, 1, 21_000, 21_001, u128::MAX] {
+            let (share, burned) = split(fee, 7, 21_000);
+            assert_eq!(share + burned, fee);
+        }
+    }
+
+    #[test]
+    fn test_coinbase_paid_by_every_node() {
+        const BASE_FEE: u128 = 1_000_000_000;
+        let coinbase = Address([7u8; 20]);
+        let sender_secret = [1u8; 32];
+        let sender = Transaction::derive_address_from_public_key(
+            &SigningKey::from_bytes(&sender_secret)
+                .verifying_key()
+                .to_bytes(),
+        );
+        // Base-fee part plus a tip of 100_000, half of which goes to the coinbase.
+        let fee = BASE_FEE * 21_000 + 100_000;
+        let (share, burned) = crate::mining::split_transaction_fee(fee, BASE_FEE, 21_000);
+        assert_eq!(share, 50_000);
+        let expected = crate::mining::get_block_reward(1, StreamType::StreamA) + share;
+        let funds = 10 * fee;
+
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE),
+            vec![],
+        );
+        let mut miner_node = classical_test_chain();
+        let mut peer_node = classical_test_chain();
+        for chain in [&mut miner_node, &mut peer_node] {
+            futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+            chain.set_balance(sender, funds).unwrap();
+        }
+
+        let tx = signed_transaction(&sender_secret, [2u8; 20], 100, fee, 0);
+        let mut header = BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE);
+        header.coinbase = coinbase;
+        let block = seal(&miner_node, Block::new(header, vec![tx]));
+
+        // The node that mined it (local path) and a peer (sync path) pay the same.
+        futures::executor::block_on(miner_node.add_block(block.clone())).unwrap();
+        futures::executor::block_on(peer_node.add_block_for_sync(block)).unwrap();
+        for chain in [&miner_node, &peer_node] {
+            assert_eq!(chain.get_balance(coinbase), expected);
+            assert_eq!(chain.get_total_fees_burned(), burned);
+            assert_eq!(chain.get_balance(sender), funds - 100 - fee);
+        }
+    }
+
+    #[test]
+    fn test_coinbase_and_base_fee_are_committed() {
+        let mut blockchain = Blockchain::new();
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let genesis_hash = genesis.hash;
+        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+
+        let mut header =
+            BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
+        header.coinbase = Address([7u8; 20]);
+        let block = seal(&blockchain, Block::new(header, vec![]));
+        assert!(blockchain.validate_block_enhanced(&block).is_ok());
+
+        // A relayer redirecting the payout, or changing the base fee that sets the fee
+        // split, changes both the proof-of-work hash and the signed header.
+        let tampers: [fn(&mut BlockHeader); 2] = [
+            |h| h.coinbase = Address([8u8; 20]),
+            |h| h.base_fee_per_gas += 1,
+        ];
+        for tamper in tampers {
+            let mut forged = block.clone();
+            tamper(&mut forged.header);
+            assert_ne!(forged.calculate_hash(), block.hash);
+            assert_ne!(
+                forged.header.calculate_signing_hash(),
+                block.header.calculate_signing_hash()
+            );
+            assert!(blockchain.validate_block_enhanced(&forged).is_err());
+        }
+    }
+
+    #[test]
     fn test_genesis_block_passes_enhanced_validation() {
         let mut blockchain = Blockchain::new();
 

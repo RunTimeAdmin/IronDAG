@@ -90,10 +90,11 @@ Ranked by worst outcome.
 - Peer blocks are rejected unless `header.difficulty` equals the required value. Miners compute the same value instead of adjusting their own.
 - Limits: a node that synced from a checkpoint without the window's ancestry cannot evaluate the rule for those blocks and only checks the work (logged). Timestamps must also not precede the median time past of the block's ancestors (D8). A miner can still build on old parents to reach an old, lower difficulty; fork choice by cumulative work (D8) makes such a branch lose, and D3 is needed for that to change state.
 
-**D2. On-chain coinbase bound to the miner's PQ key.**
-- The reward and fee share go to the address derived from `miner_pq_pubkey`, applied by every node during block execution and checked against `get_block_reward(height, stream)` plus fees actually charged.
-- Remove the local `set_balance` credit in `mining.rs`.
-- Derive the tip from `tx.fee`, not unsigned `max_*` fields.
+**D2. On-chain coinbase. Done.**
+- Every node, while executing a block, pays `get_block_reward(height, stream)` plus the coinbase share of fees to the header's `coinbase` address (`Blockchain::credit_coinbase`). The miner's local `set_balance` credit is gone, so balances no longer differ between the node that mined a block and its peers.
+- Fees come only from `tx.fee`, which the sender actually paid: the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). The old tip was computed from `max_*` fields and minted coins nobody paid.
+- Changed from the original plan (pay the address of `miner_pq_pubkey`): nodes regenerate their ML-DSA block-signing key on every start, and neither the proof-of-work hash nor the signed header covered that key, so a relayer could swap it. The header now carries an explicit `coinbase`, set from `--miner-address` and covered by both the proof-of-work hash and the signed header, together with `base_fee_per_gas`, which sets the fee split. Rewards can go to a cold wallet address while the node key only signs blocks.
+- Still open: `miner_pq_pubkey` itself is still outside the hash, so a relayer can re-sign a block with another key without changing its hash. It no longer affects payouts.
 
 **D3. Deterministic execution in DAG order, applied atomically.**
 - Apply transactions only in GhostDAG consensus order, against a copy-on-write overlay of accounts, DB and EVM state.
