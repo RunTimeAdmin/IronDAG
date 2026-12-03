@@ -1109,6 +1109,59 @@ impl RpcServer {
         Ok(responses)
     }
 
+    /// Handle a batch and serialize the reply, enforcing the batch size limit and
+    /// the response size limit on the batch as a whole.
+    pub async fn handle_batch_serialized(
+        &self,
+        requests: Vec<JsonRpcRequest>,
+        api_key_header: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Vec<u8> {
+        let error_bytes = |error: JsonRpcError| {
+            let response = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                result: None,
+                error: Some(error),
+                id: None,
+            };
+            serde_json::to_vec(&response).unwrap_or_else(|_| {
+                br#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#.to_vec()
+            })
+        };
+
+        let responses = match self
+            .handle_batch_requests(requests, api_key_header, client_ip)
+            .await
+        {
+            Ok(responses) => responses,
+            Err(error) => return error_bytes(error),
+        };
+
+        match serde_json::to_vec(&responses) {
+            Ok(bytes) if bytes.len() <= RPC_MAX_RESPONSE_SIZE => bytes,
+            Ok(bytes) => {
+                warn!(
+                    "RPC batch response exceeds limit: {} bytes (max {})",
+                    bytes.len(),
+                    RPC_MAX_RESPONSE_SIZE
+                );
+                error_bytes(JsonRpcError {
+                    code: -32000,
+                    message: "Response too large".to_string(),
+                    data: Some(json!({
+                        "size_bytes": bytes.len(),
+                        "max_size_bytes": RPC_MAX_RESPONSE_SIZE
+                    })),
+                })
+            }
+            Err(e) => error_bytes(JsonRpcError {
+                code: RPC_INTERNAL_ERROR,
+                message: "Failed to serialize response".to_string(),
+                data: Some(json!({ "error": e.to_string() })),
+            }),
+        }
+    }
+
     /// Handle a single JSON-RPC request with timeout protection
     /// Read methods get 5s timeout, write methods get 30s timeout
     pub async fn handle_request_with_timeout(
@@ -1118,6 +1171,7 @@ impl RpcServer {
         client_ip: Option<std::net::IpAddr>,
     ) -> JsonRpcResponse {
         let method = request.method.clone();
+        let request_id = request.id.clone();
         let timeout_duration = if is_read_method(&method) {
             Duration::from_secs(RPC_READ_TIMEOUT_SECS)
         } else {
@@ -1160,7 +1214,7 @@ impl RpcServer {
                         message: format!("Request timed out after {}s", timeout_duration.as_secs()),
                         data: Some(json!({ "method": method })),
                     }),
-                    id: None,
+                    id: request_id,
                 }
             }
         }
@@ -1216,7 +1270,7 @@ impl RpcServer {
                     jsonrpc: "2.0".to_string(),
                     result: None,
                     error: Some(size_error),
-                    id: None,
+                    id: response.id,
                 };
                 serde_json::to_vec(&error_response).unwrap_or_else(|_| {
                     br#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#.to_vec()

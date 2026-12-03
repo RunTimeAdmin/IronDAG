@@ -123,6 +123,7 @@ IronDAG accepts only post-quantum transaction signatures, so MetaMask can show b
 **Network & Discovery:**
 - `--port <PORT>`: P2P port, UDP/QUIC (default: 8080)
 - `--rpc-port <PORT>`: JSON-RPC port (default: 8546)
+- `--rpc-bind <IP>`: JSON-RPC listen address (default: 127.0.0.1; use 0.0.0.0 to expose it, ideally behind TLS)
 - `--bootstrap-peer <ADDR>`: Initial peer (IP:PORT)
 - `--advertise <ADDR>`: Public address for P2P handshake
 - `--max-peers <N>`: Peer limit (default: 50)
@@ -137,7 +138,7 @@ IronDAG accepts only post-quantum transaction signatures, so MetaMask can show b
 - `--tls-cert <PATH>`: TLS certificate for HTTPS RPC
 - `--tls-key <PATH>`: TLS private key
 - `--rpc-api-key <KEY>`: Fixed RPC API key (also `IRONDAG_API_KEY`)
-- `--rpc-no-auth`: Disable RPC authentication (development only)
+- `--rpc-no-auth`: Disable RPC authentication (development only; the node refuses to start with it on a non-loopback `--rpc-bind`)
 - `--data-dir <PATH>`: Blockchain data directory (default: `data`; relative paths only)
 
 **Chain Configuration:**

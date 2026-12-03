@@ -215,7 +215,7 @@ GhostDAG state (blue scores, blue set, ordering, checkpoint) uses its own prefix
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| 8546 | HTTP (HTTPS with `--tls-cert` and `--tls-key`) | JSON-RPC API and Prometheus `/metrics`. Binds 0.0.0.0; tries the next port if busy |
+| 8546 | HTTP (HTTPS with `--tls-cert` and `--tls-key`) | JSON-RPC API and Prometheus `/metrics`. Binds 127.0.0.1 unless `--rpc-bind` is set; tries the next port if busy |
 | 9546 | gRPC | gRPC v1 (`--rpc-port` + 1000), bound to 127.0.0.1 |
 | 9547 | gRPC | gRPC v2 (`--rpc-port` + 1001), bound to 127.0.0.1, off unless `--enable-grpc-v2` |
 | 8080 | UDP (QUIC) | P2P network |

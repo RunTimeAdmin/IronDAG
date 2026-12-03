@@ -14,15 +14,28 @@ There is no public RPC endpoint while the testnet is being relaunched. All examp
 http://localhost:8546
 ```
 
-Send JSON-RPC requests as `POST` with `Content-Type: application/json`. A JSON array of requests is accepted as a batch. Request bodies larger than 1 MiB are dropped.
+Send JSON-RPC requests as `POST` with `Content-Type: application/json` and a `Content-Length` header. A JSON array of up to 100 requests is accepted as a batch; larger batches get a single `-32600` error.
 
 | Setting | Default | Flag |
 |---------|---------|------|
 | JSON-RPC port | 8546 | `--rpc-port <PORT>` |
+| Listen address | `127.0.0.1` | `--rpc-bind <IP>` (or `rpc_bind` in the TOML config) |
 | HTTPS | Off | `--tls-cert <PATH>` and `--tls-key <PATH>` (both required) |
 | Allowed CORS origins | `http://localhost:3000`, `http://localhost:8080`, `http://127.0.0.1:3000`, `http://127.0.0.1:8080` | `--cors-origin <ORIGIN>` (repeatable, adds to the defaults; `*` allows any origin) |
 
-The JSON-RPC server listens on all network interfaces, not only localhost. Without TLS the node logs a warning at startup; `--disable-tls-warning` silences it when the node sits behind a TLS reverse proxy. If port 8546 is already in use, the node tries the next ports and logs the one it picked.
+The JSON-RPC server listens on localhost only unless `--rpc-bind` names another address. On a non-loopback address without TLS the node logs a warning at startup; `--disable-tls-warning` silences it when the node sits behind a TLS reverse proxy. If port 8546 is already in use, the node tries the next ports and logs the one it picked.
+
+Request limits:
+
+| Limit | Value |
+|-------|-------|
+| Request body | 1 MiB (larger `Content-Length` gets HTTP 413) |
+| Time to send headers / body | 10 s / 30 s |
+| Open connections | 256 (more are closed on accept) |
+| Requests per IP | 1000 per minute, burst 50 (`--rpc-rate-limit`, `--rpc-burst-size`) |
+| `eth_sendRawTransaction` and `irondag_sendRawTransaction` per IP | 100 per minute, burst 20 |
+| Processing time per request | 15 s for reads, 30 s for other methods |
+| Response size | 10 MiB |
 
 ### HTTP Endpoints
 
@@ -51,7 +64,7 @@ Authentication is on by default. At startup the node generates a random API key 
 | Option | Effect |
 |--------|--------|
 | `--rpc-api-key <KEY>` or `IRONDAG_API_KEY` env var | Use a static API key |
-| `--rpc-no-auth` | Disable authentication (local development only) |
+| `--rpc-no-auth` | Disable authentication (local development only; refused with a non-loopback `--rpc-bind`) |
 
 Send the key in the `X-API-Key` HTTP header. The node matches the header name only as `X-API-Key` or `x-api-key`, and does not accept the key inside `params`.
 
