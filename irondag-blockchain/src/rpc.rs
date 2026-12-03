@@ -1928,7 +1928,7 @@ impl RpcServer {
             blockchain.get_block_by_number(block_number)
         };
 
-        Ok(block_to_json(block, self.miner_address))
+        Ok(block_to_json(block))
     }
 
     /// eth_getBlockByHash - Get block by hash
@@ -1941,7 +1941,7 @@ impl RpcServer {
         let blockchain = self.acquire_blockchain_read().await?;
         let block = blockchain.get_block_by_hash(&hash);
 
-        Ok(block_to_json(block.as_ref().cloned(), self.miner_address))
+        Ok(block_to_json(block.as_ref().cloned()))
     }
 
     /// eth_getTransactionByHash - Get transaction by hash
@@ -2761,7 +2761,7 @@ impl RpcServer {
         // Convert to JSON using the existing block_to_json_with_shard function
         let blocks_json: Vec<Value> = filtered
             .iter()
-            .map(|b| block_to_json_with_shard(Some(b.clone()), None, self.miner_address))
+            .map(|b| block_to_json_with_shard(Some(b.clone()), None))
             .collect();
 
         Ok(Value::Array(blocks_json))
@@ -4513,7 +4513,7 @@ impl RpcServer {
                 if let Some(block) = blockchain.get_block_by_number(block_number) {
                     Ok(serde_json::json!({
                         "shard_id": shard_id,
-                        "block": block_to_json(Some(block), self.miner_address),
+                        "block": block_to_json(Some(block)),
                     }))
                 } else {
                     Err(JsonRpcError {
@@ -10220,16 +10220,12 @@ fn read_storage_slot0(executor: &crate::evm::EvmTransactionExecutor, address: Ad
 }
 
 /// Convert block to JSON (with optional shard information)
-fn block_to_json(block: Option<Block>, miner_address: Address) -> Value {
-    block_to_json_with_shard(block, None, miner_address)
+fn block_to_json(block: Option<Block>) -> Value {
+    block_to_json_with_shard(block, None)
 }
 
 /// Convert block to JSON with shard information
-fn block_to_json_with_shard(
-    block: Option<Block>,
-    shard_id: Option<usize>,
-    miner_address: Address,
-) -> Value {
+fn block_to_json_with_shard(block: Option<Block>, shard_id: Option<usize>) -> Value {
     match block {
         Some(b) => {
             // Map stream type to string
@@ -10293,7 +10289,8 @@ fn block_to_json_with_shard(
                 format!("0x{}", hex::encode(hash))
             };
 
-            let miner_value = format!("0x{}", hex::encode(miner_address));
+            // The block's coinbase, which every node pays (D2)
+            let miner_value = format!("0x{}", hex::encode(b.header.coinbase));
 
             let mut json = serde_json::json!({
                 "number": format!("0x{:x}", b.header.block_number),

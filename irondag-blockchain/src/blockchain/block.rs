@@ -27,6 +27,11 @@ pub struct BlockHeader {
     /// EIP-1559: Base fee per gas for this block
     /// Used for dynamic fee adjustment based on network congestion
     pub base_fee_per_gas: u128,
+    /// Address credited with this block's reward and fee share by every node (D2).
+    /// Committed in the proof-of-work hash and the signed header, so a relayer
+    /// cannot redirect the payout.
+    #[serde(default)]
+    pub coinbase: Address,
     /// Hash algorithm version — committed into the PoW hash so verifiers know
     /// which algorithm to use. Currently always HASH_VERSION_BLAKE3 (0x01).
     /// A governance vote at block height N can bump this to 0x02 for a new algo.
@@ -61,6 +66,7 @@ impl BlockHeader {
                 .as_secs(),
             nonce: 0, // Initialize nonce to 0
             base_fee_per_gas,
+            coinbase: Address::default(),
             hash_version: HASH_VERSION_BLAKE3,
             pq_signature: None,
             miner_pq_pubkey: None,
@@ -87,6 +93,7 @@ impl BlockHeader {
                 .as_secs(),
             nonce,
             base_fee_per_gas,
+            coinbase: Address::default(),
             hash_version: HASH_VERSION_BLAKE3,
             pq_signature: None,
             miner_pq_pubkey: None,
@@ -107,6 +114,7 @@ impl BlockHeader {
         hasher.update(&self.timestamp.to_le_bytes());
         hasher.update(&self.nonce.to_le_bytes());
         hasher.update(&self.base_fee_per_gas.to_le_bytes());
+        hasher.update(&self.coinbase.0);
         hasher.update(&[self.hash_version]);
         let result = hasher.finalize();
         let mut hash = [0u8; 32];
@@ -128,6 +136,7 @@ impl BlockHeader {
         hasher.update(&self.timestamp.to_le_bytes());
         hasher.update(&self.nonce.to_le_bytes());
         hasher.update(&self.base_fee_per_gas.to_le_bytes());
+        hasher.update(&self.coinbase.0);
         // Note: pq_signature and miner_pq_pubkey are intentionally excluded
         let result = hasher.finalize();
         let mut hash = [0u8; 32];

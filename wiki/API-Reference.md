@@ -362,7 +362,7 @@ IronDAG-specific fields:
 Fields to treat with care:
 
 - `difficulty` and `totalDifficulty` are placeholders and always `0x0`. The consensus difficulty in the block header is not returned here.
-- `miner` is the miner address configured on the node answering the call, not the block's producer.
+- `miner` is the block's coinbase: the address every node pays the block reward and fee share to.
 - `stateRoot`, `receiptsRoot` and `transactionsRoot` are derived values, not Ethereum trie roots. `gasUsed` is estimated (21000 per plain transfer, the gas limit for calls).
 
 ---

@@ -2008,8 +2008,36 @@ impl Blockchain {
             }
         }
 
+        self.credit_coinbase(block).await?;
         self.prune_spent_outputs(current_block);
 
+        Ok(())
+    }
+
+    /// Pay the block reward and the coinbase share of fees to `header.coinbase`, and
+    /// count the rest of the fees as burned (D2). Every node does this while executing
+    /// the block, so balances agree across nodes. Genesis pays nothing.
+    async fn credit_coinbase(&mut self, block: &Block) -> crate::error::BlockchainResult<()> {
+        let header = &block.header;
+        if header.block_number == 0 {
+            return Ok(());
+        }
+        let (mut coinbase_fees, mut burned) = (0u128, 0u128);
+        for tx in &block.transactions {
+            let (share, burn) =
+                crate::mining::split_transaction_fee(tx.fee, header.base_fee_per_gas, tx.gas_limit);
+            coinbase_fees = coinbase_fees.saturating_add(share);
+            burned = burned.saturating_add(burn);
+        }
+        let payout = crate::mining::get_block_reward(header.block_number, header.stream_type)
+            .saturating_add(coinbase_fees);
+        if payout > 0 {
+            let balance = self.get_balance(header.coinbase);
+            self.set_balance(header.coinbase, balance.saturating_add(payout))?;
+        }
+        if burned > 0 {
+            self.add_burned_fees(burned).await;
+        }
         Ok(())
     }
 

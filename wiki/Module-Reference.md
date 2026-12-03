@@ -18,7 +18,7 @@ The core blockchain implementation with fine-grained locking for high concurrenc
 |------|-------------|
 | `Blockchain` | Main blockchain struct with state management |
 | `Block` | Header, transactions, hash, optional `zk_proof` |
-| `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `hash_version`, miner PQ signature and `miner_pq_pubkey` |
+| `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `coinbase`, `hash_version`, miner PQ signature and `miner_pq_pubkey` |
 | `Transaction` | Transfer or contract call with a PQ signature (`pq_signature`); optional sponsor, multisig, time lock and (with `privacy`) privacy data |
 
 #### Architecture
@@ -195,7 +195,7 @@ BraidCore mining with two proof-of-work streams and a third stream that is not a
 | Stream B | B3MemHash (CPU; GPU backend not implemented) | 5 s | 25 IDAG | 5,000 |
 | Stream C | None (no PoW) | n/a | 0 | 1,000 |
 
-Rewards halve every 12,614,400 blocks (`HALVING_INTERVAL`). Rewards are credited by each node, not through an on-chain coinbase (design item D2). B3MemHash is not memory-hard (design item D7).
+Rewards halve every 12,614,400 blocks (`HALVING_INTERVAL`). Every node, while executing a block, pays the reward plus the coinbase share of fees to the header's `coinbase` (design item D2, `Blockchain::credit_coinbase`). The coinbase is covered by the proof-of-work hash and the signed header, so a relayer cannot redirect it. Of each fee the sender pays (`tx.fee`), the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). B3MemHash is not memory-hard (design item D7).
 
 #### Key Types
 
