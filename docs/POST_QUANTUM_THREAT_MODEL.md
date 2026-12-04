@@ -96,7 +96,7 @@ Ranked by worst outcome.
 - Changed from the original plan (pay the address of `miner_pq_pubkey`): nodes regenerate their ML-DSA block-signing key on every start, and neither the proof-of-work hash nor the signed header covered that key, so a relayer could swap it. The header now carries an explicit `coinbase`, set from `--miner-address` and covered by both the proof-of-work hash and the signed header, together with `base_fee_per_gas`, which sets the fee split. Rewards can go to a cold wallet address while the node key only signs blocks.
 - Still open: `miner_pq_pubkey` itself is still outside the hash, so a relayer can re-sign a block with another key without changing its hash. It no longer affects payouts.
 
-**D3. Deterministic execution in DAG order, applied atomically. D3a and D3b-1 done.**
+**D3. Deterministic execution in DAG order, applied atomically. D3a, D3b-1 and D3b-2 done.**
 
 D3a, atomic blocks (done):
 - A block executes against an overlay (`blockchain::overlay::BlockOverlay`) that buffers balances, nonces, contract code and storage, receipts, burned fees, double-spend entries, sponsor spend and privacy pool deposits. Every read checks the overlay first, including the sponsor cap check, which counts what earlier transactions of the same block charged the sponsor. The EVM reads and writes the same overlay (`evm::BlockState`) and no longer commits to sled on its own, so a transfer and a contract call in one block see each other's balances, nonces, code and storage.
@@ -122,8 +122,13 @@ D3b-1, skip transactions that do not apply (done):
 - The miner keeps a block whose transactions were partly skipped. A skipped transaction that ran before an earlier nonce of its sender (blocks are filled by fee, so nonce 1 can precede nonce 0) goes to the future-nonce queue and is mined once the earlier nonce applies. Other skipped transactions (copies of applied ones, or ones that failed at their turn) are dropped.
 - Still differs between nodes until D3b-3: siblings carrying different transactions with the same (sender, nonce) apply whichever arrives first, and fees go to that block's coinbase.
 
+D3b-2, canonical order (done, not yet used for execution):
+- `consensus::order::CanonicalDag` computes, from block headers alone (parents, difficulty, timestamp), the order every node holding the same blocks agrees on, whatever order they arrived in.
+- Work and score use GhostDAG's formulas (D8). A block's selected parent is its parent ranked first by fork choice (most work, then highest score, then oldest timestamp, then lowest hash). The order of a block is its selected parent's order, then its merge set (its past minus the selected parent's past) sorted by work then hash, then the block. A child always has more work than its parents, so that sort puts parents first.
+- The order state will follow is that of the best tip. Extending the best tip only appends to it, and a side block that arrives late joins the merge set of a later block instead of reordering history. Parents outside the given blocks are ignored, as GhostDAG ignores parents outside its window.
+- Tests check, on random DAGs, that the order is independent of arrival order, holds exactly the tip's past with parents first, only grows when the best tip is extended, and that work, score and best tip match GhostDAG.
+
 Still open:
-- D3b-2: a canonical execution order (selected parent by fork choice, selected chain, merge sets ordered parents first with a fixed tie-break).
 - D3b-3: execute in that order. State follows the best tip; side blocks wait until merged; switching branches undoes back to the common chain block and re-executes, capped at the finality depth, and returns undone transactions to the pool.
 - D3b-4: the BLOCKHASH ring from the applied order, governance applied at finality, "latest block" meaning the best tip, restart consistency, and sync fetching competing branches. Undo does not yet remove a block from the in-memory block list or transaction index.
 - D3c: real k-cluster blue-set selection.

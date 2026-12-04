@@ -85,6 +85,7 @@ GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
 | `DAGStats` | Statistics about the DAG |
 | `HybridDagStorage` | Hot cache (1,000 blocks) + sled storage |
 | `DagStorageConfig` | Hot cache size and checkpoint depth (100 confirmations) |
+| `order::CanonicalDag` | Canonical execution order computed from block headers (D3b-2) |
 
 #### Blue Score Calculation
 
@@ -106,6 +107,16 @@ Fork choice ranks by blue work (cumulative proof of work), then blue score, time
 - `get_blue_work(hash)` - Get cumulative work for a block
 - `is_blue(hash)` - Check if block is in blue set
 - `get_tips()` - Current DAG tips, most work first
+
+#### Canonical Order (`src/consensus/order.rs`)
+
+`get_ordered_blocks()` is a fork-choice ranking (heaviest first), not an order to execute in. `CanonicalDag` defines one, the same on every node that holds the same blocks (design item D3b-2):
+
+1. A block's selected parent is its parent ranked first by fork choice.
+2. The order of a block is its selected parent's order, then its merge set (blocks in its past that are not in the selected parent's past) sorted by work then hash, then the block itself.
+3. State follows the order of the best tip. Extending the best tip only appends; a late side block is merged by a later block.
+
+Methods: `CanonicalDag::new(nodes)`, `selected_parent`, `selected_chain`, `best_tip`, `order(tip)`, `canonical_order()`. Execution does not use it yet (D3b-3).
 
 ---
 
