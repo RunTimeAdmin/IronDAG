@@ -1,4 +1,5 @@
-//! Red-block pruning must never select blocks on the chain for deletion.
+//! Red-block pruning must never select blocks on the chain for deletion. Since
+//! D3b-3 it selects no stored block at all.
 
 use irondag::blockchain::{Block, BlockHeader, Blockchain};
 use irondag::storage::Database;
@@ -52,4 +53,5 @@ fn pruning_never_selects_chain_blocks() {
         on_chain.len(),
         on_chain.first()
     );
+    assert!(doomed.is_empty());
 }

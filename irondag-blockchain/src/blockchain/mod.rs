@@ -83,6 +83,10 @@ const MAX_TX_VALUE: u128 = u128::MAX / 2;
 /// Maximum gas limit per transaction (30M gas)
 const MAX_GAS_LIMIT: u64 = 30_000_000;
 
+/// Most applied blocks a switch to another branch may undo. A block whose
+/// acceptance would need more is refused (D3b-3).
+pub const MAX_REORG_UNDO: usize = 200;
+
 /// Persisted receipt for a processed transaction.
 /// Stored in sled under RECEIPT key prefix, indexed by tx hash.
 /// Covers both EVM contract calls and plain native transfers.
@@ -136,6 +140,20 @@ pub struct Blockchain {
     /// State written by the block being executed, not yet committed (D3a).
     /// `None` outside block execution.
     block_overlay: overlay::OverlaySlot,
+
+    /// Headers of every stored block, for the canonical order (D3b).
+    dag: crate::consensus::order::CanonicalDag,
+    /// The blocks whose state is applied, in the order applied. It mirrors the
+    /// applied-block log in sled and ends at the tip it was built for (D3b-3).
+    applied: crate::consensus::order::AppliedOrder,
+    /// Undo records of applied blocks, on a chain without a database.
+    memory_undo: HashMap<crate::types::Hash, BlockUndo>,
+    /// Transactions a branch switch undid, for the miner to put back in its pool.
+    reorged_transactions: Vec<Transaction>,
+    /// Set when the applied order may not be the order of any one block: a
+    /// transition stopped part way, or a crash interrupted one. The next block then
+    /// repairs state against the whole canonical order (`CanonicalDag::resync`).
+    needs_resync: bool,
 
     pub evm_enabled: bool,
     pub evm_executor: Option<crate::evm::EvmTransactionExecutor>,
@@ -282,6 +300,11 @@ impl Blockchain {
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
             verkle_state: None,
             block_overlay: overlay::OverlaySlot::default(),
+            dag: Default::default(),
+            applied: Default::default(),
+            memory_undo: HashMap::new(),
+            reorged_transactions: Vec::new(),
+            needs_resync: false,
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
@@ -334,6 +357,11 @@ impl Blockchain {
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
             verkle_state: Some(crate::verkle::VerkleState::new()),
             block_overlay: overlay::OverlaySlot::default(),
+            dag: Default::default(),
+            applied: Default::default(),
+            memory_undo: HashMap::new(),
+            reorged_transactions: Vec::new(),
+            needs_resync: false,
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
@@ -407,6 +435,11 @@ impl Blockchain {
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
             verkle_state: None,
             block_overlay: overlay::OverlaySlot::default(),
+            dag: Default::default(),
+            applied: Default::default(),
+            memory_undo: HashMap::new(),
+            reorged_transactions: Vec::new(),
+            needs_resync: false,
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
@@ -480,6 +513,11 @@ impl Blockchain {
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
             verkle_state: Some(crate::verkle::VerkleState::new()),
             block_overlay: overlay::OverlaySlot::default(),
+            dag: Default::default(),
+            applied: Default::default(),
+            memory_undo: HashMap::new(),
+            reorged_transactions: Vec::new(),
+            needs_resync: false,
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
@@ -627,7 +665,6 @@ impl Blockchain {
 
                 // Add blocks to in-memory cache and GhostDAG storage
                 let mut max_block_number = 0;
-                let mut total_tx_count = 0u64;
                 for block in stored_blocks {
                     let hash = block.hash;
                     let block_num = block.header.block_number;
@@ -639,12 +676,71 @@ impl Blockchain {
                     let block_idx = blocks_data.blocks.len();
                     blocks_data.block_by_hash.insert(hash, block_idx);
                     blocks_data.block_by_number.insert(block_num, block_idx);
-                    for (tx_idx, tx) in block.transactions.iter().enumerate() {
-                        blocks_data.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
-                    }
-                    total_tx_count += block.transactions.len() as u64;
                     blocks_data.blocks.push(block);
                 }
+
+                // The canonical order's view of the DAG, and the order the stored
+                // state was built in (D3b-3). Only transactions that applied are
+                // indexed, from each applied block's undo record.
+                self.dag = crate::consensus::order::CanonicalDag::new(
+                    blocks_data
+                        .blocks
+                        .iter()
+                        .map(crate::consensus::order::DagNode::of),
+                );
+                let prefix = make_key(crate::storage::key_prefix::APPLIED_BLOCK, &[]);
+                let mut applied = Vec::new();
+                for (seq, (key, value)) in db.scan_prefix_collect(&prefix).into_iter().enumerate() {
+                    let hash: [u8; 32] = value.as_slice().try_into().map_err(|_| {
+                        crate::error::BlockchainError::Storage(
+                            "Malformed applied-block entry".to_string(),
+                        )
+                    })?;
+                    if key[prefix.len()..] != (seq as u64).to_be_bytes() {
+                        return Err(crate::error::BlockchainError::Storage(
+                            "Applied-block log has a gap".to_string(),
+                        ));
+                    }
+                    applied.push(crate::types::Hash(hash));
+                }
+                let mut total_tx_count = 0u64;
+                for hash in &applied {
+                    let undo = self.get_block_undo(hash).ok_or_else(|| {
+                        crate::error::BlockchainError::Storage(format!(
+                            "Applied block {} has no undo record",
+                            hash
+                        ))
+                    })?;
+                    let Some(&block_idx) = blocks_data.block_by_hash.get(hash) else {
+                        return Err(crate::error::BlockchainError::Storage(format!(
+                            "Applied block {} is not stored",
+                            hash
+                        )));
+                    };
+                    let applied_txs: HashSet<&crate::types::Hash> = undo.tx_hashes.iter().collect();
+                    let entries: Vec<(crate::types::Hash, usize)> = blocks_data.blocks[block_idx]
+                        .transactions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, tx)| applied_txs.contains(&tx.hash))
+                        .map(|(tx_idx, tx)| (tx.hash, tx_idx))
+                        .collect();
+                    for (tx_hash, tx_idx) in entries {
+                        blocks_data.tx_by_hash.insert(tx_hash, (block_idx, tx_idx));
+                    }
+                    total_tx_count += undo.tx_hashes.len() as u64;
+                }
+                if applied.is_empty() {
+                    return Err(crate::error::BlockchainError::Storage(
+                        "The database holds blocks but no applied-block log: it was written before D3b-3. Start from a fresh database."
+                            .to_string(),
+                    ));
+                }
+                self.applied = crate::consensus::order::AppliedOrder::new(applied);
+                // A crash part way through a transition leaves an applied order that
+                // is not the order of its last block; the next block repairs it.
+                let last = self.applied.last().expect("not empty");
+                self.needs_resync = self.dag.order(&last) != self.applied.as_slice();
 
                 // Update atomic caches with values from storage
                 self.cached_latest_block_number
@@ -846,13 +942,12 @@ impl Blockchain {
         self.check_median_time_past(&block)
             .map_err(|e| crate::error::BlockchainError::Validation(e.to_string()))?;
 
-        // 5. Execute the block, commit its state and add it to the chain: the same
+        // 5. Store the block and bring state to the best tip's order: the same
         // function the sync path runs.
         let block_number = block.header.block_number;
-        self.execute_and_store_block(block).await?;
+        self.accept_block(block).await?;
 
-        // 6. Periodic pruning: every 100 blocks, prune red blocks. Spent outputs are
-        // pruned on every block in execute_and_store_block.
+        // 6. Periodic pruning: every 100 blocks, prune red blocks.
         if block_number % 100 == 0 {
             self.with_ghostdag_write(|g| g.prune_old_blocks(block_number));
         }
@@ -860,88 +955,153 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Execute a validated block and add it to the chain (design item D3a). The local
-    /// path and the sync path both end here, so every node runs the same steps for
-    /// the same block.
+    /// Accept a validated block (design items D3a, D3b). The local path and the sync
+    /// path both end here, so every node runs the same steps for the same block.
     ///
-    /// Order: execute into an overlay, then commit state, receipts, undo record and
-    /// the block to sled in one batch, then add the block to GhostDAG, then apply the
-    /// in-memory side effects (sponsor spend, privacy pool deposits) and update the
-    /// in-memory chain. A block whose execution fails leaves no trace. If GhostDAG
-    /// rejects the block after the commit, the state is reverted from the undo record
-    /// and the side effects are never applied.
-    /// A crash between the batch and GhostDAG's own writes leaves the block stored
-    /// with its state applied, but without its parent/child index entries.
-    async fn execute_and_store_block(
-        &mut self,
-        block: Block,
-    ) -> crate::error::BlockchainResult<()> {
-        let overlay = self.execute_block(&block).await?;
-        let (undo, effects) = self.commit_block_state(&block, overlay).await?;
+    /// The checks that depend on the block alone run first
+    /// (`check_block_transactions`). The block then joins the canonical order's DAG
+    /// and GhostDAG and is stored. State then moves to the best tip's order
+    /// (`follow_transition`): usually that applies this block and any blocks it
+    /// merges; a block on a losing branch is only stored, until a later block
+    /// merges it; and a block that makes another branch best undoes the blocks
+    /// after the fork and applies that branch. A block whose acceptance would undo
+    /// more than `MAX_REORG_UNDO` blocks is refused and leaves nothing behind. Once
+    /// stored, a block is accepted even if following the transition fails part way;
+    /// the next block then repairs state against the whole order (`needs_resync`).
+    async fn accept_block(&mut self, block: Block) -> crate::error::BlockchainResult<()> {
+        self.check_block_transactions(&block)?;
 
-        // Add block to GhostDAG for consensus ordering.
+        let (hash, node) = crate::consensus::order::DagNode::of(&block);
+        self.dag.insert(hash, node);
+        let transition = if self.needs_resync {
+            self.dag.resync(&self.applied)
+        } else {
+            match self.dag.transition(&self.applied, MAX_REORG_UNDO) {
+                Ok(transition) => transition,
+                Err(e) => {
+                    self.dag.remove_tip(&hash);
+                    return Err(crate::error::BlockchainError::Consensus(format!(
+                        "Block {} refused: {}",
+                        hash, e
+                    )));
+                }
+            }
+        };
+
         // PERF (PER-003): Pass &Block reference instead of cloning
         if let Some(Err(e)) = self.with_ghostdag_write(|g| g.add_block(&block)) {
-            error!(
-                "GhostDAG rejected block #{} after its state was committed: {}. Reverting.",
-                block.header.block_number, e
-            );
-            // The side effects were not applied yet: only the state goes back.
-            drop(effects);
-            if let Err(revert_err) = self.revert_block_state(&block.hash, &undo, false).await {
-                error!(
-                    "Failed to revert state of block #{}: {}",
-                    block.header.block_number, revert_err
-                );
-            }
-            if let Err(delete_err) = self.delete_block_from_storage(&block.hash) {
-                error!(
-                    "Failed to delete block #{} from storage: {}",
-                    block.header.block_number, delete_err
-                );
-            }
+            self.dag.remove_tip(&hash);
             return Err(e);
         }
-        self.apply_block_effects(&block, effects);
+        self.store_block(block)?;
 
-        let block_number = block.header.block_number;
-
-        // SEC-013: Update EVM block hash ring buffer for BLOCKHASH opcode
-        if let Some(ref executor) = self.evm_executor {
-            executor.update_block_hash(block_number, block.hash.0);
+        // The block is valid and stored from here on, so it is accepted even if
+        // state cannot reach the best tip now. Each block undone or applied is
+        // atomic, so state stopped at a consistent point; the next block repairs
+        // it from the whole order.
+        match self.follow_transition(transition).await {
+            Ok(()) => self.needs_resync = false,
+            Err(e) => {
+                error!(
+                    block = %hash,
+                    error = %e,
+                    "Could not bring state to the best tip; repairing with the next block"
+                );
+                self.needs_resync = true;
+            }
         }
+        Ok(())
+    }
 
-        // Add block to chain (write lock - short critical section)
+    /// Persist a block and add it to the in-memory chain, without executing it.
+    fn store_block(&mut self, block: Block) -> crate::error::BlockchainResult<()> {
+        if let Some(db) = &self.database {
+            crate::storage::BlockStore::new(db).put(&block)?;
+        }
+        let block_number = block.header.block_number;
         let mut blocks_data = self.blocks_write();
         let block_idx = blocks_data.blocks.len();
         blocks_data.block_hashes.insert(block.hash);
         blocks_data.block_by_hash.insert(block.hash, block_idx);
         blocks_data.block_by_number.insert(block_number, block_idx);
-        // Only transactions that applied are indexed. A skipped one, such as a copy
-        // of a transaction a sibling block already applied, belongs to that block.
-        for (tx_idx, tx) in block.transactions.iter().enumerate() {
-            if undo.tx_hashes.contains(&tx.hash) {
-                blocks_data.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
-            }
-        }
-        let block_tx_count = undo.tx_hashes.len() as u64;
         blocks_data.blocks.push(block);
-        drop(blocks_data); // Release write lock immediately
+        drop(blocks_data);
 
-        // Update cached block number and tx count (lock-free, visible to RPC immediately).
         // DAG blocks may arrive out of order; keep the max height, not the last write.
         self.cached_latest_block_number
             .fetch_max(block_number, Ordering::Release);
-        self.cached_total_tx_count
-            .fetch_add(block_tx_count, Ordering::Relaxed);
+        Ok(())
+    }
 
+    /// Undo and apply blocks so the applied order becomes the best tip's (D3b-3).
+    /// Each block is undone or applied atomically, and the applied order always
+    /// matches the state, so after an error the state is consistent and the next
+    /// block repairs the rest (`needs_resync`). The transactions of each undone
+    /// block are queued for the miner as it is undone (`take_reorged_transactions`).
+    async fn follow_transition(
+        &mut self,
+        transition: crate::consensus::order::Transition,
+    ) -> crate::error::BlockchainResult<()> {
+        if !transition.undo.is_empty() {
+            warn!(
+                undo = transition.undo.len(),
+                apply = transition.apply.len(),
+                "The best tip moved to another branch: undoing blocks after the fork"
+            );
+        }
+        for hash in &transition.undo {
+            let undo = self.get_block_undo(hash).ok_or_else(|| {
+                crate::error::BlockchainError::Storage(format!("No undo record for block {}", hash))
+            })?;
+            let block = self.get_block_by_hash(hash);
+            self.revert_block_state(hash, &undo, true).await?;
+            if let Some(block) = block {
+                let applied: HashSet<&crate::types::Hash> = undo.tx_hashes.iter().collect();
+                self.reorged_transactions.extend(
+                    block
+                        .transactions
+                        .into_iter()
+                        .filter(|tx| applied.contains(&tx.hash)),
+                );
+            }
+        }
+        // A node that does not mine never takes them: keep only the newest.
+        const MAX_REORGED_TRANSACTIONS: usize = 10_000;
+        let excess = self
+            .reorged_transactions
+            .len()
+            .saturating_sub(MAX_REORGED_TRANSACTIONS);
+        self.reorged_transactions.drain(..excess);
+
+        for hash in &transition.apply {
+            let block = self.get_block_by_hash(hash).ok_or_else(|| {
+                crate::error::BlockchainError::Storage(format!("Block {} is not stored", hash))
+            })?;
+            self.apply_block(&block).await?;
+        }
+        Ok(())
+    }
+
+    /// Execute a stored block on the current state and commit it: state, receipts,
+    /// undo record and applied-block log entry in one batch, then the in-memory side
+    /// effects (sponsor spend, privacy pool deposits), the EVM's BLOCKHASH ring and
+    /// governance actions due at its height.
+    async fn apply_block(&mut self, block: &Block) -> crate::error::BlockchainResult<()> {
+        let overlay = self.execute_block(block).await?;
+        let (_undo, effects) = self.commit_block_state(block, overlay).await?;
+        self.apply_block_effects(block, effects);
+
+        let block_number = block.header.block_number;
+        // SEC-013: Update EVM block hash ring buffer for BLOCKHASH opcode
+        if let Some(ref executor) = self.evm_executor {
+            executor.update_block_hash(block_number, block.hash.0);
+        }
         // Apply any governance actions scheduled at this block height. The scheduler
         // lives in memory and is not part of the atomic commit or the undo record.
         self.governance_scheduler
             .write()
             .await
             .apply_at_height(block_number);
-
         Ok(())
     }
 
@@ -1042,10 +1202,11 @@ impl Blockchain {
     /// Commit the overlay of an executed block (design item D3a).
     ///
     /// With a database, the state changes, the receipts, the undo record and the
-    /// block itself go to sled in one atomic batch, and the in-memory caches are
-    /// updated only after the batch succeeds. Returns the undo record and the
-    /// in-memory side effects, which the caller applies with `apply_block_effects`
-    /// once GhostDAG has accepted the block.
+    /// applied-block log entry go to sled in one atomic batch (the block itself was
+    /// stored when it arrived), and the in-memory caches, the applied order and the
+    /// transaction index are updated only after the batch succeeds. Returns the undo
+    /// record and the in-memory side effects, which the caller applies with
+    /// `apply_block_effects`.
     ///
     /// Every lock is taken before anything is written and nothing awaits after
     /// that, so dropping this future cannot leave a block half applied.
@@ -1082,7 +1243,7 @@ impl Blockchain {
         // wrote a receipt; skipped ones wrote nothing.
         let mut undo = BlockUndo {
             tx_hashes: overlay.receipts.iter().map(|(hash, _)| *hash).collect(),
-            applied_seq: self.next_applied_seq()?,
+            applied_seq: self.applied.len() as u64,
             burned_fees: overlay.burned_fees,
             pool_deposits: pool_deposits.clone(),
             sponsor_spends: overlay.sponsor_spends.clone(),
@@ -1135,9 +1296,6 @@ impl Blockchain {
                 make_key(key_prefix::APPLIED_BLOCK, &undo.applied_seq.to_be_bytes()),
                 block.hash.0.to_vec(),
             );
-            batch
-                .put_block(block)
-                .map_err(crate::error::BlockchainError::Serialization)?;
             db.commit_batch(batch)?;
         }
 
@@ -1161,6 +1319,27 @@ impl Blockchain {
             }
         }
         *burned_total = burned_total.saturating_add(overlay.burned_fees);
+
+        // The block is applied: append it to the applied order and index the
+        // transactions that applied. Only they are indexed: a skipped one, such as a
+        // copy of a transaction another block applied, belongs to that block.
+        self.applied.push(block.hash);
+        if self.database.is_none() {
+            self.memory_undo.insert(block.hash, undo.clone());
+        }
+        {
+            let mut blocks_data = self.blocks_write();
+            if let Some(&block_idx) = blocks_data.block_by_hash.get(&block.hash) {
+                let applied_txs: HashSet<&crate::types::Hash> = undo.tx_hashes.iter().collect();
+                for (tx_idx, tx) in block.transactions.iter().enumerate() {
+                    if applied_txs.contains(&tx.hash) {
+                        blocks_data.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
+                    }
+                }
+            }
+        }
+        self.cached_total_tx_count
+            .fetch_add(undo.tx_hashes.len() as u64, Ordering::Relaxed);
 
         let effects = overlay::BlockEffects {
             sponsor_spends: overlay.sponsor_spends,
@@ -1199,38 +1378,44 @@ impl Blockchain {
         }
     }
 
-    /// The last entry of the applied-block log: the sequence number and hash of the
-    /// block whose state was committed most recently and not undone. `None` with no
-    /// database or an empty log.
+    /// The block whose state was applied most recently and not undone, with its
+    /// sequence number in the applied-block log. The log only grows and shrinks at
+    /// its end, so the sequence number is the block's position in the applied order.
+    /// `None` before genesis.
     pub fn last_applied_block(
         &self,
     ) -> crate::error::BlockchainResult<Option<(u64, crate::types::Hash)>> {
-        let Some(db) = &self.database else {
-            return Ok(None);
-        };
-        let prefix = make_key(crate::storage::key_prefix::APPLIED_BLOCK, &[]);
-        let Some((key, value)) = db.last_with_prefix(&prefix)? else {
-            return Ok(None);
-        };
-        let seq: [u8; 8] = key[prefix.len()..].try_into().map_err(|_| {
-            crate::error::BlockchainError::Storage("Malformed applied-block key".to_string())
-        })?;
-        let hash: [u8; 32] = value.as_slice().try_into().map_err(|_| {
-            crate::error::BlockchainError::Storage("Malformed applied-block entry".to_string())
-        })?;
-        Ok(Some((u64::from_be_bytes(seq), crate::types::Hash(hash))))
+        Ok(self
+            .applied
+            .last()
+            .map(|hash| (self.applied.len() as u64 - 1, hash)))
     }
 
-    /// Sequence number for the next block appended to the applied-block log.
-    fn next_applied_seq(&self) -> crate::error::BlockchainResult<u64> {
-        Ok(self
-            .last_applied_block()?
-            .map_or(0, |(seq, _)| seq.saturating_add(1)))
+    /// Whether the block's state is applied (it is in the best tip's order).
+    pub fn is_block_applied(&self, block_hash: &crate::types::Hash) -> bool {
+        self.applied.contains(block_hash)
+    }
+
+    /// The blocks whose state is applied, in the order applied.
+    pub fn applied_blocks(&self) -> &[crate::types::Hash] {
+        self.applied.as_slice()
+    }
+
+    /// Transactions a branch switch undid and no applied block holds now (D3b-3).
+    /// The miner puts them back in its pool; one that no longer fits is skipped
+    /// when mined.
+    pub fn take_reorged_transactions(&mut self) -> Vec<Transaction> {
+        let mut reorged = std::mem::take(&mut self.reorged_transactions);
+        let blocks_data = self.blocks_read();
+        reorged.retain(|tx| !blocks_data.tx_by_hash.contains_key(&tx.hash));
+        reorged
     }
 
     /// The undo record of a committed block, if one is stored.
     pub fn get_block_undo(&self, block_hash: &crate::types::Hash) -> Option<BlockUndo> {
-        let db = self.database.as_ref()?;
+        let Some(db) = self.database.as_ref() else {
+            return self.memory_undo.get(block_hash).cloned();
+        };
         let key = make_key(crate::storage::key_prefix::BLOCK_UNDO, &block_hash.0);
         match db.get_raw(&key) {
             Ok(Some(bytes)) => bincode::deserialize::<BlockUndo>(&bytes).ok(),
@@ -1289,14 +1474,11 @@ impl Blockchain {
         };
 
         // Refuse unless this is the most recently applied block (D3b-1) ...
-        if self.database.is_some() {
-            let last = self.last_applied_block()?;
-            if last != Some((undo.applied_seq, *block_hash)) {
-                return Err(crate::error::BlockchainError::Storage(format!(
-                    "Cannot undo block {}: it is not the most recently applied block",
-                    block_hash
-                )));
-            }
+        if self.last_applied_block()? != Some((undo.applied_seq, *block_hash)) {
+            return Err(crate::error::BlockchainError::Storage(format!(
+                "Cannot undo block {}: it is not the most recently applied block",
+                block_hash
+            )));
         }
 
         // ... and every key still holds what this block wrote.
@@ -1391,6 +1573,33 @@ impl Blockchain {
             }
         }
         *burned_total = burned_total.saturating_sub(undo.burned_fees);
+        self.applied.pop();
+        self.memory_undo.remove(block_hash);
+        {
+            let mut blocks_data = self.blocks_write();
+            let block_idx = blocks_data.block_by_hash.get(block_hash).copied();
+            for tx_hash in &undo.tx_hashes {
+                if blocks_data.tx_by_hash.get(tx_hash).map(|(b, _)| *b) == block_idx {
+                    blocks_data.tx_by_hash.remove(tx_hash);
+                }
+            }
+        }
+        self.cached_total_tx_count
+            .fetch_sub(undo.tx_hashes.len() as u64, Ordering::Relaxed);
+        // The BLOCKHASH ring holds the last 256 applied blocks: rebuild it without
+        // this one, so it matches a node that never applied it.
+        if let Some(ref executor) = self.evm_executor {
+            let blocks_data = self.blocks_read();
+            let applied = self.applied.as_slice();
+            executor.set_block_hashes(
+                applied[applied.len().saturating_sub(256)..]
+                    .iter()
+                    .filter_map(|hash| {
+                        let &idx = blocks_data.block_by_hash.get(hash)?;
+                        Some((blocks_data.blocks[idx].header.block_number, hash.0))
+                    }),
+            );
+        }
         if effects_applied {
             if let Some(pool) = privacy_pool.as_mut() {
                 for commitment in &undo.pool_deposits {
@@ -1469,9 +1678,9 @@ impl Blockchain {
             }
         }
 
-        // Execute the block, commit its state and add it to the chain: the same
-        // function the local path runs.
-        self.execute_and_store_block(block).await?;
+        // Store the block and bring state to the best tip's order: the same function
+        // the local path runs.
+        self.accept_block(block).await?;
 
         Ok(true)
     }
@@ -2158,8 +2367,8 @@ impl Blockchain {
     /// (D3b-1). Which transactions apply then depends only on the state the block
     /// executes on, not on whether a sibling block reached this node first.
     /// A transaction that is invalid on its own (signature, chain ID, bounds, a time
-    /// lock the block has not reached) makes the block invalid and is reported as
-    /// `TransactionFailed`.
+    /// lock the block has not reached) makes the block invalid. That is checked when
+    /// the block arrives (`check_block_transactions`), before it is stored.
     ///
     /// Recurring payments are not executed here or anywhere else: their schedules
     /// are registered over RPC on one node, so running them in a block would give
@@ -2169,39 +2378,6 @@ impl Blockchain {
         &mut self,
         block: &Block,
     ) -> crate::error::BlockchainResult<()> {
-        let current_block = block.header.block_number;
-
-        // Parallel stateless pre-pass: signature verification, hash check, fee/size/gas/chain_id
-        // bounds. Runs on the rayon thread pool without holding any blockchain locks.
-        // Only covers regular (non-privacy, non-multisig) transactions.
-        {
-            use rayon::prelude::*;
-            let chain_id = self.chain_id;
-            let evm_enabled = self.evm_enabled;
-            let allow_classical = self.allow_classical_signatures;
-            block
-                .transactions
-                .par_iter()
-                .enumerate()
-                .filter(|(_, tx)| {
-                    #[cfg(feature = "privacy")]
-                    if tx.privacy_data.is_some() {
-                        return false;
-                    }
-                    tx.multisig_signatures.is_none()
-                })
-                .try_for_each(|(index, tx)| {
-                    Self::verify_tx_stateless(
-                        tx,
-                        chain_id,
-                        evm_enabled,
-                        current_block,
-                        allow_classical,
-                    )
-                    .map_err(|e| Self::transaction_failed(index, tx, e))
-                })?;
-        }
-
         let mut applied = Vec::with_capacity(block.transactions.len());
         for (index, tx) in block.transactions.iter().enumerate() {
             if self
@@ -2216,6 +2392,52 @@ impl Blockchain {
         self.credit_coinbase(block, &applied);
 
         Ok(())
+    }
+
+    /// Checks on a block's transactions that depend on the block alone, run when it
+    /// arrives (D3b-3). The block may execute later, or more than once if the best
+    /// tip changes branch, so whatever makes it invalid is found here, before it is
+    /// stored: a transaction's signature, chain ID and bounds, a time lock the block
+    /// has not reached, and multisig and privacy transactions, which this network
+    /// does not accept in blocks. A failure is reported as `TransactionFailed`.
+    fn check_block_transactions(&self, block: &Block) -> crate::error::BlockchainResult<()> {
+        use rayon::prelude::*;
+        let chain_id = self.chain_id;
+        let evm_enabled = self.evm_enabled;
+        let allow_classical = self.allow_classical_signatures;
+        let number = block.header.block_number;
+        let timestamp = block.header.timestamp;
+        // Signature checks run on the rayon pool.
+        block
+            .transactions
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(index, tx)| {
+                let special = tx.multisig_signatures.is_some() || {
+                    #[cfg(feature = "privacy")]
+                    {
+                        tx.privacy_data.is_some()
+                    }
+                    #[cfg(not(feature = "privacy"))]
+                    {
+                        false
+                    }
+                };
+                let checked = if special {
+                    Err(crate::error::BlockchainError::InvalidTransaction(
+                        "Multisig and privacy transactions are not accepted in blocks"
+                            .to_string(),
+                    ))
+                } else if !tx.is_ready_to_execute(number, timestamp) {
+                    Err(crate::error::BlockchainError::InvalidTransaction(format!(
+                        "Time-locked transaction not ready: execute_at_block={:?}, execute_at_timestamp={:?}, block={}, timestamp={}",
+                        tx.execute_at_block, tx.execute_at_timestamp, number, timestamp
+                    )))
+                } else {
+                    Self::verify_tx_stateless(tx, chain_id, evm_enabled, number, allow_classical)
+                };
+                checked.map_err(|e| Self::transaction_failed(index, tx, e))
+            })
     }
 
     /// Name the transaction that made a block invalid, so a miner can drop it.
@@ -2250,10 +2472,11 @@ impl Blockchain {
             ));
         }
 
-        // Privacy/multisig txs: full validation (stateless + stateful). They keep the
-        // D3a rule: any failure makes the block invalid.
-        // Regular txs: stateful-only, stateless was done in parallel above. They run
-        // in a layer of their own and are skipped if they fail.
+        // Privacy/multisig txs: full validation (stateless + stateful), any failure
+        // fatal. Blocks carrying them are refused on arrival, so only direct callers
+        // reach this.
+        // Regular txs: stateful-only, the stateless checks ran when the block arrived.
+        // They run in a layer of their own and are skipped if they fail.
         let is_special = tx.multisig_signatures.is_some() || {
             #[cfg(feature = "privacy")]
             {
@@ -4077,37 +4300,20 @@ impl Blockchain {
     }
 
     /// Blocks numbered in `(after, up_to]` that red-block pruning may delete from
-    /// storage, each with an estimated size in bytes.
+    /// storage, each with an estimated size in bytes. Since D3b-3 there are none.
     ///
-    /// Only blocks GhostDAG positively marks red qualify. "Not in the blue set" is
-    /// not enough: GhostDAG drops blue blocks from memory once they are about 200
-    /// deep, so that test selected most of the chain on the first cycle after start.
-    pub fn red_blocks_to_prune(&self, after: u64, up_to: u64) -> Vec<(crate::types::Hash, usize)> {
-        let candidates: Vec<(crate::types::Hash, usize)> = self.with_blocks(|blocks| {
-            blocks
-                .iter()
-                .filter(|b| b.header.block_number > after && b.header.block_number <= up_to)
-                .map(|b| (b.hash, b.transactions.len() * 300 + 300))
-                .collect()
-        });
-        let Some(ref ghostdag) = self.ghostdag else {
-            return Vec::new();
-        };
-        let dag = match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if matches!(
-                    handle.runtime_flavor(),
-                    tokio::runtime::RuntimeFlavor::MultiThread
-                ) =>
-            {
-                tokio::task::block_in_place(|| ghostdag.blocking_read())
-            }
-            _ => ghostdag.blocking_read(),
-        };
-        candidates
-            .into_iter()
-            .filter(|(hash, _)| dag.is_red(hash) && !dag.is_blue(hash))
-            .collect()
+    /// Every stored block is part of the canonical order: its header decides the
+    /// order, an applied one has an applied-log entry the node checks at startup,
+    /// and one not applied yet executes when a later block merges it (miners build
+    /// on red tips too). GhostDAG's "red" only means it found no blue parent in its
+    /// retained window. Deleting block bodies needs a design that keeps what the
+    /// order needs; until then nothing is deleted.
+    pub fn red_blocks_to_prune(
+        &self,
+        _after: u64,
+        _up_to: u64,
+    ) -> Vec<(crate::types::Hash, usize)> {
+        Vec::new()
     }
 
     /// Delete a block from sled storage by hash (for red block pruning)

@@ -50,18 +50,19 @@ pub struct Blockchain {
 
 #### Block Execution
 
-A block's state changes are all-or-nothing (design item D3a, `src/blockchain/overlay.rs`):
+State is the canonical order of the best tip (design item D3b-3). When a block arrives (`accept_block`):
 
-1. Transactions execute in block order against a `BlockOverlay`. Writes (balances, nonces, contract code and storage, receipts, burned fees) go to the overlay; reads check it before committed state. The coinbase credit goes through it too.
-2. Each regular transaction writes to a layer of its own. If it fails against the state (wrong nonce, balance too low, an EVM error), the layer is dropped and the transaction is skipped: no state change, no fee, no receipt, not indexed. The block stays valid (D3b-1). This keeps sibling blocks that carry the same transaction from being rejected. The miner returns a skipped transaction to its future-nonce queue if it ran before an earlier nonce of its sender, and drops it otherwise.
-3. If a transaction is invalid on its own (signature, chain ID, bounds, a time lock the block has not reached), the overlay is dropped and the block is rejected with `BlockchainError::TransactionFailed { index, tx_hash, reason }`. Nothing reaches sled or the caches. The miner drops that transaction from its pool and returns the rest.
-4. Otherwise state, receipts, a `BlockUndo` record, an applied-block log entry and the block are written to sled in one batch, then the caches are updated and the block is added to GhostDAG. Sponsor spend and privacy pool deposits are applied after GhostDAG accepts the block. The coinbase is paid fees only for applied transactions.
+1. Its transactions are checked for what makes the block invalid on its own: signature, chain ID, bounds, a time lock the block has not reached, and multisig or privacy transactions, which blocks may not carry. A failure rejects the block with `BlockchainError::TransactionFailed { index, tx_hash, reason }` before anything is stored. The miner drops that transaction from its pool and returns the rest.
+2. The block joins the canonical order's DAG and GhostDAG and is stored. `CanonicalDag::transition` says which applied blocks to undo and which to apply: usually just this block and any it merges. A block on a losing branch is only stored until a later block merges it. A block that makes another branch best undoes the blocks after the fork, newest first, and applies the new branch. A switch that would undo more than `MAX_REORG_UNDO` (200) blocks is refused.
+3. Each block applied executes atomically (design item D3a, `src/blockchain/overlay.rs`): transactions run against a `BlockOverlay` that reads fall through to committed state, and the coinbase credit goes through it too. Each regular transaction writes to a layer of its own; one that fails against the state (wrong nonce, balance too low, an EVM error) is skipped, with no state change, no fee, no receipt and no index entry (D3b-1). State, receipts, a `BlockUndo` record and an applied-block log entry then go to sled in one batch, and sponsor spend and privacy pool deposits are applied. The coinbase is paid fees only for applied transactions.
+
+The miner returns a skipped transaction to its future-nonce queue if it ran before an earlier nonce of its sender, and drops it otherwise. It also takes back transactions a branch switch undid (`take_reorged_transactions`), and its own block's if that block lands on a losing branch.
 
 Recurring payments (`src/recurring/`) are not executed by blocks. Their schedules are registered over RPC on one node only, so they stay a registry until they become signed on-chain transactions.
 
 A contract call that reverts or runs out of gas does not fail the block: it gets a receipt with `success: false`, pays its fee and advances the sender's nonce.
 
-The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the receipts of the transactions the block applied and takes back its pool deposits and sponsor spend. It refuses any block but the last entry of the applied-block log (`last_applied_block`), so blocks are undone newest first.
+The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the receipts and index entries of the transactions the block applied and takes back its pool deposits and sponsor spend. It refuses any block but the last applied one (`last_applied_block`), so blocks are undone newest first. `applied_blocks()` lists the applied order; it is reloaded from the applied-block log at startup.
 
 #### Block Validation
 
@@ -116,7 +117,7 @@ Fork choice ranks by blue work (cumulative proof of work), then blue score, time
 2. The order of a block is its selected parent's order, then its merge set (blocks in its past that are not in the selected parent's past) sorted by work then hash, then the block itself.
 3. State follows the order of the best tip. Extending the best tip only appends; a late side block is merged by a later block.
 
-Methods: `CanonicalDag::new(nodes)`, `selected_parent`, `selected_chain`, `best_tip`, `order(tip)`, `canonical_order()`. Execution does not use it yet (D3b-3).
+Methods: `CanonicalDag::new(nodes)`, `insert`, `remove_tip`, `selected_parent`, `selected_chain`, `best_tip`, `order(tip)`, `canonical_order()`, and `transition(applied, max_undo)`, which `Blockchain` follows when blocks arrive (D3b-3).
 
 ---
 
@@ -172,7 +173,7 @@ pub fn call_contract(
 
 Inside a block the executor runs through `execute_in_block`: it reads and writes the block's overlay (`evm::BlockState`) and never writes to sled itself. A revert or an execution error such as out of gas returns `success == false`; the block stays valid, the sender pays the fee and the receipt records the failure. `deploy_contract`, `call_contract` and `execute_transaction` are for direct use outside a block and still write straight to the database.
 
-Blocks are applied atomically (design item D3a). They are not yet executed in DAG order (D3b).
+Blocks are applied atomically (design item D3a), in the canonical DAG order of the best tip (D3b-3).
 
 ---
 
