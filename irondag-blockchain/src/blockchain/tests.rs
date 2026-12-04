@@ -579,6 +579,40 @@ mod tests {
     }
 
     #[test]
+    fn test_header_signature_must_be_ml_dsa() {
+        let mut blockchain = Blockchain::new();
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let genesis_hash = genesis.hash;
+        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+
+        let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
+        let block = seal(&blockchain, Block::new(header, vec![]));
+        assert!(blockchain.validate_block_enhanced(&block).is_ok());
+
+        // The same block re-signed with a valid SLH-DSA key. Neither the signature nor
+        // the key is covered by the proof-of-work hash, so only the scheme differs.
+        let slh = crate::pqc::PqAccount::new_sphincsplus().expect("SLH-DSA keygen");
+        let signing_hash = block.header.calculate_signing_hash();
+        let slh_sig = slh.sign(&signing_hash).expect("SLH-DSA signing");
+        assert!(crate::pqc::PqAccount::verify_signature(
+            &signing_hash,
+            &slh_sig
+        ));
+        let mut resigned = block.clone();
+        resigned.header.pq_signature = Some(slh_sig);
+        resigned.header.miner_pq_pubkey = Some(slh.public_key().to_vec());
+        assert_eq!(
+            blockchain.validate_block_enhanced(&resigned),
+            Err(BlockValidationError::InvalidMinerSignature(
+                "header signatures must be ML-DSA-65".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn test_genesis_block_passes_enhanced_validation() {
         let mut blockchain = Blockchain::new();
 
