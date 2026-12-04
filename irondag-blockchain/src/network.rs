@@ -2119,7 +2119,6 @@ impl NetworkManager {
                 // Each peer gets a UNIQUE nonce to correctly match pong responses
                 {
                     let now = Instant::now();
-                    use ed25519_dalek::Signer;
 
                     // Generate unique nonces per peer and record timestamps
                     let peer_nonces: HashMap<SocketAddr, u64> = connected
@@ -2147,20 +2146,14 @@ impl NetworkManager {
                         };
 
                         let ping = NetworkMessage::Ping { nonce };
-                        let message_bytes = match bincode::serialize(&ping) {
-                            Ok(b) => b,
+                        // Sign message + timestamp, the payload verify_message checks
+                        let authenticated = match sign_message_with_key(
+                            ping,
+                            &signing_key.to_bytes(),
+                            &node_public_key,
+                        ) {
+                            Ok(a) => a,
                             Err(_) => continue,
-                        };
-                        let signature = signing_key.sign(&message_bytes);
-                        let timestamp = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let authenticated = AuthenticatedMessage {
-                            message: ping,
-                            signature: signature.to_bytes().to_vec(),
-                            public_key: node_public_key.clone(),
-                            timestamp,
                         };
                         if let Ok(data) = bincode::serialize(&authenticated) {
                             if let Some(stream_arc) = gossip_streams.get(&peer_addr) {
@@ -2193,25 +2186,15 @@ impl NetworkManager {
                     // Send RequestPeers to the selected peer
                     let request = NetworkMessage::RequestPeers;
 
-                    // Sign the message with the cached signing key
-                    use ed25519_dalek::Signer;
-
-                    let message_bytes = match bincode::serialize(&request) {
-                        Ok(b) => b,
+                    // Sign message + timestamp, the payload verify_message checks (the
+                    // message bytes alone failed verification at every peer)
+                    let authenticated = match sign_message_with_key(
+                        request,
+                        &signing_key.to_bytes(),
+                        &node_public_key,
+                    ) {
+                        Ok(a) => a,
                         Err(_) => continue,
-                    };
-
-                    let signature = signing_key.sign(&message_bytes);
-                    let timestamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-
-                    let authenticated = AuthenticatedMessage {
-                        message: request,
-                        signature: signature.to_bytes().to_vec(),
-                        public_key: node_public_key.clone(),
-                        timestamp,
                     };
 
                     if let Ok(data) = bincode::serialize(&authenticated) {
@@ -2761,30 +2744,16 @@ impl NetworkManager {
                 count: MAX_BLOCKS_PER_REQUEST,
             };
 
-            // Sign the message with the cached signing key
-            use bincode;
-            use ed25519_dalek::Signer;
-
-            let message_bytes = match bincode::serialize(&request) {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!("Failed to serialize sync request: {}", e);
-                    return;
-                }
-            };
-
-            let signature = signing_key.sign(&message_bytes);
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-
-            let authenticated = AuthenticatedMessage {
-                message: request,
-                signature: signature.to_bytes().to_vec(),
-                public_key: node_public_key.clone(),
-                timestamp,
-            };
+            // Sign message + timestamp, the payload verify_message checks (the message
+            // bytes alone failed verification, so the peer dropped this request)
+            let authenticated =
+                match sign_message_with_key(request, &signing_key.to_bytes(), &node_public_key) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        warn!("Failed to sign sync request: {}", e);
+                        return;
+                    }
+                };
 
             let data = match bincode::serialize(&authenticated) {
                 Ok(d) => d,
@@ -4025,10 +3994,10 @@ async fn handle_peer(
                         .and_then(|k| k.as_slice().try_into().ok());
 
                     // Verify message signature with key pinning
-                    if let Err(_e) =
+                    if let Err(e) =
                         NetworkManager::verify_message(&authenticated, pinned_key.as_ref())
                     {
-                        warn!("Message verification failed from {}", addr);
+                        warn!("Message verification failed from {}: {}", addr, e);
                         // BPR-008: Penalize peer for invalid message (may result in ban)
                         {
                             let mut scores = ctx.peer_scores.write().await;
@@ -5914,19 +5883,9 @@ async fn process_message(
         NetworkMessage::Ping { nonce } => {
             // Respond with authenticated Pong echoing the nonce back
             let response = NetworkMessage::Pong { nonce };
-            use ed25519_dalek::Signer;
-            let message_bytes = bincode::serialize(&response)?;
-            let signature = signing_key.sign(&message_bytes);
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let authenticated = AuthenticatedMessage {
-                message: response,
-                signature: signature.to_bytes().to_vec(),
-                public_key: node_public_key.clone(),
-                timestamp,
-            };
+            // Sign message + timestamp, the payload verify_message checks
+            let authenticated =
+                sign_message_with_key(response, &signing_key.to_bytes(), &node_public_key)?;
             let data = bincode::serialize(&authenticated)?;
             write_framed(&mut *send_stream.lock().await, &data)
                 .await
@@ -6644,6 +6603,43 @@ mod tests {
     fn test_frame_byte_constants() {
         assert_eq!(MSG_FRAME_PLAINTEXT, 0x00);
         assert_eq!(MSG_FRAME_KYBER_ENCRYPTED, 0x01);
+    }
+
+    /// Every gossip message must be signed over message bytes plus timestamp, the payload
+    /// verify_message checks. RequestPeers, the connect-time RequestBlocks, Ping and Pong
+    /// were signed over the message bytes alone, so peers rejected and penalized them.
+    #[test]
+    fn test_signed_gossip_messages_verify() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let public_key = key.verifying_key().to_bytes().to_vec();
+        let pinned = key.verifying_key().to_bytes();
+        for message in [
+            NetworkMessage::RequestPeers,
+            NetworkMessage::RequestBlocks {
+                from_block: 1,
+                count: 10,
+            },
+            NetworkMessage::Ping { nonce: 9 },
+            NetworkMessage::Pong { nonce: 9 },
+        ] {
+            let signed = sign_message_with_key(message, &key.to_bytes(), &public_key).unwrap();
+            assert!(NetworkManager::verify_message(&signed, Some(&pinned)).is_ok());
+        }
+
+        // The old hand-written signing (message bytes only) does not verify.
+        use ed25519_dalek::Signer;
+        let message = NetworkMessage::RequestPeers;
+        let bytes = bincode::serialize(&message).unwrap();
+        let unsigned_timestamp = AuthenticatedMessage {
+            message,
+            signature: key.sign(&bytes).to_bytes().to_vec(),
+            public_key,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        };
+        assert!(NetworkManager::verify_message(&unsigned_timestamp, Some(&pinned)).is_err());
     }
 
     // Tests for global peer limit constant
