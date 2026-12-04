@@ -2282,6 +2282,20 @@ impl NetworkManager {
     /// # Arguments
     /// * `addr` - The socket address of the peer to connect to
     pub async fn connect_peer(&self, addr: SocketAddr) -> crate::error::BlockchainResult<()> {
+        // Already connected: a second connection to the same address would replace the
+        // stored one while the first one's tasks keep running, crossing streams and
+        // pinned keys so the peer rejects every message. irondagd connects to each
+        // --peer twice (bootstrap list and command line), which broke syncing.
+        if let Some(existing) = self.peer_quic_connections.lock().await.get(&addr) {
+            if existing.close_reason().is_none() {
+                debug!(
+                    "Already connected to {}, keeping the existing connection",
+                    addr
+                );
+                return Ok(());
+            }
+        }
+
         // Check outbound slot limit (eclipse attack prevention)
         // Localhost connections are exempt for testing
         if let Some(max) = self.max_peers {

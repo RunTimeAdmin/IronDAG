@@ -338,6 +338,54 @@ async fn test_block_propagation_three_nodes() {
     let _ = node3.shutdown().await;
 }
 
+/// A node joining an existing network dials the miner (the usual direction for a new
+/// node), connecting twice as irondagd does with --peer, and must catch up. Ports avoid ranges Windows commonly reserves (50000-50259).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_joining_node_dials_miner_and_syncs() {
+    let miner = TestNode::new(1, 56101, 57101, true)
+        .await
+        .expect("Failed to create miner");
+    miner.start().await.expect("Failed to start miner");
+    miner.start_mining().await;
+    // Let the miner build a short chain before anyone joins.
+    sleep(Duration::from_secs(8)).await;
+
+    let joiner = TestNode::new(2, 56111, 57111, false)
+        .await
+        .expect("Failed to create joining node");
+    joiner.start().await.expect("Failed to start joining node");
+    joiner
+        .connect_peer(miner.p2p_addr())
+        .await
+        .expect("Joining node failed to connect to the miner");
+    // irondagd connects to a --peer twice: once from bootstrap_peers in Node::start and
+    // again from main. The second call must not replace the working connection.
+    joiner
+        .connect_peer(miner.p2p_addr())
+        .await
+        .expect("Second connect to an already connected peer failed");
+
+    sleep(Duration::from_secs(15)).await;
+    miner.stop_mining().await;
+
+    let miner_height = miner.block_height().await;
+    let joiner_height = joiner.block_height().await;
+    println!(
+        "Heights: miner={}, joiner={}, peers: miner={}, joiner={}",
+        miner_height,
+        joiner_height,
+        miner.peer_count(),
+        joiner.peer_count()
+    );
+    assert!(miner_height >= 2, "miner should have mined blocks");
+    assert!(
+        joiner_height > 0,
+        "joining node received no blocks from the miner it dialed"
+    );
+
+    let _ = miner.shutdown().await;
+    let _ = joiner.shutdown().await;
+}
 // =============================================================================
 // Test 3: Node Failure and Recovery
 // =============================================================================
