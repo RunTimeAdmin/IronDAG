@@ -5200,10 +5200,12 @@ async fn process_message(
                     let request = NetworkMessage::RequestMissingParents {
                         hashes: missing_parents,
                     };
-                    let data = bincode::serialize(&request)?;
-                    let mut send = send_stream.lock().await;
-                    let _ = send.write_u32(data.len() as u32).await;
-                    let _ = send.write_all(&data).await;
+                    let data = bincode::serialize(&sign_message_with_key(
+                        request,
+                        &signing_key.to_bytes(),
+                        &node_public_key,
+                    )?)?;
+                    let _ = write_framed(&mut *send_stream.lock().await, &data).await;
                 }
             } else {
                 match bc.add_block_for_sync(block.clone()).await {
@@ -5354,10 +5356,12 @@ async fn process_message(
                             let request = NetworkMessage::RequestMissingParents {
                                 hashes: missing_parents,
                             };
-                            let data = bincode::serialize(&request)?;
-                            let mut send = send_stream.lock().await;
-                            let _ = send.write_u32(data.len() as u32).await;
-                            let _ = send.write_all(&data).await;
+                            let data = bincode::serialize(&sign_message_with_key(
+                                request,
+                                &signing_key.to_bytes(),
+                                &node_public_key,
+                            )?)?;
+                            let _ = write_framed(&mut *send_stream.lock().await, &data).await;
                         }
                     } else {
                         match bc.add_block_for_sync(block.clone()).await {
@@ -5407,20 +5411,14 @@ async fn process_message(
                         short_ids: missing_short_ids,
                         nonce: compact_block.nonce,
                     };
-                    let data = bincode::serialize(&request)?;
-                    let mut send = send_stream.lock().await;
-                    send.write_u32(data.len() as u32).await.map_err(|e| {
-                        crate::error::BlockchainError::Network(format!(
-                            "Failed to write length: {}",
-                            e
-                        ))
-                    })?;
-                    send.write_all(&data).await.map_err(|e| {
-                        crate::error::BlockchainError::Network(format!(
-                            "Failed to write data: {}",
-                            e
-                        ))
-                    })?;
+                    let data = bincode::serialize(&sign_message_with_key(
+                        request,
+                        &signing_key.to_bytes(),
+                        &node_public_key,
+                    )?)?;
+                    write_framed(&mut *send_stream.lock().await, &data)
+                        .await
+                        .map_err(crate::error::BlockchainError::Network)?;
                     // Note: We'll receive MissingTransactions response later
                     // If timeout occurs, the full block request will be the fallback
                 }
@@ -5453,14 +5451,14 @@ async fn process_message(
                 let request = NetworkMessage::RequestBlocksByHash {
                     hashes: vec![block_hash],
                 };
-                let data = bincode::serialize(&request)?;
-                let mut send = send_stream.lock().await;
-                send.write_u32(data.len() as u32).await.map_err(|e| {
-                    crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-                })?;
-                send.write_all(&data).await.map_err(|e| {
-                    crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-                })?;
+                let data = bincode::serialize(&sign_message_with_key(
+                    request,
+                    &signing_key.to_bytes(),
+                    &node_public_key,
+                )?)?;
+                write_framed(&mut *send_stream.lock().await, &data)
+                    .await
+                    .map_err(crate::error::BlockchainError::Network)?;
             }
         }
         NetworkMessage::NewShardBlock { block, shard_id: _ } => {
@@ -5548,13 +5546,9 @@ async fn process_message(
                 sign_message_with_key(response, &node_secret_key, &node_public_key)?;
             let data = bincode::serialize(&authenticated)?;
 
-            let mut send = send_stream.lock().await;
-            send.write_u32(data.len() as u32).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-            })?;
-            send.write_all(&data).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-            })?;
+            write_framed(&mut *send_stream.lock().await, &data)
+                .await
+                .map_err(crate::error::BlockchainError::Network)?;
         }
         NetworkMessage::RequestMissingParents { hashes } => {
             debug!(
@@ -5587,13 +5581,9 @@ async fn process_message(
                 sign_message_with_key(response, &node_secret_key, &node_public_key)?;
             let data = bincode::serialize(&authenticated)?;
 
-            let mut send = send_stream.lock().await;
-            send.write_u32(data.len() as u32).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-            })?;
-            send.write_all(&data).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-            })?;
+            write_framed(&mut *send_stream.lock().await, &data)
+                .await
+                .map_err(crate::error::BlockchainError::Network)?;
         }
         NetworkMessage::RequestBlocks { from_block, count } => {
             // Peer block range request
@@ -5630,13 +5620,9 @@ async fn process_message(
             let data = bincode::serialize(&authenticated)?;
 
             // Send response back through the same stream
-            let mut send = send_stream.lock().await;
-            send.write_u32(data.len() as u32).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-            })?;
-            send.write_all(&data).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-            })?;
+            write_framed(&mut *send_stream.lock().await, &data)
+                .await
+                .map_err(crate::error::BlockchainError::Network)?;
         }
         NetworkMessage::RequestShardBlocks {
             shard_id,
@@ -5667,13 +5653,9 @@ async fn process_message(
             let response = NetworkMessage::ShardBlocks { shard_id, blocks };
             let data = bincode::serialize(&response)?;
 
-            let mut send = send_stream.lock().await;
-            send.write_u32(data.len() as u32).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-            })?;
-            send.write_all(&data).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-            })?;
+            write_framed(&mut *send_stream.lock().await, &data)
+                .await
+                .map_err(crate::error::BlockchainError::Network)?;
         }
         NetworkMessage::Blocks { blocks } => {
             debug!(
@@ -5884,11 +5866,12 @@ async fn process_message(
                     from_block: next_from,
                     count: MAX_BLOCKS_PER_REQUEST,
                 };
-                if let Ok(data) = bincode::serialize(&request) {
-                    let mut send = send_stream.lock().await;
-                    if let Err(e) = send.write_u32(data.len() as u32).await {
-                        warn!("SYNC: Failed to send follow-up request length: {}", e);
-                    } else if let Err(e) = send.write_all(&data).await {
+                if let Ok(data) = bincode::serialize(&sign_message_with_key(
+                    request,
+                    &signing_key.to_bytes(),
+                    &node_public_key,
+                )?) {
+                    if let Err(e) = write_framed(&mut *send_stream.lock().await, &data).await {
                         warn!("SYNC: Failed to send follow-up RequestBlocks: {}", e);
                     } else {
                         debug!(
@@ -5945,13 +5928,9 @@ async fn process_message(
                 timestamp,
             };
             let data = bincode::serialize(&authenticated)?;
-            let mut send = send_stream.lock().await;
-            send.write_u32(data.len() as u32).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-            })?;
-            send.write_all(&data).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-            })?;
+            write_framed(&mut *send_stream.lock().await, &data)
+                .await
+                .map_err(crate::error::BlockchainError::Network)?;
         }
         NetworkMessage::Pong { nonce } => {
             // Latency measurement: calculate RTT from ping timestamp
@@ -6124,13 +6103,9 @@ async fn process_message(
                 let authenticated =
                     sign_message_with_key(response, &node_secret_key, &node_public_key)?;
                 let data = bincode::serialize(&authenticated)?;
-                let mut send = send_stream.lock().await;
-                send.write_u32(data.len() as u32).await.map_err(|e| {
-                    crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-                })?;
-                send.write_all(&data).await.map_err(|e| {
-                    crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-                })?;
+                write_framed(&mut *send_stream.lock().await, &data)
+                    .await
+                    .map_err(crate::error::BlockchainError::Network)?;
             }
         }
         NetworkMessage::Peers { addresses } => {
@@ -6361,13 +6336,9 @@ async fn process_message(
             let authenticated =
                 sign_message_with_key(response, &node_secret_key, &node_public_key)?;
             let data = bincode::serialize(&authenticated)?;
-            let mut send = send_stream.lock().await;
-            send.write_u32(data.len() as u32).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-            })?;
-            send.write_all(&data).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-            })?;
+            write_framed(&mut *send_stream.lock().await, &data)
+                .await
+                .map_err(crate::error::BlockchainError::Network)?;
         }
         NetworkMessage::MissingTransactions {
             block_hash,
@@ -6390,14 +6361,14 @@ async fn process_message(
                 let request = NetworkMessage::RequestBlocksByHash {
                     hashes: vec![block_hash],
                 };
-                let data = bincode::serialize(&request)?;
-                let mut send = send_stream.lock().await;
-                send.write_u32(data.len() as u32).await.map_err(|e| {
-                    crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-                })?;
-                send.write_all(&data).await.map_err(|e| {
-                    crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-                })?;
+                let data = bincode::serialize(&sign_message_with_key(
+                    request,
+                    &signing_key.to_bytes(),
+                    &node_public_key,
+                )?)?;
+                write_framed(&mut *send_stream.lock().await, &data)
+                    .await
+                    .map_err(crate::error::BlockchainError::Network)?;
             } else if let Some(mining_mgr) = mining_manager {
                 // Add received transactions to mempool for reconstruction
                 let mut added_count = 0;
@@ -6418,14 +6389,14 @@ async fn process_message(
                 let request = NetworkMessage::RequestBlocksByHash {
                     hashes: vec![block_hash],
                 };
-                let data = bincode::serialize(&request)?;
-                let mut send = send_stream.lock().await;
-                send.write_u32(data.len() as u32).await.map_err(|e| {
-                    crate::error::BlockchainError::Network(format!("Failed to write length: {}", e))
-                })?;
-                send.write_all(&data).await.map_err(|e| {
-                    crate::error::BlockchainError::Network(format!("Failed to write data: {}", e))
-                })?;
+                let data = bincode::serialize(&sign_message_with_key(
+                    request,
+                    &signing_key.to_bytes(),
+                    &node_public_key,
+                )?)?;
+                write_framed(&mut *send_stream.lock().await, &data)
+                    .await
+                    .map_err(crate::error::BlockchainError::Network)?;
             }
         }
         NetworkMessage::KyberPublicKey { .. } => {
