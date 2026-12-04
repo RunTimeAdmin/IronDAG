@@ -19,7 +19,9 @@
 //! Parents outside the given blocks (pruned, or not yet received) are ignored, as
 //! `GhostDAG` ignores parents outside its retained window.
 //!
-//! Nothing executes in this order yet; D3b-3 does.
+//! The node applies state in this order (D3b-3). `AppliedOrder` is the order its
+//! state was built in, and `CanonicalDag::transition` says which blocks to undo and
+//! apply to reach the best tip's order when blocks arrive.
 
 use crate::blockchain::Block;
 use crate::types::Hash;
@@ -57,44 +59,36 @@ pub struct CanonicalDag {
     nodes: HashMap<Hash, DagNode>,
     work: HashMap<Hash, u128>,
     score: HashMap<Hash, u64>,
-    /// Blocks that are a parent of some block in the set.
-    has_children: HashSet<Hash>,
+    /// How many blocks in the set name each block as a parent.
+    child_count: HashMap<Hash, usize>,
+    /// Blocks that no block in the set names as a parent.
+    tips: HashSet<Hash>,
 }
 
 impl CanonicalDag {
     /// Build from blocks given in any order.
     pub fn new(nodes: impl IntoIterator<Item = (Hash, DagNode)>) -> Self {
-        let nodes: HashMap<Hash, DagNode> = nodes.into_iter().collect();
-        let mut dag = Self {
-            nodes,
-            ..Default::default()
-        };
+        let pending: HashMap<Hash, DagNode> = nodes.into_iter().collect();
 
-        // Parents first (Kahn's algorithm over parents inside the set). Work and
-        // score are functions of the DAG, so the visiting order does not matter.
+        // Insert parents first (Kahn's algorithm over parents inside the set).
         let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
         let mut waiting: HashMap<Hash, usize> = HashMap::new();
-        for (hash, node) in &dag.nodes {
-            let inside: Vec<Hash> = dag.in_set_parents(node).copied().collect();
-            for parent in &inside {
+        for (hash, node) in &pending {
+            let mut inside = 0;
+            for parent in node.parents.iter().filter(|p| pending.contains_key(*p)) {
                 children.entry(*parent).or_default().push(*hash);
+                inside += 1;
             }
-            waiting.insert(*hash, inside.len());
+            waiting.insert(*hash, inside);
         }
-        dag.has_children = children.keys().copied().collect();
         let mut ready: VecDeque<Hash> = waiting
             .iter()
             .filter(|(_, n)| **n == 0)
             .map(|(h, _)| *h)
             .collect();
+        let mut dag = Self::default();
         while let Some(hash) = ready.pop_front() {
-            let node = &dag.nodes[&hash];
-            let parents: Vec<Hash> = dag.in_set_parents(node).copied().collect();
-            let work = parents.iter().map(|p| dag.work[p]).max().unwrap_or(0)
-                + u128::from(node.difficulty.max(1));
-            let score = parents.iter().map(|p| dag.score[p]).max().unwrap_or(0) + 1;
-            dag.work.insert(hash, work);
-            dag.score.insert(hash, score);
+            dag.insert(hash, pending[&hash].clone());
             for child in children.get(&hash).into_iter().flatten() {
                 let n = waiting.get_mut(child).expect("child is in the set");
                 *n -= 1;
@@ -104,6 +98,61 @@ impl CanonicalDag {
             }
         }
         dag
+    }
+
+    /// Add a block. Its parents that will ever be in the set must already be in it:
+    /// a parent added after its child would not count toward the child's work.
+    pub fn insert(&mut self, hash: Hash, node: DagNode) {
+        if self.nodes.contains_key(&hash) {
+            return;
+        }
+        let parents: Vec<Hash> = self.in_set_parents(&node).copied().collect();
+        let work = parents.iter().map(|p| self.work[p]).max().unwrap_or(0)
+            + u128::from(node.difficulty.max(1));
+        let score = parents.iter().map(|p| self.score[p]).max().unwrap_or(0) + 1;
+        for parent in &parents {
+            *self.child_count.entry(*parent).or_default() += 1;
+            self.tips.remove(parent);
+        }
+        self.work.insert(hash, work);
+        self.score.insert(hash, score);
+        self.tips.insert(hash);
+        self.nodes.insert(hash, node);
+    }
+
+    /// Take a tip back out, for a block that was added and then refused. Returns
+    /// false, changing nothing, if the block is not a tip.
+    pub fn remove_tip(&mut self, hash: &Hash) -> bool {
+        if !self.tips.remove(hash) {
+            return false;
+        }
+        let node = self.nodes.remove(hash).expect("every tip is in the set");
+        self.work.remove(hash);
+        self.score.remove(hash);
+        for parent in node.parents.iter().filter(|p| self.nodes.contains_key(*p)) {
+            let count = self.child_count.get_mut(parent).expect("counted on insert");
+            *count -= 1;
+            if *count == 0 {
+                self.child_count.remove(parent);
+                self.tips.insert(*parent);
+            }
+        }
+        true
+    }
+
+    /// Whether the block is in the set.
+    pub fn contains(&self, hash: &Hash) -> bool {
+        self.nodes.contains_key(hash)
+    }
+
+    /// Number of blocks in the set.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the set is empty.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
     }
 
     fn in_set_parents<'a>(&'a self, node: &'a DagNode) -> impl Iterator<Item = &'a Hash> + 'a {
@@ -141,11 +190,7 @@ impl CanonicalDag {
     /// The tip (a block no block in the set names as parent) ranked first by fork
     /// choice. `None` for an empty set.
     pub fn best_tip(&self) -> Option<Hash> {
-        self.nodes
-            .keys()
-            .filter(|h| !self.has_children.contains(*h))
-            .copied()
-            .max_by_key(|h| self.key(h))
+        self.tips.iter().copied().max_by_key(|h| self.key(h))
     }
 
     /// Selected parents from `tip` back to a block with none, oldest first.
@@ -168,21 +213,9 @@ impl CanonicalDag {
         let mut order = Vec::new();
         let mut ordered: HashSet<Hash> = HashSet::new();
         for chain_block in self.selected_chain(tip) {
-            // Blocks in the chain block's past that the selected parent's order does
-            // not hold yet. That order holds the selected parent and all its past.
-            let mut merge_set: HashSet<Hash> = HashSet::new();
-            let mut stack: Vec<Hash> = self
-                .in_set_parents(&self.nodes[&chain_block])
-                .copied()
-                .collect();
-            while let Some(hash) = stack.pop() {
-                if ordered.contains(&hash) || !merge_set.insert(hash) {
-                    continue;
-                }
-                stack.extend(self.in_set_parents(&self.nodes[&hash]).copied());
-            }
-            let mut merge_set: Vec<Hash> = merge_set.into_iter().collect();
-            merge_set.sort_by_key(|h| (self.work[h], *h));
+            // The selected parent's order, which holds the selected parent and all
+            // its past, is already in `ordered`.
+            let merge_set = self.merge_set(&chain_block, |h| ordered.contains(h));
             for hash in merge_set.into_iter().chain([chain_block]) {
                 ordered.insert(hash);
                 order.push(hash);
@@ -191,12 +224,218 @@ impl CanonicalDag {
         order
     }
 
+    /// The blocks in the past of `block` for which `is_ordered` is false, by work
+    /// then hash (parents first). `is_ordered` must hold for the whole past of every
+    /// block it holds for, as it does for the order of any block.
+    fn merge_set(&self, block: &Hash, is_ordered: impl Fn(&Hash) -> bool) -> Vec<Hash> {
+        let mut found: HashSet<Hash> = HashSet::new();
+        let mut stack: Vec<Hash> = self.in_set_parents(&self.nodes[block]).copied().collect();
+        while let Some(hash) = stack.pop() {
+            if is_ordered(&hash) || !found.insert(hash) {
+                continue;
+            }
+            stack.extend(self.in_set_parents(&self.nodes[&hash]).copied());
+        }
+        let mut found: Vec<Hash> = found.into_iter().collect();
+        found.sort_by_key(|h| (self.work[h], *h));
+        found
+    }
+
+    /// What to undo and apply so that `applied`, the order state was built in,
+    /// becomes the order of the best tip (D3b-3).
+    ///
+    /// The applied order always ends at the tip it was built for. When the best tip
+    /// extends it, nothing is undone and the new blocks are applied. When the best
+    /// tip is on another branch, the blocks applied after the last block both
+    /// selected chains share are undone, newest first, and the new branch applied.
+    /// A switch that would undo more than `max_undo` blocks is refused.
+    pub fn transition(
+        &self,
+        applied: &AppliedOrder,
+        max_undo: usize,
+    ) -> Result<Transition, TransitionError> {
+        let Some(target) = self.best_tip() else {
+            return Ok(Transition::default());
+        };
+        let Some(current) = applied.last() else {
+            return Ok(Transition {
+                undo: Vec::new(),
+                apply: self.order(&target),
+            });
+        };
+        if target == current {
+            return Ok(Transition::default());
+        }
+
+        // The current tip's selected chain, back as far as undoing is allowed.
+        let floor = applied.len().saturating_sub(max_undo.saturating_add(1));
+        let mut current_chain: HashSet<Hash> = HashSet::new();
+        let mut next = Some(current);
+        while let Some(hash) = next {
+            match applied.position(&hash) {
+                Some(position) if position >= floor => {
+                    current_chain.insert(hash);
+                    next = self.selected_parent(&hash);
+                }
+                _ => break,
+            }
+        }
+
+        // The best tip's selected chain, back to the first block on that chain.
+        // An applied block below the floor on the way means the fork is deeper.
+        let mut new_chain = Vec::new();
+        let mut walk = target;
+        let fork = loop {
+            if current_chain.contains(&walk) {
+                break walk;
+            }
+            if applied.position(&walk).is_some_and(|p| p < floor) {
+                return Err(TransitionError::TooDeep { max_undo });
+            }
+            new_chain.push(walk);
+            walk = self
+                .selected_parent(&walk)
+                .ok_or(TransitionError::Unrelated)?;
+        };
+
+        let fork_position = applied.position(&fork).expect("on the current chain");
+        let undo: Vec<Hash> = applied.as_slice()[fork_position + 1..]
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        let mut added: HashSet<Hash> = HashSet::new();
+        let mut apply = Vec::new();
+        for chain_block in new_chain.into_iter().rev() {
+            let merge_set = self.merge_set(&chain_block, |h| {
+                added.contains(h) || applied.position(h).is_some_and(|p| p <= fork_position)
+            });
+            for hash in merge_set.into_iter().chain([chain_block]) {
+                added.insert(hash);
+                apply.push(hash);
+            }
+        }
+        Ok(Transition { undo, apply })
+    }
+
+    /// What to undo and apply so that `applied` becomes the order of the best tip,
+    /// for an applied order that may not be the order of any one block: after a
+    /// transition stopped part way (an error, or a crash between two blocks), or
+    /// at startup. It compares against the whole canonical order, so it costs time
+    /// linear in the DAG; `transition` is the normal path. No limit on the undo.
+    pub fn resync(&self, applied: &AppliedOrder) -> Transition {
+        let target = self.canonical_order();
+        let common = applied
+            .as_slice()
+            .iter()
+            .zip(&target)
+            .take_while(|(a, b)| a == b)
+            .count();
+        Transition {
+            undo: applied.as_slice()[common..].iter().rev().copied().collect(),
+            apply: target[common..].to_vec(),
+        }
+    }
+
     /// The order state follows: the order of the best tip. Blocks outside its past
     /// (on other tips) are not in it yet; a later block that merges them adds them.
     pub fn canonical_order(&self) -> Vec<Hash> {
         self.best_tip()
             .map(|tip| self.order(&tip))
             .unwrap_or_default()
+    }
+}
+
+/// The blocks whose state is applied, in the order they were applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedOrder {
+    blocks: Vec<Hash>,
+    position: HashMap<Hash, usize>,
+}
+
+impl AppliedOrder {
+    pub fn new(blocks: impl IntoIterator<Item = Hash>) -> Self {
+        let mut order = Self::default();
+        for hash in blocks {
+            order.push(hash);
+        }
+        order
+    }
+
+    /// Record a block as applied after the others.
+    pub fn push(&mut self, hash: Hash) {
+        self.position.insert(hash, self.blocks.len());
+        self.blocks.push(hash);
+    }
+
+    /// Remove the most recently applied block.
+    pub fn pop(&mut self) -> Option<Hash> {
+        let hash = self.blocks.pop()?;
+        self.position.remove(&hash);
+        Some(hash)
+    }
+
+    pub fn last(&self) -> Option<Hash> {
+        self.blocks.last().copied()
+    }
+
+    pub fn position(&self, hash: &Hash) -> Option<usize> {
+        self.position.get(hash).copied()
+    }
+
+    pub fn contains(&self, hash: &Hash) -> bool {
+        self.position.contains_key(hash)
+    }
+
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[Hash] {
+        &self.blocks
+    }
+}
+
+/// How to move applied state to the order of the best tip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Transition {
+    /// Blocks to undo, newest first.
+    pub undo: Vec<Hash>,
+    /// Blocks to apply after the undo, in order.
+    pub apply: Vec<Hash>,
+}
+
+impl Transition {
+    pub fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.apply.is_empty()
+    }
+}
+
+/// Why the best tip cannot be reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionError {
+    /// The switch would undo more than `max_undo` applied blocks.
+    TooDeep { max_undo: usize },
+    /// The best tip's selected chain shares no block with the applied order.
+    Unrelated,
+}
+
+impl std::fmt::Display for TransitionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransitionError::TooDeep { max_undo } => write!(
+                f,
+                "switching to the best tip would undo more than {} blocks",
+                max_undo
+            ),
+            TransitionError::Unrelated => {
+                write!(f, "the best tip shares no block with the applied order")
+            }
+        }
     }
 }
 
@@ -252,8 +491,42 @@ mod tests {
         blocks
             .iter()
             .map(|b| b.hash)
-            .filter(|h| !dag.has_children.contains(h))
+            .filter(|h| dag.tips.contains(h))
             .collect()
+    }
+
+    /// The blocks in a random order in which each block comes after its parents,
+    /// as a node receives them (it holds a block back until its parents are in).
+    fn random_arrival<'a>(blocks: &'a [Block], rng: &mut StdRng) -> Vec<&'a Block> {
+        let mut arrived: HashSet<Hash> = HashSet::new();
+        let mut pending: Vec<&Block> = blocks.iter().collect();
+        let mut arrival = Vec::new();
+        while !pending.is_empty() {
+            let ready: Vec<usize> = (0..pending.len())
+                .filter(|i| {
+                    pending[*i]
+                        .header
+                        .parent_hashes
+                        .iter()
+                        .all(|p| arrived.contains(p))
+                })
+                .collect();
+            let next = pending.remove(*ready.choose(rng).expect("a DAG always has one ready"));
+            arrived.insert(next.hash);
+            arrival.push(next);
+        }
+        arrival
+    }
+
+    /// Follow a transition the way a node does.
+    fn follow(applied: &mut AppliedOrder, transition: &Transition) {
+        for hash in &transition.undo {
+            assert_eq!(applied.pop(), Some(*hash), "undo must be newest first");
+        }
+        for hash in &transition.apply {
+            assert!(!applied.contains(hash), "applied twice");
+            applied.push(*hash);
+        }
     }
 
     #[test]
@@ -416,6 +689,158 @@ mod tests {
                 assert_eq!(&after[..before.len()], &before[..], "seed {seed}");
             }
         }
+    }
+
+    /// D3b-3: a node that follows the transition after every arrival holds exactly
+    /// the canonical order, whatever order the blocks arrived in, including when
+    /// the best tip moves to another branch.
+    #[test]
+    fn following_transitions_reaches_the_canonical_order() {
+        let mut switches = 0;
+        for seed in 0..30 {
+            let blocks = random_dag(seed, 40);
+            let mut rng = StdRng::seed_from_u64(seed + 3_000);
+            let mut dag = CanonicalDag::default();
+            let mut applied = AppliedOrder::default();
+            for block in random_arrival(&blocks, &mut rng) {
+                let (hash, node) = DagNode::of(block);
+                dag.insert(hash, node);
+                let transition = dag.transition(&applied, usize::MAX).unwrap();
+                switches += usize::from(!transition.undo.is_empty());
+                follow(&mut applied, &transition);
+                assert_eq!(
+                    applied.as_slice(),
+                    &dag.canonical_order()[..],
+                    "seed {seed}"
+                );
+            }
+            // Built in one go from the same blocks: the same order.
+            assert_eq!(applied.as_slice(), &dag_of(&blocks).canonical_order()[..]);
+        }
+        // The random arrivals did make the best tip change branch.
+        assert!(switches > 0);
+    }
+
+    /// A transition that stops part way leaves an applied order that is not the
+    /// order of any block. `resync` brings it back to the canonical order, from
+    /// which `transition` works again.
+    #[test]
+    fn resync_repairs_a_transition_stopped_part_way() {
+        let mut repairs = 0;
+        for seed in 0..30 {
+            let blocks = random_dag(seed, 40);
+            let mut rng = StdRng::seed_from_u64(seed + 4_000);
+            let mut dag = CanonicalDag::default();
+            let mut applied = AppliedOrder::default();
+            let mut broken = false;
+            for block in random_arrival(&blocks, &mut rng) {
+                let (hash, node) = DagNode::of(block);
+                dag.insert(hash, node);
+                let transition = if broken {
+                    repairs += 1;
+                    dag.resync(&applied)
+                } else {
+                    dag.transition(&applied, usize::MAX).unwrap()
+                };
+                // Stop after a random number of steps a quarter of the time.
+                let steps = transition.undo.len() + transition.apply.len();
+                let done = if steps > 1 && rng.gen_bool(0.25) {
+                    rng.gen_range(1..steps)
+                } else {
+                    steps
+                };
+                for hash in transition.undo.iter().take(done) {
+                    assert_eq!(applied.pop(), Some(*hash));
+                }
+                for hash in transition
+                    .apply
+                    .iter()
+                    .take(done.saturating_sub(transition.undo.len()))
+                {
+                    applied.push(*hash);
+                }
+                broken = done < steps;
+                if !broken {
+                    assert_eq!(
+                        applied.as_slice(),
+                        &dag.canonical_order()[..],
+                        "seed {seed}"
+                    );
+                }
+            }
+            if broken {
+                let repair = dag.resync(&applied);
+                follow(&mut applied, &repair);
+            }
+            assert_eq!(
+                applied.as_slice(),
+                &dag.canonical_order()[..],
+                "seed {seed}"
+            );
+        }
+        assert!(repairs > 0);
+    }
+
+    #[test]
+    fn side_block_changes_nothing_and_a_heavier_branch_switches() {
+        let g = block(vec![], 0, 1, T0);
+        let a1 = block(vec![g.hash], 1, 10, T0 + 1);
+        let a2 = block(vec![a1.hash], 2, 10, T0 + 2);
+        let mut dag = CanonicalDag::default();
+        let mut applied = AppliedOrder::default();
+        for b in [&g, &a1, &a2] {
+            let (h, n) = DagNode::of(b);
+            dag.insert(h, n);
+            let transition = dag.transition(&applied, 10).unwrap();
+            follow(&mut applied, &transition);
+        }
+        assert_eq!(applied.as_slice(), &[g.hash, a1.hash, a2.hash]);
+
+        // A lighter side block: the best tip stays, nothing to do.
+        let side = block(vec![g.hash], 1, 5, T0 + 1);
+        let (h, n) = DagNode::of(&side);
+        dag.insert(h, n);
+        assert!(dag.transition(&applied, 10).unwrap().is_empty());
+
+        // A heavier block on the side block: undo a2 and a1, apply the side branch.
+        let b2 = block(vec![side.hash], 2, 100, T0 + 3);
+        let (h, n) = DagNode::of(&b2);
+        dag.insert(h, n);
+        let transition = dag.transition(&applied, 10).unwrap();
+        assert_eq!(transition.undo, vec![a2.hash, a1.hash]);
+        assert_eq!(transition.apply, vec![side.hash, b2.hash]);
+
+        // Undoing two blocks is within a limit of two and more than a limit of one.
+        assert_eq!(dag.transition(&applied, 2), Ok(transition.clone()));
+        assert_eq!(
+            dag.transition(&applied, 1),
+            Err(TransitionError::TooDeep { max_undo: 1 })
+        );
+        // Refusing the block takes it out again.
+        assert!(dag.remove_tip(&b2.hash));
+        assert!(!dag.remove_tip(&a1.hash));
+        assert!(dag.transition(&applied, 1).unwrap().is_empty());
+        assert_eq!(dag.best_tip(), Some(a2.hash));
+        assert!(dag.tips.contains(&side.hash));
+    }
+
+    /// A block that merges the losing branch keeps the applied order and appends.
+    #[test]
+    fn merging_the_side_branch_appends_it() {
+        let g = block(vec![], 0, 1, T0);
+        let a1 = block(vec![g.hash], 1, 10, T0 + 1);
+        let side = block(vec![g.hash], 1, 5, T0 + 1);
+        let mut dag = CanonicalDag::new([&g, &a1, &side].map(DagNode::of));
+        let mut applied = AppliedOrder::new([g.hash, a1.hash]);
+        assert!(dag.transition(&applied, 10).unwrap().is_empty());
+        let merge = block(vec![a1.hash, side.hash], 2, 10, T0 + 2);
+        let (h, n) = DagNode::of(&merge);
+        dag.insert(h, n);
+        let transition = dag.transition(&applied, 0).unwrap();
+        assert!(transition.undo.is_empty());
+        assert_eq!(transition.apply, vec![side.hash, merge.hash]);
+        follow(&mut applied, &transition);
+        assert_eq!(applied.as_slice(), &dag.canonical_order()[..]);
     }
 
     /// The order ranks blocks the way GhostDAG's fork choice does (D8).

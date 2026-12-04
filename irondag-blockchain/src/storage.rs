@@ -661,21 +661,6 @@ impl Database {
         Ok(())
     }
 
-    /// The entry with the greatest key under a binary prefix, if any.
-    pub fn last_with_prefix(
-        &self,
-        prefix: &[u8],
-    ) -> crate::error::BlockchainResult<Option<(Vec<u8>, Vec<u8>)>> {
-        match self.db.scan_prefix(prefix).next_back() {
-            None => Ok(None),
-            Some(Ok((k, v))) => Ok(Some((k.to_vec(), v.to_vec()))),
-            Some(Err(e)) => Err(crate::error::BlockchainError::Storage(format!(
-                "Scan failed: {}",
-                e
-            ))),
-        }
-    }
-
     /// Scan all keys with a binary prefix and collect results (for consensus state persistence)
     pub fn scan_prefix_collect(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.db

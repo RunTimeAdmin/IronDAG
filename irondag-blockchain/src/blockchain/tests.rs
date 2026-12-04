@@ -1149,8 +1149,11 @@ mod tests {
         }
 
         fn block_on_top(parent: Hash, number: u64, txs: Vec<Transaction>) -> Block {
-            let mut header =
-                BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, BASE_FEE);
+            block_on_parents(vec![parent], number, txs)
+        }
+
+        fn block_on_parents(parents: Vec<Hash>, number: u64, txs: Vec<Transaction>) -> Block {
+            let mut header = BlockHeader::new(parents, number, StreamType::StreamA, 4, BASE_FEE);
             header.coinbase = COINBASE;
             Block::new(header, txs)
         }
@@ -1413,24 +1416,32 @@ mod tests {
             failing_transaction_is_skipped(false, false);
         }
 
-        /// D3b-1: two sibling blocks that carry the same transaction, as two miners
-        /// sharing a pool produce, are both kept in either arrival order. Before, the
-        /// second to arrive was rejected whole, so two nodes could keep opposite
-        /// siblings and refuse each other's later blocks. The transaction applies
-        /// once, and here both orders end with the same balances.
+        /// D3b: two sibling blocks that carry the same transaction, as two miners
+        /// sharing a pool produce, are both kept in either arrival order. Before
+        /// D3b-1 the second to arrive was rejected whole, so two nodes could keep
+        /// opposite siblings and refuse each other's later blocks. State follows the
+        /// best tip (D3b-3): the losing sibling waits until a block merges both,
+        /// the shared transaction then applies once, and both arrival orders end in
+        /// the same applied order and balances.
         #[test]
         fn test_sibling_blocks_with_the_same_transaction_are_both_kept() {
             let genesis = genesis_block();
             let alice = address_of(&ALICE);
             let shared = transfer(&ALICE, RECEIVER, 100, 0);
             let next = transfer(&ALICE, RECEIVER, 200, 1);
-            let sealer = test_chain(None, &genesis);
+            let mut sealer = test_chain(None, &genesis);
+            sealer.set_balance(alice, 10 * FEE).unwrap();
             let x = seal(&sealer, block_on_top(genesis.hash, 1, vec![shared.clone()]));
             let y = seal(
                 &sealer,
                 block_on_top(genesis.hash, 1, vec![shared.clone(), next.clone()]),
             );
+            for block in [&x, &y] {
+                assert!(block_on(sealer.add_block_for_sync(block.clone())).unwrap());
+            }
+            let z = seal(&sealer, block_on_parents(vec![x.hash, y.hash], 2, vec![]));
             let (reward, share, burned) = reward_and_split();
+            let reward_2 = crate::mining::get_block_reward(2, StreamType::StreamA);
 
             let mut dirs = Vec::new();
             let mut chains = Vec::new();
@@ -1441,47 +1452,242 @@ mod tests {
                 for block in order {
                     assert!(block_on(chain.add_block_for_sync(block.clone())).unwrap());
                 }
+                // Both are stored; only the best tip is applied.
                 assert!(chain.has_block_hash(&x.hash) && chain.has_block_hash(&y.hash));
+                assert!(chain.is_block_applied(&x.hash) != chain.is_block_applied(&y.hash));
+
+                // A block that merges both applies the other one too.
+                assert!(block_on(chain.add_block_for_sync(z.clone())).unwrap());
+                assert!(chain.is_block_applied(&x.hash) && chain.is_block_applied(&y.hash));
                 assert_eq!(chain.get_nonce(alice), 2);
                 assert_eq!(chain.get_balance(alice), 10 * FEE - 300 - 2 * FEE);
                 assert_eq!(chain.get_balance(RECEIVER), 300);
-                assert_eq!(chain.get_balance(COINBASE), 2 * reward + 2 * share);
+                assert_eq!(
+                    chain.get_balance(COINBASE),
+                    2 * reward + reward_2 + 2 * share
+                );
                 assert_eq!(chain.get_total_fees_burned(), 2 * burned);
                 assert!(chain.get_tx_receipt(&shared.hash).unwrap().success);
                 assert!(chain.get_tx_receipt(&next.hash).unwrap().success);
-                // The shared transaction belongs to the block that applied it.
-                let first = order[0].hash;
-                let (holder, _, _) = chain.get_transaction_by_hash(&shared.hash).unwrap();
-                assert_eq!(holder.hash, first);
                 dirs.push(dir);
                 chains.push(chain);
             }
+            assert_eq!(chains[0].applied_blocks(), chains[1].applied_blocks());
 
-            // x then y: y skipped its copy of the shared transaction, so undoing y
-            // leaves the receipt x wrote. Undo goes newest first only.
+            // [genesis, s1, s2, z]: s2 skipped its copy of the shared transaction, so
+            // undoing it leaves the receipt s1 wrote. Undo goes newest first only.
             let chain = &mut chains[0];
-            assert_eq!(
-                chain.get_block_undo(&y.hash).unwrap().tx_hashes,
-                vec![next.hash]
-            );
-            assert_eq!(chain.last_applied_block().unwrap(), Some((2, y.hash)));
-            assert!(block_on(chain.undo_block(&x.hash)).is_err());
-            block_on(chain.undo_block(&y.hash)).unwrap();
-            assert_eq!(chain.last_applied_block().unwrap(), Some((1, x.hash)));
-            assert_eq!(chain.get_nonce(alice), 1);
+            let (s1, s2) = (chain.applied_blocks()[1], chain.applied_blocks()[2]);
+            assert_eq!(chain.last_applied_block().unwrap(), Some((3, z.hash)));
+            assert!(!chain
+                .get_block_undo(&s2)
+                .unwrap()
+                .tx_hashes
+                .contains(&shared.hash));
+            assert!(block_on(chain.undo_block(&s1)).is_err());
+            block_on(chain.undo_block(&z.hash)).unwrap();
+            block_on(chain.undo_block(&s2)).unwrap();
+            assert_eq!(chain.last_applied_block().unwrap(), Some((1, s1)));
             assert!(chain.get_tx_receipt(&shared.hash).unwrap().success);
-            assert!(chain.get_tx_receipt(&next.hash).is_none());
-            block_on(chain.undo_block(&x.hash)).unwrap();
+            block_on(chain.undo_block(&s1)).unwrap();
             assert_eq!(chain.get_nonce(alice), 0);
             assert!(chain.get_tx_receipt(&shared.hash).is_none());
             assert_eq!(chain.last_applied_block().unwrap(), Some((0, genesis.hash)));
+        }
 
-            // y then x: x applied nothing.
-            assert!(chains[1]
-                .get_block_undo(&x.hash)
-                .unwrap()
-                .tx_hashes
-                .is_empty());
+        /// A block on `parents` with the given difficulty, for the local path, which
+        /// takes the declared difficulty as given (peer blocks must match D1).
+        fn block_with_work(
+            parents: Vec<Hash>,
+            number: u64,
+            difficulty: u64,
+            txs: Vec<Transaction>,
+        ) -> Block {
+            let mut header =
+                BlockHeader::new(parents, number, StreamType::StreamA, difficulty, BASE_FEE);
+            header.coinbase = COINBASE;
+            Block::new(header, txs)
+        }
+
+        /// D3b-3: state follows the best tip. A heavier branch arriving later undoes
+        /// the blocks after the fork and applies its own; a transaction undone that
+        /// way and not applied again is handed back for the pool. A block merging
+        /// the losing branch then applies it on top. Two arrival orders of the same
+        /// blocks end in the same state.
+        #[test]
+        fn test_state_follows_the_best_tip_across_a_branch_switch() {
+            let genesis = genesis_block();
+            let alice = address_of(&ALICE);
+            const OTHER: Address = Address([8u8; 20]);
+            let to_receiver = transfer(&ALICE, RECEIVER, 100, 0);
+            let to_other = transfer(&ALICE, OTHER, 200, 0);
+            let a1 = block_with_work(vec![genesis.hash], 1, 10, vec![to_receiver.clone()]);
+            let b1 = block_with_work(vec![genesis.hash], 1, 5, vec![to_other.clone()]);
+            let b2 = block_with_work(vec![b1.hash], 2, 20, vec![]);
+            let merge = block_with_work(vec![b2.hash, a1.hash], 3, 10, vec![]);
+
+            let mut results = Vec::new();
+            let mut dirs = Vec::new();
+            for arrival in [[&a1, &b1, &b2, &merge], [&b1, &b2, &a1, &merge]] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                chain.set_balance(alice, 10 * FEE).unwrap();
+                for block in arrival {
+                    block_on(chain.add_block((*block).clone())).unwrap();
+                    if block.hash == b2.hash && arrival[0].hash == a1.hash {
+                        // a1 was applied, then b2 made the b-branch best.
+                        assert_eq!(chain.applied_blocks(), &[genesis.hash, b1.hash, b2.hash]);
+                        assert_eq!(chain.get_balance(RECEIVER), 0);
+                        assert_eq!(chain.get_balance(OTHER), 200);
+                        assert!(chain.get_tx_receipt(&to_receiver.hash).is_none());
+                        assert_eq!(
+                            chain
+                                .take_reorged_transactions()
+                                .iter()
+                                .map(|tx| tx.hash)
+                                .collect::<Vec<_>>(),
+                            vec![to_receiver.hash]
+                        );
+                    }
+                    if block.hash == a1.hash && arrival[0].hash == b1.hash {
+                        // A lighter side block: stored, not applied.
+                        assert!(chain.has_block_hash(&a1.hash));
+                        assert!(!chain.is_block_applied(&a1.hash));
+                    }
+                }
+                // The merge applies a1, whose transfer reuses nonce 0: skipped.
+                assert_eq!(
+                    chain.applied_blocks(),
+                    &[genesis.hash, b1.hash, b2.hash, a1.hash, merge.hash]
+                );
+                assert!(chain.get_block_undo(&a1.hash).unwrap().tx_hashes.is_empty());
+                results.push((
+                    [alice, RECEIVER, OTHER, COINBASE].map(|a| chain.get_balance(a)),
+                    chain.get_nonce(alice),
+                    chain.get_total_fees_burned(),
+                    // The EVM's BLOCKHASH ring: the applied blocks, not every block
+                    // ever applied, so a switch leaves no trace in it.
+                    chain.evm_executor().unwrap().block_hashes(),
+                ));
+                dirs.push(dir);
+            }
+            assert_eq!(results[0], results[1]);
+            assert_eq!(results[0].0[1], 0);
+            assert_eq!(results[0].0[2], 200);
+            assert_eq!(results[0].1, 1);
+            let ring: Vec<Hash> = results[0].3.iter().map(|(_, h)| Hash(*h)).collect();
+            assert_eq!(
+                ring,
+                vec![genesis.hash, b1.hash, b2.hash, a1.hash, merge.hash]
+            );
+        }
+
+        /// D3b-3 through the peer path, with consensus difficulty: a branch with more
+        /// work arriving later replaces the applied one.
+        #[test]
+        fn test_peer_branch_with_more_work_switches_state() {
+            let genesis = genesis_block();
+            let alice = address_of(&ALICE);
+            let tx = transfer(&ALICE, RECEIVER, 100, 0);
+            let mut sealer = test_chain(None, &genesis);
+            sealer.set_balance(alice, 10 * FEE).unwrap();
+            let a1 = seal(&sealer, block_on_top(genesis.hash, 1, vec![tx.clone()]));
+            let b1 = seal(&sealer, block_on_top(genesis.hash, 1, vec![]));
+            assert!(block_on(sealer.add_block_for_sync(b1.clone())).unwrap());
+            let b2 = seal(&sealer, block_on_top(b1.hash, 2, vec![]));
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            assert!(block_on(chain.add_block_for_sync(a1.clone())).unwrap());
+            assert!(block_on(chain.add_block_for_sync(b1.clone())).unwrap());
+            assert!(block_on(chain.add_block_for_sync(b2.clone())).unwrap());
+            assert_eq!(chain.applied_blocks(), &[genesis.hash, b1.hash, b2.hash]);
+            assert!(chain.has_block_hash(&a1.hash) && !chain.is_block_applied(&a1.hash));
+            assert_eq!(chain.get_balance(RECEIVER), 0);
+            assert_eq!(chain.get_nonce(alice), 0);
+            assert!(chain.get_tx_receipt(&tx.hash).is_none());
+        }
+
+        /// A database written before D3b-3 holds blocks but no applied-block log.
+        /// Re-executing it on top of its state would pay every block reward again,
+        /// so the node refuses to start on it.
+        #[test]
+        fn test_database_without_applied_log_is_refused() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(Database::open(dir.path().join("db")).unwrap());
+            BlockStore::new(&db).put(&genesis_block()).unwrap();
+            let err = match Blockchain::with_storage(db) {
+                Ok(_) => panic!("a database without an applied-block log was accepted"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("fresh database"), "{}", err);
+        }
+
+        /// D3b-3: a block whose acceptance would undo more than `MAX_REORG_UNDO`
+        /// blocks is refused and leaves nothing behind.
+        #[test]
+        fn test_switch_deeper_than_the_limit_is_refused() {
+            let genesis = genesis_block();
+            let mut chain = test_chain(None, &genesis);
+            let mut parent = genesis.hash;
+            for number in 1..=(crate::blockchain::MAX_REORG_UNDO as u64 + 1) {
+                let block = block_with_work(vec![parent], number, 1, vec![]);
+                parent = block.hash;
+                block_on(chain.add_block(block)).unwrap();
+            }
+            let applied = chain.applied_blocks().to_vec();
+            let coinbase = chain.get_balance(COINBASE);
+
+            let heavy = block_with_work(vec![genesis.hash], 1, 1_000_000, vec![]);
+            let err = block_on(chain.add_block(heavy.clone())).unwrap_err();
+            assert!(err.to_string().contains("would undo more than"), "{}", err);
+            assert!(!chain.has_block_hash(&heavy.hash));
+            assert_eq!(chain.applied_blocks(), &applied[..]);
+            assert_eq!(chain.get_balance(COINBASE), coinbase);
+
+            // A block extending the current tip is still accepted.
+            let next = block_with_work(vec![parent], applied.len() as u64, 1, vec![]);
+            block_on(chain.add_block(next.clone())).unwrap();
+            assert!(chain.is_block_applied(&next.hash));
+        }
+
+        /// D3b-3: after a restart the node holds the same applied order and index,
+        /// and can still switch branches with the stored undo records.
+        #[test]
+        fn test_restart_keeps_the_applied_order() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let alice = address_of(&ALICE);
+            let tx = transfer(&ALICE, RECEIVER, 100, 0);
+            let a1 = block_with_work(vec![genesis.hash], 1, 10, vec![tx.clone()]);
+            let side = block_with_work(vec![genesis.hash], 1, 5, vec![]);
+            let (applied, balance) = {
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                chain.set_balance(alice, 10 * FEE).unwrap();
+                block_on(chain.add_block(a1.clone())).unwrap();
+                block_on(chain.add_block(side.clone())).unwrap();
+                (chain.applied_blocks().to_vec(), chain.get_balance(RECEIVER))
+            };
+            assert_eq!(applied, vec![genesis.hash, a1.hash]);
+
+            let db = Arc::new(Database::open(dir.path().join("db")).unwrap());
+            let mut chain = Blockchain::with_storage(db).unwrap();
+            chain.set_allow_classical_signatures(true);
+            assert_eq!(chain.applied_blocks(), &applied[..]);
+            assert_eq!(chain.get_balance(RECEIVER), balance);
+            assert!(chain.get_transaction_by_hash(&tx.hash).is_some());
+            assert!(chain.has_block_hash(&side.hash) && !chain.is_block_applied(&side.hash));
+
+            // A heavier block on the side block: a1 is undone from its stored record.
+            let heavy = block_with_work(vec![side.hash], 2, 100, vec![]);
+            block_on(chain.add_block(heavy.clone())).unwrap();
+            assert_eq!(
+                chain.applied_blocks(),
+                &[genesis.hash, side.hash, heavy.hash]
+            );
+            assert_eq!(chain.get_balance(RECEIVER), 0);
+            assert!(chain.get_transaction_by_hash(&tx.hash).is_none());
         }
 
         /// A call that reverts does not reject the block: the sender pays the fee, the

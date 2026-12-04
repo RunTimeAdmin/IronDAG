@@ -3666,9 +3666,35 @@ async fn process_blocks(
             }
         }
 
+        // D3b-3: transactions a branch switch undid go back to the pool, and so do
+        // this block's if it is on a losing branch: it is stored and applies once a
+        // later block merges it, and a copy mined before then is skipped there.
+        let (reorged, block_applied) = {
+            let mut bc = blockchain.write().await;
+            (
+                bc.take_reorged_transactions(),
+                bc.is_block_applied(&block.hash),
+            )
+        };
+        let unapplied: &[Transaction] = if block_applied {
+            &[]
+        } else {
+            &block.transactions
+        };
+        if !reorged.is_empty() || !unapplied.is_empty() {
+            return_to_pool(
+                reorged.iter().chain(unapplied),
+                stream_type,
+                &shard_manager,
+                &stream_pools,
+                &pool_tx_hashes,
+            )
+            .await;
+        }
+
         // QUA-009: Promote future-nonce transactions that are now executable
         // Collect unique senders from the block
-        if !block.transactions.is_empty() {
+        if block_applied && !block.transactions.is_empty() {
             let senders: std::collections::HashSet<Address> =
                 block.transactions.iter().map(|tx| tx.from).collect();
             let applied: HashSet<Hash> = {

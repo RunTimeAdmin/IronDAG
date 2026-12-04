@@ -129,7 +129,7 @@ These rules are enforced on every block received from a peer (`validate_block_en
 - **Transaction root.** The Merkle root is domain separated (interior nodes and the root use distinct prefixes, odd nodes are carried up without duplication) and commits to the leaf count (`pow::calculate_transactions_root`).
 - **Transaction signatures.** Consensus accepts only post-quantum signatures (ML-DSA-65 or SLH-DSA-SHA2-192s). ECDSA and Ed25519 verification code remains, but transactions signed only with them are rejected unless a test or dev chain sets `allow_classical_signatures`.
 
-Open design items are tracked in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md): switching branches by verified work during sync (rest of D8), DAG-order execution with reorgs (D3b; blocks are already applied atomically, D3a), authenticated hybrid P2P (D5), and replacing KZG/Groth16 behind the `privacy` feature (D6).
+Open design items are tracked in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md): sync fetching competing branches (rest of D8), the remaining DAG-order execution items (D3b-4; blocks already execute atomically in the best tip's order and switch branch by undo, D3a to D3b-3), authenticated hybrid P2P (D5), and replacing KZG/Groth16 behind the `privacy` feature (D6).
 
 ---
 

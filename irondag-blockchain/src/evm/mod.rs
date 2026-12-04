@@ -627,6 +627,30 @@ impl EvmTransactionExecutor {
             "Added block hash to ring buffer");
     }
 
+    /// Replace the ring with these (number, hash) entries, oldest first; only the
+    /// last 256 are kept. Used after blocks are undone, so the ring matches a node
+    /// that applied the same blocks without switching branch (D3b-3).
+    pub fn set_block_hashes(&self, entries: impl IntoIterator<Item = (u64, [u8; 32])>) {
+        let mut block_hashes = self.block_hashes.write().unwrap_or_else(|e| e.into_inner());
+        block_hashes.clear();
+        for (number, hash) in entries {
+            if block_hashes.len() >= 256 {
+                block_hashes.pop_front();
+            }
+            block_hashes.push_back((number, H256::from(hash)));
+        }
+    }
+
+    /// The ring's (number, hash) entries, oldest first.
+    pub fn block_hashes(&self) -> Vec<(u64, [u8; 32])> {
+        self.block_hashes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(number, hash)| (*number, hash.0))
+            .collect()
+    }
+
     /// Execute a transaction using SputnikVM (evm crate)
     ///
     /// This is the PRIMARY execution engine with proper storage exposure
