@@ -21,7 +21,6 @@ bootstrap_peers = [
 # Mining (on by default; set disable_mining = true for a sync-only node)
 miner_address = "0x0101010101010101010101010101010101010101"  # replace with your address
 single_stream = false
-enable_stream_c = false  # peers reject Stream C blocks
 
 # Chain
 chain_id = 11567

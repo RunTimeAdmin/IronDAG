@@ -55,7 +55,7 @@ async fn sec_001_invalid_signature_rejected() {
     let mut blockchain = Blockchain::new();
 
     // Create genesis block first
-    let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamC, 4, 1_000_000_000);
+    let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis = Block::new(genesis_header, vec![]);
     let genesis_hash = genesis.hash;
     blockchain.add_block(genesis).await.unwrap();
@@ -71,7 +71,7 @@ async fn sec_001_invalid_signature_rejected() {
 
     // Create a block with the invalid transaction on the real genesis block, so the
     // signature (not an unknown parent) is what gets it rejected
-    let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamC, 4, 1_000_000_000);
+    let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
     let block = Block::new(header, vec![tx]);
 
     // Attempt to add the block - should fail due to invalid signature
@@ -112,7 +112,7 @@ async fn sec_003_empty_signature_returns_error() {
     let mut blockchain = Blockchain::new();
 
     // Create genesis block first
-    let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamC, 4, 1_000_000_000);
+    let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis = Block::new(genesis_header, vec![]);
     let genesis_hash = genesis.hash;
     blockchain.add_block(genesis).await.unwrap();
@@ -127,7 +127,7 @@ async fn sec_003_empty_signature_returns_error() {
     tx.public_key = vec![];
 
     // Create a block with the empty signature transaction on the real genesis block
-    let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamC, 4, 1_000_000_000);
+    let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
     let block = Block::new(header, vec![tx]);
 
     // Attempt to add the block - should fail due to empty signature
@@ -143,7 +143,7 @@ async fn sec_003_empty_signature_returns_error() {
 
     // Also test with zero-filled signature (another form of "empty")
     let mut blockchain2 = Blockchain::new();
-    let genesis_header2 = BlockHeader::new(vec![], 0, StreamType::StreamC, 4, 1_000_000_000);
+    let genesis_header2 = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis2 = Block::new(genesis_header2, vec![]);
     let genesis2_hash = genesis2.hash;
     blockchain2.add_block(genesis2).await.unwrap();
@@ -155,7 +155,7 @@ async fn sec_003_empty_signature_returns_error() {
     let header2 = BlockHeader::new(
         vec![genesis2_hash],
         1,
-        StreamType::StreamC,
+        StreamType::StreamA,
         4,
         1_000_000_000,
     );
@@ -184,7 +184,7 @@ async fn sec_007_block_hash_not_circular() {
     println!("\n🔒 Testing SEC-007: Block hash is not circular...");
 
     // Create a block with some transactions
-    let header = BlockHeader::new(vec![Hash::zero()], 1, StreamType::StreamC, 4, 1_000_000_000);
+    let header = BlockHeader::new(vec![Hash::zero()], 1, StreamType::StreamA, 4, 1_000_000_000);
     let tx = Transaction::new(Address([0x01u8; 20]), Address([0x02u8; 20]), 1000, 100, 0);
     let block = Block::new(header, vec![tx]);
 

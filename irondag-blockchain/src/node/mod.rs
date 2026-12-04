@@ -52,8 +52,6 @@ pub struct NodeConfig {
     pub advertise_addr: Option<String>,
     /// Max P2P peers (0 = no limit). Enforced when connecting.
     pub max_peers: u32,
-    /// Enable Stream C mining (high frequency, fee-based). Default false for lower CPU on 4-core nodes.
-    pub enable_stream_c: bool,
     /// Allow unsigned eth_sendTransaction (dev only). When false, eth_sendTransaction requires a signed tx; use eth_sendRawTransaction in production.
     pub allow_unsigned_eth_send: bool,
     /// When true and advertise_addr is unset, try STUN (stun.l.google.com) to discover public IP for handshake.
@@ -134,7 +132,6 @@ impl Default for NodeConfig {
             bootstrap_peers: vec![],
             advertise_addr: None,
             max_peers: 50,
-            enable_stream_c: false,
             allow_unsigned_eth_send: false,
             try_stun_discovery: false,
             privacy_proving_key_path: None,
@@ -1041,24 +1038,16 @@ impl Node {
                     "  Stream B: {}s blocks, 5,000 txs, 25 IDAG reward",
                     pow::STREAM_B_TARGET_TIME
                 );
-                if self.config.enable_stream_c {
-                    info!("  Stream C: 1s blocks, 1,000 txs, fee-based (high CPU)");
-                } else {
-                    info!("  Stream C: disabled (ZK proving deferred to v2.0)");
-                }
             }
 
             let mining_manager = self.mining_manager.clone();
             let single_stream = self.config.single_stream;
-            let enable_stream_c = self.config.enable_stream_c;
 
             tokio::spawn(async move {
                 if single_stream {
                     mining_manager.start_mining_single_stream().await;
                 } else {
-                    mining_manager
-                        .start_mining_streams(true, true, enable_stream_c)
-                        .await;
+                    mining_manager.start_mining_streams(true, true).await;
                 }
             });
         } else {

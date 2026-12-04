@@ -99,7 +99,6 @@ pub const MAX_TX_POOL_SIZE: usize = 100_000; // 100k transactions max
 /// These prevent any single stream from monopolizing the pool
 pub const MAX_STREAM_A_POOL_SIZE: usize = 60_000; // 60% of global
 pub const MAX_STREAM_B_POOL_SIZE: usize = 30_000; // 30% of global
-pub const MAX_STREAM_C_POOL_SIZE: usize = 10_000; // 10% of global
 
 /// ERR-005: Transaction time-to-live in seconds (10 minutes)
 /// Transactions older than this are expired and removed from the pool
@@ -621,6 +620,9 @@ pub struct MiningManager {
     tx_distribution_counter: Arc<AtomicU64>,
     // Single-stream mode flag (all TX go to Stream A)
     single_stream_mode: Arc<std::sync::atomic::AtomicBool>,
+    // Streams that are mining: bit 0 Stream A, bit 1 Stream B. New transactions go
+    // only to their pools. Both until mining starts.
+    mining_streams: Arc<std::sync::atomic::AtomicU8>,
     block_allocator: Arc<BlockNumberAllocator>,
     parent_coordinator: Arc<ParentHashCoordinator>,
     miner_address: Address, // Address that receives block rewards
@@ -782,6 +784,7 @@ impl MiningManager {
             stream_c_pool_size,
             tx_distribution_counter,
             single_stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mining_streams: Arc::new(std::sync::atomic::AtomicU8::new(0b11)),
             block_allocator,
             parent_coordinator,
             miner_address,
@@ -947,6 +950,7 @@ impl MiningManager {
             stream_c_pool_size,
             tx_distribution_counter,
             single_stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mining_streams: Arc::new(std::sync::atomic::AtomicU8::new(0b11)),
             block_allocator,
             parent_coordinator,
             miner_address,
@@ -1101,6 +1105,7 @@ impl MiningManager {
             stream_c_pool_size,
             tx_distribution_counter,
             single_stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            mining_streams: Arc::new(std::sync::atomic::AtomicU8::new(0b11)),
             block_allocator,
             parent_coordinator,
             miner_address,
@@ -1212,6 +1217,7 @@ impl MiningManager {
             stream_c_pool_size: self.stream_c_pool_size.clone(),
             tx_distribution_counter: self.tx_distribution_counter.clone(),
             single_stream_mode: self.single_stream_mode.clone(),
+            mining_streams: self.mining_streams.clone(),
             block_allocator: self.block_allocator.clone(),
             parent_coordinator: self.parent_coordinator.clone(),
             miner_address: self.miner_address,
@@ -1491,72 +1497,43 @@ impl MiningManager {
     async fn add_to_pool_inner(&self, pooled_tx: PooledTransaction) {
         let tx = pooled_tx.tx.clone();
 
-        // Determine which stream this transaction will be routed to
-        let target_stream = if self.single_stream_mode.load(Ordering::Acquire) {
-            0
+        // Route to a stream that is mining: Stream A in single-stream mode, else the
+        // mining streams take turns. Stream C is never mined (peers reject its
+        // blocks), so nothing goes to its pool.
+        let mining = if self.single_stream_mode.load(Ordering::Acquire) {
+            0b01
         } else {
-            let counter = self.tx_distribution_counter.load(Ordering::Acquire);
-            counter % 3
+            self.mining_streams.load(Ordering::Acquire)
+        };
+        let to_stream_a = match mining {
+            0b10 => false,
+            0b11 => self
+                .tx_distribution_counter
+                .fetch_add(1, Ordering::AcqRel)
+                .is_multiple_of(2),
+            _ => true,
+        };
+        let (pool, pool_size, max_size) = if to_stream_a {
+            (
+                &self.stream_a_pool,
+                &self.stream_a_pool_size,
+                MAX_STREAM_A_POOL_SIZE,
+            )
+        } else {
+            (
+                &self.stream_b_pool,
+                &self.stream_b_pool_size,
+                MAX_STREAM_B_POOL_SIZE,
+            )
         };
 
         // ARC-008: Check per-stream hard cap and evict lowest-fee transaction if new tx has higher fee
-        let new_tx_fee = tx.fee;
-        match target_stream {
-            0 => {
-                if self.stream_a_pool_size.load(Ordering::Acquire) >= MAX_STREAM_A_POOL_SIZE {
-                    self.evict_lowest_fee_tx_if_higher(
-                        &self.stream_a_pool,
-                        &self.stream_a_pool_size,
-                        new_tx_fee,
-                    )
-                    .await;
-                }
-            }
-            1 => {
-                if self.stream_b_pool_size.load(Ordering::Acquire) >= MAX_STREAM_B_POOL_SIZE {
-                    self.evict_lowest_fee_tx_if_higher(
-                        &self.stream_b_pool,
-                        &self.stream_b_pool_size,
-                        new_tx_fee,
-                    )
-                    .await;
-                }
-            }
-            _ => {
-                if self.stream_c_pool_size.load(Ordering::Acquire) >= MAX_STREAM_C_POOL_SIZE {
-                    self.evict_lowest_fee_tx_if_higher(
-                        &self.stream_c_pool,
-                        &self.stream_c_pool_size,
-                        new_tx_fee,
-                    )
-                    .await;
-                }
-            }
+        if pool_size.load(Ordering::Acquire) >= max_size {
+            self.evict_lowest_fee_tx_if_higher(pool, pool_size, tx.fee)
+                .await;
         }
-
-        // Distribute to appropriate stream pool
-        if self.single_stream_mode.load(Ordering::Acquire) {
-            self.stream_a_pool.write().await.push(pooled_tx.clone());
-            self.stream_a_pool_size.fetch_add(1, Ordering::Release);
-        } else {
-            let counter = self.tx_distribution_counter.fetch_add(1, Ordering::AcqRel);
-            let stream_index = counter % 3;
-
-            match stream_index {
-                0 => {
-                    self.stream_a_pool.write().await.push(pooled_tx.clone());
-                    self.stream_a_pool_size.fetch_add(1, Ordering::Release);
-                }
-                1 => {
-                    self.stream_b_pool.write().await.push(pooled_tx.clone());
-                    self.stream_b_pool_size.fetch_add(1, Ordering::Release);
-                }
-                _ => {
-                    self.stream_c_pool.write().await.push(pooled_tx.clone());
-                    self.stream_c_pool_size.fetch_add(1, Ordering::Release);
-                }
-            }
-        }
+        pool.write().await.push(pooled_tx.clone());
+        pool_size.fetch_add(1, Ordering::Release);
 
         debug!(
             "Transaction {} added to pool (nonce {})",
@@ -1873,9 +1850,10 @@ impl MiningManager {
         hashes
     }
 
-    /// Start mining all streams
+    /// Start mining all streams (A and B). Stream C is not mined: it has no proof
+    /// of work, and peers reject its blocks.
     pub async fn start_mining(&self) {
-        self.start_mining_streams(true, true, true).await;
+        self.start_mining_streams(true, true).await;
     }
 
     /// Start mining with only Stream A (single-stream mode)
@@ -1885,15 +1863,19 @@ impl MiningManager {
         info!("This mode reduces CPU usage by ~66%");
         // Task 50: Enable single-stream mode for TX distribution
         self.single_stream_mode.store(true, Ordering::Release);
-        self.start_mining_streams(true, false, false).await;
+        self.start_mining_streams(true, false).await;
     }
 
     /// Start mining specific streams
     /// stream_a: ASIC mining (Blake3, 10s blocks, 50 IDAG reward)
-    /// stream_b: CPU mining (B3MemHash, 5s blocks, 25 IDAG reward) — GPU planned
-    /// stream_c: ZK proofs (100ms blocks, fee-based only)
-    pub async fn start_mining_streams(&self, stream_a: bool, stream_b: bool, stream_c: bool) {
+    /// stream_b: CPU mining (B3MemHash, 5s blocks, 25 IDAG reward); GPU planned
+    /// New transactions go only to the pools of the streams started here.
+    pub async fn start_mining_streams(&self, stream_a: bool, stream_b: bool) {
         *self.is_mining.write().await = true;
+        self.mining_streams.store(
+            u8::from(stream_a) | (u8::from(stream_b) << 1),
+            Ordering::Release,
+        );
 
         // Sync block allocator from current blockchain height (process_blocks also syncs at start)
         // FIX: Use get_max_block_number() for accurate chain height (not cached atomic)
@@ -1924,16 +1906,6 @@ impl MiningManager {
             });
         } else {
             warn!("Stream B disabled");
-        }
-
-        if stream_c {
-            warn!("Stream C enabled (higher CPU usage)");
-            let self_c = self.clone_for_mining();
-            tokio::spawn(async move {
-                self_c.mine_stream_c().await;
-            });
-        } else {
-            info!("Stream C disabled (better CPU performance)");
         }
 
         // Spawn background pruning task
@@ -2944,491 +2916,6 @@ impl MiningManager {
             }
         }
     }
-
-    /// Mine Stream C blocks (ZK, 100ms blocks, 1,000 txs, fee-based only)
-    async fn mine_stream_c(&self) {
-        debug!("Stream C: Starting mining loop");
-        // Stagger startup to avoid lock contention
-        sleep(Duration::from_millis(300)).await;
-
-        while *self.is_mining.read().await {
-            // BPR-004: Check for shutdown signal
-            if self.shutdown_token.load(Ordering::Relaxed) {
-                info!("Mining stream C shutting down gracefully");
-                break;
-            }
-
-            // SYNC-001: Check if we're syncing - skip mining to prevent DAG tip contamination
-            if self.syncing.load(Ordering::Acquire) {
-                debug!("Stream C: Skipping mining round - sync in progress");
-                sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-
-            // Wait for blockchain to be loaded before mining
-            {
-                let bc = self.blockchain.read().await;
-                if !bc.is_ready() {
-                    drop(bc);
-                    sleep(Duration::from_millis(500)).await;
-                    continue;
-                }
-            }
-
-            // ARC-008: Evict expired transactions before assembling block
-            self.evict_expired_transactions().await;
-
-            debug!("Stream C: Loop iteration (checking for txs)");
-            // Extract transactions from shard manager (when sharding) or tx_pool (fallback)
-            let txs = if let (Some(shard_manager), Some(local_shard_id)) =
-                (&self.shard_manager, self.local_shard_id)
-            {
-                // Task #215: Pull from shard-assigned pools when sharding is enabled
-                let shard_txs = shard_manager
-                    .get_shard_transactions(local_shard_id, STREAM_C_MAX_TXS)
-                    .await;
-
-                if shard_txs.is_empty() {
-                    // No transactions available, continue with empty block
-                    Vec::new()
-                } else {
-                    // Remove transactions from the local shard
-                    let _ = shard_manager
-                        .remove_shard_transactions(local_shard_id, shard_txs.len())
-                        .await;
-
-                    let mut txs: Vec<Transaction> =
-                        shard_txs.into_iter().take(STREAM_C_MAX_TXS).collect();
-
-                    // Apply ordering policy
-                    let policy = *self.ordering_policy.read().await;
-                    // PER-003: Update atomic timestamp without lock
-                    self.last_update_time.store(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
-                    let mut context = self.ordering_context.write().await;
-                    txs = ordering::order_transactions(txs, policy, &mut context);
-                    drop(context);
-
-                    txs
-                }
-            } else {
-                // Task 50: Pop transactions from Stream C's dedicated pool (no sharding)
-                // ERR-005: Check TTL at dequeue time
-                // QUA-004: Use write lock to drain transactions from front of Vec
-                // BPR-005: Sort by fee descending (highest fee first) for priority ordering
-                let now = Instant::now();
-                let count = self
-                    .stream_c_pool_size
-                    .load(Ordering::Acquire)
-                    .min(STREAM_C_MAX_TXS);
-                if count > 0 {
-                    debug!("Stream C: Found {} txs in pool", count);
-                }
-                let mut txs = Vec::with_capacity(count);
-
-                // Drain up to count transactions from front of pool
-                // ERR-005: Skip expired transactions at dequeue time
-                // SEC-015: Skip transactions already in-flight in another stream
-                // Task #24: Collect cross-stream cleanup hashes before dropping lock
-                let mut to_cleanup: Vec<Hash> = Vec::new();
-                {
-                    let mut pool = self.stream_c_pool.write().await;
-
-                    // BPR-005: Sort by fee descending (highest fee first) before selection
-                    pool.sort_unstable_by_key(|b| std::cmp::Reverse(b.tx.fee));
-
-                    let mut drained = 0;
-                    while drained < count && !pool.is_empty() {
-                        // HIGH-14: Use swap_remove(0) instead of remove(0) for O(1) removal
-                        // Pool is sorted by fee descending before this loop, so ordering doesn't matter
-                        let pooled = pool.swap_remove(0);
-                        let tx_hash = pooled.tx.hash;
-                        if pooled.is_expired(now) {
-                            warn!(
-                                "Stream C: Transaction {} expired after {}s, dropping",
-                                hex::encode(tx_hash),
-                                now.duration_since(pooled.submitted_at).as_secs()
-                            );
-                            self.stream_c_pool_size.fetch_sub(1, Ordering::Release);
-                            // QUA-003: Remove from pool membership set on expiry
-                            self.pool_tx_hashes.write().await.remove(&tx_hash);
-                            continue; // Skip expired transaction
-                        }
-
-                        // SEC-015: Check if transaction is already being assembled by another stream
-                        {
-                            let mut in_flight = self.in_flight_txs.write().await;
-                            // Periodic cleanup: if set grows too large, clear it to prevent memory leak
-                            if in_flight.len() > 10_000 {
-                                warn!("In-flight transaction set exceeded 10000, clearing to prevent memory leak");
-                                in_flight.clear();
-                            }
-                            if !in_flight.insert(tx_hash) {
-                                // Transaction already being assembled by another stream — skip it
-                                debug!("Stream C: Skipping transaction {} — already in-flight in another stream", hex::encode(&tx_hash.0[..8]));
-                                self.stream_c_pool_size.fetch_sub(1, Ordering::Release);
-                                // QUA-003: Remove from pool membership set since it's being handled by another stream
-                                self.pool_tx_hashes.write().await.remove(&tx_hash);
-                                continue;
-                            }
-                        }
-
-                        // Collect hash for cross-stream cleanup after dropping pool lock
-                        to_cleanup.push(tx_hash);
-
-                        debug!("Stream C: pulling tx {:?}", tx_hash);
-                        txs.push(pooled.tx);
-                        self.stream_c_pool_size.fetch_sub(1, Ordering::Release);
-                        // QUA-003: Remove from pool membership set on successful dequeue
-                        self.pool_tx_hashes.write().await.remove(&tx_hash);
-                        drained += 1;
-                    }
-                } // pool lock dropped here
-
-                // Task #24: Cross-stream cleanup after dropping stream C pool lock
-                // SEC-015: Remove from other stream pools to prevent cross-stream double-inclusion
-                if !to_cleanup.is_empty() {
-                    let cleanup_set: HashSet<Hash> = to_cleanup.iter().copied().collect();
-                    {
-                        let mut a_pool = self.stream_a_pool.write().await;
-                        let before = a_pool.len();
-                        a_pool.retain(|p| !cleanup_set.contains(&p.tx.hash));
-                        let removed = before - a_pool.len();
-                        if removed > 0 {
-                            self.stream_a_pool_size
-                                .fetch_sub(removed, Ordering::Release);
-                        }
-                    }
-                    {
-                        let mut b_pool = self.stream_b_pool.write().await;
-                        let before = b_pool.len();
-                        b_pool.retain(|p| !cleanup_set.contains(&p.tx.hash));
-                        let removed = before - b_pool.len();
-                        if removed > 0 {
-                            self.stream_b_pool_size
-                                .fetch_sub(removed, Ordering::Release);
-                        }
-                    }
-                }
-
-                // Apply ordering policy if we have transactions
-                // Use try_write to avoid deadlock - if context is busy, skip ordering update
-                if !txs.is_empty() {
-                    let policy = *self.ordering_policy.read().await;
-                    // PER-003: Update atomic timestamp without lock
-                    self.last_update_time.store(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
-                    // Use timeout to avoid deadlock - if context is busy, skip update
-                    match tokio::time::timeout(
-                        Duration::from_millis(10),
-                        self.ordering_context.write(),
-                    )
-                    .await
-                    {
-                        Ok(mut context) => {
-                            txs = ordering::order_transactions(txs, policy, &mut context);
-                        }
-                        Err(_) => {
-                            // Context is busy, order without updating context (non-critical)
-                            let mut temp_context = ordering::OrderingContext::new();
-                            txs = ordering::order_transactions(txs, policy, &mut temp_context);
-                        }
-                    }
-                }
-
-                txs
-            };
-
-            let total_fees: u128 = txs.iter().map(|tx| tx.fee).sum();
-
-            // Use GhostDAG tips for parent selection if available, otherwise fall back to parent coordinator
-            let parent_hashes = if let Some(ref ghostdag) = self.ghostdag {
-                let dag = ghostdag.read().await;
-                let tips = dag.get_tips();
-                drop(dag);
-                if tips.is_empty() {
-                    self.parent_coordinator
-                        .select_parents(&self.blockchain, StreamType::StreamC)
-                        .await
-                } else {
-                    tips
-                }
-            } else {
-                self.parent_coordinator
-                    .select_parents(&self.blockchain, StreamType::StreamC)
-                    .await
-            };
-            if parent_hashes.is_empty() {
-                // No parents available yet (GhostDAG not ready or chain empty)
-                sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-            if !parent_hashes.is_empty() {
-                let valid = self
-                    .parent_coordinator
-                    .are_parents_valid(&self.blockchain, &parent_hashes)
-                    .await;
-                if !valid {
-                    // Task 50: Return transactions to Stream C's pool before retrying (ERR-005: wrap with timestamp)
-                    // QUA-004: Use write lock to return transactions
-                    {
-                        let mut pool = self.stream_c_pool.write().await;
-                        for tx in &txs {
-                            pool.push(PooledTransaction::new(tx.clone()));
-                            self.stream_c_pool_size.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    // SEC-015: Clear in-flight transactions on parent validation failure
-                    {
-                        let mut in_flight = self.in_flight_txs.write().await;
-                        for tx in &txs {
-                            in_flight.remove(&tx.hash);
-                        }
-                    }
-                    sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            }
-
-            // Reserve block number BEFORE creating the block to ensure hash stability
-            let block_number = self.block_allocator.reserve(StreamType::StreamC).await;
-
-            // EIP-1559: Get current base fee for this stream
-            let base_fee = self.get_current_base_fee(StreamType::StreamC).await;
-
-            let hash_version = self.blockchain.read().await.active_hash_version().await;
-            let mut header = BlockHeader::new(
-                parent_hashes.clone(),
-                block_number,
-                StreamType::StreamC,
-                4,
-                base_fee,
-            );
-            header.hash_version = hash_version;
-            header.coinbase = self.miner_address;
-
-            // Pre-submission block size validation (Stream C has no PoW, but still enforce size limit)
-            // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
-            let trimmed_txs = trim_block_transactions(&header, &txs, "Stream C");
-            let mut block = Block::new(header.clone(), trimmed_txs);
-
-            // Generate ZK proof for state transition if proving key is available
-            #[cfg(feature = "privacy")]
-            {
-                if let Some(ref pk) = self.zk_proving_key {
-                    // Clone data for spawn_blocking
-                    let pk_clone = pk.clone();
-                    let txs_for_proof = txs.clone();
-
-                    // Clone blockchain reference for the blocking task
-                    let blockchain_for_proof = self.blockchain.clone();
-
-                    // Generate ZK proof in blocking task
-                    let proof_result = tokio::task::spawn_blocking(move || {
-                        // Calculate transactions root for public input
-                        let tx_hashes: Vec<Hash> = txs_for_proof.iter().map(|tx| tx.hash).collect();
-                        let transactions_root = crate::pow::calculate_transactions_root(&tx_hashes);
-
-                        // Get current state root from Verkle tree before executing transactions
-                        // Use blocking_read since we're in a spawn_blocking context
-                        // Collect balances and Verkle proofs for circuit witnesses
-                        let (pre_state_hash, balances, proofs) = {
-                            let blockchain = blockchain_for_proof.blocking_read();
-                            let state_root = blockchain.state_root();
-
-                            // Collect all balances and Verkle proofs needed for the circuit
-                            let mut balances = Vec::with_capacity(txs_for_proof.len());
-                            let mut proofs = Vec::with_capacity(txs_for_proof.len());
-                            for tx in &txs_for_proof {
-                                let sender_balance = blockchain.get_balance(tx.from);
-                                let receiver_balance = blockchain.get_balance(tx.to);
-                                balances.push((sender_balance, receiver_balance));
-
-                                // Get Verkle proofs for sender and receiver balance authentication
-                                let sender_proof = blockchain.get_balance_with_proof(tx.from);
-                                let receiver_proof = blockchain.get_balance_with_proof(tx.to);
-                                proofs.push((sender_proof, receiver_proof));
-                            }
-
-                            (state_root, balances, proofs)
-                        };
-
-                        // Use real state root if available, otherwise fallback to placeholder
-                        let pre_state_hash: [u8; 32] = match pre_state_hash {
-                            Some(root) => root.0,
-                            None => {
-                                tracing::warn!("Verkle state not available, using fallback hash");
-                                let mut hasher = Keccak256::new();
-                                hasher.update(b"pre");
-                                let hash = hasher.finalize();
-                                let mut result = [0u8; 32];
-                                result.copy_from_slice(&hash);
-                                result
-                            }
-                        };
-
-                        // For post_state_hash: create a deterministic commitment from pre_state + transactions_root
-                        let post_state_hash: [u8; 32] = {
-                            let mut hasher = Keccak256::new();
-                            hasher.update(&pre_state_hash);
-                            hasher.update(&transactions_root.0);
-                            let hash = hasher.finalize();
-                            let mut result = [0u8; 32];
-                            result.copy_from_slice(&hash);
-                            result
-                        };
-
-                        // Create simplified circuit for batch balance conservation
-                        // Circuit now uses single constraint regardless of transaction count
-                        // Milestone 7.3: Enable Verkle path verification for balance authentication
-                        let num_txs = txs_for_proof.len();
-                        let mut circuit = StateTransitionCircuit::new_batch_with_verkle(num_txs.max(1));
-
-                        // Set transaction amounts and real balances for batch total computation
-                        for (i, tx) in txs_for_proof.iter().enumerate().take(num_txs) {
-                            let amount = Fr::from(tx.value);
-                            let (sender_balance, receiver_balance) = balances.get(i).copied().unwrap_or((0, 0));
-                            let sender_fr = Fr::from(sender_balance);
-                            let receiver_fr = Fr::from(receiver_balance);
-                            circuit.set_transaction(i, amount, sender_fr, receiver_fr);
-
-                            // Milestone 7.3: Set Verkle paths for balance authentication
-                            // Extract real Verkle proof paths from the state tree
-                            let (sender_proof_opt, receiver_proof_opt) = proofs.get(i).cloned().unwrap_or((None, None));
-
-                            // Convert proof to sibling hashes and indices for sender
-                            let (sender_siblings, sender_indices) = match sender_proof_opt {
-                                Some((_, state_proof)) => {
-                                    // Convert proof hashes to field elements
-                                    let siblings: Vec<Fr> = state_proof.proof.iter()
-                                        .map(|h| crate::verkle::hash_to_field_element(&h.0))
-                                        .collect();
-                                    // Derive indices from address bytes (first 4 bytes of 20-byte address)
-                                    let mut sibs = [Fr::from(0u64); 4];
-                                    let mut idxs = [0u8; 4];
-                                    for (j, s) in siblings.iter().enumerate().take(4) {
-                                        sibs[j] = *s;
-                                    }
-                                    for (j, idx) in tx.from.iter().enumerate().take(4) {
-                                        idxs[j] = *idx;
-                                    }
-                                    (sibs, idxs)
-                                }
-                                None => {
-                                    // Fallback: use placeholder if proof not available
-                                    ([Fr::from(0u64); 4], [0u8; 4])
-                                }
-                            };
-
-                            // Convert proof to sibling hashes and indices for receiver
-                            let (receiver_siblings, receiver_indices) = match receiver_proof_opt {
-                                Some((_, state_proof)) => {
-                                    let siblings: Vec<Fr> = state_proof.proof.iter()
-                                        .map(|h| crate::verkle::hash_to_field_element(&h.0))
-                                        .collect();
-                                    let mut sibs = [Fr::from(0u64); 4];
-                                    let mut idxs = [0u8; 4];
-                                    for (j, s) in siblings.iter().enumerate().take(4) {
-                                        sibs[j] = *s;
-                                    }
-                                    for (j, idx) in tx.to.iter().enumerate().take(4) {
-                                        idxs[j] = *idx;
-                                    }
-                                    (sibs, idxs)
-                                }
-                                None => ([Fr::from(0u64); 4], [0u8; 4])
-                            };
-
-                            let sender_path = VerklePathWitness::from_proof(
-                                sender_fr,
-                                &sender_siblings,
-                                &sender_indices,
-                            );
-                            let receiver_path = VerklePathWitness::from_proof(
-                                receiver_fr,
-                                &receiver_siblings,
-                                &receiver_indices,
-                            );
-                            circuit.set_sender_verkle_path(i, sender_path);
-                            circuit.set_receiver_verkle_path(i, receiver_path);
-                        }
-
-                        // Set public inputs (convert hashes to field elements)
-                        let pre_state_fr = Fr::from_be_bytes_mod_order(&pre_state_hash);
-                        let post_state_fr = Fr::from_be_bytes_mod_order(&post_state_hash);
-                        let tx_root_fr = Fr::from_be_bytes_mod_order(&transactions_root);
-                        circuit.set_public_inputs(pre_state_fr, post_state_fr, tx_root_fr);
-
-                        tracing::debug!(
-                            "Stream C ZK: using real Verkle proof paths for {} sender and {} receiver balances",
-                            txs_for_proof.len(), txs_for_proof.len()
-                        );
-
-                        // Generate proof
-                        prove_state_transition(&pk_clone, circuit)
-                    }).await;
-
-                    match proof_result {
-                        Ok(Ok(proof_bytes)) => {
-                            block.zk_proof = Some(proof_bytes);
-                            tracing::debug!(
-                                "ZK proof generated for Stream C block {}",
-                                block_number
-                            );
-                        }
-                        Ok(Err(e)) => {
-                            tracing::warn!("ZK proof generation failed: {}", e);
-                        }
-                        Err(e) => {
-                            tracing::warn!("ZK proof task panicked: {}", e);
-                        }
-                    }
-                }
-            }
-
-            // PQ Signature: Sign block header with Dilithium3 if keypair is available
-            if let Some(ref dilithium_keypair) = self.dilithium_keypair {
-                let signing_hash = block.header.calculate_signing_hash();
-                match dilithium_keypair.sign(&signing_hash) {
-                    Ok(pq_sig) => {
-                        block.header.pq_signature = Some(pq_sig);
-                        block.header.miner_pq_pubkey =
-                            Some(dilithium_keypair.public_key().to_vec());
-                        debug!(
-                            "Stream C: Block {} signed with Dilithium3 PQ signature",
-                            block_number
-                        );
-                    }
-                    Err(e) => {
-                        error!("SEC: Failed to sign block with Dilithium3: {}", e);
-                    }
-                }
-            }
-
-            // Send block to processor via channel (non-blocking, eliminates deadlock)
-            let _ = self.block_sender.send(BlockSubmission {
-                block,
-                stream_type: StreamType::StreamC,
-                block_number,
-                reward: 0, // Stream C is fee-based only
-                fees: total_fees,
-            });
-
-            // Mining stream logging disabled
-
-            sleep(STREAM_C_BLOCK_TIME).await;
-        }
-    }
 }
 
 /// Maximum allowed gap between new block number and current blockchain height
@@ -4225,6 +3712,36 @@ mod block_processor_tests {
             sleep(Duration::from_millis(10)).await;
         }
         panic!("timed out waiting until {}", what);
+    }
+
+    /// New transactions go only to the pools of streams that mine: A and B take
+    /// turns, Stream A alone when only it mines, and Stream C's pool gets nothing.
+    #[tokio::test]
+    async fn test_transactions_go_only_to_mining_streams() {
+        let accounts: Vec<PqAccount> = (0..6).map(|_| PqAccount::new_dilithium3()).collect();
+        let funded: Vec<(&PqAccount, u128)> = accounts.iter().map(|a| (a, 10_000)).collect();
+        let (blockchain, _) = funded_chain(&funded).await;
+        let manager = MiningManager::new(blockchain.clone(), Address([9u8; 20]));
+        let sizes = |m: &MiningManager| {
+            (
+                m.stream_a_pool_size.load(Ordering::Acquire),
+                m.stream_b_pool_size.load(Ordering::Acquire),
+                m.stream_c_pool_size.load(Ordering::Acquire),
+            )
+        };
+
+        // Before mining starts, and with A and B mining: they take turns.
+        for account in &accounts[..4] {
+            manager.add_transaction(signed(account, 0)).await.unwrap();
+        }
+        assert_eq!(sizes(&manager), (2, 2, 0));
+
+        // Only Stream A mining: everything goes to it.
+        manager.mining_streams.store(0b01, Ordering::Release);
+        for account in &accounts[4..] {
+            manager.add_transaction(signed(account, 0)).await.unwrap();
+        }
+        assert_eq!(sizes(&manager), (4, 2, 0));
     }
 
     /// D3b-1: a transaction that cannot pay is skipped, not a reason to reject the

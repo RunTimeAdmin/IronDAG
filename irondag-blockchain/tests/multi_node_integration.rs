@@ -65,7 +65,6 @@ impl TestNode {
             single_stream: true, // Use single stream to reduce CPU load in tests
             bootstrap_peers: vec![],
             max_peers: 10,
-            enable_stream_c: false,
             ..Default::default()
         };
 

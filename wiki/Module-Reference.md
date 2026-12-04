@@ -66,7 +66,7 @@ The undo record holds the value before and after for every key the block wrote. 
 
 #### Block Validation
 
-Blocks from peers must pass, in order: timestamp, parent hashes, block number, duplicate transactions, transaction root, proof of work, and the miner's post-quantum header signature. Every non-genesis block must be signed; nodes sign with ML-DSA-65 (`PqAccount::new_dilithium3`), and the key in the signature must equal `miner_pq_pubkey`. Stream C blocks from peers are rejected.
+Blocks from peers must pass, in order: timestamp, parent hashes, block number, duplicate transactions, transaction root, proof of work, and the miner's post-quantum header signature. Every non-genesis block must be signed; nodes sign with ML-DSA-65 (`PqAccount::new_dilithium3`), and the key in the signature must equal `miner_pq_pubkey`. Stream C blocks are rejected, from peers and on the local path.
 
 Transactions without a post-quantum signature are rejected unless `allow_classical_signatures` is set, which only test and dev chains do (`Transaction::verify_signature_for_consensus`).
 
@@ -224,7 +224,8 @@ BraidCore mining with two proof-of-work streams and a third stream that is not a
 |--------|-----------|--------|--------|---------|
 | Stream A | Blake3 | 10 s | 50 IDAG | 10,000 |
 | Stream B | B3MemHash (CPU; GPU backend not implemented) | 5 s | 25 IDAG | 5,000 |
-| Stream C | None (no PoW) | n/a | 0 | 1,000 |
+
+Stream C (no proof of work) is not mined, and its blocks are refused on every path. New transactions go only to the pools of the streams that are mining.
 
 Rewards halve every 12,614,400 blocks (`HALVING_INTERVAL`). Every node, while executing a block, pays the reward plus the coinbase share of fees to the header's `coinbase` (design item D2, `Blockchain::credit_coinbase`). The coinbase is covered by the proof-of-work hash and the signed header, so a relayer cannot redirect it. Of each fee the sender pays (`tx.fee`), the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). B3MemHash is not memory-hard (design item D7).
 
