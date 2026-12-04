@@ -1571,9 +1571,11 @@ mod tests {
                         );
                     }
                     if block.hash == a1.hash && arrival[0].hash == b1.hash {
-                        // A lighter side block: stored, not applied.
+                        // A lighter side block: stored, not applied. The latest
+                        // block is still the tip the state is applied to (D3b-4).
                         assert!(chain.has_block_hash(&a1.hash));
                         assert!(!chain.is_block_applied(&a1.hash));
+                        assert_eq!(chain.get_latest_block().unwrap().hash, b2.hash);
                     }
                 }
                 // The merge applies a1, whose transfer reuses nonce 0: skipped.
@@ -1671,6 +1673,44 @@ mod tests {
             let next = block_with_work(vec![parent], applied.len() as u64, 1, vec![]);
             block_on(chain.add_block(next.clone())).unwrap();
             assert!(chain.is_block_applied(&next.hash));
+        }
+
+        /// D3b-4: a node that stopped after storing a block and before applying it
+        /// applies it in `resume`, which also fills the EVM's BLOCKHASH ring (it is
+        /// empty after a restart).
+        #[test]
+        fn test_resume_applies_stored_blocks_and_fills_the_ring() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let alice = address_of(&ALICE);
+            let a1 = block_with_work(vec![genesis.hash], 1, 10, vec![]);
+            let tx = transfer(&ALICE, RECEIVER, 100, 0);
+            let a2 = block_with_work(vec![a1.hash], 2, 10, vec![tx.clone()]);
+            {
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                chain.set_balance(alice, 10 * FEE).unwrap();
+                block_on(chain.add_block(a1.clone())).unwrap();
+                // The crash: a2 is stored, its state never applied.
+                BlockStore::new(&chain.database().unwrap())
+                    .put(&a2)
+                    .unwrap();
+            }
+
+            let db = Arc::new(Database::open(dir.path().join("db")).unwrap());
+            let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+            chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+            chain.set_allow_classical_signatures(true);
+            assert_eq!(chain.applied_blocks(), &[genesis.hash, a1.hash]);
+            assert!(chain.evm_executor().unwrap().block_hashes().is_empty());
+
+            block_on(chain.resume()).unwrap();
+            assert_eq!(chain.applied_blocks(), &[genesis.hash, a1.hash, a2.hash]);
+            assert_eq!(chain.get_balance(RECEIVER), 100);
+            assert_eq!(chain.get_latest_block().unwrap().hash, a2.hash);
+            assert_eq!(
+                chain.evm_executor().unwrap().block_hashes(),
+                vec![(0, genesis.hash.0), (1, a1.hash.0), (2, a2.hash.0)]
+            );
         }
 
         /// D3b-3: after a restart the node holds the same applied order and index,

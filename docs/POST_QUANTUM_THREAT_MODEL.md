@@ -96,7 +96,7 @@ Ranked by worst outcome.
 - Changed from the original plan (pay the address of `miner_pq_pubkey`): nodes regenerate their ML-DSA block-signing key on every start, and neither the proof-of-work hash nor the signed header covered that key, so a relayer could swap it. The header now carries an explicit `coinbase`, set from `--miner-address` and covered by both the proof-of-work hash and the signed header, together with `base_fee_per_gas`, which sets the fee split. Rewards can go to a cold wallet address while the node key only signs blocks.
 - Still open: `miner_pq_pubkey` itself is still outside the hash, so a relayer can re-sign a block with another key without changing its hash. It no longer affects payouts.
 
-**D3. Deterministic execution in DAG order, applied atomically. D3a and D3b-1 to D3b-3 done.**
+**D3. Deterministic execution in DAG order, applied atomically. D3a and D3b-1 to D3b-3 done, D3b-4 in part.**
 
 D3a, atomic blocks (done):
 - A block executes against an overlay (`blockchain::overlay::BlockOverlay`) that buffers balances, nonces, contract code and storage, receipts, burned fees, double-spend entries, sponsor spend and privacy pool deposits. Every read checks the overlay first, including the sponsor cap check, which counts what earlier transactions of the same block charged the sponsor. The EVM reads and writes the same overlay (`evm::BlockState`) and no longer commits to sled on its own, so a transfer and a contract call in one block see each other's balances, nonces, code and storage.
@@ -140,8 +140,14 @@ D3b-3, execute in that order (done):
 - A database written before D3b-3 (blocks but no applied-block log) is refused at startup: re-executing it on top of its state would pay every block reward again. The node has to start from a fresh one (the testnet relaunch).
 - Transactions an undone block applied are queued as it is undone, so an error cannot lose them; the queue keeps the newest 10,000, for nodes that do not mine.
 
+D3b-4, node consistency (first part done):
+- At startup, after the EVM is attached, `Blockchain::resume` fills the BLOCKHASH ring from the applied order and brings state to the best tip: stored blocks can be ahead of the applied order after a stop between storing a block and applying it, and a transition can have been interrupted.
+- A stored chain that cannot be loaded or brought up to date stops the node (`Node::start` refuses to run) instead of the old silent fallback to an empty in-memory chain. That includes a database written before D3b-3.
+- `get_latest_block` returns the tip the state is applied to, not the last block stored, so RPC's "latest", its default parent for test blocks and the `eth_call` context follow the applied state. `latest_block_number` still reports the highest number seen; miners and sync use it as a height.
+- Governance actions are applied when a block of their height is applied and are not rolled back by undo. Nothing outside tests schedules one (there is no RPC or on-chain path), so this cannot diverge nodes today; an on-chain governance design has to apply actions at finality.
+
 Still open:
-- D3b-4: filling the BLOCKHASH ring at startup (it starts empty after a restart), governance applied at finality (undo does not roll it back), "latest block" meaning the best tip rather than the highest number seen (RPC's default parent and `eth_call` context still use the last block stored), catching up on startup when stored blocks are ahead of the applied order (today the next block does it), returning transactions undone by a peer-driven switch without waiting for the miner's next block, cross-shard processing that ignores whether a transaction applied, and sync fetching competing branches. A balance written outside a block (sharding, snapshot restore over RPC) to an address a recent block touched makes undoing that block fail; such writes have to go away or into blocks.
+- D3b-4 rest: returning transactions undone by a peer-driven switch without waiting for the miner's next block, cross-shard processing that ignores whether a transaction applied, and sync fetching competing branches. A balance written outside a block (sharding, snapshot restore over RPC) to an address a recent block touched makes undoing that block fail; such writes have to go away or into blocks.
 - D3c: real k-cluster blue-set selection.
 - Verkle mode compiles and runs through the overlay, but was not designed or tested for.
 

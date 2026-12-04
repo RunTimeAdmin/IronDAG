@@ -1022,6 +1022,58 @@ impl Blockchain {
         Ok(())
     }
 
+    /// Set the EVM's BLOCKHASH ring to the last 256 applied blocks, the entries a
+    /// node that applied the same blocks in order holds.
+    fn rebuild_block_hash_ring(&self) {
+        let Some(ref executor) = self.evm_executor else {
+            return;
+        };
+        let blocks_data = self.blocks_read();
+        let applied = self.applied.as_slice();
+        executor.set_block_hashes(
+            applied[applied.len().saturating_sub(256)..]
+                .iter()
+                .filter_map(|hash| {
+                    let &idx = blocks_data.block_by_hash.get(hash)?;
+                    Some((blocks_data.blocks[idx].header.block_number, hash.0))
+                }),
+        );
+    }
+
+    /// Bring a chain loaded from storage up to date (D3b-4). Call once, after the
+    /// EVM executor is attached and before blocks arrive.
+    ///
+    /// The BLOCKHASH ring is filled from the applied order (it starts empty), and
+    /// state moves to the best tip's order: stored blocks can be ahead of it after
+    /// a crash between storing a block and applying it, and a transition can have
+    /// been interrupted between two blocks.
+    pub async fn resume(&mut self) -> crate::error::BlockchainResult<()> {
+        let _processing_guard = BLOCK_PROCESSING_LOCK.lock().await;
+        self.rebuild_block_hash_ring();
+        let transition = if self.needs_resync {
+            self.dag.resync(&self.applied)
+        } else {
+            self.dag
+                .transition(&self.applied, MAX_REORG_UNDO)
+                .map_err(|e| {
+                    crate::error::BlockchainError::Consensus(format!(
+                        "Cannot reach the best tip at startup: {}",
+                        e
+                    ))
+                })?
+        };
+        if !transition.is_empty() {
+            info!(
+                undo = transition.undo.len(),
+                apply = transition.apply.len(),
+                "Bringing state to the best tip after a restart"
+            );
+        }
+        self.follow_transition(transition).await?;
+        self.needs_resync = false;
+        Ok(())
+    }
+
     /// Persist a block and add it to the in-memory chain, without executing it.
     fn store_block(&mut self, block: Block) -> crate::error::BlockchainResult<()> {
         if let Some(db) = &self.database {
@@ -1595,20 +1647,9 @@ impl Blockchain {
         }
         self.cached_total_tx_count
             .fetch_sub(undo.tx_hashes.len() as u64, Ordering::Relaxed);
-        // The BLOCKHASH ring holds the last 256 applied blocks: rebuild it without
-        // this one, so it matches a node that never applied it.
-        if let Some(ref executor) = self.evm_executor {
-            let blocks_data = self.blocks_read();
-            let applied = self.applied.as_slice();
-            executor.set_block_hashes(
-                applied[applied.len().saturating_sub(256)..]
-                    .iter()
-                    .filter_map(|hash| {
-                        let &idx = blocks_data.block_by_hash.get(hash)?;
-                        Some((blocks_data.blocks[idx].header.block_number, hash.0))
-                    }),
-            );
-        }
+        // Rebuild the BLOCKHASH ring without this block, so it matches a node that
+        // never applied it.
+        self.rebuild_block_hash_ring();
         if effects_applied {
             if let Some(pool) = privacy_pool.as_mut() {
                 for commitment in &undo.pool_deposits {
@@ -3630,10 +3671,13 @@ impl Blockchain {
         None
     }
 
-    /// Get the latest block (returns owned Block)
+    /// The latest block: the tip the state is applied to (D3b-4), not the last
+    /// block stored, which may sit on a losing branch.
     pub fn get_latest_block(&self) -> Option<Block> {
-        let blocks_data = self.blocks_read();
-        blocks_data.blocks.last().cloned()
+        match self.applied.last() {
+            Some(tip) => self.get_block_by_hash(&tip),
+            None => self.blocks_read().blocks.last().cloned(),
+        }
     }
 
     /// Get block by number — O(1) via index.

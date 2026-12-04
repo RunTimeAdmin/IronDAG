@@ -171,6 +171,9 @@ impl Default for NodeConfig {
 /// Node
 pub struct Node {
     config: NodeConfig,
+    /// Why the stored chain could not be loaded or brought up to date. `start`
+    /// refuses to run with it, instead of running on an empty in-memory chain.
+    storage_error: Option<String>,
     blockchain: Arc<RwLock<Blockchain>>,
     mining_manager: Arc<MiningManager>,
     network_manager: Arc<NetworkManager>,
@@ -257,6 +260,7 @@ impl Node {
 
         // Create blockchain with or without storage and Verkle
         let ghostdag_k = config.ghostdag_k;
+        let mut storage_error: Option<String> = None;
         let mut blockchain = if config.enable_verkle {
             // Verkle mode (stateless)
             if let Some(db) = database {
@@ -275,10 +279,8 @@ impl Node {
                         bc
                     }
                     Err(e) => {
-                        warn!(
-                            "Failed to load from storage: {}. Using in-memory Verkle mode.",
-                            e
-                        );
+                        error!("Failed to load the stored chain: {}", e);
+                        storage_error = Some(e.to_string());
                         let mut bc = Blockchain::with_verkle();
                         bc.evm_enabled = true;
                         bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
@@ -312,7 +314,8 @@ impl Node {
                         bc
                     }
                     Err(e) => {
-                        warn!("Failed to load from storage: {}. Using in-memory mode.", e);
+                        error!("Failed to load the stored chain: {}", e);
+                        storage_error = Some(e.to_string());
                         let mut bc = Blockchain::new();
                         bc.evm_enabled = true;
                         bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
@@ -335,6 +338,15 @@ impl Node {
 
         // Set chain_id from config
         blockchain.set_chain_id(config.chain_id);
+
+        // With the EVM attached: fill its BLOCKHASH ring and bring state to the best
+        // tip, in case the node stopped between storing a block and applying it.
+        if storage_error.is_none() {
+            if let Err(e) = blockchain.resume().await {
+                error!("Failed to bring the stored chain up to date: {}", e);
+                storage_error = Some(e.to_string());
+            }
+        }
 
         // Wire Parallel EVM executor — enables dependency-graph batching and the
         // irondag_setParallelEvm / irondag_getParallelEvmStatus RPC endpoints.
@@ -600,6 +612,7 @@ impl Node {
 
         Self {
             config,
+            storage_error,
             blockchain: blockchain_arc,
             mining_manager,
             network_manager,
@@ -618,6 +631,13 @@ impl Node {
 
     /// Start the node
     pub async fn start(&self) -> Result<(), String> {
+        if let Some(ref e) = self.storage_error {
+            return Err(format!(
+                "Cannot start: the stored chain in {} could not be loaded ({}). \
+                 Fix or move the data directory; the node does not fall back to an empty chain.",
+                self.config.data_dir, e
+            ));
+        }
         check_rpc_exposure(self.config.rpc_bind, self.config.rpc_no_auth)?;
         info!("Starting IronDAG Node...");
         info!(
