@@ -62,7 +62,7 @@ Recurring payments (`src/recurring/`) are not executed by blocks. Their schedule
 
 A contract call that reverts or runs out of gas does not fail the block: it gets a receipt with `success: false`, pays its fee and advances the sender's nonce.
 
-The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the receipts and index entries of the transactions the block applied and takes back its pool deposits and sponsor spend. It refuses any block but the last applied one (`last_applied_block`), so blocks are undone newest first. `applied_blocks()` lists the applied order; it is reloaded from the applied-block log at startup.
+The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the receipts and index entries of the transactions the block applied and takes back its pool deposits and sponsor spend. It refuses any block but the last applied one (`last_applied_block`), so blocks are undone newest first. `applied_blocks()` lists the applied order; it is reloaded from the applied-block log at startup, where `resume()` then fills the EVM's BLOCKHASH ring and applies any stored blocks the state is behind on (D3b-4). A stored chain that fails to load stops the node instead of starting it on an empty chain. `get_latest_block()` is the tip the state is applied to.
 
 #### Block Validation
 
