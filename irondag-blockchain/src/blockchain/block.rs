@@ -32,6 +32,12 @@ pub struct BlockHeader {
     /// cannot redirect the payout.
     #[serde(default)]
     pub coinbase: Address,
+    /// State commitment. Genesis sets it to the digest of its allocations (D0b), so nodes
+    /// with different allocations have different genesis blocks; other blocks leave it zero
+    /// until execution produces state roots (D3). Covered by the proof-of-work hash and the
+    /// signed header.
+    #[serde(default)]
+    pub state_root: Hash,
     /// Hash algorithm version — committed into the PoW hash so verifiers know
     /// which algorithm to use. Currently always HASH_VERSION_BLAKE3 (0x01).
     /// A governance vote at block height N can bump this to 0x02 for a new algo.
@@ -67,6 +73,7 @@ impl BlockHeader {
             nonce: 0, // Initialize nonce to 0
             base_fee_per_gas,
             coinbase: Address::default(),
+            state_root: Hash::default(),
             hash_version: HASH_VERSION_BLAKE3,
             pq_signature: None,
             miner_pq_pubkey: None,
@@ -94,6 +101,7 @@ impl BlockHeader {
             nonce,
             base_fee_per_gas,
             coinbase: Address::default(),
+            state_root: Hash::default(),
             hash_version: HASH_VERSION_BLAKE3,
             pq_signature: None,
             miner_pq_pubkey: None,
@@ -115,6 +123,7 @@ impl BlockHeader {
         hasher.update(&self.nonce.to_le_bytes());
         hasher.update(&self.base_fee_per_gas.to_le_bytes());
         hasher.update(&self.coinbase.0);
+        hasher.update(&self.state_root);
         hasher.update(&[self.hash_version]);
         let result = hasher.finalize();
         let mut hash = [0u8; 32];
@@ -137,6 +146,7 @@ impl BlockHeader {
         hasher.update(&self.nonce.to_le_bytes());
         hasher.update(&self.base_fee_per_gas.to_le_bytes());
         hasher.update(&self.coinbase.0);
+        hasher.update(&self.state_root);
         // Note: pq_signature and miner_pq_pubkey are intentionally excluded
         let result = hasher.finalize();
         let mut hash = [0u8; 32];

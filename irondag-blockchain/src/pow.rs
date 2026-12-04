@@ -83,8 +83,8 @@ pub fn meets_difficulty(hash: &Hash, difficulty: u64) -> bool {
 
 /// Bytes every proof-of-work hash commits to, and the offset of the nonce in them.
 /// They cover each header field consensus depends on, including the coinbase that
-/// is paid (D2) and the base fee that sets the fee split, so changing either one
-/// invalidates the work. Mining loops patch the nonce in place at the offset.
+/// is paid (D2), the base fee that sets the fee split, and the state root (D0b), so
+/// changing any of them invalidates the work. Mining loops patch the nonce in place at the offset.
 pub fn pow_preimage(header: &BlockHeader, transactions_root: &Hash) -> (Vec<u8>, usize) {
     let mut bytes = Vec::with_capacity(256);
     for parent in &header.parent_hashes {
@@ -99,6 +99,7 @@ pub fn pow_preimage(header: &BlockHeader, transactions_root: &Hash) -> (Vec<u8>,
     bytes.extend_from_slice(transactions_root);
     bytes.extend_from_slice(&[header.hash_version]);
     bytes.extend_from_slice(&header.coinbase.0);
+    bytes.extend_from_slice(&header.state_root);
     bytes.extend_from_slice(&header.base_fee_per_gas.to_le_bytes());
     (bytes, nonce_offset)
 }
