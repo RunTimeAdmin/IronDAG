@@ -44,7 +44,7 @@ BraidCore is IronDAG's dual-stream parallel mining architecture. Two independent
 | **Stream A** | Blake3 | ~10 seconds | 50 IDAG | CPU |
 | **Stream B** | B3MemHash (SIMD, 256 KB buffer) | ~5 seconds | 25 IDAG | CPU |
 
-Both streams run by default; `--single-stream` mines Stream A only. Block difficulty is a consensus rule (design item D1): difficulty is the expected number of hashes, set by an LWMA over the stream's recent blocks in the block's ancestry, so miners cannot choose it. B3MemHash is not yet memory-hard (open item D7). Stream C blocks are rejected from peers. Block rewards halve every 12,614,400 blocks.
+Both streams run by default; `--single-stream` mines Stream A only. Block difficulty is a consensus rule (design item D1): difficulty is the expected number of hashes, set by an LWMA over the stream's recent blocks in the block's ancestry, so miners cannot choose it. B3MemHash is not yet memory-hard (open item D7). Stream C blocks are refused on every path, and the node does not mine Stream C. Block rewards halve every 12,614,400 blocks.
 
 ---
 
@@ -132,7 +132,7 @@ IronDAG accepts only post-quantum transaction signatures, so MetaMask can show b
 - `--miner-address <HEX>`: Coinbase for mined blocks; every node pays block rewards here, so use your wallet's post-quantum address (40 hex chars, optional 0x prefix)
 - `--disable-mining` (alias `--no-mining`): Start without mining (mining is on by default)
 - `--single-stream`: Mine Stream A only
-- `--enable-stream-c`: Enable the ZK proving stream (experimental; peers reject Stream C blocks)
+- `--enable-stream-c`: Ignored. Stream C had no proof of work and is no longer mined.
 
 **Security & TLS:**
 - `--tls-cert <PATH>`: TLS certificate for HTTPS RPC
@@ -220,7 +220,7 @@ The public testnet is retired and a relaunch with post-quantum-only signatures i
 | Horizontal Sharding | ⚠️ Implemented, off by default |
 | Account Abstraction (native) | ✅ Wallets, multisig, social recovery, batches; gas sponsorship disabled |
 | Privacy Layer | ⚠️ Feature-flagged; Groth16 on BN254 is not quantum resistant |
-| ZK Proving (Stream C) | ⚠️ Experimental, off by default; peers reject Stream C blocks |
+| ZK Proving (Stream C) | ❌ Removed: no proof of work, Stream C blocks are refused on every path |
 | Block Explorer | ⏸️ No public explorer while the testnet is retired |
 | Desktop Wallet | ✅ v0.2.0: ML-DSA-65 or SLH-DSA signing, encrypted keystore (format v2), auto-updater |
 | External Security Audit | Pending |

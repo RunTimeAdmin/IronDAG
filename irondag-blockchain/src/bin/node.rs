@@ -37,7 +37,6 @@ struct TomlConfig {
     miner_address: Option<String>,
     disable_mining: Option<bool>,
     single_stream: Option<bool>,
-    enable_stream_c: Option<bool>,
     mining_backend: Option<String>,
 
     // Chain
@@ -375,10 +374,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.single_stream = true;
             info!("[config] single_stream = true");
         }
-        if let Some(true) = cfg.enable_stream_c {
-            config.enable_stream_c = true;
-            info!("[config] enable_stream_c = true");
-        }
         if let Some(ref mining_backend) = cfg.mining_backend {
             config.mining_backend = mining_backend.clone();
             info!("[config] mining_backend = {}", mining_backend);
@@ -703,8 +698,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--enable-stream-c" {
-            config.enable_stream_c = true;
-            info!("Stream C enabled (higher CPU usage)");
+            // Kept so existing scripts still start: Stream C has no proof of work
+            // and peers reject its blocks, so the node no longer mines it.
+            warn!("--enable-stream-c is ignored: Stream C is no longer mined");
         } else if arg == "--mining-backend" && idx + 1 < args.len() {
             let backend = args[idx + 1].to_lowercase();
             match backend.as_str() {
@@ -1605,7 +1601,8 @@ mod tests {
         );
         assert_eq!(cfg.disable_mining, Some(true));
         assert_eq!(cfg.single_stream, Some(true));
-        assert_eq!(cfg.enable_stream_c, Some(false));
+        // `enable_stream_c` in the TOML above is a removed setting: an old config
+        // file that still has it loads.
         assert_eq!(cfg.mining_backend, Some("cpu".to_string()));
         assert_eq!(cfg.chain_id, Some(11567));
         assert_eq!(cfg.genesis_file, Some("genesis.json".to_string()));

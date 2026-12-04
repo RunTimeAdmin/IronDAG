@@ -584,6 +584,27 @@ mod tests {
         }
     }
 
+    /// Stream C blocks have no proof of work. Peers reject them, and the local path
+    /// does too, so a node never holds blocks its peers refuse.
+    #[test]
+    fn test_stream_c_block_is_refused_locally() {
+        let mut blockchain = Blockchain::new();
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let genesis_hash = genesis.hash;
+        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+
+        let block = Block::new(
+            BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamC, 4, 1_000_000_000),
+            vec![],
+        );
+        let err = futures::executor::block_on(blockchain.add_block(block.clone())).unwrap_err();
+        assert!(err.to_string().contains("Stream C"), "{}", err);
+        assert!(!blockchain.has_block_hash(&block.hash));
+    }
+
     #[test]
     fn test_header_signature_must_be_ml_dsa() {
         let mut blockchain = Blockchain::new();

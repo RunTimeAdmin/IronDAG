@@ -2288,9 +2288,9 @@ fn verify_block_pow(block: &crate::blockchain::Block) -> bool {
         return true;
     }
 
-    // Stream C doesn't use PoW
+    // Stream C has no proof of work, and its blocks are refused on every path.
     if block.header.stream_type == StreamType::StreamC {
-        return true;
+        return false;
     }
 
     // Hash must meet the declared difficulty (expected hashes; 0 never passes). Whether

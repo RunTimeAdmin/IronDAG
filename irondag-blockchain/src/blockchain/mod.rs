@@ -822,6 +822,15 @@ impl Blockchain {
         // 1. Validate block structure (acquires read lock temporarily)
         self.validate_block_structure(&block)?;
 
+        // Stream C blocks have no proof of work and no consensus admission rule.
+        // Peers reject them (`validate_proof_of_work`); this path does too, so a
+        // node's state never holds blocks its peers refuse.
+        if block.header.stream_type == StreamType::StreamC {
+            return Err(crate::error::BlockchainError::InvalidBlock(
+                "Stream C blocks are not accepted".to_string(),
+            ));
+        }
+
         // 2. Validate block hash (SKIP for genesis block or when pre-verified outside the lock)
         if block.header.block_number > 0 && !skip_pow_verify {
             // CRITICAL FIX: Use the correct hashing algorithm based on stream type

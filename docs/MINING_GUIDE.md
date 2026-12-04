@@ -6,7 +6,8 @@ IronDAG implements a unique **BraidCore Mining** architecture that runs three pa
 
 - **ASIC-friendly** mining (Stream A) for network security
 - **CPU/GPU accessible** mining (Stream B) for decentralization
-- **High-frequency** transactions (Stream C) for throughput
+
+A third stream, Stream C, existed in earlier versions. It had no proof of work, peers rejected its blocks, and the node no longer mines it.
 
 Each stream operates independently with different algorithms, block times, and reward structures.
 
@@ -111,52 +112,9 @@ Requirements:
 
 ---
 
-## Stream C: ZK Proofs (High Frequency)
+## Stream C (removed)
 
-### Algorithm Details
-
-| Parameter | Value |
-|-----------|-------|
-| Algorithm | ZK-SNARK proofs (Groth16 on BN254) |
-| Target Block Time | 1 second |
-| Block Reward | Transaction fees only |
-| Difficulty Adjustment | Dynamic |
-| Hardware | High-core-count CPUs |
-
-### Purpose
-
-Stream C provides **maximum throughput**:
-- Ultra-fast blocks for high-frequency transactions
-- Fee-based rewards align miner incentives with network usage
-- ZK proofs enable privacy-preserving transactions
-
-### Enable Stream C
-
-Stream C is disabled by default due to high CPU usage:
-
-```bash
-./node --enable-stream-c
-```
-
-### ZK Proving Requirements
-
-To generate ZK proofs, you need proving keys:
-
-```bash
-# Generate keys (requires privacy feature)
-cargo run --bin zk_setup --features privacy
-
-# Or specify keys directory
-./node --zk-keys-dir /path/to/keys
-```
-
-### Expected Performance
-
-| Hardware | Proofs/Second | Blocks/Day | Daily Fees |
-|----------|---------------|------------|------------|
-| 8-core CPU | ~5 | ~40,000 | Variable |
-| 16-core CPU | ~10 | ~80,000 | Variable |
-| 32-core CPU | ~20 | ~160,000 | Variable |
+Stream C had no proof of work, so peers rejected its blocks, and blocks a node mined on it split that node from the network. The node no longer mines it and refuses Stream C blocks on every path. `--enable-stream-c` is accepted and ignored, and `enable_stream_c` in a config file has no effect.
 
 ---
 
@@ -232,11 +190,6 @@ Example:
 ./node --single-stream
 ```
 
-**With Stream C enabled:**
-```bash
-./node --enable-stream-c
-```
-
 ### Mining Backend
 
 ```bash
@@ -257,7 +210,6 @@ Example:
 miner_address = "0x0101010101010101010101010101010101010101"
 enable_stream_a = true
 enable_stream_b = true
-enable_stream_c = false
 mining_backend = "cpu"
 ```
 
@@ -364,7 +316,6 @@ curl -X POST http://localhost:8546 \
 
 - **Stream A + B**: ~864,000 IDAG/day
 - **Annual emission**: ~315 million IDAG
-- **Stream C**: Variable based on network usage
 
 ### Halving Schedule
 
@@ -378,10 +329,10 @@ Block rewards halve every **2 years** (approximately):
 
 ### Fee Market
 
-Transaction fees are distributed to Stream C miners:
-- Base fee: 20 gwei per gas unit
-- Priority fee: Optional tip for faster inclusion
-- Fee burning: Not implemented (unlike EIP-1559)
+Transaction fees are paid to the `coinbase` of the block that applies the transaction (design item D2):
+- The base-fee part (base fee per gas times gas limit, capped at the fee) is burned.
+- The rest is split 50/50 between burning and the block's coinbase.
+- A transaction a block skips (it does not apply to the state) pays no fee.
 
 ---
 
@@ -459,12 +410,7 @@ sudo taskset -c 0-7 ./node
    ./node --single-stream
    ```
 
-2. Disable Stream C:
-   ```bash
-   # Ensure enable_stream_c = false in config
-   ```
-
-3. Limit CPU cores:
+2. Limit CPU cores:
    ```bash
    taskset -c 0-3 ./node
    ```
@@ -524,27 +470,6 @@ sudo taskset -c 0-7 ./node
 3. Check firewall rules:
    ```bash
    sudo ufw allow 8080/tcp
-   ```
-
-### ZK Proof Failures (Stream C)
-
-**Problem**: Stream C not producing blocks
-
-**Check**:
-1. ZK keys are present:
-   ```bash
-   ls /path/to/zk-keys/
-   # Should contain: proving_key.bin, verifying_key.bin
-   ```
-
-2. Generate keys if missing:
-   ```bash
-   cargo run --bin zk_setup --features privacy
-   ```
-
-3. Verify feature is enabled:
-   ```bash
-   cargo build --release --features privacy
    ```
 
 ---

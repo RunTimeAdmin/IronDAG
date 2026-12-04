@@ -12,7 +12,6 @@ max_peers = 50
 # miner_address = "0x0000000000000000000000000000000000000001"
 # disable_mining = false
 # single_stream = false
-# enable_stream_c = false
 
 # Chain
 chain_id = 11567
