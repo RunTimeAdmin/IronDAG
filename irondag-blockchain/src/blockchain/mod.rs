@@ -938,6 +938,9 @@ impl Blockchain {
 
         // 4. Validate parent hashes (for DAG support)
         self.validate_parent_hashes(&block)?;
+        // Not before the median time past of the block's ancestors (D8)
+        self.check_median_time_past(&block)
+            .map_err(|e| crate::error::BlockchainError::Validation(e.to_string()))?;
 
         // 5. Validate and process transactions
         self.validate_and_process_transactions(&block).await?;
@@ -1392,9 +1395,8 @@ impl Blockchain {
             ));
         }
 
-        // Not before the median time past of the block's own ancestors (D8)
-        self.check_median_time_past(block)
-            .map_err(|e| crate::error::BlockchainError::Validation(e.to_string()))
+        // Median time past (D8) is checked in add_block_impl, after the parents.
+        Ok(())
     }
 
     /// Validate parent hashes exist in the blockchain (DAG support)
@@ -1404,30 +1406,27 @@ impl Blockchain {
             return Ok(());
         }
 
-        // Check that at least one parent exists
+        // Every parent must exist: rules that read the block's past (D1 difficulty,
+        // D8 median time past) cannot be checked without it.
         let blocks_data = self.blocks_read();
-        let mut found_parent = false;
-        for parent_hash in &block.header.parent_hashes {
-            if blocks_data.block_hashes.contains(parent_hash) {
-                found_parent = true;
-                break;
-            }
-        }
-
-        if !found_parent {
-            return Err(crate::error::BlockchainError::InvalidBlock(
-                "No valid parent hash found".to_string(),
-            ));
+        if let Some(missing) = block
+            .header
+            .parent_hashes
+            .iter()
+            .find(|p| !blocks_data.block_hashes.contains(*p))
+        {
+            return Err(crate::error::BlockchainError::InvalidBlock(format!(
+                "Unknown parent hash {}",
+                hex::encode(missing)
+            )));
         }
 
         Ok(())
     }
 
     /// Enhanced parent hash validation for BlockDAG (GhostDAG).
-    /// Requires AT LEAST ONE parent to be known and within MAX_PARENT_AGE.
-    /// Unknown secondary parents are allowed because a snapshot-synced node
-    /// may not have the full historical DAG; as long as the block is reachable
-    /// from one known ancestor it is safe to accept.
+    /// Requires EVERY parent to be known, and at least one within MAX_PARENT_AGE.
+    /// A block with an unknown parent is an orphan until that parent arrives.
     fn validate_parent_hashes_enhanced(&self, block: &Block) -> Result<(), BlockValidationError> {
         if block.header.block_number == 0 {
             return Ok(());
