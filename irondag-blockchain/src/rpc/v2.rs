@@ -495,8 +495,9 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
                 .unwrap()
                 .as_secs();
 
-            // Execute call
-            match executor.execute_transaction(&tx, block_number, timestamp) {
+            // Simulate only: the caller names `from` and `value` without a signature,
+            // so nothing this call does may be committed.
+            match executor.execute_readonly(&tx, block_number, timestamp) {
                 Ok(result) => Ok(Response::new(CallResponse {
                     result: result.output,
                     success: result.success,
@@ -618,4 +619,61 @@ pub async fn start_grpc_v2_server(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Database;
+
+    /// A v2 `call` is a simulation: it must not move funds, bump nonces or write
+    /// contract storage, whatever `from` and `value` the caller names.
+    #[tokio::test]
+    async fn test_call_does_not_change_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("db")).unwrap());
+        let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+        chain.evm_enabled = true;
+        chain.evm_executor = Some(crate::evm::EvmTransactionExecutor::with_database(
+            db.clone(),
+        ));
+
+        let victim = Address([0x11; 20]);
+        let contract = Address([0x22; 20]);
+        chain.set_balance(victim, 1_000_000).unwrap();
+        let executor = chain.evm_executor.as_ref().unwrap();
+        executor.state().set_balance(victim, 1_000_000);
+        // PUSH1 1, PUSH1 0, SSTORE, STOP: writes slot 0 and accepts any value.
+        executor
+            .state()
+            .store_contract(contract, vec![0x60, 0x01, 0x60, 0x00, 0x55, 0x00]);
+
+        let service = BlockchainServiceV2Impl::new(Arc::new(RwLock::new(chain)));
+        let response = service
+            .call(Request::new(CallRequest {
+                call: Some(TransactionCall {
+                    from: victim.0.to_vec(),
+                    to: contract.0.to_vec(),
+                    value: 600_000u128.to_be_bytes().to_vec(),
+                    data: vec![0x00],
+                    gas_price: 0,
+                    gas_limit: 100_000,
+                }),
+                block_number: 0,
+                use_latest: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(response.success, "the simulated call itself should succeed");
+
+        let chain = service.blockchain.read().await;
+        let executor = chain.evm_executor().unwrap();
+        assert_eq!(chain.get_balance(victim), 1_000_000);
+        assert_eq!(chain.get_balance(contract), 0);
+        assert_eq!(chain.get_nonce(victim), 0);
+        assert_eq!(executor.state().get_balance(victim), 1_000_000);
+        assert_eq!(executor.state().get_balance(contract), 0);
+        assert_eq!(executor.get_contract_storage(contract, &[0u8; 32]), None);
+    }
 }
