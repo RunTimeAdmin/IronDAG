@@ -4,6 +4,7 @@
 //! Licensed under the BUSL-1.1 License (see LICENSE file)
 
 pub mod block;
+pub mod overlay;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -13,6 +14,7 @@ mod tests_quick_wins;
 // #[cfg(test)]
 // mod tests_timestamp_validation; // TODO: Fix imports
 pub use block::{Block, BlockHeader, EcdsaSignature, PublicKey, Transaction, TransactionSignature};
+pub use overlay::BlockUndo;
 
 /// Maximum serialized block size (4MB). This is a fixed protocol constant —
 /// all nodes must enforce the same limit for consensus compatibility.
@@ -61,7 +63,7 @@ use crate::storage::{make_key, Database};
 use crate::types::{Address, StreamType, DEFAULT_CHAIN_ID};
 use dashmap::DashMap; // Lock-free concurrent map
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock; // For fine-grained locking
@@ -143,6 +145,10 @@ pub struct Blockchain {
 
     // Verkle tree for stateless mode
     verkle_state: Option<crate::verkle::VerkleState>,
+
+    /// State written by the block being executed, not yet committed (D3a).
+    /// `None` outside block execution.
+    block_overlay: overlay::OverlaySlot,
 
     pub evm_enabled: bool,
     pub evm_executor: Option<crate::evm::EvmTransactionExecutor>,
@@ -231,6 +237,46 @@ pub struct AccountState {
     pub nonce: u64,
 }
 
+/// The executing block's state as the EVM sees it: reads go through the block
+/// overlay and then committed state, writes go to the overlay only (D3a).
+struct BlockView<'a>(&'a Blockchain);
+
+impl crate::evm::BlockState for BlockView<'_> {
+    fn balance(&self, address: Address) -> u128 {
+        self.0.get_balance(address)
+    }
+
+    fn nonce(&self, address: Address) -> u64 {
+        self.0.get_nonce(address)
+    }
+
+    fn pending_code(&self, address: Address) -> Option<Vec<u8>> {
+        self.0.overlay_read(|o| o.code.get(&address).cloned())
+    }
+
+    fn pending_storage(&self, address: Address, key: &[u8; 32]) -> Option<[u8; 32]> {
+        self.0
+            .overlay_read(|o| o.storage.get(&(address, *key)).copied())
+    }
+
+    fn set_balance(&self, address: Address, balance: u128) {
+        self.0.with_overlay(|o| o.balances.insert(address, balance));
+    }
+
+    fn set_nonce(&self, address: Address, nonce: u64) {
+        self.0.with_overlay(|o| o.nonces.insert(address, nonce));
+    }
+
+    fn set_code(&self, address: Address, code: Vec<u8>) {
+        self.0.with_overlay(|o| o.code.insert(address, code));
+    }
+
+    fn set_storage(&self, address: Address, key: [u8; 32], value: [u8; 32]) {
+        self.0
+            .with_overlay(|o| o.storage.insert((address, key), value));
+    }
+}
+
 impl Blockchain {
     /// Create new blockchain without storage (in-memory only)
     pub fn new() -> Self {
@@ -250,6 +296,7 @@ impl Blockchain {
             recent_tx_hashes: Arc::new(RwLock::new(VecDeque::new())),
             spent_outputs: Arc::new(RwLock::new(HashMap::new())),
             verkle_state: None,
+            block_overlay: overlay::OverlaySlot::default(),
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
@@ -303,6 +350,7 @@ impl Blockchain {
             recent_tx_hashes: Arc::new(RwLock::new(VecDeque::new())),
             spent_outputs: Arc::new(RwLock::new(HashMap::new())),
             verkle_state: Some(crate::verkle::VerkleState::new()),
+            block_overlay: overlay::OverlaySlot::default(),
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
@@ -377,6 +425,7 @@ impl Blockchain {
             recent_tx_hashes: Arc::new(RwLock::new(VecDeque::new())),
             spent_outputs: Arc::new(RwLock::new(HashMap::new())),
             verkle_state: None,
+            block_overlay: overlay::OverlaySlot::default(),
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
@@ -451,6 +500,7 @@ impl Blockchain {
             recent_tx_hashes: Arc::new(RwLock::new(VecDeque::new())),
             spent_outputs: Arc::new(RwLock::new(HashMap::new())),
             verkle_state: Some(crate::verkle::VerkleState::new()),
+            block_overlay: overlay::OverlaySlot::default(),
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
@@ -623,6 +673,19 @@ impl Blockchain {
         Some(f(&mut ghostdag.blocking_write()))
     }
 
+    /// Read from the overlay of the block being executed. `None` when no block is
+    /// executing or the overlay has no entry.
+    fn overlay_read<R>(&self, f: impl FnOnce(&overlay::BlockOverlay) -> Option<R>) -> Option<R> {
+        self.block_overlay.lock().as_ref().and_then(f)
+    }
+
+    /// Write to the overlay of the block being executed. State is only written
+    /// while a block executes, so the overlay is always there.
+    fn with_overlay<R>(&self, f: impl FnOnce(&mut overlay::BlockOverlay) -> R) -> R {
+        let mut slot = self.block_overlay.lock();
+        f(slot.as_mut().expect("state write outside block execution"))
+    }
+
     /// Rollback spent_outputs entries for a specific block (used during reorg)
     /// Removes all (address, nonce) entries that were recorded in the given block
     pub fn rollback_spent_outputs(&self, block_hash: &crate::types::Hash) {
@@ -685,17 +748,6 @@ impl Blockchain {
             }
         }
         Ok(())
-    }
-
-    /// Record a spent output for double-spend detection
-    fn record_spent_output(
-        &self,
-        tx: &Transaction,
-        block_hash: crate::types::Hash,
-        block_number: u64,
-    ) {
-        let mut spent = self.spent_outputs_write();
-        spent.insert((tx.from, tx.nonce), (block_hash, block_number));
     }
 
     /// Load blocks and state from storage
@@ -942,49 +994,72 @@ impl Blockchain {
         self.check_median_time_past(&block)
             .map_err(|e| crate::error::BlockchainError::Validation(e.to_string()))?;
 
-        // 5. Validate and process transactions
-        self.validate_and_process_transactions(&block).await?;
-
-        // 6. Add block to GhostDAG for consensus ordering
-        // PERF (PER-003): Pass &Block reference instead of cloning
-        // PERF (PER-002): GhostDAG storage handles disk persistence internally
-        // to avoid redundant I/O operations in the hot path.
-        if let Some(result) = self.with_ghostdag_write(|g| g.add_block(&block)) {
-            result?;
-        }
-
-        // 6.5. CRITICAL: Ensure block is persisted to sled storage
-        // This is a safety net in case GhostDAG's HybridDagStorage doesn't have a database.
-        // Without this, blocks may be lost on restart if GhostDAG was created without a database.
-        if let Some(ref db) = self.database {
-            use crate::storage::BlockStore;
-            let block_store = BlockStore::new(db);
-            if let Err(e) = block_store.put(&block) {
-                error!(
-                    "Failed to persist block #{} to sled: {}",
-                    block.header.block_number, e
-                );
-                // Don't fail the entire operation - block is still in memory and GhostDAG
-            }
-        }
-
-        // Collect tx hashes BEFORE moving block
-        let tx_hashes_for_replay: Vec<[u8; 32]> = block
-            .transactions
-            .iter()
-            .map(|tx| tx.hash.as_ref().try_into().unwrap())
-            .collect();
-
-        // 8. Add block to chain (write lock - short critical section)
+        // 5. Execute the block, commit its state and add it to the chain: the same
+        // function the sync path runs.
         let block_number = block.header.block_number;
-        let block_timestamp = block.header.timestamp;
-        let block_hash = block.hash; // SEC-013: Capture before move for EVM ring buffer
+        self.execute_and_store_block(block).await?;
+
+        // 6. Periodic pruning: every 100 blocks, prune red blocks. Spent outputs are
+        // pruned on every block in execute_and_store_block.
+        if block_number % 100 == 0 {
+            self.with_ghostdag_write(|g| g.prune_old_blocks(block_number));
+        }
+
+        Ok(())
+    }
+
+    /// Execute a validated block and add it to the chain (design item D3a). The local
+    /// path and the sync path both end here, so every node runs the same steps for
+    /// the same block.
+    ///
+    /// Order: execute into an overlay, then commit state, receipts, undo record and
+    /// the block to sled in one batch, then add the block to GhostDAG, then apply the
+    /// in-memory side effects (sponsor spend, privacy pool deposits) and update the
+    /// in-memory chain. A block whose execution fails leaves no trace. If GhostDAG
+    /// rejects the block after the commit, the state is reverted from the undo record
+    /// and the side effects are never applied.
+    /// A crash between the batch and GhostDAG's own writes leaves the block stored
+    /// with its state applied, but without its parent/child index entries.
+    async fn execute_and_store_block(
+        &mut self,
+        block: Block,
+    ) -> crate::error::BlockchainResult<()> {
+        let overlay = self.execute_block(&block).await?;
+        let (undo, effects) = self.commit_block_state(&block, overlay).await?;
+
+        // Add block to GhostDAG for consensus ordering.
+        // PERF (PER-003): Pass &Block reference instead of cloning
+        if let Some(Err(e)) = self.with_ghostdag_write(|g| g.add_block(&block)) {
+            error!(
+                "GhostDAG rejected block #{} after its state was committed: {}. Reverting.",
+                block.header.block_number, e
+            );
+            // The side effects were not applied yet: only the state goes back.
+            drop(effects);
+            if let Err(revert_err) = self.revert_block_state(&block.hash, &undo, false).await {
+                error!(
+                    "Failed to revert state of block #{}: {}",
+                    block.header.block_number, revert_err
+                );
+            }
+            if let Err(delete_err) = self.delete_block_from_storage(&block.hash) {
+                error!(
+                    "Failed to delete block #{} from storage: {}",
+                    block.header.block_number, delete_err
+                );
+            }
+            return Err(e);
+        }
+        self.apply_block_effects(&block, effects);
+
+        let block_number = block.header.block_number;
 
         // SEC-013: Update EVM block hash ring buffer for BLOCKHASH opcode
         if let Some(ref executor) = self.evm_executor {
-            executor.update_block_hash(block_number, block_hash.as_ref().try_into().unwrap());
+            executor.update_block_hash(block_number, block.hash.0);
         }
 
+        // Add block to chain (write lock - short critical section)
         let mut blocks_data = self.blocks_write();
         let block_idx = blocks_data.blocks.len();
         blocks_data.block_hashes.insert(block.hash);
@@ -997,17 +1072,246 @@ impl Blockchain {
         blocks_data.blocks.push(block);
         drop(blocks_data); // Release write lock immediately
 
-        // 9. Update cached block number and tx count (lock-free, visible to RPC immediately).
+        // Update cached block number and tx count (lock-free, visible to RPC immediately).
         // DAG blocks may arrive out of order; keep the max height, not the last write.
         self.cached_latest_block_number
             .fetch_max(block_number, Ordering::Release);
         self.cached_total_tx_count
             .fetch_add(block_tx_count, Ordering::Relaxed);
 
-        // 10. Record tx hashes for replay protection and prune old entries
+        self.prune_spent_outputs(block_number);
+
+        // Apply any governance actions scheduled at this block height. The scheduler
+        // lives in memory and is not part of the atomic commit or the undo record.
+        self.governance_scheduler
+            .write()
+            .await
+            .apply_at_height(block_number);
+
+        Ok(())
+    }
+
+    /// Execute a block against a fresh overlay (design item D3a). Nothing reaches
+    /// sled or the caches here: the caller commits the returned overlay. On any error,
+    /// or if this future is dropped, the overlay is discarded.
+    async fn execute_block(
+        &mut self,
+        block: &Block,
+    ) -> crate::error::BlockchainResult<overlay::BlockOverlay> {
+        let guard = overlay::OverlayGuard::begin(&self.block_overlay);
+        self.validate_and_process_transactions(block).await?;
+        Ok(guard.finish())
+    }
+
+    /// Committed balance entry of an address, ignoring any executing block.
+    /// `None` means no balance is recorded for it.
+    fn committed_balance(&self, address: &Address) -> crate::error::BlockchainResult<Option<u128>> {
+        if let Some(db) = &self.database {
+            use crate::storage::StateStore;
+            if let Some(balance) = StateStore::new(db).get_balance(address)? {
+                return Ok(Some(balance));
+            }
+        }
+        // Not in sled: the account may exist only in memory.
+        let balance = self.base_balance(*address);
+        Ok((balance != 0).then_some(balance))
+    }
+
+    /// Committed nonce entry of an address, ignoring any executing block.
+    fn committed_nonce(&self, address: &Address) -> crate::error::BlockchainResult<Option<u64>> {
+        if let Some(db) = &self.database {
+            use crate::storage::StateStore;
+            if let Some(nonce) = StateStore::new(db)
+                .get_nonce(address)
+                .map_err(crate::error::BlockchainError::Storage)?
+            {
+                return Ok(Some(nonce));
+            }
+        }
+        let nonce = self.base_nonce(*address);
+        Ok((nonce != 0).then_some(nonce))
+    }
+
+    /// Committed contract code of an address, ignoring any executing block.
+    fn committed_code(&self, address: &Address) -> crate::error::BlockchainResult<Option<Vec<u8>>> {
+        if let Some(db) = &self.database {
+            use crate::storage::StateStore;
+            if let Some(code) = StateStore::new(db).get_contract_code(address)? {
+                return Ok(Some(code));
+            }
+        }
+        Ok(self
+            .evm_executor
+            .as_ref()
+            .and_then(|executor| executor.state().get_contract_code(*address)))
+    }
+
+    /// Committed value of a contract storage slot. Storage is kept in sled only.
+    fn committed_storage(
+        &self,
+        address: &Address,
+        key: &[u8; 32],
+    ) -> crate::error::BlockchainResult<Option<Vec<u8>>> {
+        match &self.database {
+            Some(db) => crate::storage::StateStore::new(db).get_contract_storage(address, key),
+            None => Ok(None),
+        }
+    }
+
+    /// Set the cached balance and/or nonce of an account to a committed value.
+    /// `None` leaves that field as it is.
+    fn cache_account(&mut self, address: Address, balance: Option<u128>, nonce: Option<u64>) {
+        if let Some(ref mut verkle) = self.verkle_state {
+            if let Some(balance) = balance {
+                verkle.set_balance(address, balance);
+            }
+            if let Some(nonce) = nonce {
+                verkle.set_nonce(address, nonce);
+            }
+        } else {
+            let state = AccountState {
+                balance: balance.unwrap_or_else(|| self.base_balance(address)),
+                nonce: nonce.unwrap_or_else(|| self.base_nonce(address)),
+            };
+            self.accounts.insert(address, state);
+        }
+        if let Some(ref executor) = self.evm_executor {
+            if let Some(balance) = balance {
+                executor.state().set_balance(address, balance);
+            }
+            if let Some(nonce) = nonce {
+                executor.state().set_nonce(address, nonce);
+            }
+        }
+    }
+
+    /// Commit the overlay of an executed block (design item D3a).
+    ///
+    /// With a database, the state changes, the receipts, the undo record and the
+    /// block itself go to sled in one atomic batch, and the in-memory caches are
+    /// updated only after the batch succeeds. Returns the undo record and the
+    /// in-memory side effects, which the caller applies with `apply_block_effects`
+    /// once GhostDAG has accepted the block.
+    ///
+    /// Every lock is taken before anything is written and nothing awaits after
+    /// that, so dropping this future cannot leave a block half applied.
+    async fn commit_block_state(
+        &mut self,
+        block: &Block,
+        overlay: overlay::BlockOverlay,
+    ) -> crate::error::BlockchainResult<(BlockUndo, overlay::BlockEffects)> {
+        let burned_total = Arc::clone(&self.total_fees_burned);
+        let mut burned_total = burned_total.write().await;
+        let privacy_pool = if overlay.pool_deposits.is_empty() {
+            None
+        } else {
+            Some(Arc::clone(&self.privacy_pool).write_owned().await)
+        };
+
+        // A commitment that is already in the pool, or twice in this block, is not
+        // registered again. The deposit's balance stays credited, as before.
+        let mut pool_deposits = Vec::new();
+        if let Some(pool) = &privacy_pool {
+            for commitment in &overlay.pool_deposits {
+                if pool.contains_commitment(commitment) || pool_deposits.contains(commitment) {
+                    warn!(
+                        commitment = %commitment,
+                        "Privacy pool deposit rejected: duplicate commitment (balance still credited)"
+                    );
+                } else {
+                    pool_deposits.push(*commitment);
+                }
+            }
+        }
+
+        // Record what each key held before the block.
+        let mut undo = BlockUndo {
+            tx_hashes: block.transactions.iter().map(|tx| tx.hash).collect(),
+            burned_fees: overlay.burned_fees,
+            pool_deposits: pool_deposits.clone(),
+            sponsor_spends: overlay.sponsor_spends.clone(),
+            ..Default::default()
+        };
+        for (address, new) in &overlay.balances {
+            undo.balances
+                .push((*address, self.committed_balance(address)?, *new));
+        }
+        for (address, new) in &overlay.nonces {
+            undo.nonces
+                .push((*address, self.committed_nonce(address)?, *new));
+        }
+        for (address, new) in &overlay.code {
+            undo.code
+                .push((*address, self.committed_code(address)?, new.clone()));
+        }
+        for ((address, key), new) in &overlay.storage {
+            undo.storage
+                .push((*address, *key, self.committed_storage(address, key)?, *new));
+        }
+
+        // One atomic sled batch: state, receipts, undo record and the block.
+        if let Some(db) = &self.database {
+            use crate::storage::key_prefix;
+            let mut batch = db.begin_batch();
+            for (address, _, new) in &undo.balances {
+                batch.put_balance(address, *new);
+            }
+            for (address, _, new) in &undo.nonces {
+                batch.put_nonce(address, *new);
+            }
+            for (address, _, new) in &undo.code {
+                batch.put_contract_code(address, new);
+            }
+            for (address, key, _, new) in &undo.storage {
+                batch.put_storage(address, key, new);
+            }
+            for (tx_hash, receipt) in &overlay.receipts {
+                batch.put_raw(
+                    make_key(key_prefix::RECEIPT, &tx_hash.0),
+                    bincode::serialize(receipt)?,
+                );
+            }
+            batch.put_raw(
+                make_key(key_prefix::BLOCK_UNDO, &block.hash.0),
+                bincode::serialize(&undo)?,
+            );
+            batch
+                .put_block(block)
+                .map_err(crate::error::BlockchainError::Serialization)?;
+            db.commit_batch(batch)?;
+        }
+
+        // The batch is on disk (or there is no database): update the caches.
+        let touched: BTreeSet<Address> = overlay
+            .balances
+            .keys()
+            .chain(overlay.nonces.keys())
+            .copied()
+            .collect();
+        for address in touched {
+            self.cache_account(
+                address,
+                overlay.balances.get(&address).copied(),
+                overlay.nonces.get(&address).copied(),
+            );
+        }
+        if let Some(ref executor) = self.evm_executor {
+            for (address, code) in &overlay.code {
+                executor.state().store_contract(*address, code.clone());
+            }
+        }
+        *burned_total = burned_total.saturating_add(overlay.burned_fees);
+        {
+            let mut spent = self.spent_outputs_write();
+            for key in overlay.spent_outputs {
+                spent.insert(key, (block.hash, block.header.block_number));
+            }
+        }
+
+        // Record tx hashes for replay protection and prune old entries
         {
             let mut recent_hashes = self.recent_tx_hashes_write();
-            recent_hashes.push_back(tx_hashes_for_replay);
+            recent_hashes.push_back(undo.tx_hashes.iter().map(|hash| hash.0).collect());
 
             // Prune entries older than 1000 blocks (prevent unbounded growth)
             const MAX_RECENT_BLOCKS: usize = 1000;
@@ -1016,21 +1320,212 @@ impl Blockchain {
             }
         }
 
-        // 11. Periodic pruning: every 100 blocks, prune spent outputs and red blocks
-        if block_number % 100 == 0 {
-            self.prune_spent_outputs(block_number);
-            self.with_ghostdag_write(|g| g.prune_old_blocks(block_number));
+        let effects = overlay::BlockEffects {
+            sponsor_spends: overlay.sponsor_spends,
+            pool_deposits,
+            pool: privacy_pool,
+        };
+        Ok((undo, effects))
+    }
+
+    /// Apply the in-memory side effects of a committed block: sponsor spend windows
+    /// and privacy pool deposits. Called once GhostDAG has accepted the block.
+    fn apply_block_effects(&self, block: &Block, mut effects: overlay::BlockEffects) {
+        for (sponsor, fee) in effects.sponsor_spends {
+            self.sponsor_registry
+                .record_spend(&sponsor, fee, block.header.block_number);
+        }
+        if let Some(pool) = effects.pool.as_mut() {
+            for commitment in effects.pool_deposits {
+                match pool.deposit(commitment, block.header.block_number) {
+                    Ok(leaf_index) => {
+                        info!(
+                            commitment = %commitment,
+                            leaf_index,
+                            "Privacy pool deposit registered"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            commitment = %commitment,
+                            error = %e,
+                            "Privacy pool deposit rejected (balance still credited)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The undo record of a committed block, if one is stored.
+    pub fn get_block_undo(&self, block_hash: &crate::types::Hash) -> Option<BlockUndo> {
+        let db = self.database.as_ref()?;
+        let key = make_key(crate::storage::key_prefix::BLOCK_UNDO, &block_hash.0);
+        match db.get_raw(&key) {
+            Ok(Some(bytes)) => bincode::deserialize::<BlockUndo>(&bytes).ok(),
+            _ => None,
+        }
+    }
+
+    /// Revert the state changes of a committed block from its undo record (design
+    /// item D3a; D3b uses this for reorgs).
+    ///
+    /// Balances, nonces, contract code and storage go back to their values before
+    /// the block. The block's receipts and its undo record are removed, its fees
+    /// come off the burned total, and its transactions leave the double-spend map
+    /// and the replay window. Its privacy pool deposits are removed from the pool
+    /// and its sponsor spends come off the sponsors' windows. The block itself
+    /// stays stored.
+    ///
+    /// Blocks must be undone newest first. The call fails, and changes nothing, if
+    /// a key no longer holds the value this block wrote.
+    ///
+    /// Not reverted: governance actions, which live in memory only.
+    pub async fn undo_block(
+        &mut self,
+        block_hash: &crate::types::Hash,
+    ) -> crate::error::BlockchainResult<()> {
+        let _processing_guard = BLOCK_PROCESSING_LOCK.lock().await;
+        let undo = self.get_block_undo(block_hash).ok_or_else(|| {
+            crate::error::BlockchainError::Storage(format!(
+                "No undo record for block {}",
+                block_hash
+            ))
+        })?;
+        self.revert_block_state(block_hash, &undo, true).await
+    }
+
+    /// Apply an undo record. The caller holds the block processing lock.
+    ///
+    /// `effects_applied` says whether the block's in-memory side effects (privacy pool
+    /// deposits, sponsor spends) were applied and so have to be taken back too. It is
+    /// false only when GhostDAG rejected the block right after its state commit.
+    ///
+    /// Every lock is taken before anything is written and nothing awaits after that.
+    async fn revert_block_state(
+        &mut self,
+        block_hash: &crate::types::Hash,
+        undo: &BlockUndo,
+        effects_applied: bool,
+    ) -> crate::error::BlockchainResult<()> {
+        let burned_total = Arc::clone(&self.total_fees_burned);
+        let mut burned_total = burned_total.write().await;
+        let privacy_pool = Arc::clone(&self.privacy_pool);
+        let mut privacy_pool = if effects_applied && !undo.pool_deposits.is_empty() {
+            Some(privacy_pool.write().await)
+        } else {
+            None
+        };
+
+        // Refuse unless every key still holds what this block wrote.
+        let mut current = true;
+        for (address, _, new) in &undo.balances {
+            current &= self.committed_balance(address)?.unwrap_or(0) == *new;
+        }
+        for (address, _, new) in &undo.nonces {
+            current &= self.committed_nonce(address)?.unwrap_or(0) == *new;
+        }
+        for (address, _, new) in &undo.code {
+            current &= self.committed_code(address)?.as_ref() == Some(new);
+        }
+        if self.database.is_some() {
+            for (address, key, _, new) in &undo.storage {
+                current &= self.committed_storage(address, key)?.as_deref() == Some(&new[..]);
+            }
+        }
+        if !current {
+            return Err(crate::error::BlockchainError::Storage(format!(
+                "Cannot undo block {}: a later write replaced its state",
+                block_hash
+            )));
         }
 
-        // 12. Execute any recurring transactions that are due at this block's timestamp.
-        self.process_recurring_transactions(block_number, block_timestamp)
-            .await;
+        // One atomic sled batch: old values back, receipts and undo record gone.
+        if let Some(db) = &self.database {
+            use crate::storage::key_prefix;
+            let mut batch = db.begin_batch();
+            for (address, old, _) in &undo.balances {
+                match old {
+                    Some(balance) => batch.put_balance(address, *balance),
+                    None => batch.remove_balance(address),
+                }
+            }
+            for (address, old, _) in &undo.nonces {
+                match old {
+                    Some(nonce) => batch.put_nonce(address, *nonce),
+                    None => batch.remove_nonce(address),
+                }
+            }
+            for (address, old, _) in &undo.code {
+                match old {
+                    Some(code) => batch.put_contract_code(address, code),
+                    None => batch.remove_contract_code(address),
+                }
+            }
+            for (address, key, old, _) in &undo.storage {
+                match old {
+                    Some(value) => batch.put_storage(address, key, value),
+                    None => batch.remove_storage(address, key),
+                }
+            }
+            for tx_hash in &undo.tx_hashes {
+                batch.remove_raw(make_key(key_prefix::RECEIPT, &tx_hash.0));
+            }
+            batch.remove_raw(make_key(key_prefix::BLOCK_UNDO, &block_hash.0));
+            db.commit_batch(batch)?;
+        }
 
-        // 13. Apply any governance actions scheduled at this block height.
-        self.governance_scheduler
-            .write()
-            .await
-            .apply_at_height(block_number);
+        // Caches. `None` for an old value means the block created the entry.
+        let mut accounts: BTreeMap<Address, (Option<Option<u128>>, Option<Option<u64>>)> =
+            BTreeMap::new();
+        for (address, old, _) in &undo.balances {
+            accounts.entry(*address).or_default().0 = Some(*old);
+        }
+        for (address, old, _) in &undo.nonces {
+            accounts.entry(*address).or_default().1 = Some(*old);
+        }
+        for (address, (balance, nonce)) in accounts {
+            self.cache_account(
+                address,
+                balance.map(|old| old.unwrap_or(0)),
+                nonce.map(|old| old.unwrap_or(0)),
+            );
+            // An account the block created is no longer cached at all.
+            if balance.flatten().is_none() && nonce.flatten().is_none() {
+                self.accounts
+                    .remove_if(&address, |_, state| state.balance == 0 && state.nonce == 0);
+            }
+        }
+        if let Some(ref executor) = self.evm_executor {
+            for (address, old, _) in &undo.code {
+                match old {
+                    Some(code) => executor.state().store_contract(*address, code.clone()),
+                    None => executor.state().remove_contract(*address),
+                }
+            }
+        }
+        *burned_total = burned_total.saturating_sub(undo.burned_fees);
+        self.rollback_spent_outputs(block_hash);
+        {
+            let block_txs: Vec<[u8; 32]> = undo.tx_hashes.iter().map(|hash| hash.0).collect();
+            let mut recent_hashes = self.recent_tx_hashes_write();
+            if let Some(position) = recent_hashes
+                .iter()
+                .rposition(|hashes| *hashes == block_txs)
+            {
+                recent_hashes.remove(position);
+            }
+        }
+        if effects_applied {
+            if let Some(pool) = privacy_pool.as_mut() {
+                for commitment in &undo.pool_deposits {
+                    pool.remove_deposit(commitment);
+                }
+            }
+            for (sponsor, fee) in &undo.sponsor_spends {
+                self.sponsor_registry.revert_spend(sponsor, *fee);
+            }
+        }
 
         Ok(())
     }
@@ -1060,91 +1555,6 @@ impl Blockchain {
             .to_vec()
     }
 
-    /// Execute due recurring transactions for the given block timestamp.
-    ///
-    /// Finds all active recurring transactions whose next_execution <= current_timestamp,
-    /// transfers value from sender to receiver, and advances the schedule.
-    /// Zero fee is charged (the setup RPC call is the user's authorization; the node
-    /// executes on their behalf without requiring a new signature each time).
-    async fn process_recurring_transactions(&mut self, current_block: u64, current_timestamp: u64) {
-        let manager_arc = match &self.recurring_manager {
-            Some(m) => Arc::clone(m),
-            None => return,
-        };
-
-        // Collect due transactions while holding only the read lock.
-        let ready: Vec<crate::recurring::RecurringTransaction> = {
-            let mgr = manager_arc.read().await;
-            mgr.get_ready_to_execute(current_timestamp)
-                .into_iter()
-                .cloned()
-                .collect()
-        };
-
-        if ready.is_empty() {
-            return;
-        }
-
-        for recurring in ready {
-            let from_balance = self.get_balance(recurring.from);
-            if from_balance < recurring.value {
-                warn!(
-                    recurring_id = %hex::encode(recurring.recurring_tx_id),
-                    from = %hex::encode(recurring.from),
-                    needed = recurring.value,
-                    have = from_balance,
-                    "Recurring tx skipped: insufficient balance",
-                );
-                let mut mgr = manager_arc.write().await;
-                let _ = mgr.mark_failed(&recurring.recurring_tx_id);
-                continue;
-            }
-
-            // Deduct from sender, credit receiver.
-            let from_nonce = self.get_nonce(recurring.from);
-            let to_balance = self.get_balance(recurring.to);
-            self.accounts.insert(
-                recurring.from,
-                AccountState {
-                    balance: from_balance - recurring.value,
-                    nonce: from_nonce + 1,
-                },
-            );
-            self.accounts.insert(
-                recurring.to,
-                AccountState {
-                    balance: to_balance + recurring.value,
-                    nonce: self.get_nonce(recurring.to),
-                },
-            );
-
-            // Derive a deterministic hash for this execution.
-            let exec_hash = {
-                use sha3::{Digest, Keccak256};
-                let mut h = Keccak256::new();
-                h.update(recurring.recurring_tx_id.as_ref());
-                h.update(&recurring.execution_count.to_le_bytes());
-                h.update(&current_block.to_le_bytes());
-                crate::types::Hash(h.finalize().into())
-            };
-
-            {
-                let mut mgr = manager_arc.write().await;
-                let _ = mgr.mark_executed(&recurring.recurring_tx_id, exec_hash, current_timestamp);
-            }
-
-            info!(
-                recurring_id = %hex::encode(recurring.recurring_tx_id),
-                from = %hex::encode(recurring.from),
-                to = %hex::encode(recurring.to),
-                value = recurring.value,
-                execution = recurring.execution_count + 1,
-                block = current_block,
-                "Recurring transaction executed",
-            );
-        }
-    }
-
     /// Add a block during sync - relaxes timestamp validation for historical blocks.
     /// Returns Ok(true) if the block was newly added, Ok(false) if it was already present (duplicate).
     ///
@@ -1163,14 +1573,6 @@ impl Blockchain {
         // Even though this function takes &mut self, the Blockchain is typically accessed through
         // Arc<RwLock<Blockchain>>, allowing multiple threads to acquire write locks concurrently.
         let _processing_guard = BLOCK_PROCESSING_LOCK.lock().await;
-
-        // Collect tx hashes BEFORE moving block
-        let tx_hashes_for_replay: Vec<[u8; 32]> = block
-            .transactions
-            .iter()
-            .map(|tx| tx.hash.as_ref().try_into().unwrap())
-            .collect();
-        let _block_num = block.header.block_number;
 
         // ENHANCED VALIDATION for P2P-received blocks
         // Run all security checks before accepting the block
@@ -1192,70 +1594,9 @@ impl Blockchain {
             }
         }
 
-        // Validate and process transactions
-        self.validate_and_process_transactions(&block).await?;
-
-        // 6. Add block to GhostDAG
-        // PERF (PER-003): Pass &Block reference instead of cloning
-        // PERF (PER-002): GhostDAG storage handles disk persistence internally
-        // Use with_ghostdag_write to properly handle async runtime context
-        if let Some(result) = self.with_ghostdag_write(|gd| gd.add_block(&block)) {
-            result?;
-        }
-
-        // 6.5. CRITICAL: Ensure block is persisted to sled storage
-        // This is a safety net in case GhostDAG's HybridDagStorage doesn't have a database.
-        // Without this, blocks may be lost on restart if GhostDAG was created without a database.
-        if let Some(ref db) = self.database {
-            use crate::storage::BlockStore;
-            let block_store = BlockStore::new(db);
-            if let Err(e) = block_store.put(&block) {
-                error!(
-                    "Failed to persist block #{} to sled: {}",
-                    block.header.block_number, e
-                );
-                // Don't fail the entire operation - block is still in memory and GhostDAG
-            }
-        }
-
-        // 8. Add block to chain
-        let block_number = block.header.block_number;
-        let block_hash = block.hash;
-
-        // SEC-013: Update EVM block hash ring buffer for BLOCKHASH opcode
-        if let Some(ref executor) = self.evm_executor {
-            executor.update_block_hash(block_number, block_hash.as_ref().try_into().unwrap());
-        }
-
-        let mut blocks_data = self.blocks_write();
-        let block_idx = blocks_data.blocks.len();
-        blocks_data.block_hashes.insert(block_hash);
-        blocks_data.block_by_hash.insert(block_hash, block_idx);
-        blocks_data.block_by_number.insert(block_number, block_idx);
-        for (tx_idx, tx) in block.transactions.iter().enumerate() {
-            blocks_data.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
-        }
-        let block_tx_count = block.transactions.len() as u64;
-        blocks_data.blocks.push(block);
-        drop(blocks_data);
-
-        // 9. Update cached block number and tx count (max height; sync batches are not strictly ordered).
-        self.cached_latest_block_number
-            .fetch_max(block_number, Ordering::Release);
-        self.cached_total_tx_count
-            .fetch_add(block_tx_count, Ordering::Relaxed);
-
-        // 10. Record tx hashes for replay protection and prune old entries
-        {
-            let mut recent_hashes = self.recent_tx_hashes_write();
-            recent_hashes.push_back(tx_hashes_for_replay);
-
-            // Prune entries older than 1000 blocks (prevent unbounded growth)
-            const MAX_RECENT_BLOCKS: usize = 1000;
-            while recent_hashes.len() > MAX_RECENT_BLOCKS {
-                recent_hashes.pop_front();
-            }
-        }
+        // Execute the block, commit its state and add it to the chain: the same
+        // function the local path runs.
+        self.execute_and_store_block(block).await?;
 
         Ok(true)
     }
@@ -1927,14 +2268,19 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Validate and process all transactions in the block
+    /// Validate and process all transactions in the block, then pay the coinbase.
+    /// All writes go to the block overlay (D3a).
+    /// A transaction that cannot be executed is reported as `TransactionFailed`.
+    ///
+    /// Recurring payments are not executed here or anywhere else: their schedules
+    /// are registered over RPC on one node, so running them in a block would give
+    /// each node different balances and nonces. They need to become signed on-chain
+    /// transactions first.
     async fn validate_and_process_transactions(
         &mut self,
         block: &Block,
     ) -> crate::error::BlockchainResult<()> {
         let current_block = block.header.block_number;
-        let current_timestamp = block.header.timestamp;
-        let block_hash = block.hash;
 
         // Parallel stateless pre-pass: signature verification, hash check, fee/size/gas/chain_id
         // bounds. Runs on the rayon thread pool without holding any blockchain locks.
@@ -1947,14 +2293,15 @@ impl Blockchain {
             block
                 .transactions
                 .par_iter()
-                .filter(|tx| {
+                .enumerate()
+                .filter(|(_, tx)| {
                     #[cfg(feature = "privacy")]
                     if tx.privacy_data.is_some() {
                         return false;
                     }
                     tx.multisig_signatures.is_none()
                 })
-                .try_for_each(|tx| {
+                .try_for_each(|(index, tx)| {
                     Self::verify_tx_stateless(
                         tx,
                         chain_id,
@@ -1962,54 +2309,86 @@ impl Blockchain {
                         current_block,
                         allow_classical,
                     )
+                    .map_err(|e| Self::transaction_failed(index, tx, e))
                 })?;
         }
 
-        for tx in &block.transactions {
-            if !tx.is_ready_to_execute(current_block, current_timestamp) {
-                return Err(crate::error::BlockchainError::InvalidTransaction(
-                    format!(
-                        "Time-locked transaction not ready: execute_at_block={:?}, execute_at_timestamp={:?}, current_block={}, current_timestamp={}",
-                        tx.execute_at_block, tx.execute_at_timestamp, current_block, current_timestamp
-                    )
-                ));
-            }
-
-            // DAG DOUBLE-SPEND DETECTION: Check for conflicting (address, nonce) pairs
-            self.check_double_spend(tx, &block_hash)?;
-
-            // Privacy/multisig txs: full validation (stateless + stateful).
-            // Regular txs: stateful-only — stateless was done in parallel above.
-            let is_special = tx.multisig_signatures.is_some() || {
-                #[cfg(feature = "privacy")]
-                {
-                    tx.privacy_data.is_some()
-                }
-                #[cfg(not(feature = "privacy"))]
-                {
-                    false
-                }
-            };
-
-            if is_special {
-                self.validate_transaction(tx, current_block, current_timestamp)
-                    .await?;
-            } else {
-                self.validate_tx_stateful_only(tx, current_block).await?;
-            }
-
-            self.process_transaction(tx).await?;
-            self.record_spent_output(tx, block_hash, current_block);
-
-            // Update the sponsor's rolling spend window after the tx is committed.
-            if let Some(ref sponsor) = tx.sponsor {
-                self.sponsor_registry
-                    .record_spend(sponsor, tx.fee, current_block);
-            }
+        for (index, tx) in block.transactions.iter().enumerate() {
+            self.execute_transaction_in_block(tx, block)
+                .await
+                .map_err(|e| Self::transaction_failed(index, tx, e))?;
         }
 
-        self.credit_coinbase(block).await?;
-        self.prune_spent_outputs(current_block);
+        self.credit_coinbase(block);
+
+        Ok(())
+    }
+
+    /// Name the transaction that made a block invalid, so a miner can drop it.
+    fn transaction_failed(
+        index: usize,
+        tx: &Transaction,
+        reason: crate::error::BlockchainError,
+    ) -> crate::error::BlockchainError {
+        crate::error::BlockchainError::TransactionFailed {
+            index,
+            tx_hash: tx.hash,
+            reason: Box::new(reason),
+        }
+    }
+
+    /// Validate one transaction of `block` against the state left by the ones before
+    /// it, then execute it into the block overlay.
+    async fn execute_transaction_in_block(
+        &mut self,
+        tx: &Transaction,
+        block: &Block,
+    ) -> crate::error::BlockchainResult<()> {
+        let current_block = block.header.block_number;
+        let current_timestamp = block.header.timestamp;
+
+        if !tx.is_ready_to_execute(current_block, current_timestamp) {
+            return Err(crate::error::BlockchainError::InvalidTransaction(
+                format!(
+                    "Time-locked transaction not ready: execute_at_block={:?}, execute_at_timestamp={:?}, current_block={}, current_timestamp={}",
+                    tx.execute_at_block, tx.execute_at_timestamp, current_block, current_timestamp
+                )
+            ));
+        }
+
+        // DAG DOUBLE-SPEND DETECTION: Check for conflicting (address, nonce) pairs
+        self.check_double_spend(tx, &block.hash)?;
+
+        // Privacy/multisig txs: full validation (stateless + stateful).
+        // Regular txs: stateful-only, stateless was done in parallel above.
+        let is_special = tx.multisig_signatures.is_some() || {
+            #[cfg(feature = "privacy")]
+            {
+                tx.privacy_data.is_some()
+            }
+            #[cfg(not(feature = "privacy"))]
+            {
+                false
+            }
+        };
+
+        if is_special {
+            self.validate_transaction(tx, current_block, current_timestamp)
+                .await?;
+        } else {
+            self.validate_tx_stateful_only(tx, current_block).await?;
+        }
+
+        self.process_transaction(tx, block).await?;
+
+        // Recorded in the double-spend map, and the sponsor's rolling spend window
+        // updated, when the block commits.
+        self.with_overlay(|o| {
+            o.spent_outputs.push((tx.from, tx.nonce));
+            if let Some(sponsor) = tx.sponsor {
+                o.sponsor_spends.push((sponsor, tx.fee));
+            }
+        });
 
         Ok(())
     }
@@ -2017,10 +2396,10 @@ impl Blockchain {
     /// Pay the block reward and the coinbase share of fees to `header.coinbase`, and
     /// count the rest of the fees as burned (D2). Every node does this while executing
     /// the block, so balances agree across nodes. Genesis pays nothing.
-    async fn credit_coinbase(&mut self, block: &Block) -> crate::error::BlockchainResult<()> {
+    fn credit_coinbase(&self, block: &Block) {
         let header = &block.header;
         if header.block_number == 0 {
-            return Ok(());
+            return;
         }
         let (mut coinbase_fees, mut burned) = (0u128, 0u128);
         for tx in &block.transactions {
@@ -2033,12 +2412,14 @@ impl Blockchain {
             .saturating_add(coinbase_fees);
         if payout > 0 {
             let balance = self.get_balance(header.coinbase);
-            self.set_balance(header.coinbase, balance.saturating_add(payout))?;
+            self.with_overlay(|o| {
+                o.balances
+                    .insert(header.coinbase, balance.saturating_add(payout))
+            });
         }
         if burned > 0 {
-            self.add_burned_fees(burned).await;
+            self.with_overlay(|o| o.burned_fees = o.burned_fees.saturating_add(burned));
         }
-        Ok(())
     }
 
     /// Stateless checks for a regular (non-privacy, non-multisig) transaction.
@@ -2154,8 +2535,20 @@ impl Blockchain {
     ) -> crate::error::BlockchainResult<()> {
         // Enforce the sponsor's registered policy before checking balances.
         if let Some(ref sponsor) = tx.sponsor {
+            // What earlier transactions of this block charged the sponsor is still in
+            // the overlay, not in the registry's spend window. Count it against the cap.
+            let pending_spend = self
+                .overlay_read(|o| {
+                    Some(
+                        o.sponsor_spends
+                            .iter()
+                            .filter(|(s, _)| s == sponsor)
+                            .fold(0u128, |sum, (_, fee)| sum.saturating_add(*fee)),
+                    )
+                })
+                .unwrap_or(0);
             self.sponsor_registry
-                .check(sponsor, &tx.from, tx.fee, current_block)
+                .check(sponsor, &tx.from, tx.fee, pending_spend, current_block)
                 .map_err(|e| {
                     crate::error::BlockchainError::InvalidTransaction(format!(
                         "Sponsor policy violation: {}",
@@ -2722,10 +3115,11 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Process a transaction and update state
+    /// Process a transaction of `block` and write its effects to the block overlay
     async fn process_transaction(
         &mut self,
         tx: &Transaction,
+        block: &Block,
     ) -> crate::error::BlockchainResult<()> {
         // === REPLAY PROTECTION: Check for duplicate transaction hash ===
         {
@@ -2750,203 +3144,81 @@ impl Blockchain {
         }
 
         // Handle EVM transactions (deployments + calls)
-        let data_not_empty = !tx.data.is_empty();
-        let evm_enabled = self.evm_enabled;
-        // SEC-010: Track if EVM handled the transaction to avoid dual-state divergence
-        let mut evm_handled = false;
-        let mut evm_receipt: Option<TxReceipt> = None;
-        if data_not_empty && evm_enabled {
-            debug!("EVM data detected - executing transaction");
+        if !tx.data.is_empty() && self.evm_enabled {
             if let Some(ref executor) = self.evm_executor {
-                debug!("EVM executor found, executing...");
-                // Get current block context
-                let blocks_data = self.blocks_read();
-                let block_number = blocks_data
-                    .blocks
-                    .iter()
-                    .map(|b| b.header.block_number)
-                    .max()
-                    .unwrap_or(0);
-                let block_timestamp = if let Some(latest_block) = blocks_data.blocks.last() {
-                    latest_block.header.timestamp
-                } else {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
-                };
-                drop(blocks_data); // Release read lock early
-
-                // Execute EVM transaction (create or call)
-                match executor.execute_transaction(tx, block_number, block_timestamp) {
-                    Ok(result) => {
-                        debug!("EVM execution result: success={}", result.success);
-                        // INSTRUMENTATION: Log EVM execution details
-                        debug!("EVM execution completed:");
-                        debug!("   Success: {}", result.success);
-                        debug!("   Gas used: {}", result.gas_used);
-                        debug!("   Output length: {}", result.output.len());
-
-                        // INSTRUMENTATION: Check if this was a storage write transaction
-                        if !tx.data.is_empty() && tx.data.len() >= 4 {
-                            let selector = &tx.data[0..4];
-                            if selector == [0x60, 0xfe, 0x47, 0xb1] {
-                                // setValue(uint256)
-                                debug!("Detected setValue transaction - checking storage commit");
-                                // Verify the storage was actually committed by reading it back
-                                let storage_key = [0u8; 32];
-                                if let Some(stored_value) =
-                                    executor.get_contract_storage(tx.to, &storage_key)
-                                {
-                                    debug!("Post-execution storage check:");
-                                    debug!("   Stored value: 0x{}", hex::encode(&stored_value));
-                                    if stored_value.len() >= 32 {
-                                        let mut value_bytes = [0u8; 32];
-                                        value_bytes.copy_from_slice(&stored_value[0..32]);
-                                        let stored_u256 = u128::from_be_bytes([
-                                            value_bytes[16],
-                                            value_bytes[17],
-                                            value_bytes[18],
-                                            value_bytes[19],
-                                            value_bytes[20],
-                                            value_bytes[21],
-                                            value_bytes[22],
-                                            value_bytes[23],
-                                            value_bytes[24],
-                                            value_bytes[25],
-                                            value_bytes[26],
-                                            value_bytes[27],
-                                            value_bytes[28],
-                                            value_bytes[29],
-                                            value_bytes[30],
-                                            value_bytes[31],
-                                        ]);
-                                        debug!("   Interpreted as u128: {}", stored_u256);
-                                    }
-                                } else {
-                                    debug!("Post-execution storage check: NO VALUE FOUND");
-                                }
-                            }
-                        }
-
-                        if !result.success {
-                            return Err(crate::error::BlockchainError::Evm(format!(
-                                "EVM execution failed: {:?}",
-                                result.output
-                            )));
-                        }
-                        // Capture receipt before result is consumed.
-                        // For contract deployments (tx.to is zero), output is the deployed address.
-                        let contract_addr = if tx.to.is_zero()
-                            && !tx.data.is_empty()
-                            && result.output.len() >= 20
-                        {
-                            let mut addr = [0u8; 20];
-                            addr.copy_from_slice(&result.output[result.output.len() - 20..]);
-                            Some(addr)
-                        } else {
-                            None
-                        };
-                        evm_receipt = Some(TxReceipt {
-                            success: true,
-                            gas_used: result.gas_used,
-                            logs: result.logs.clone(),
-                            contract_address: contract_addr,
-                        });
-                        // SEC-010: EVM executed successfully - balance/nonce changes persisted
-                        // Set flag to skip native transfer logic and avoid dual-state divergence
-                        evm_handled = true;
-                        debug!("EVM execution handled balance/nonce updates - skipping native transfer logic");
-                    }
-                    Err(e) => {
+                debug!("EVM data detected - executing transaction");
+                // The EVM reads and writes state through the block overlay, so it sees
+                // what earlier transactions in this block did (D3a).
+                let result = executor
+                    .execute_in_block(
+                        tx,
+                        block.header.block_number,
+                        block.header.timestamp,
+                        &BlockView(&*self),
+                    )
+                    .map_err(|e| {
                         debug!("EVM execution error: {}", e);
-                        return Err(crate::error::BlockchainError::Evm(format!(
-                            "EVM execution error: {}",
-                            e
-                        )));
-                    }
-                }
-            } else {
-                debug!("EVM executor is None!");
-            }
-        } else {
-            debug!("EVM routing skipped (no data or EVM disabled)");
-        }
+                        crate::error::BlockchainError::Evm(format!("EVM execution error: {}", e))
+                    })?;
+                debug!(
+                    "EVM execution completed: success={}, gas used={}",
+                    result.success, result.gas_used
+                );
 
-        // SEC-010: Native balance/nonce update logic
-        // Skip this for EVM transactions to avoid dual-state divergence
-        // EVM already handles: tx.value transfer, internal transfers, nonce increment
-        // We still need to handle: gas fee deduction for EVM transactions
-        if evm_handled {
-            // EVM handled the value transfer and nonce increment
-            // But we still need to deduct the gas fee from the sender
-            debug!("EVM handled value transfer - processing gas fee deduction only");
-
-            if tx.fee > 0 {
+                // The sender pays the fee whether the call succeeded or failed.
                 let sender_balance = self.get_balance(tx.from);
                 if sender_balance < tx.fee {
                     return Err(crate::error::BlockchainError::InvalidTransaction(
                         "Insufficient balance for transaction fee after EVM execution".to_string(),
                     ));
                 }
-                let new_balance = sender_balance - tx.fee;
-
-                // Persist fee deduction
-                if let Some(db) = &self.database {
-                    use crate::storage::StateStore;
-                    let state_store = StateStore::new(db);
-                    state_store.put_balance(&tx.from, new_balance)?;
+                if tx.fee > 0 {
+                    self.with_overlay(|o| o.balances.insert(tx.from, sender_balance - tx.fee));
                 }
 
-                // Update in-memory cache
-                if let Some(ref mut verkle) = self.verkle_state {
-                    verkle.set_balance(tx.from, new_balance);
-                } else {
-                    let current_nonce = self.get_nonce(tx.from);
-                    self.accounts.insert(
-                        tx.from,
-                        AccountState {
-                            balance: new_balance,
-                            nonce: current_nonce,
-                        },
-                    );
+                // A successful call had its value transfer, nonce increment and storage
+                // writes applied by the EVM. A failed one (revert, out of gas) applied
+                // nothing: only the sender's nonce advances.
+                if !result.success {
+                    let new_nonce = self.get_nonce(tx.from).saturating_add(1);
+                    self.with_overlay(|o| o.nonces.insert(tx.from, new_nonce));
                 }
-                debug!(
-                    "Deducted gas fee {} from sender after EVM execution",
-                    tx.fee
-                );
-            }
 
-            // Note: tx hash recording and spent output tracking happen at block level
-            // in validate_and_process_transactions()
+                // For contract deployments (tx.to is zero), output is the deployed address.
+                let contract_address =
+                    if result.success && tx.to.is_zero() && result.output.len() >= 20 {
+                        let mut addr = [0u8; 20];
+                        addr.copy_from_slice(&result.output[result.output.len() - 20..]);
+                        Some(addr)
+                    } else {
+                        None
+                    };
+                let receipt = TxReceipt {
+                    success: result.success,
+                    gas_used: result.gas_used,
+                    logs: result.logs,
+                    contract_address,
+                };
+                self.with_overlay(|o| o.receipts.push((tx.hash, receipt)));
 
-            // Persist the EVM execution receipt
-            if let Some(ref receipt) = evm_receipt {
-                self.store_receipt(&tx.hash, receipt);
+                // Note: tx hash recording and spent output tracking happen at block level
+                return Ok(());
             }
-            return Ok(());
+            debug!("EVM executor is None!");
         }
 
-        // Handle gasless transactions: sponsor pays fee, sender pays value
-        // Handle regular transactions: sender pays both value and fee
-
-        // === ATOMIC BALANCE + NONCE UPDATE ===
-        // Compute new nonce upfront for atomic update
-        let current_nonce = self.get_nonce(tx.from);
-        let new_nonce = current_nonce.saturating_add(1);
+        // Native transfer. The sender pays the value; the sponsor (gasless) or the
+        // sender pays the fee.
+        let new_nonce = self.get_nonce(tx.from).saturating_add(1);
 
         let from_balance = self.get_balance(tx.from);
-
-        // Deduct value from sender (always)
         if from_balance < tx.value {
             return Err(crate::error::BlockchainError::InvalidTransaction(
                 "Insufficient balance for transaction value".to_string(),
             ));
         }
+        let mut new_from_balance = from_balance - tx.value;
 
-        let new_from_balance = from_balance - tx.value;
-
-        // Deduct fee from sponsor (if gasless) or sender (if regular)
         if let Some(sponsor) = tx.sponsor {
             // Gasless transaction: sponsor pays fee
             let sponsor_balance = self.get_balance(sponsor);
@@ -2955,65 +3227,7 @@ impl Blockchain {
                     "Insufficient sponsor balance for transaction fee".to_string(),
                 ));
             }
-
-            let new_sponsor_balance = sponsor_balance - tx.fee;
-
-            // UPDATE 1: Write-through cache - write to database FIRST
-            // Persist sponsor balance change FIRST
-            if let Some(db) = &self.database {
-                use crate::storage::StateStore;
-                let state_store = StateStore::new(db);
-
-                // WRITE-THROUGH: Database write comes first
-                debug!(
-                    "Writing sponsor balance to DB first: {} -> {}",
-                    hex::encode(sponsor),
-                    new_sponsor_balance
-                );
-                state_store.put_balance(&sponsor, new_sponsor_balance)?;
-            }
-
-            // Update sponsor balance in memory AFTER database write
-            if let Some(ref mut verkle) = self.verkle_state {
-                verkle.set_balance(sponsor, new_sponsor_balance);
-            } else {
-                self.accounts.insert(
-                    sponsor,
-                    AccountState {
-                        balance: new_sponsor_balance,
-                        nonce: self.get_nonce(sponsor),
-                    },
-                );
-            }
-
-            // For gasless transactions, only value was deducted from sender (fee paid by sponsor)
-            // UPDATE 2: Write-through for sender balance
-            if let Some(db) = &self.database {
-                use crate::storage::StateStore;
-                let state_store = StateStore::new(db);
-
-                // WRITE-THROUGH: Database write comes first
-                debug!(
-                    "Writing sender balance to DB first: {} -> {}",
-                    hex::encode(tx.from),
-                    new_from_balance
-                );
-                state_store.put_balance(&tx.from, new_from_balance)?;
-            }
-
-            // Update sender balance in memory AFTER database write
-            // ATOMIC: Include new nonce with balance update
-            if let Some(ref mut verkle) = self.verkle_state {
-                verkle.set_balance(tx.from, new_from_balance);
-            } else {
-                self.accounts.insert(
-                    tx.from,
-                    AccountState {
-                        balance: new_from_balance,
-                        nonce: new_nonce, // ATOMIC: Use pre-computed new nonce
-                    },
-                );
-            }
+            self.with_overlay(|o| o.balances.insert(sponsor, sponsor_balance - tx.fee));
         } else {
             // Regular transaction: sender also pays fee
             if new_from_balance < tx.fee {
@@ -3021,103 +3235,29 @@ impl Blockchain {
                     "Insufficient balance for transaction fee".to_string(),
                 ));
             }
-
-            let new_from_balance_after_fee = new_from_balance - tx.fee;
-
-            // UPDATE 3: Write-through for regular transaction sender
-            // Write to database FIRST
-            if let Some(db) = &self.database {
-                use crate::storage::StateStore;
-                let state_store = StateStore::new(db);
-
-                // WRITE-THROUGH: Database write comes first
-                debug!(
-                    "Writing regular tx sender balance to DB first: {} -> {}",
-                    hex::encode(tx.from),
-                    new_from_balance_after_fee
-                );
-                state_store.put_balance(&tx.from, new_from_balance_after_fee)?;
-            }
-
-            // Update sender balance in memory AFTER database write
-            // ATOMIC: Include new nonce with balance update
-            if let Some(ref mut verkle) = self.verkle_state {
-                verkle.set_balance(tx.from, new_from_balance_after_fee);
-            } else {
-                self.accounts.insert(
-                    tx.from,
-                    AccountState {
-                        balance: new_from_balance_after_fee,
-                        nonce: new_nonce, // ATOMIC: Use pre-computed new nonce
-                    },
-                );
-            }
+            new_from_balance -= tx.fee;
         }
+        self.with_overlay(|o| o.balances.insert(tx.from, new_from_balance));
 
-        // UPDATE 4: Write-through for receiver balance
         if tx.to != Address([0u8; 20]) {
             let new_to_balance = self.get_balance(tx.to) + tx.value;
-
-            // Write to database FIRST
-            if let Some(db) = &self.database {
-                use crate::storage::StateStore;
-                let state_store = StateStore::new(db);
-
-                // WRITE-THROUGH: Database write comes first
-                debug!(
-                    "Writing receiver balance to DB first: {} -> {}",
-                    hex::encode(tx.to),
-                    new_to_balance
-                );
-                state_store.put_balance(&tx.to, new_to_balance)?;
-            }
-
-            // Update Verkle tree if enabled (canonical source)
-            if let Some(ref mut verkle) = self.verkle_state {
-                verkle.set_balance(tx.to, new_to_balance);
-                // Don't update in-memory cache when Verkle is enabled
-            } else {
-                // Verkle not enabled - update in-memory cache AFTER database write
-                self.accounts.insert(
-                    tx.to,
-                    AccountState {
-                        balance: new_to_balance,
-                        nonce: self.get_nonce(tx.to),
-                    },
-                );
-            }
+            self.with_overlay(|o| o.balances.insert(tx.to, new_to_balance));
         }
 
         // Privacy pool: if the recipient is the pool address, register the commitment.
-        // The balance transfer above already credited the pool address; we just need
-        // to record the commitment so the depositor can withdraw later.
+        // The balance transfer above already credited the pool address; the commitment
+        // is registered, at this block's height, once the block is committed and
+        // accepted, so the depositor can withdraw later.
         if tx.to == crate::privacy_pool::PRIVACY_POOL_ADDRESS && tx.data.len() == 32 {
-            let pool = Arc::clone(&self.privacy_pool);
             let mut commitment_bytes = [0u8; 32];
             commitment_bytes.copy_from_slice(&tx.data[0..32]);
             let commitment = crate::types::Hash(commitment_bytes);
-            let current_block = self.latest_block_number();
-            let mut pool_guard = pool.write().await;
-            match pool_guard.deposit(commitment, current_block) {
-                Ok(leaf_index) => {
-                    info!(
-                        commitment = %commitment,
-                        leaf_index,
-                        "Privacy pool deposit registered"
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        commitment = %commitment,
-                        error = %e,
-                        "Privacy pool deposit rejected (balance still credited)"
-                    );
-                }
-            }
+            self.with_overlay(|o| o.pool_deposits.push(commitment));
         }
 
         // Update nonce (transaction was already validated to have correct nonce)
         // For contract wallets, update wallet nonce; for EOA, update account nonce
+        let mut wallet_nonce_updated = false;
         if let Some(ref wallet_registry) = self.wallet_registry {
             if let Ok(mut registry) = wallet_registry.try_write() {
                 if registry.is_contract_wallet(&tx.from) {
@@ -3137,105 +3277,22 @@ impl Blockchain {
                             }
                         }
                     }
-                } else {
-                    // Regular EOA: persist nonce to database
-                    // NOTE: In-memory nonce was already updated atomically with balance above
-                    // WRITE-THROUGH STRATEGY: Write to database FIRST
-                    if let Some(db) = &self.database {
-                        use crate::storage::StateStore;
-                        let state_store = StateStore::new(db);
-
-                        debug!(
-                            "Writing nonce to DB first: {} -> {}",
-                            hex::encode(tx.from),
-                            new_nonce
-                        );
-                        state_store.put_nonce(&tx.from, new_nonce).map_err(|e| {
-                            crate::error::BlockchainError::Storage(format!(
-                                "Failed to persist nonce: {}",
-                                e
-                            ))
-                        })?;
-                    }
-
-                    // Update Verkle tree if enabled (nonce only - balance was updated above)
-                    // NOTE: For non-Verkle mode, nonce was already set atomically with balance
-                    if let Some(ref mut verkle) = self.verkle_state {
-                        verkle.set_nonce(tx.from, new_nonce);
-                    }
-                    // Non-Verkle: No separate nonce update needed - already done atomically with balance
+                    wallet_nonce_updated = true;
                 }
-            } else {
-                // If we can't acquire the lock, fall back to account nonce
-                // NOTE: In-memory nonce was already updated atomically with balance above
-                // WRITE-THROUGH STRATEGY: Write to database FIRST
-                if let Some(db) = &self.database {
-                    use crate::storage::StateStore;
-                    let state_store = StateStore::new(db);
-
-                    debug!(
-                        "Writing fallback nonce to DB first: {} -> {}",
-                        hex::encode(tx.from),
-                        new_nonce
-                    );
-                    state_store.put_nonce(&tx.from, new_nonce).map_err(|e| {
-                        crate::error::BlockchainError::Storage(format!(
-                            "Failed to persist fallback nonce: {}",
-                            e
-                        ))
-                    })?;
-                }
-
-                // Update Verkle tree if enabled (nonce only - balance was updated above)
-                // NOTE: For non-Verkle mode, nonce was already set atomically with balance
-                if let Some(ref mut verkle) = self.verkle_state {
-                    verkle.set_nonce(tx.from, new_nonce);
-                }
-            }
-        } else {
-            // Fallback: persist nonce to database
-            // NOTE: In-memory nonce was already updated atomically with balance above
-            // WRITE-THROUGH STRATEGY: Write to database FIRST
-            if let Some(db) = &self.database {
-                use crate::storage::StateStore;
-                let state_store = StateStore::new(db);
-
-                debug!(
-                    "Writing final fallback nonce to DB first: {} -> {}",
-                    hex::encode(tx.from),
-                    new_nonce
-                );
-                state_store.put_nonce(&tx.from, new_nonce).map_err(|e| {
-                    crate::error::BlockchainError::Storage(format!(
-                        "Failed to persist final fallback nonce: {}",
-                        e
-                    ))
-                })?;
-            }
-
-            // Update Verkle tree if enabled (nonce only - balance was updated above)
-            // NOTE: For non-Verkle mode, nonce was already set atomically with balance
-            if let Some(ref mut verkle) = self.verkle_state {
-                verkle.set_nonce(tx.from, new_nonce);
             }
         }
+        if !wallet_nonce_updated {
+            self.with_overlay(|o| o.nonces.insert(tx.from, new_nonce));
+        }
 
-        // NOTE: Nonce persistence now happens in write-through strategy above
-        // This section was moved to ensure database writes happen BEFORE memory updates
-
-        // CONSISTENCY GUARD: Verify state consistency after successful transaction processing
-        self.verify_post_transaction_consistency(tx)?;
-
-        // Persist receipt for native transfer (21,000 gas, no logs)
-        self.store_receipt(
-            &tx.hash,
-            &TxReceipt {
-                success: true,
-                gas_used: 21_000,
-                logs: vec![],
-                contract_address: None,
-            },
-        );
+        // Receipt for native transfer (21,000 gas, no logs)
+        let receipt = TxReceipt {
+            success: true,
+            gas_used: 21_000,
+            logs: vec![],
+            contract_address: None,
+        };
+        self.with_overlay(|o| o.receipts.push((tx.hash, receipt)));
 
         Ok(())
     }
@@ -3771,8 +3828,17 @@ impl Blockchain {
     /// Get balance for an address (CACHE POLICY UPDATE)
     /// NEW: Prefer database as authoritative source, cache in memory
     /// This method can be called by unlimited concurrent readers without any locking!
+    /// While a block executes, its own uncommitted writes are seen first (D3a).
     pub fn get_balance<A: Into<Address>>(&self, address: A) -> u128 {
         let address = address.into();
+        if let Some(balance) = self.overlay_read(|o| o.balances.get(&address).copied()) {
+            return balance;
+        }
+        self.base_balance(address)
+    }
+
+    /// Committed balance for an address, ignoring any executing block.
+    fn base_balance(&self, address: Address) -> u128 {
         // If Verkle is enabled, it is the canonical source of truth
         if let Some(ref verkle) = self.verkle_state {
             return verkle.get_balance(address);
@@ -3792,7 +3858,7 @@ impl Blockchain {
                         address,
                         AccountState {
                             balance,
-                            nonce: self.get_nonce(address),
+                            nonce: self.base_nonce(address),
                         },
                     );
                 }
@@ -3810,8 +3876,17 @@ impl Blockchain {
 
     /// Get nonce for an address (CACHE POLICY UPDATE)
     /// NEW: Prefer database as authoritative source, cache in memory
+    /// While a block executes, its own uncommitted writes are seen first (D3a).
     pub fn get_nonce<A: Into<Address>>(&self, address: A) -> u64 {
         let address = address.into();
+        if let Some(nonce) = self.overlay_read(|o| o.nonces.get(&address).copied()) {
+            return nonce;
+        }
+        self.base_nonce(address)
+    }
+
+    /// Committed nonce for an address, ignoring any executing block.
+    fn base_nonce(&self, address: Address) -> u64 {
         // If Verkle is enabled, it is the canonical source of truth
         if let Some(ref verkle) = self.verkle_state {
             return verkle.get_nonce(address);
@@ -4180,169 +4255,6 @@ impl Blockchain {
     /// Check if Verkle tree is enabled
     pub fn is_verkle_enabled(&self) -> bool {
         self.verkle_state.is_some()
-    }
-
-    /// CONSISTENCY GUARD: Verify state consistency after transaction processing
-    /// This method checks that database and memory state are consistent
-    fn verify_post_transaction_consistency(
-        &mut self,
-        tx: &Transaction,
-    ) -> crate::error::BlockchainResult<()> {
-        // Only verify if we have database connection
-        if let Some(db) = &self.database {
-            use crate::storage::StateStore;
-            let state_store = StateStore::new(db);
-
-            debug!(
-                "Verifying post-transaction state consistency for tx: 0x{}",
-                hex::encode(tx.hash)
-            );
-
-            // Verify sender balance consistency
-            let db_balance_from = state_store
-                .get_balance(&tx.from)
-                .map_err(|e| {
-                    crate::error::BlockchainError::Storage(format!(
-                        "Failed to read sender balance from DB: {}",
-                        e
-                    ))
-                })?
-                .unwrap_or(0);
-            let mem_balance_from = self.get_balance(tx.from);
-
-            if db_balance_from != mem_balance_from {
-                error!("BALANCE MISMATCH for sender {}:", hex::encode(tx.from));
-                error!("   Database: {}", db_balance_from);
-                error!("   Memory:   {}", mem_balance_from);
-                return Err(crate::error::BlockchainError::Storage(format!(
-                    "Balance mismatch for sender {}: DB={} MEM={}",
-                    hex::encode(tx.from),
-                    db_balance_from,
-                    mem_balance_from
-                )));
-            }
-
-            // Verify sender nonce consistency
-            let db_nonce_from = state_store
-                .get_nonce(&tx.from)
-                .map_err(|e| {
-                    crate::error::BlockchainError::Storage(format!(
-                        "Failed to read sender nonce from DB: {}",
-                        e
-                    ))
-                })?
-                .unwrap_or(0);
-            let mem_nonce_from = self.get_nonce(tx.from);
-
-            if db_nonce_from != mem_nonce_from {
-                error!("NONCE MISMATCH for sender {}:", hex::encode(tx.from));
-                error!("   Database: {}", db_nonce_from);
-                error!("   Memory:   {}", mem_nonce_from);
-                return Err(crate::error::BlockchainError::Storage(format!(
-                    "Nonce mismatch for sender {}: DB={} MEM={}",
-                    hex::encode(tx.from),
-                    db_nonce_from,
-                    mem_nonce_from
-                )));
-            }
-
-            // Verify receiver balance consistency (if not zero address)
-            if tx.to != Address([0u8; 20]) {
-                let db_balance_to = state_store
-                    .get_balance(&tx.to)
-                    .map_err(|e| {
-                        crate::error::BlockchainError::Storage(format!(
-                            "Failed to read receiver balance from DB: {}",
-                            e
-                        ))
-                    })?
-                    .unwrap_or(0);
-                let mem_balance_to = self.get_balance(tx.to);
-
-                if db_balance_to != mem_balance_to {
-                    error!("BALANCE MISMATCH for receiver {}:", hex::encode(tx.to));
-                    error!("   Database: {}", db_balance_to);
-                    error!("   Memory:   {}", mem_balance_to);
-                    return Err(crate::error::BlockchainError::Storage(format!(
-                        "Balance mismatch for receiver {}: DB={} MEM={}",
-                        hex::encode(tx.to),
-                        db_balance_to,
-                        mem_balance_to
-                    )));
-                }
-            }
-
-            // For EVM transactions with setValue calls, verify storage consistency
-            if !tx.data.is_empty() && tx.data.len() >= 4 {
-                let selector = &tx.data[0..4];
-                if selector == [0x60, 0xfe, 0x47, 0xb1] {
-                    // setValue(uint256)
-                    debug!("Checking storage consistency for setValue transaction");
-
-                    if let Some(ref executor) = self.evm_executor {
-                        let storage_key = [0u8; 32];
-                        if let Some(stored_value) =
-                            executor.get_contract_storage(tx.to, &storage_key)
-                        {
-                            debug!("Storage value found: 0x{}", hex::encode(&stored_value));
-                            if stored_value.len() >= 32 {
-                                let mut value_bytes = [0u8; 32];
-                                value_bytes.copy_from_slice(&stored_value[0..32]);
-                                let stored_u256 = u128::from_be_bytes([
-                                    value_bytes[16],
-                                    value_bytes[17],
-                                    value_bytes[18],
-                                    value_bytes[19],
-                                    value_bytes[20],
-                                    value_bytes[21],
-                                    value_bytes[22],
-                                    value_bytes[23],
-                                    value_bytes[24],
-                                    value_bytes[25],
-                                    value_bytes[26],
-                                    value_bytes[27],
-                                    value_bytes[28],
-                                    value_bytes[29],
-                                    value_bytes[30],
-                                    value_bytes[31],
-                                ]);
-                                debug!("Interpreted storage value: {}", stored_u256);
-                            }
-                        } else {
-                            debug!("No storage value found for contract {}", hex::encode(tx.to));
-                        }
-                    }
-                }
-            }
-
-            debug!("All state consistency checks PASSED");
-        }
-
-        Ok(())
-    }
-
-    /// Persist a transaction receipt to sled (keyed by tx hash).
-    /// Called after each transaction is processed in a block.
-    fn store_receipt(&self, tx_hash: &crate::types::Hash, receipt: &TxReceipt) {
-        if let Some(db) = &self.database {
-            match bincode::serialize(receipt) {
-                Ok(encoded) => {
-                    let key = make_key(crate::storage::key_prefix::RECEIPT, &tx_hash.0);
-                    if let Err(e) = db.insert_raw(key, encoded) {
-                        warn!(
-                            "Failed to persist receipt for tx 0x{}: {}",
-                            hex::encode(tx_hash),
-                            e
-                        );
-                    }
-                }
-                Err(e) => warn!(
-                    "Failed to serialize receipt for tx 0x{}: {}",
-                    hex::encode(tx_hash),
-                    e
-                ),
-            }
-        }
     }
 
     /// Retrieve a persisted transaction receipt from sled.

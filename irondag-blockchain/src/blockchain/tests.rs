@@ -1048,4 +1048,734 @@ mod tests {
         // The key protection is that if this tx were submitted to a chain with chain_id 1337,
         // it would be rejected because tx.chain_id (11567) != blockchain.chain_id (1337)
     }
+
+    /// D3a: a block's state changes are all-or-nothing, each committed block has an
+    /// undo record, EVM reverts are failed receipts, and the local and sync paths
+    /// execute identically.
+    mod atomic_blocks {
+        use super::*;
+        use crate::blockchain::overlay::OverlayGuard;
+        use crate::error::BlockchainError;
+        use crate::evm::EvmTransactionExecutor;
+        use crate::privacy_pool::PRIVACY_POOL_ADDRESS;
+        use crate::storage::{BlockStore, Database};
+        use crate::types::Hash;
+        use futures::executor::block_on;
+        use std::sync::Arc;
+
+        const BASE_FEE: u128 = 1_000_000_000;
+        /// Base-fee part plus a tip, so every transaction pays the coinbase and burns.
+        const FEE: u128 = BASE_FEE * 21_000 + 100_000;
+        const ALICE: [u8; 32] = [1u8; 32];
+        const BOB: [u8; 32] = [2u8; 32];
+        const CAROL: [u8; 32] = [3u8; 32];
+        const COINBASE: Address = Address([7u8; 20]);
+        const RECEIVER: Address = Address([9u8; 20]);
+        const SLOT_0: [u8; 32] = [0u8; 32];
+
+        fn address_of(secret: &[u8; 32]) -> Address {
+            Transaction::derive_address_from_public_key(
+                &SigningKey::from_bytes(secret).verifying_key().to_bytes(),
+            )
+        }
+
+        fn genesis_block() -> Block {
+            Block::new(
+                BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE),
+                vec![],
+            )
+        }
+
+        /// A chain with the EVM on and `genesis` added, on sled when `dir` is given.
+        /// It accepts Ed25519 signatures, which these tests sign with.
+        fn test_chain(dir: Option<&std::path::Path>, genesis: &Block) -> Blockchain {
+            let mut chain = match dir {
+                Some(dir) => {
+                    let db = Arc::new(Database::open(dir.join("db")).unwrap());
+                    let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+                    chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+                    chain
+                }
+                None => {
+                    let mut chain = Blockchain::new();
+                    chain.evm_executor = Some(EvmTransactionExecutor::new());
+                    chain
+                }
+            };
+            chain.evm_enabled = true;
+            chain.set_allow_classical_signatures(true);
+            block_on(chain.add_block(genesis.clone())).unwrap();
+            chain
+        }
+
+        fn block_on_top(parent: Hash, number: u64, txs: Vec<Transaction>) -> Block {
+            let mut header =
+                BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, BASE_FEE);
+            header.coinbase = COINBASE;
+            Block::new(header, txs)
+        }
+
+        fn transfer(secret: &[u8; 32], to: Address, value: u128, nonce: u64) -> Transaction {
+            signed_transaction(secret, to, value, FEE, nonce)
+        }
+
+        /// A contract deployment (`to` is the zero address) or a contract call.
+        fn evm_transaction(
+            secret: &[u8; 32],
+            to: Address,
+            value: u128,
+            nonce: u64,
+            data: Vec<u8>,
+        ) -> Transaction {
+            Transaction::with_data(address_of(secret), to, value, FEE, nonce, data, 200_000)
+                .with_chain_id(11567)
+                .sign(secret)
+        }
+
+        /// Creation code that deploys `runtime` (at most 32 bytes): PUSHn runtime,
+        /// MSTORE at 0, RETURN the last n bytes of the word.
+        fn creation_code(runtime: &[u8]) -> Vec<u8> {
+            let n = runtime.len() as u8;
+            let mut code = vec![0x5f + n];
+            code.extend_from_slice(runtime);
+            code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, n, 0x60, 32 - n, 0xf3]);
+            code
+        }
+
+        /// Runtime code: add one to storage slot 0.
+        /// PUSH1 0, SLOAD, PUSH1 1, ADD, PUSH1 0, SSTORE, STOP
+        const COUNTER: [u8; 10] = [0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00];
+        /// Runtime code: write 42 to storage slot 0, then revert.
+        /// PUSH1 42, PUSH1 0, SSTORE, PUSH1 0, PUSH1 0, REVERT
+        const STORE_THEN_REVERT: [u8; 10] =
+            [0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd];
+
+        fn slot_0(chain: &Blockchain, contract: Address) -> Option<Vec<u8>> {
+            chain
+                .evm_executor()
+                .unwrap()
+                .get_contract_storage(contract, &SLOT_0)
+        }
+
+        fn word(value: u8) -> Vec<u8> {
+            let mut word = vec![0u8; 32];
+            word[31] = value;
+            word
+        }
+
+        /// Everything a block can change for the given accounts, on disk and in the
+        /// caches.
+        #[derive(Debug, PartialEq)]
+        struct StateSnapshot {
+            accounts: Vec<(u128, u64)>,
+            cached: Vec<Option<(u128, u64)>>,
+            burned: u128,
+            spent_outputs: usize,
+            replay_window: usize,
+        }
+
+        fn snapshot(chain: &Blockchain, addresses: &[Address]) -> StateSnapshot {
+            // Read the cache first: get_balance refreshes it from sled.
+            let cached = addresses
+                .iter()
+                .map(|a| chain.accounts.get(a).map(|s| (s.balance, s.nonce)))
+                .collect();
+            StateSnapshot {
+                cached,
+                accounts: addresses
+                    .iter()
+                    .map(|a| (chain.get_balance(*a), chain.get_nonce(*a)))
+                    .collect(),
+                burned: chain.get_total_fees_burned(),
+                spent_outputs: chain.spent_outputs_read().len(),
+                replay_window: chain.recent_tx_hashes_read().len(),
+            }
+        }
+
+        fn reward_and_split() -> (u128, u128, u128) {
+            let (share, burned) = crate::mining::split_transaction_fee(FEE, BASE_FEE, 21_000);
+            let reward = crate::mining::get_block_reward(1, StreamType::StreamA);
+            (reward, share, burned)
+        }
+
+        /// Transaction 3 of 4 cannot pay. The block is rejected and nothing it did is
+        /// left behind. A second block with only the valid transactions is accepted.
+        fn failed_block_leaves_no_trace(storage: bool, sync: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(storage.then(|| dir.path()), &genesis);
+            let (alice, bob) = (address_of(&ALICE), address_of(&BOB));
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            // Enough for the value or the fee, not for both.
+            chain.set_balance(bob, FEE + 50).unwrap();
+
+            let good = vec![
+                transfer(&ALICE, RECEIVER, 100, 0),
+                transfer(&ALICE, RECEIVER, 200, 1),
+                transfer(&ALICE, RECEIVER, 300, 2),
+            ];
+            let bad = transfer(&BOB, RECEIVER, 100, 0);
+            let watched = [alice, bob, RECEIVER, COINBASE];
+            let before = snapshot(&chain, &watched);
+
+            let add = |chain: &mut Blockchain, txs: Vec<Transaction>| {
+                let block = block_on_top(genesis.hash, 1, txs);
+                if sync {
+                    let block = seal(chain, block);
+                    let result = block_on(chain.add_block_for_sync(block.clone())).map(|_| ());
+                    (block, result)
+                } else {
+                    let result = block_on(chain.add_block(block.clone()));
+                    (block, result)
+                }
+            };
+
+            let (block, result) = add(
+                &mut chain,
+                vec![
+                    good[0].clone(),
+                    good[1].clone(),
+                    bad.clone(),
+                    good[2].clone(),
+                ],
+            );
+            match result {
+                Err(BlockchainError::TransactionFailed { index, tx_hash, .. }) => {
+                    assert_eq!(index, 2);
+                    assert_eq!(tx_hash, bad.hash);
+                }
+                other => panic!("expected TransactionFailed, got {:?}", other),
+            }
+
+            assert_eq!(snapshot(&chain, &watched), before);
+            assert_eq!(chain.latest_block_number(), 0);
+            assert!(!chain.has_block_hash(&block.hash));
+            if let Some(db) = chain.database() {
+                for tx in &block.transactions {
+                    assert!(chain.get_tx_receipt(&tx.hash).is_none());
+                }
+                assert!(chain.get_block_undo(&block.hash).is_none());
+                assert!(BlockStore::new(&db).get(&block.hash).unwrap().is_none());
+            }
+
+            // The transactions before the bad one were not consumed.
+            let (block, result) = add(&mut chain, good.clone());
+            result.unwrap();
+            let (reward, share, burned) = reward_and_split();
+            assert_eq!(chain.get_balance(alice), 10 * FEE - 600 - 3 * FEE);
+            assert_eq!(chain.get_nonce(alice), 3);
+            assert_eq!(chain.get_balance(RECEIVER), 600);
+            assert_eq!(chain.get_balance(bob), FEE + 50);
+            assert_eq!(chain.get_nonce(bob), 0);
+            assert_eq!(chain.get_balance(COINBASE), reward + 3 * share);
+            assert_eq!(chain.get_total_fees_burned(), 3 * burned);
+            if chain.database().is_some() {
+                for tx in &good {
+                    assert!(chain.get_tx_receipt(&tx.hash).unwrap().success);
+                }
+                assert!(chain.get_block_undo(&block.hash).is_some());
+            }
+        }
+
+        #[test]
+        fn test_failed_block_leaves_no_trace_local() {
+            failed_block_leaves_no_trace(true, false);
+        }
+
+        #[test]
+        fn test_failed_block_leaves_no_trace_sync() {
+            failed_block_leaves_no_trace(true, true);
+        }
+
+        #[test]
+        fn test_failed_block_leaves_no_trace_in_memory() {
+            failed_block_leaves_no_trace(false, false);
+        }
+
+        /// A call that reverts does not reject the block: the sender pays the fee, the
+        /// nonce advances, the receipt says failed, and none of the call's state is kept.
+        #[test]
+        fn test_evm_revert_is_a_failed_receipt() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+
+            let deploy = evm_transaction(
+                &ALICE,
+                Address::zero(),
+                0,
+                0,
+                creation_code(&STORE_THEN_REVERT),
+            );
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block(block1.clone())).unwrap();
+            let receipt = chain.get_tx_receipt(&deploy.hash).unwrap();
+            assert!(receipt.success);
+            let contract = Address(receipt.contract_address.unwrap());
+            assert_eq!(
+                chain.evm_executor().unwrap().get_contract_code(contract),
+                Some(STORE_THEN_REVERT.to_vec())
+            );
+            let balance_before = chain.get_balance(alice);
+
+            // The call sends 5 along and reverts after writing to storage.
+            let call = evm_transaction(&ALICE, contract, 5, 1, vec![0u8; 4]);
+            let block2 = block_on_top(block1.hash, 2, vec![call.clone()]);
+            block_on(chain.add_block(block2.clone())).unwrap();
+
+            let receipt = chain.get_tx_receipt(&call.hash).unwrap();
+            assert!(!receipt.success);
+            assert!(receipt.gas_used > 21_000);
+            assert!(receipt.logs.is_empty());
+            assert_eq!(chain.get_balance(alice), balance_before - FEE);
+            assert_eq!(chain.get_nonce(alice), 2);
+            assert_eq!(chain.get_balance(contract), 0);
+            assert_eq!(slot_0(&chain, contract), None);
+            assert_eq!(chain.latest_block_number(), 2);
+
+            // The chain goes on: the next nonce is accepted.
+            let next = transfer(&ALICE, RECEIVER, 100, 2);
+            let block3 = block_on_top(block2.hash, 3, vec![next]);
+            block_on(chain.add_block(block3)).unwrap();
+            assert_eq!(chain.get_balance(RECEIVER), 100);
+        }
+
+        /// A call that runs out of gas is the sender's own fault: failed receipt, fee
+        /// paid, nonce advanced, block accepted.
+        #[test]
+        fn test_evm_out_of_gas_is_a_failed_receipt() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let counter = chain
+                .evm_executor()
+                .unwrap()
+                .generate_contract_address(alice, 0);
+
+            let deploy = evm_transaction(&ALICE, Address::zero(), 0, 0, creation_code(&COUNTER));
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy]);
+            block_on(chain.add_block(block1.clone())).unwrap();
+            let balance_before = chain.get_balance(alice);
+
+            // Enough gas to start the call, not enough to read and write the slot.
+            let call = Transaction::with_data(alice, counter, 0, FEE, 1, vec![0u8; 4], 21_500)
+                .with_chain_id(11567)
+                .sign(&ALICE);
+            let block2 = block_on_top(block1.hash, 2, vec![call.clone()]);
+            block_on(chain.add_block(block2)).unwrap();
+
+            let receipt = chain.get_tx_receipt(&call.hash).unwrap();
+            assert!(!receipt.success);
+            assert_eq!(receipt.gas_used, 21_500);
+            assert_eq!(chain.get_balance(alice), balance_before - FEE);
+            assert_eq!(chain.get_nonce(alice), 2);
+            assert_eq!(slot_0(&chain, counter), None);
+        }
+
+        /// Native transfers and EVM calls in one block see each other's writes:
+        /// balance, nonce, contract code and storage.
+        #[test]
+        fn test_native_and_evm_share_block_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let (alice, carol) = (address_of(&ALICE), address_of(&CAROL));
+            chain.set_balance(alice, 100 * FEE).unwrap();
+            let counter = chain
+                .evm_executor()
+                .unwrap()
+                .generate_contract_address(alice, 0);
+
+            let txs = vec![
+                // The EVM deploys the counter and advances Alice's nonce.
+                evm_transaction(&ALICE, Address::zero(), 0, 0, creation_code(&COUNTER)),
+                // Native: needs the nonce the EVM wrote. Funds Carol, who had nothing.
+                transfer(&ALICE, carol, 10 * FEE, 1),
+                // EVM: needs the code from tx 0 and, to send 7 along, Carol's balance
+                // from tx 1.
+                evm_transaction(&CAROL, counter, 7, 0, vec![0u8; 4]),
+                // EVM: reads the slot tx 2 wrote.
+                evm_transaction(&ALICE, counter, 0, 2, vec![0u8; 4]),
+                // Native: needs the nonce and balance the EVM wrote for Carol in tx 2.
+                transfer(&CAROL, RECEIVER, 5, 1),
+            ];
+            let block = block_on_top(genesis.hash, 1, txs.clone());
+            block_on(chain.add_block(block)).unwrap();
+
+            for tx in &txs {
+                assert!(chain.get_tx_receipt(&tx.hash).unwrap().success);
+            }
+            assert_eq!(slot_0(&chain, counter), Some(word(2)));
+            assert_eq!(chain.get_balance(counter), 7);
+            assert_eq!(chain.get_balance(carol), 10 * FEE - 7 - FEE - 5 - FEE);
+            assert_eq!(chain.get_nonce(carol), 2);
+            assert_eq!(chain.get_balance(RECEIVER), 5);
+            assert_eq!(chain.get_nonce(alice), 3);
+            assert_eq!(chain.get_balance(alice), 100 * FEE - 10 * FEE - 3 * FEE);
+        }
+
+        /// Undoing a block from its record restores the state from before it and
+        /// removes its receipts. The block can then be applied again.
+        #[test]
+        fn test_undo_block_restores_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 100 * FEE).unwrap();
+            let counter = chain
+                .evm_executor()
+                .unwrap()
+                .generate_contract_address(alice, 1);
+            let watched = [alice, RECEIVER, COINBASE, counter];
+            let before = snapshot(&chain, &watched);
+
+            let txs = vec![
+                transfer(&ALICE, RECEIVER, 100, 0),
+                evm_transaction(&ALICE, Address::zero(), 0, 1, creation_code(&COUNTER)),
+                evm_transaction(&ALICE, counter, 3, 2, vec![0u8; 4]),
+            ];
+            let block = block_on_top(genesis.hash, 1, txs.clone());
+            block_on(chain.add_block(block.clone())).unwrap();
+            let after = snapshot(&chain, &watched);
+            assert_ne!(after, before);
+            assert_eq!(slot_0(&chain, counter), Some(word(1)));
+
+            // The record holds the old and the new value of every key the block wrote.
+            let undo = chain.get_block_undo(&block.hash).unwrap();
+            assert!(undo.balances.contains(&(RECEIVER, None, 100)));
+            assert!(undo
+                .balances
+                .iter()
+                .any(|(a, old, _)| *a == alice && *old == Some(100 * FEE)));
+            assert!(undo.nonces.contains(&(alice, None, 3)));
+            assert_eq!(undo.code, vec![(counter, None, COUNTER.to_vec())]);
+            assert_eq!(undo.storage.len(), 1);
+            assert_eq!(undo.tx_hashes.len(), 3);
+
+            block_on(chain.undo_block(&block.hash)).unwrap();
+            assert_eq!(snapshot(&chain, &watched), before);
+            for tx in &txs {
+                assert!(chain.get_tx_receipt(&tx.hash).is_none());
+            }
+            let executor = chain.evm_executor().unwrap();
+            assert_eq!(executor.get_contract_code(counter), None);
+            assert_eq!(slot_0(&chain, counter), None);
+            // The record is used up; the block itself is still stored.
+            assert!(chain.get_block_undo(&block.hash).is_none());
+            assert!(block_on(chain.undo_block(&block.hash)).is_err());
+            assert!(chain.has_block_hash(&block.hash));
+
+            // Apply the block's state again.
+            let overlay = block_on(chain.execute_block(&block)).unwrap();
+            let (_undo, effects) = block_on(chain.commit_block_state(&block, overlay)).unwrap();
+            chain.apply_block_effects(&block, effects);
+            assert_eq!(snapshot(&chain, &watched), after);
+            assert_eq!(slot_0(&chain, counter), Some(word(1)));
+            for tx in &txs {
+                assert!(chain.get_tx_receipt(&tx.hash).unwrap().success);
+            }
+
+            // Blocks are undone newest first: once a later block has written over
+            // this block's values, undoing it is refused and changes nothing.
+            let later = block_on_top(block.hash, 2, vec![transfer(&ALICE, RECEIVER, 1, 3)]);
+            block_on(chain.add_block(later.clone())).unwrap();
+            let with_later = snapshot(&chain, &watched);
+            assert!(block_on(chain.undo_block(&block.hash)).is_err());
+            assert_eq!(snapshot(&chain, &watched), with_later);
+            block_on(chain.undo_block(&later.hash)).unwrap();
+            block_on(chain.undo_block(&block.hash)).unwrap();
+            assert_eq!(snapshot(&chain, &watched), before);
+        }
+
+        /// The node that mined a block (local path) and a peer that received it (sync
+        /// path) end with the same state, including a governance action that falls
+        /// due with the block.
+        #[test]
+        fn test_local_and_sync_paths_agree() {
+            let (miner_dir, peer_dir) =
+                (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let genesis = genesis_block();
+            let mut miner_node = test_chain(Some(miner_dir.path()), &genesis);
+            let mut peer_node = test_chain(Some(peer_dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            let counter = miner_node
+                .evm_executor()
+                .unwrap()
+                .generate_contract_address(alice, 1);
+
+            for chain in [&mut miner_node, &mut peer_node] {
+                chain.set_balance(alice, 100 * FEE).unwrap();
+                block_on(
+                    chain.schedule_governance_action(crate::governance::ScheduledAction {
+                        activation_height: 1,
+                        action: crate::governance::GovernanceAction::SetHashAlgorithm(2),
+                    }),
+                )
+                .unwrap();
+            }
+
+            let txs = vec![
+                transfer(&ALICE, RECEIVER, 100, 0),
+                evm_transaction(&ALICE, Address::zero(), 0, 1, creation_code(&COUNTER)),
+                evm_transaction(&ALICE, counter, 0, 2, vec![0u8; 4]),
+            ];
+            let block = seal(&miner_node, block_on_top(genesis.hash, 1, txs.clone()));
+            block_on(miner_node.add_block(block.clone())).unwrap();
+            assert!(block_on(peer_node.add_block_for_sync(block.clone())).unwrap());
+
+            let watched = [alice, RECEIVER, COINBASE, counter];
+            assert_eq!(
+                snapshot(&miner_node, &watched),
+                snapshot(&peer_node, &watched)
+            );
+            let (reward, share, burned) = reward_and_split();
+            for chain in [&miner_node, &peer_node] {
+                assert_eq!(chain.get_balance(alice), 100 * FEE - 100 - 3 * FEE);
+                assert_eq!(chain.get_balance(RECEIVER), 100);
+                // The two contract transactions have a gas limit of 200,000, so their
+                // whole fee is below the base-fee part and is burned.
+                assert_eq!(chain.get_balance(COINBASE), reward + share);
+                assert_eq!(chain.get_total_fees_burned(), burned + 2 * FEE);
+                assert_eq!(slot_0(chain, counter), Some(word(1)));
+                // The governance action ran on both paths.
+                assert_eq!(block_on(chain.active_hash_version()), 2);
+                assert_eq!(
+                    chain.get_block_undo(&block.hash),
+                    miner_node.get_block_undo(&block.hash)
+                );
+            }
+        }
+
+        /// A recurring payment registered on a node is not executed by blocks: the
+        /// schedule is node-local, so executing it would make nodes disagree.
+        #[test]
+        fn test_recurring_payments_are_not_executed_in_blocks() {
+            let genesis = genesis_block();
+            let mut chain = test_chain(None, &genesis);
+            let (bob, carol) = (address_of(&BOB), address_of(&CAROL));
+            chain.set_balance(bob, 1_000).unwrap();
+            // Bob pays Carol 50 every hour, due from the first block on.
+            let recurring = chain
+                .recurring_manager
+                .as_ref()
+                .unwrap()
+                .try_write()
+                .unwrap()
+                .create_recurring(
+                    bob,
+                    carol,
+                    50,
+                    crate::recurring::Schedule::Custom {
+                        interval_seconds: 3600,
+                    },
+                    1,
+                    None,
+                    None,
+                    1,
+                );
+
+            block_on(chain.add_block(block_on_top(genesis.hash, 1, vec![]))).unwrap();
+
+            assert_eq!(chain.get_balance(bob), 1_000);
+            assert_eq!(chain.get_nonce(bob), 0);
+            assert_eq!(chain.get_balance(carol), 0);
+            let manager = chain
+                .recurring_manager
+                .as_ref()
+                .unwrap()
+                .try_read()
+                .unwrap();
+            let schedule = manager.get(&recurring.recurring_tx_id).unwrap();
+            assert_eq!(schedule.execution_count, 0);
+            assert_eq!(schedule.failure_count, 0);
+        }
+
+        /// A sponsored transfer of 100 from `secret`, fee paid by `sponsor`. Not
+        /// signed: these tests run it below the stateless checks, which reject every
+        /// sponsored transaction until sponsors sign (D4).
+        fn sponsored(secret: &[u8; 32], sponsor: Address) -> Transaction {
+            Transaction::new(address_of(secret), RECEIVER, 100, FEE, 0)
+                .with_sponsor(sponsor)
+                .with_chain_id(11567)
+        }
+
+        /// A sponsor's daily cap counts what earlier transactions of the same block
+        /// charged it. Two sponsored transactions that each fit the cap, and together
+        /// exceed it, cannot both be in one block.
+        #[test]
+        fn test_sponsor_cap_counts_spends_earlier_in_the_block() {
+            let genesis = genesis_block();
+            let mut chain = test_chain(None, &genesis);
+            let sponsor = Address([5u8; 20]);
+            chain.set_balance(address_of(&ALICE), 1_000).unwrap();
+            chain.set_balance(address_of(&BOB), 1_000).unwrap();
+            chain.set_balance(sponsor, 10 * FEE).unwrap();
+            // Room for one fee, not for two.
+            chain.sponsor_registry.register(
+                sponsor,
+                crate::gas_sponsorship::SponsorPolicy {
+                    active: true,
+                    allowed_senders: None,
+                    max_fee_per_tx: None,
+                    expires_at_block: None,
+                    daily_spend_limit: Some(FEE + FEE / 2),
+                    window_start_block: 0,
+                    spent_in_window: 0,
+                },
+            );
+            let (first, second) = (sponsored(&ALICE, sponsor), sponsored(&BOB, sponsor));
+            let block = block_on_top(genesis.hash, 1, vec![first.clone(), second.clone()]);
+
+            // Each one alone is within the cap.
+            for tx in [&first, &second] {
+                let _guard = OverlayGuard::begin(&chain.block_overlay);
+                block_on(chain.execute_transaction_in_block(tx, &block)).unwrap();
+            }
+
+            // In one block the second is refused, which rejects the block.
+            let guard = OverlayGuard::begin(&chain.block_overlay);
+            block_on(chain.execute_transaction_in_block(&first, &block)).unwrap();
+            let err = block_on(chain.execute_transaction_in_block(&second, &block)).unwrap_err();
+            assert!(
+                err.to_string().contains("daily spend limit"),
+                "unexpected error: {}",
+                err
+            );
+            drop(guard);
+            assert_eq!(chain.get_balance(sponsor), 10 * FEE);
+            let spent = |chain: &Blockchain| {
+                chain
+                    .sponsor_registry
+                    .get(&sponsor)
+                    .unwrap()
+                    .spent_in_window
+            };
+            assert_eq!(spent(&chain), 0);
+
+            // A block with only the first: its spend reaches the sponsor's window once
+            // the block is committed and accepted, and undoing the block takes it off.
+            let block = block_on_top(genesis.hash, 1, vec![first.clone()]);
+            let guard = OverlayGuard::begin(&chain.block_overlay);
+            block_on(chain.execute_transaction_in_block(&first, &block)).unwrap();
+            let (undo, effects) =
+                block_on(chain.commit_block_state(&block, guard.finish())).unwrap();
+            assert_eq!(spent(&chain), 0);
+            chain.apply_block_effects(&block, effects);
+            assert_eq!(spent(&chain), FEE);
+            assert_eq!(chain.get_balance(sponsor), 9 * FEE);
+            assert_eq!(undo.sponsor_spends, vec![(sponsor, FEE)]);
+
+            block_on(chain.revert_block_state(&block.hash, &undo, true)).unwrap();
+            assert_eq!(spent(&chain), 0);
+            assert_eq!(chain.get_balance(sponsor), 10 * FEE);
+        }
+
+        /// A privacy pool deposit of 1,000 with the given commitment.
+        fn pool_deposit(secret: &[u8; 32], commitment: Hash, nonce: u64) -> Transaction {
+            Transaction::with_data(
+                address_of(secret),
+                PRIVACY_POOL_ADDRESS,
+                1_000,
+                FEE,
+                nonce,
+                commitment.0.to_vec(),
+                21_000,
+            )
+            .with_chain_id(11567)
+            .sign(secret)
+        }
+
+        /// A chain where pool deposits work: with the EVM on, a transaction carrying
+        /// data is routed to the EVM and never reaches the pool.
+        fn pool_chain(dir: &std::path::Path, genesis: &Block) -> Blockchain {
+            let mut chain = test_chain(Some(dir), genesis);
+            chain.evm_enabled = false;
+            chain.set_balance(address_of(&ALICE), 10 * FEE).unwrap();
+            chain
+        }
+
+        fn pool_commitments(chain: &Blockchain) -> Vec<(Hash, u64)> {
+            let pool = chain.privacy_pool.try_read().unwrap();
+            pool.deposits()
+                .iter()
+                .map(|d| (d.commitment, d.block_number))
+                .collect()
+        }
+
+        /// A pool deposit is registered at the height of its block, and undoing the
+        /// block removes the commitment together with the deposited balance.
+        #[test]
+        fn test_pool_deposit_is_registered_at_block_height_and_undone() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = pool_chain(dir.path(), &genesis);
+            let alice = address_of(&ALICE);
+            let commitment = Hash([0xc1u8; 32]);
+
+            let empty = block_on_top(genesis.hash, 1, vec![]);
+            block_on(chain.add_block(empty.clone())).unwrap();
+            let block = block_on_top(empty.hash, 2, vec![pool_deposit(&ALICE, commitment, 0)]);
+            block_on(chain.add_block(block.clone())).unwrap();
+
+            assert_eq!(pool_commitments(&chain), vec![(commitment, 2)]);
+            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
+            let undo = chain.get_block_undo(&block.hash).unwrap();
+            assert_eq!(undo.pool_deposits, vec![commitment]);
+
+            block_on(chain.undo_block(&block.hash)).unwrap();
+            assert!(pool_commitments(&chain).is_empty());
+            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
+            assert_eq!(chain.get_balance(alice), 10 * FEE);
+        }
+
+        /// The commitment is registered only once GhostDAG has accepted the block. If
+        /// GhostDAG rejects it after the state commit, the revert returns the deposit
+        /// and no commitment exists. The same commitment sent again in a later block
+        /// is not registered twice, and undoing that block leaves the first one alone.
+        #[test]
+        fn test_pool_deposit_waits_for_block_acceptance() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = pool_chain(dir.path(), &genesis);
+            let alice = address_of(&ALICE);
+            let commitment = Hash([0xc2u8; 32]);
+            let block = block_on_top(genesis.hash, 1, vec![pool_deposit(&ALICE, commitment, 0)]);
+
+            // Execute and commit, as execute_and_store_block does before GhostDAG.
+            let overlay = block_on(chain.execute_block(&block)).unwrap();
+            let (undo, effects) = block_on(chain.commit_block_state(&block, overlay)).unwrap();
+            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
+            drop(effects);
+            assert!(pool_commitments(&chain).is_empty());
+
+            // What it does when GhostDAG rejects the block.
+            block_on(chain.revert_block_state(&block.hash, &undo, false)).unwrap();
+            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
+            assert_eq!(chain.get_balance(alice), 10 * FEE);
+            assert!(pool_commitments(&chain).is_empty());
+
+            // The accepted path registers it.
+            block_on(chain.add_block(block.clone())).unwrap();
+            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
+
+            // The same commitment again: balance credited, nothing registered, and the
+            // undo of that block does not remove the first deposit's commitment.
+            let again = block_on_top(block.hash, 2, vec![pool_deposit(&ALICE, commitment, 1)]);
+            block_on(chain.add_block(again.clone())).unwrap();
+            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
+            assert!(chain
+                .get_block_undo(&again.hash)
+                .unwrap()
+                .pool_deposits
+                .is_empty());
+            block_on(chain.undo_block(&again.hash)).unwrap();
+            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
+            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
+        }
+    }
 }

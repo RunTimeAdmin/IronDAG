@@ -2,8 +2,21 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::blockchain::{Blockchain, Transaction};
-    use crate::types::Address;
+    use crate::blockchain::{Block, BlockHeader, Blockchain, Transaction};
+    use crate::types::{Address, StreamType};
+
+    /// Process one transaction the way block execution does: into a block overlay,
+    /// which is then committed.
+    fn process_in_block(blockchain: &mut Blockchain, tx: &Transaction) {
+        let header = BlockHeader::new(vec![], 1, StreamType::StreamA, 4, 1_000_000_000);
+        let block = Block::new(header, vec![tx.clone()]);
+        let guard = crate::blockchain::overlay::OverlayGuard::begin(&blockchain.block_overlay);
+        futures::executor::block_on(blockchain.process_transaction(tx, &block)).unwrap();
+        let overlay = guard.finish();
+        let (_undo, effects) =
+            futures::executor::block_on(blockchain.commit_block_state(&block, overlay)).unwrap();
+        blockchain.apply_block_effects(&block, effects);
+    }
 
     #[test]
     fn test_time_locked_transaction_block() {
@@ -102,7 +115,7 @@ mod tests {
         let tx = Transaction::new(from, to, value, fee, nonce).with_sponsor(sponsor);
 
         // Process transaction
-        futures::executor::block_on(blockchain.process_transaction(&tx)).unwrap();
+        process_in_block(&mut blockchain, &tx);
 
         // Check balances
         assert_eq!(blockchain.get_balance(from), 1000); // Value deducted
@@ -127,7 +140,7 @@ mod tests {
         let tx = Transaction::new(from, to, value, fee, nonce);
 
         // Process transaction
-        futures::executor::block_on(blockchain.process_transaction(&tx)).unwrap();
+        process_in_block(&mut blockchain, &tx);
 
         // Check balances
         assert_eq!(blockchain.get_balance(from), 900); // Value + fee deducted
