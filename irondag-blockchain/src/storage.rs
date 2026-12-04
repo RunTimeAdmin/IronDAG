@@ -56,7 +56,9 @@ pub mod key_prefix {
     pub const DAG_NODE: u8 = 0x0A;
     pub const DAG_EDGE: u8 = 0x0B;
     pub const RECEIPT: u8 = 0x0C;
-    // Reserve 0x0D-0xFF for future entity types
+    /// Per-block undo record, keyed by block hash (D3a).
+    pub const BLOCK_UNDO: u8 = 0x0D;
+    // Reserve 0x0E-0xFF for future entity types
 }
 
 /// Legacy key prefix bytes (v0 format without version byte)
@@ -370,6 +372,40 @@ impl Batch {
         let value = bincode::serialize(block).map_err(|e| format!("Serialization error: {}", e))?;
         self.batch.insert(key, value);
         Ok(())
+    }
+
+    /// Remove a balance entry in this batch
+    pub fn remove_balance(&mut self, address: &Address) {
+        let key = self.key_builder.balance_key(address).to_vec();
+        self.batch.remove(key);
+    }
+
+    /// Remove a nonce entry in this batch
+    pub fn remove_nonce(&mut self, address: &Address) {
+        let key = self.key_builder.nonce_key(address).to_vec();
+        self.batch.remove(key);
+    }
+
+    /// Remove contract code in this batch
+    pub fn remove_contract_code(&mut self, address: &Address) {
+        let key = self.key_builder.contract_key(address).to_vec();
+        self.batch.remove(key);
+    }
+
+    /// Remove a storage slot in this batch
+    pub fn remove_storage(&mut self, address: &Address, storage_key: &[u8]) {
+        let key = self.key_builder.storage_key(address, storage_key).to_vec();
+        self.batch.remove(key);
+    }
+
+    /// Add a raw key-value pair to batch
+    pub fn put_raw(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.batch.insert(key, value);
+    }
+
+    /// Remove a raw key in this batch
+    pub fn remove_raw(&mut self, key: Vec<u8>) {
+        self.batch.remove(key);
     }
 
     /// Add full account state to batch (balance + nonce + optional code)

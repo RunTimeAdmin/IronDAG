@@ -68,6 +68,11 @@ impl SponsorPolicy {
             self.spent_in_window = self.spent_in_window.saturating_add(fee);
         }
     }
+
+    /// Take `fee` off the accumulator again (undo of the block that spent it).
+    pub fn revert_spend(&mut self, fee: u128) {
+        self.spent_in_window = self.spent_in_window.saturating_sub(fee);
+    }
 }
 
 /// Thread-safe registry of sponsor policies.
@@ -104,6 +109,10 @@ impl SponsorRegistry {
 
     /// Validate a sponsorship request against the registered policy.
     ///
+    /// `pending_spend` is what earlier transactions of the block being executed
+    /// already charged this sponsor. It is not in the spend window yet, and counts
+    /// against the daily limit.
+    ///
     /// Returns `Ok(())` if the policy permits the sponsorship, otherwise an
     /// error string describing the violation.
     pub fn check(
@@ -111,6 +120,7 @@ impl SponsorRegistry {
         sponsor: &Address,
         sender: &Address,
         fee: u128,
+        pending_spend: u128,
         current_block: u64,
     ) -> Result<(), String> {
         let policy = self.policies.get(sponsor).ok_or_else(|| {
@@ -137,7 +147,7 @@ impl SponsorRegistry {
                 ));
             }
         }
-        if !policy.within_daily_limit(fee, current_block) {
+        if !policy.within_daily_limit(fee.saturating_add(pending_spend), current_block) {
             return Err("Sponsor daily spend limit would be exceeded".to_string());
         }
 
@@ -148,6 +158,13 @@ impl SponsorRegistry {
     pub fn record_spend(&self, sponsor: &Address, fee: u128, current_block: u64) {
         if let Some(mut policy) = self.policies.get_mut(sponsor) {
             policy.record_spend(fee, current_block);
+        }
+    }
+
+    /// Take a spend off the sponsor's window again (undo of the block that made it).
+    pub fn revert_spend(&self, sponsor: &Address, fee: u128) {
+        if let Some(mut policy) = self.policies.get_mut(sponsor) {
+            policy.revert_spend(fee);
         }
     }
 

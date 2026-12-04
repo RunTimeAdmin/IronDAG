@@ -15,6 +15,15 @@ pub enum BlockchainError {
     #[error("Invalid transaction: {0}")]
     InvalidTransaction(String),
 
+    /// A block was rejected because this transaction could not be executed.
+    /// `index` is its position in the block. Miners drop it from the pool.
+    #[error("Transaction {index} ({tx_hash}) failed: {reason}")]
+    TransactionFailed {
+        index: usize,
+        tx_hash: crate::types::Hash,
+        reason: Box<BlockchainError>,
+    },
+
     #[error("Storage error: {0}")]
     Storage(String),
 

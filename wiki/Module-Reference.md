@@ -38,13 +38,29 @@ pub struct Blockchain {
 
 #### Key Methods
 
-- `add_block(block)` - Add and validate a new block
+- `add_block(block)` - Add and validate a new block (local path)
+- `add_block_for_sync(block)` - Validate and add a block from a peer; executes it with the same function as `add_block`
+- `undo_block(hash)` - Revert a committed block's state from its undo record (`get_block_undo(hash)` reads the record)
 - `precheck_transaction(tx)` - Stateless mempool admission check (same signature rule as blocks)
 - `get_balance(address)` - Get account balance (no lock)
 - `get_nonce(address)` - Get account nonce
 - `get_blocks()` - Get all blocks
 - `get_latest_block()` - Get the most recent block
 - `expected_difficulty(parent_hashes, stream_type)` - Difficulty a new block must declare (LWMA over its ancestry)
+
+#### Block Execution
+
+A block's state changes are all-or-nothing (design item D3a, `src/blockchain/overlay.rs`):
+
+1. Transactions execute in block order against a `BlockOverlay`. Writes (balances, nonces, contract code and storage, receipts, burned fees) go to the overlay; reads check it before committed state. The coinbase credit goes through it too.
+2. If any transaction fails, the overlay is dropped and the block is rejected with `BlockchainError::TransactionFailed { index, tx_hash, reason }`. Nothing reaches sled or the caches. The miner drops that transaction from its pool and returns the rest.
+3. If all succeed, state, receipts, a `BlockUndo` record and the block are written to sled in one batch, then the caches are updated and the block is added to GhostDAG. Sponsor spend and privacy pool deposits are applied after GhostDAG accepts the block.
+
+Recurring payments (`src/recurring/`) are not executed by blocks. Their schedules are registered over RPC on one node only, so they stay a registry until they become signed on-chain transactions.
+
+A contract call that reverts or runs out of gas does not fail the block: it gets a receipt with `success: false`, pays its fee and advances the sender's nonce.
+
+The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the block's receipts and takes back its pool deposits and sponsor spend; blocks must be undone newest first.
 
 #### Block Validation
 
@@ -142,7 +158,9 @@ pub fn call_contract(
 ) -> Result<ExecutionResult, String>
 ```
 
-Execution is not yet applied atomically in DAG order (design item D3).
+Inside a block the executor runs through `execute_in_block`: it reads and writes the block's overlay (`evm::BlockState`) and never writes to sled itself. A revert or an execution error such as out of gas returns `success == false`; the block stays valid, the sender pays the fee and the receipt records the failure. `deploy_contract`, `call_contract` and `execute_transaction` are for direct use outside a block and still write straight to the database.
+
+Blocks are applied atomically (design item D3a). They are not yet executed in DAG order (D3b).
 
 ---
 
@@ -503,7 +521,7 @@ Peer-to-peer networking over QUIC with an ML-KEM-768 key exchange. Peers are not
 | `light_client` | `src/light_client.rs` | Light client verification against Verkle state roots |
 | `quic_transport` | `src/quic_transport.rs` | QUIC endpoint and TLS certificates |
 | `noise` | `src/noise.rs` | Empty; Noise was replaced by QUIC |
-| `recurring` | `src/recurring/` | Recurring transactions |
+| `recurring` | `src/recurring/` | Recurring payment registry (RPC only; not executed by blocks) |
 | `stop_loss` | `src/stop_loss/` | Stop-loss orders |
 
 ---

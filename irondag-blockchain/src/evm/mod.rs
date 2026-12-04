@@ -88,6 +88,12 @@ impl EvmState {
         contracts.insert(address, code);
     }
 
+    /// Removes the contract bytecode at the given address.
+    pub fn remove_contract(&self, address: Address) {
+        let mut contracts = self.contracts.write().unwrap_or_else(|e| e.into_inner());
+        contracts.remove(&address);
+    }
+
     /// Returns the contract bytecode for the given address.
     pub fn get_contract_code(&self, address: Address) -> Option<Vec<u8>> {
         let contracts = self.contracts.read().unwrap_or_else(|e| e.into_inner());
@@ -99,6 +105,33 @@ impl EvmState {
         let contracts = self.contracts.read().unwrap_or_else(|e| e.into_inner());
         contracts.contains_key(&address)
     }
+}
+
+/// State of the block that is executing, as the EVM sees it (design item D3a).
+///
+/// Reads return what earlier transactions in the same block wrote, then committed
+/// state. Writes are buffered with the rest of the block and reach storage only if
+/// the whole block commits.
+pub trait BlockState {
+    fn balance(&self, address: Address) -> u128;
+    fn nonce(&self, address: Address) -> u64;
+    /// Contract code written earlier in this block, if any.
+    fn pending_code(&self, address: Address) -> Option<Vec<u8>>;
+    /// Storage slot written earlier in this block, if any.
+    fn pending_storage(&self, address: Address, key: &[u8; 32]) -> Option<[u8; 32]>;
+    fn set_balance(&self, address: Address, balance: u128);
+    fn set_nonce(&self, address: Address, nonce: u64);
+    fn set_code(&self, address: Address, code: Vec<u8>);
+    fn set_storage(&self, address: Address, key: [u8; 32], value: [u8; 32]);
+}
+
+/// Why a SputnikVM run did not succeed.
+struct SputnikFailure {
+    message: String,
+    gas_used: u64,
+    /// True for a fault in the VM or backend. False when the transaction itself
+    /// reverted or hit an execution error such as out of gas.
+    fatal: bool,
 }
 
 // ============================================================================
@@ -148,6 +181,8 @@ pub struct SputnikVicinity {
 pub struct SputnikBackend<'a> {
     /// Reference to the executor for state access
     executor: &'a EvmTransactionExecutor,
+    /// Block being executed. When set, all state reads and writes go through it.
+    block: Option<&'a dyn BlockState>,
     /// Block environment
     vicinity: SputnikVicinity,
     /// EVM event logs captured from apply() — no longer discarded
@@ -159,9 +194,52 @@ impl<'a> SputnikBackend<'a> {
     pub fn new(executor: &'a EvmTransactionExecutor, vicinity: SputnikVicinity) -> Self {
         Self {
             executor,
+            block: None,
             vicinity,
             captured_logs: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// Creates a backend that reads and writes the state of an executing block.
+    pub fn for_block(
+        executor: &'a EvmTransactionExecutor,
+        vicinity: SputnikVicinity,
+        block: &'a dyn BlockState,
+    ) -> Self {
+        Self {
+            block: Some(block),
+            ..Self::new(executor, vicinity)
+        }
+    }
+
+    fn balance_of(&self, address: Address) -> u128 {
+        match self.block {
+            Some(block) => block.balance(address),
+            None => self.executor.get_account_balance(address),
+        }
+    }
+
+    fn nonce_of(&self, address: Address) -> u64 {
+        match self.block {
+            Some(block) => block.nonce(address),
+            None => self.executor.get_account_nonce(address),
+        }
+    }
+
+    fn code_of(&self, address: Address) -> Option<Vec<u8>> {
+        self.block
+            .and_then(|block| block.pending_code(address))
+            .or_else(|| self.executor.get_contract_code(address))
+    }
+
+    fn storage_of(&self, address: Address, key: &[u8; 32]) -> Option<Vec<u8>> {
+        if let Some(value) = self
+            .block
+            .and_then(|block| block.pending_storage(address, key))
+        {
+            return Some(value.to_vec());
+        }
+        self.executor.get_contract_storage(address, key)
     }
 
     /// Take the captured EVM logs out of the backend, leaving it empty.
@@ -238,8 +316,7 @@ impl<'a> Backend for SputnikBackend<'a> {
         // CRITICAL: For contracts, we MUST return true if code exists
         // Otherwise SputnikVM will skip code execution
         let has_code = self
-            .executor
-            .get_contract_code(native)
+            .code_of(native)
             .map(|c| !c.is_empty())
             .unwrap_or_else(|| {
                 debug!(
@@ -248,16 +325,21 @@ impl<'a> Backend for SputnikBackend<'a> {
                 );
                 false
             });
-        let has_balance = self.executor.state.get_balance(native) > 0;
-        let has_nonce = self.executor.state.get_nonce(native) > 0;
-        has_code || has_balance || has_nonce
+        let (balance, nonce) = match self.block {
+            Some(block) => (block.balance(native), block.nonce(native)),
+            None => (
+                self.executor.state.get_balance(native),
+                self.executor.state.get_nonce(native),
+            ),
+        };
+        has_code || balance > 0 || nonce > 0
     }
 
     fn basic(&self, address: H160) -> Basic {
         let native = sputnik_to_native_address(address);
         // SEC-010: Read from StateStore first (primary), then EvmState cache
-        let balance = self.executor.get_account_balance(native);
-        let nonce = self.executor.get_account_nonce(native);
+        let balance = self.balance_of(native);
+        let nonce = self.nonce_of(native);
 
         Basic {
             balance: SputnikU256::from(balance),
@@ -267,7 +349,7 @@ impl<'a> Backend for SputnikBackend<'a> {
 
     fn code(&self, address: H160) -> Vec<u8> {
         let native = sputnik_to_native_address(address);
-        self.executor.get_contract_code(native).unwrap_or_else(|| {
+        self.code_of(native).unwrap_or_else(|| {
             debug!(
                 "No contract code found for {}, defaulting to empty",
                 hex::encode(&native)
@@ -280,7 +362,7 @@ impl<'a> Backend for SputnikBackend<'a> {
         let native_addr = sputnik_to_native_address(address);
         let key = h256_to_bytes32(index);
 
-        if let Some(value) = self.executor.get_contract_storage(native_addr, &key) {
+        if let Some(value) = self.storage_of(native_addr, &key) {
             if value.len() == 32 {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&value);
@@ -301,7 +383,7 @@ impl<'a> Backend for SputnikBackend<'a> {
         let native_addr = sputnik_to_native_address(address);
         let key = h256_to_bytes32(index);
 
-        if let Some(value) = self.executor.get_contract_storage(native_addr, &key) {
+        if let Some(value) = self.storage_of(native_addr, &key) {
             if value.len() == 32 {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&value);
@@ -346,6 +428,51 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
             }
         }
 
+        // D3a: inside a block, buffer the changes with the rest of the block.
+        // They are committed (or dropped) together with it.
+        if let Some(block) = self.block {
+            for apply in values {
+                match apply {
+                    Apply::Modify {
+                        address,
+                        basic,
+                        code,
+                        storage,
+                        reset_storage: _,
+                    } => {
+                        let native_addr = sputnik_to_native_address(address);
+                        let balance = basic.balance.as_u128();
+                        if balance != block.balance(native_addr) {
+                            block.set_balance(native_addr, balance);
+                        }
+                        let nonce = basic.nonce.as_u64();
+                        if nonce != block.nonce(native_addr) {
+                            block.set_nonce(native_addr, nonce);
+                        }
+                        if let Some(code_bytes) = code {
+                            if !code_bytes.is_empty() {
+                                block.set_code(native_addr, code_bytes);
+                            }
+                        }
+                        for (key, value) in storage {
+                            block.set_storage(
+                                native_addr,
+                                h256_to_bytes32(key),
+                                h256_to_bytes32(value),
+                            );
+                        }
+                    }
+                    Apply::Delete { address } => {
+                        let native_addr = sputnik_to_native_address(address);
+                        block.set_balance(native_addr, 0);
+                        block.set_nonce(native_addr, 0);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Outside a block (direct executor use): write straight to sled.
         // C8: Collect all persistent sled writes into a single atomic batch.
         // If the node crashes mid-block, either all changes land or none do -
         // no partial state is possible.
@@ -510,7 +637,8 @@ impl EvmTransactionExecutor {
         block_number: u64,
         block_timestamp: u64,
         commit: bool,
-    ) -> Result<ExecutionResult, String> {
+        block: Option<&dyn BlockState>,
+    ) -> Result<ExecutionResult, SputnikFailure> {
         use evm::executor::stack::{MemoryStackState, StackExecutor, StackSubstateMetadata};
         use evm::Config;
 
@@ -538,7 +666,12 @@ impl EvmTransactionExecutor {
         };
 
         // Create the backend
-        let mut backend = SputnikBackend::new(self, vicinity);
+        let mut backend = match block {
+            Some(block) => SputnikBackend::for_block(self, vicinity, block),
+            None => SputnikBackend::new(self, vicinity),
+        };
+        // SEC-008: the sender's nonce before execution derives the CREATE address
+        let sender_nonce = backend.nonce_of(tx.from);
 
         // Configure for Shanghai fork (supports PUSH0 opcode from EIP-3855)
         // Verified: SputnikVM 0.41 handles PUSH0 (EIP-3855) correctly.
@@ -603,7 +736,6 @@ impl EvmTransactionExecutor {
                 let output_bytes = if tx.to == Address::zero() && !tx.data.is_empty() {
                     // For CREATE, output is the deployed contract address
                     // SEC-008: Use sender's nonce from EVM state, not tx.nonce
-                    let sender_nonce = self.get_account_nonce(tx.from);
                     let contract_addr = self.generate_contract_address(tx.from, sender_nonce);
                     tracing::info!(target: "evm::sputnik",
                         contract_address = %hex::encode(&contract_addr.0[0..8]),
@@ -641,26 +773,38 @@ impl EvmTransactionExecutor {
                     output = %hex::encode(&output),
                     "Execution reverted");
 
-                Err(format!(
-                    "SputnikVM reverted ({:?}, gas {}): 0x{}",
-                    revert_reason,
-                    used_gas,
-                    hex::encode(&output)
-                ))
+                Err(SputnikFailure {
+                    message: format!(
+                        "SputnikVM reverted ({:?}, gas {}): 0x{}",
+                        revert_reason,
+                        used_gas,
+                        hex::encode(&output)
+                    ),
+                    gas_used: used_gas,
+                    fatal: false,
+                })
             }
             ExitReason::Fatal(fatal_reason) => {
                 tracing::error!(target: "evm::sputnik",
                     fatal = ?fatal_reason,
                     "Fatal execution error");
 
-                Err(format!("SputnikVM fatal error: {:?}", fatal_reason))
+                Err(SputnikFailure {
+                    message: format!("SputnikVM fatal error: {:?}", fatal_reason),
+                    gas_used: used_gas,
+                    fatal: true,
+                })
             }
             ExitReason::Error(error_reason) => {
                 tracing::error!(target: "evm::sputnik",
                     error = ?error_reason,
                     "Execution error");
 
-                Err(format!("SputnikVM error: {:?}", error_reason))
+                Err(SputnikFailure {
+                    message: format!("SputnikVM error: {:?}", error_reason),
+                    gas_used: used_gas,
+                    fatal: false,
+                })
             }
         }
     }
@@ -695,7 +839,9 @@ impl EvmTransactionExecutor {
 
             // Use SputnikVM execution
             tracing::debug!(target: "evm", "Using SputnikVM for execution");
-            return self.execute_sputnik(tx, block_number, block_timestamp, true);
+            return self
+                .execute_sputnik(tx, block_number, block_timestamp, true, None)
+                .map_err(|failure| failure.message);
         }
 
         // Simple transfer (no data, non-zero value)
@@ -721,7 +867,10 @@ impl EvmTransactionExecutor {
     ) -> Result<ExecutionResult, String> {
         // Use SputnikVM for deployment (proper storage exposure)
         tracing::debug!(target: "evm", "Using SputnikVM for deployment");
-        match self.execute_sputnik(tx, block_number, block_timestamp, true) {
+        match self
+            .execute_sputnik(tx, block_number, block_timestamp, true, None)
+            .map_err(|failure| failure.message)
+        {
             Ok(result) => {
                 tracing::info!(target: "evm::sputnik", "SputnikVM deployment succeeded");
                 return Ok(result);
@@ -760,7 +909,45 @@ impl EvmTransactionExecutor {
                 ));
             }
         }
-        self.execute_sputnik(tx, block_number, block_timestamp, false)
+        self.execute_sputnik(tx, block_number, block_timestamp, false, None)
+            .map_err(|failure| failure.message)
+    }
+
+    /// Executes a contract deployment or call as part of a block (design item D3a).
+    ///
+    /// All state is read from and written to `block`, never to the database directly.
+    /// A revert, or an execution error such as out of gas, returns `Ok` with
+    /// `success == false` and writes nothing: the caller charges the fee and records
+    /// a failed receipt. `Err` means a block cannot contain this transaction.
+    pub fn execute_in_block(
+        &self,
+        tx: &Transaction,
+        block_number: u64,
+        block_timestamp: u64,
+        block: &dyn BlockState,
+    ) -> Result<ExecutionResult, String> {
+        if tx.to != Address::zero() {
+            let has_code = block
+                .pending_code(tx.to)
+                .or_else(|| self.get_contract_code(tx.to))
+                .is_some_and(|code| !code.is_empty());
+            if !has_code {
+                return Err(format!(
+                    "No contract code found at address 0x{}",
+                    hex::encode(tx.to)
+                ));
+            }
+        }
+        match self.execute_sputnik(tx, block_number, block_timestamp, true, Some(block)) {
+            Ok(result) => Ok(result),
+            Err(failure) if !failure.fatal => Ok(ExecutionResult {
+                success: false,
+                gas_used: failure.gas_used,
+                output: Vec::new(),
+                logs: Vec::new(),
+            }),
+            Err(failure) => Err(failure.message),
+        }
     }
 
     /// Generates a contract address from sender and nonce (Ethereum CREATE opcode).
@@ -933,7 +1120,8 @@ impl EvmTransactionExecutor {
             0, // nonce
             data, gas_limit,
         );
-        self.execute_sputnik(&tx, block_number, block_timestamp, commit)
+        self.execute_sputnik(&tx, block_number, block_timestamp, commit, None)
+            .map_err(|failure| failure.message)
     }
 
     /// Returns the contract storage value for the given key.

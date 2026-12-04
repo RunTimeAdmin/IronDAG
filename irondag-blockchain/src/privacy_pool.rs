@@ -128,6 +128,19 @@ impl PrivacyPool {
         Ok(leaf_index)
     }
 
+    /// Remove a commitment again (undo of the block that deposited it). Leaves after
+    /// it move down one index. Returns false if the commitment is not in the pool.
+    pub fn remove_deposit(&mut self, commitment: &Hash) -> bool {
+        if !self.commitment_set.remove(commitment) {
+            return false;
+        }
+        self.deposits.retain(|d| d.commitment != *commitment);
+        for (leaf_index, deposit) in self.deposits.iter_mut().enumerate() {
+            deposit.leaf_index = leaf_index;
+        }
+        true
+    }
+
     /// Validate and execute a withdrawal request.
     ///
     /// In stub mode (`require_proof = false`) the proof bytes are ignored.
