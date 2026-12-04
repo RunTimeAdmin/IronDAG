@@ -143,7 +143,7 @@ IronDAG accepts only post-quantum transaction signatures, so MetaMask can show b
 
 **Chain Configuration:**
 - `--chain-id <ID>`: EIP-155 chain ID (default: 11567)
-- `--genesis-file <PATH>`: Custom genesis allocations (JSON)
+- `--genesis-file <PATH>`: Genesis file (JSON or TOML) with signed post-quantum allocations; see [Getting Started](wiki/Getting-Started.md#genesis-allocations)
 - `--config <PATH>`: Load settings from a TOML file
 
 Run `irondagd --help` for the full reference.

@@ -82,7 +82,7 @@ Ranked by worst outcome.
 - A test checks that wallet-signed transactions pass the node's own consensus and mempool checks.
 - Still open: a CLI signer, and amounts above about 18.4 IDAG per transaction. The node's JSON-RPC parses numbers as at most u64; it needs a string or hex encoding for u128.
 
-**D0b. Genesis allocations must be PQ addresses.** Generate allocation keys client-side with ML-DSA-65 or SLH-DSA. Any classical-derived address in `GenesisConfig.allocations` is unspendable forever. Add a genesis-loader check that refuses an allocation unless its owner has proven a PQ key, for example with a signed allocation file.
+**D0b. Genesis allocations must be PQ addresses. Done.** Each allocation lists the owner's ML-DSA-65 or SLH-DSA public key and its signature over (chain ID, address, balance). The node refuses to start unless the key derives the address and the signature verifies (`GenesisAllocation::verify_pq_ownership`; the `genesis_alloc` tool signs an entry from a wallet seed). The default genesis no longer funds the address of private key 1. A genesis file that fails to parse is an error instead of a silent fallback to defaults, and its `chain_id` must match the node's. The genesis header's `state_root` commits to the allocations, so nodes with different allocations get different genesis hashes and do not peer.
 
 **D1. Deterministic difficulty (DAA). Done.**
 - `difficulty` is the expected number of hashes; a hash is valid when it is at most (2^256 - 1) / difficulty. The 21-bit leading-zero cap is gone, and work per block equals its difficulty.

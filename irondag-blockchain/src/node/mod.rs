@@ -718,11 +718,18 @@ impl Node {
             });
 
             if needs_genesis {
-                // Load genesis config from file if specified, otherwise use defaults
+                // Load genesis config from file if specified (JSON or TOML; errors stop
+                // the node rather than fall back), otherwise use the default (no allocations)
                 let genesis_config = if let Some(ref genesis_file) = self.config.genesis_file {
-                    GenesisConfig::load_or_default(std::path::Path::new(genesis_file))
+                    let loaded = GenesisConfig::load(std::path::Path::new(genesis_file))?;
+                    if loaded.chain_id != self.config.chain_id {
+                        return Err(format!(
+                            "Genesis file {} is for chain {}, but this node runs chain {}",
+                            genesis_file, loaded.chain_id, self.config.chain_id
+                        ));
+                    }
+                    loaded
                 } else {
-                    // Use default genesis config (includes test account allocation)
                     GenesisConfig::default()
                 };
 
@@ -732,9 +739,13 @@ impl Node {
                     all_allocations.push(alloc.clone());
                 }
 
-                // Validate all allocations before applying
+                // Validate all allocations before applying, including proof that each
+                // address belongs to a post-quantum key (D0b)
                 for alloc in &all_allocations {
-                    if let Err(e) = alloc.validate() {
+                    if let Err(e) = alloc
+                        .validate()
+                        .and_then(|_| alloc.verify_pq_ownership(self.config.chain_id))
+                    {
                         return Err(format!(
                             "Invalid genesis allocation for '{}': {}",
                             alloc.address, e
@@ -758,7 +769,8 @@ impl Node {
                 // Sort allocations by address for deterministic ordering
                 all_allocations.sort();
 
-                let genesis = create_deterministic_genesis(&genesis_config);
+                let allocations_digest = GenesisConfig::allocations_digest(&all_allocations)?;
+                let genesis = create_deterministic_genesis(&genesis_config, allocations_digest);
                 let genesis_hash = genesis.hash;
 
                 // Log genesis hash for debugging multi-node sync
@@ -2163,7 +2175,10 @@ fn parse_jsonrpc_request(body: &[u8]) -> Result<JsonRpcRequestType, serde_json::
 
 /// Create a deterministic genesis block that all nodes will share
 /// This ensures all nodes start from the same chain state
-fn create_deterministic_genesis(config: &GenesisConfig) -> crate::blockchain::Block {
+fn create_deterministic_genesis(
+    config: &GenesisConfig,
+    allocations_digest: crate::types::Hash,
+) -> crate::blockchain::Block {
     use crate::blockchain::{Block, BlockHeader};
     use crate::types::StreamType;
 
@@ -2189,7 +2204,11 @@ fn create_deterministic_genesis(config: &GenesisConfig) -> crate::blockchain::Bl
         config.timestamp
     };
 
-    // Create genesis block with no transactions (balances set separately)
+    // Balances are set separately, so commit to them here: nodes with different
+    // allocations get different genesis hashes and reject each other's chains (D0b).
+    header.state_root = allocations_digest;
+
+    // Create genesis block with no transactions
     Block::new(header, vec![])
 }
 
@@ -2288,5 +2307,35 @@ mod rpc_exposure_tests {
             "{}",
             reply
         );
+    }
+}
+
+#[cfg(test)]
+mod genesis_tests {
+    use super::*;
+
+    fn genesis_with(allocations: &[crate::types::GenesisAllocation]) -> crate::blockchain::Block {
+        create_deterministic_genesis(
+            &GenesisConfig::default(),
+            GenesisConfig::allocations_digest(allocations).unwrap(),
+        )
+    }
+
+    #[test]
+    fn genesis_hash_commits_to_allocations() {
+        let owner = crate::pqc::PqAccount::from_ml_dsa_seed(&[1u8; 32]);
+        let funded =
+            crate::types::GenesisAllocation::signed(&owner, 1_000, DEFAULT_CHAIN_ID).unwrap();
+
+        // Deterministic for the same allocations...
+        assert_eq!(genesis_with(&[]).hash, genesis_with(&[]).hash);
+        // ...and different when anyone's balance differs, so such nodes never peer.
+        assert_ne!(
+            genesis_with(&[]).hash,
+            genesis_with(std::slice::from_ref(&funded)).hash
+        );
+        let mut richer = funded.clone();
+        richer.balance += 1;
+        assert_ne!(genesis_with(&[funded]).hash, genesis_with(&[richer]).hash);
     }
 }

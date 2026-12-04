@@ -257,13 +257,45 @@ pub struct GenesisConfig {
 }
 
 /// Genesis allocation entry for pre-funding accounts at genesis.
+///
+/// Every allocation must prove its address belongs to a post-quantum key (design item
+/// D0b): `public_key` must derive `address`, and `signature` must be that key's
+/// signature over (chain ID, address, balance). Funds on a classical address could
+/// never be spent, or could be taken by anyone who knows its key.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GenesisAllocation {
     /// Hex-encoded address (with or without 0x prefix)
     pub address: String,
-    /// Initial balance in base units
+    /// Initial balance in base units (a JSON or TOML string, or a number)
+    #[serde(deserialize_with = "deserialize_u128_from_str_or_num")]
     pub balance: u128,
+    /// Hex-encoded ML-DSA-65 (1952 bytes) or SLH-DSA-SHA2-192s (48 bytes) public key
+    #[serde(default)]
+    pub public_key: String,
+    /// Hex-encoded signature by `public_key` over `signing_hash(chain_id)`
+    #[serde(default)]
+    pub signature: String,
 }
+
+/// Accept a u128 written as a string (needed for large balances) or as a number.
+fn deserialize_u128_from_str_or_num<'de, D>(deserializer: D) -> Result<u128, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrNum {
+        Str(String),
+        Num(u64),
+    }
+    match StrOrNum::deserialize(deserializer)? {
+        StrOrNum::Str(s) => s.trim().parse::<u128>().map_err(serde::de::Error::custom),
+        StrOrNum::Num(n) => Ok(u128::from(n)),
+    }
+}
+
+/// Domain separator for genesis allocation signatures.
+const GENESIS_ALLOCATION_DOMAIN: &[u8] = b"IronDAG genesis allocation v1";
 
 impl GenesisAllocation {
     /// Validate the allocation entry
@@ -297,6 +329,86 @@ impl GenesisAllocation {
             ));
         }
 
+        Ok(())
+    }
+
+    /// Hash the owner signs: domain, chain ID, address and balance.
+    pub fn signing_hash(&self, chain_id: u64) -> Result<Hash, String> {
+        let address = self.address_bytes()?;
+        let mut data = Vec::with_capacity(GENESIS_ALLOCATION_DOMAIN.len() + 8 + 20 + 16);
+        data.extend_from_slice(GENESIS_ALLOCATION_DOMAIN);
+        data.extend_from_slice(&chain_id.to_le_bytes());
+        data.extend_from_slice(&address.0);
+        data.extend_from_slice(&self.balance.to_le_bytes());
+        Ok(keccak256(&data))
+    }
+
+    /// Build an allocation signed by `account`, paying `balance` to its address.
+    pub fn signed(
+        account: &crate::pqc::PqAccount,
+        balance: u128,
+        chain_id: u64,
+    ) -> Result<Self, String> {
+        let mut allocation = Self {
+            address: format!("0x{}", hex::encode(account.address())),
+            balance,
+            public_key: hex::encode(account.public_key()),
+            signature: String::new(),
+        };
+        let signature = account.sign(&allocation.signing_hash(chain_id)?)?;
+        allocation.signature = hex::encode(&signature.signature);
+        Ok(allocation)
+    }
+
+    /// Check the allocation proves a post-quantum key for its address (D0b): the public
+    /// key derives the address and the signature over `signing_hash(chain_id)` verifies.
+    pub fn verify_pq_ownership(&self, chain_id: u64) -> Result<(), String> {
+        use crate::pqc::{PqAccount, PqAccountType, PqSignature};
+
+        if self.public_key.is_empty() || self.signature.is_empty() {
+            return Err(format!(
+                "Allocation for '{}' has no post-quantum public key and signature",
+                self.address
+            ));
+        }
+        let decode = |field: &str, value: &str| {
+            hex::decode(value.strip_prefix("0x").unwrap_or(value)).map_err(|e| {
+                format!(
+                    "Allocation for '{}': bad {} hex: {}",
+                    self.address, field, e
+                )
+            })
+        };
+        let public_key = decode("public_key", &self.public_key)?;
+        let signature = decode("signature", &self.signature)?;
+        let account_type = [PqAccountType::Dilithium3, PqAccountType::SphincsPlus]
+            .into_iter()
+            .find(|t| t.public_key_size() == public_key.len())
+            .ok_or_else(|| {
+                format!(
+                    "Allocation for '{}': public key is not ML-DSA-65 or SLH-DSA-SHA2-192s",
+                    self.address
+                )
+            })?;
+        let pq_signature = PqSignature::new(account_type, signature, public_key);
+        if !pq_signature.verify_size() {
+            return Err(format!(
+                "Allocation for '{}': signature has the wrong size",
+                self.address
+            ));
+        }
+        if pq_signature.signer_address() != self.address_bytes()? {
+            return Err(format!(
+                "Allocation for '{}': public key does not derive this address",
+                self.address
+            ));
+        }
+        if !PqAccount::verify_signature(&self.signing_hash(chain_id)?, &pq_signature) {
+            return Err(format!(
+                "Allocation for '{}': signature does not verify for chain {}",
+                self.address, chain_id
+            ));
+        }
         Ok(())
     }
 
@@ -343,34 +455,56 @@ impl Default for GenesisConfig {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
             timestamp: 1735689600, // January 1, 2026, 00:00:00 UTC
-            allocations: vec![GenesisAllocation {
-                address: "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf".to_string(),
-                balance: 1000 * 1_000_000_000_000_000_000u128, // 1000 IDAG
-            }],
+            // No default allocations: every allocation needs its owner's PQ key (D0b).
+            allocations: Vec::new(),
         }
     }
 }
 
 impl GenesisConfig {
-    /// Load from a TOML file path. Falls back to defaults if file doesn't exist.
-    pub fn load_or_default(path: &std::path::Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(content) => toml::from_str(&content).unwrap_or_else(|e| {
-                tracing::warn!(
-                    "Failed to parse genesis config {}: {}, using defaults",
-                    path.display(),
-                    e
-                );
-                Self::default()
-            }),
-            Err(_) => {
-                tracing::info!(
-                    "No genesis config file at {}, using defaults",
-                    path.display()
-                );
-                Self::default()
-            }
+    /// Largest genesis file accepted.
+    pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+    /// Load a genesis config: JSON for a `.json` path, TOML otherwise. Errors are
+    /// returned, never replaced by defaults, so a typo cannot silently change genesis.
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let size = std::fs::metadata(path)
+            .map_err(|e| format!("Cannot read genesis file {}: {}", path.display(), e))?
+            .len();
+        if size > Self::MAX_FILE_BYTES {
+            return Err(format!(
+                "Genesis file {} exceeds {} bytes",
+                path.display(),
+                Self::MAX_FILE_BYTES
+            ));
         }
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| format!("Cannot read genesis file {}: {}", path.display(), e))?;
+        let is_json = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        if is_json {
+            serde_json::from_str(&content)
+                .map_err(|e| format!("Invalid genesis JSON {}: {}", path.display(), e))
+        } else {
+            toml::from_str(&content)
+                .map_err(|e| format!("Invalid genesis TOML {}: {}", path.display(), e))
+        }
+    }
+
+    /// Digest of the allocations, committed in the genesis block's `state_root` so that
+    /// nodes with different allocations have different genesis blocks and never peer.
+    /// Order-independent: allocations are sorted by address first.
+    pub fn allocations_digest(allocations: &[GenesisAllocation]) -> Result<Hash, String> {
+        let mut sorted = allocations.to_vec();
+        sorted.sort();
+        let mut data = Vec::with_capacity(GENESIS_ALLOCATION_DOMAIN.len() + sorted.len() * 36);
+        data.extend_from_slice(GENESIS_ALLOCATION_DOMAIN);
+        for allocation in &sorted {
+            data.extend_from_slice(&allocation.address_bytes()?.0);
+            data.extend_from_slice(&allocation.balance.to_le_bytes());
+        }
+        Ok(keccak256(&data))
     }
 }
 

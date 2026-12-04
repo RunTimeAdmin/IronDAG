@@ -152,6 +152,18 @@ CLI flags override values from the file. Paths for `--config`, `--data-dir` and 
 
 Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG` environment variable (default `irondag=info`).
 
+### Genesis Allocations
+
+The default genesis pre-funds no one. To pre-fund accounts, pass `--genesis-file` with a JSON (`.json`) or TOML file containing `chain_id`, `timestamp` (0 for the fixed IronDAG genesis time) and `allocations`. Each allocation must prove its address belongs to a post-quantum key: it lists the owner's ML-DSA-65 or SLH-DSA public key and a signature over the chain ID, address and balance. The node refuses to start if any allocation fails that check, if the file does not parse, or if its `chain_id` differs from `--chain-id`. The genesis block commits to the allocations, so nodes with different allocations do not peer.
+
+Create an entry with the `genesis_alloc` tool. It reads the account's 32-byte ML-DSA-65 seed as hex on stdin and prints the allocation as JSON:
+
+```bash
+cargo run --release --bin genesis_alloc -- 1000000000000000000000 --chain-id 11567 < seed.hex
+```
+
+Balances are in base units (1 IDAG = 10^18) and are written as strings, since they exceed JSON and TOML integer limits.
+
 ### Ports
 
 | Port | Service | Bind |

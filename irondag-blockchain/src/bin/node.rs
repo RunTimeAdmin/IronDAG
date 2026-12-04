@@ -12,7 +12,7 @@
 
 use irondag::node::Node;
 use irondag::node::NodeConfig;
-use irondag::types::{Address, GenesisAllocation};
+use irondag::types::Address;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -196,7 +196,7 @@ fn print_help() {
     );
     println!("    --max-peers <N>                  Maximum peer connections (default: 50)");
     println!("    --chain-id <N>                  Chain ID for EIP-155 replay protection (default: 11567)");
-    println!("    --genesis-file <PATH>            Load genesis allocations from JSON file");
+    println!("    --genesis-file <PATH>            Genesis file (JSON or TOML) with signed PQ allocations");
     println!("    --miner-address <HEX>            Miner reward address (40 hex chars, optional 0x prefix)");
     println!("    --tls-cert <PATH>                TLS certificate file for HTTPS RPC");
     println!("    --tls-key <PATH>                 TLS private key file for HTTPS RPC");
@@ -657,97 +657,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("--genesis-file not found: {}", genesis_path);
                         std::process::exit(1);
                     }
-                    // Load and parse the genesis file
-                    // NOTE: Using std::fs here because this is inside a synchronous CLI parsing loop.
-                    // The config file loading above uses tokio::fs::read_to_string since it's in an async context.
-
-                    // Check genesis file size before loading (prevent OOM from malicious files)
-                    const MAX_GENESIS_FILE_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
-                    let metadata = match std::fs::metadata(&validated_path) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            eprintln!("Cannot read genesis file metadata: {}", e);
-                            std::process::exit(1);
-                        }
-                    };
-                    if metadata.len() > MAX_GENESIS_FILE_BYTES {
-                        eprintln!("Genesis file exceeds maximum size of 10MB");
-                        std::process::exit(1);
-                    }
-
-                    let content = match std::fs::read_to_string(&validated_path) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            eprintln!("Failed to read genesis file: {}", e);
-                            std::process::exit(1);
-                        }
-                    };
-
-                    // Parse allocations from the JSON
-                    let genesis: serde_json::Value = match serde_json::from_str(&content) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            eprintln!("Invalid genesis JSON: {}", e);
-                            std::process::exit(1);
-                        }
-                    };
-
-                    let mut allocations: Vec<GenesisAllocation> = Vec::new();
-
-                    if let Some(allocs) = genesis.get("allocations").and_then(|a| a.as_array()) {
-                        for (idx, alloc) in allocs.iter().enumerate() {
-                            let address =
-                                alloc.get("address").and_then(|a| a.as_str()).unwrap_or("");
-
-                            // Parse balance - support both string and number formats
-                            let balance: u128 = if let Some(bal_str) =
-                                alloc.get("balance").and_then(|b| b.as_str())
-                            {
-                                bal_str.parse().unwrap_or(0)
-                            } else if let Some(bal_num) =
-                                alloc.get("balance").and_then(|b| b.as_u64())
-                            {
-                                bal_num as u128
-                            } else {
-                                0
-                            };
-
-                            let allocation = GenesisAllocation {
-                                address: address.to_string(),
-                                balance,
-                            };
-
-                            // Validate each allocation entry
-                            if let Err(e) = allocation.validate() {
-                                eprintln!("Genesis allocation #{} invalid: {}", idx + 1, e);
-                                std::process::exit(1);
-                            }
-
-                            allocations.push(allocation);
-                        }
-                    }
-
-                    // Check for duplicate addresses
-                    let mut seen_addresses: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    for alloc in &allocations {
-                        let normalized = alloc.normalized_address();
-                        if !seen_addresses.insert(normalized.clone()) {
-                            eprintln!("Duplicate address in genesis allocations: 0x{}", normalized);
-                            std::process::exit(1);
-                        }
-                    }
-
-                    // Sort allocations by address for deterministic ordering
-                    allocations.sort();
-
-                    let count = allocations.len();
-                    config.genesis_allocations = allocations;
+                    // The node loads, validates and checks this file at start (JSON or TOML),
+                    // including each allocation's post-quantum ownership proof (D0b).
                     config.genesis_file = Some(genesis_path.clone());
-                    info!(
-                        "Loading {} genesis allocations from {}",
-                        count, genesis_path
-                    );
+                    info!("Genesis file: {}", genesis_path);
                 }
                 Err(e) => {
                     eprintln!("{}", e);

@@ -148,6 +148,23 @@ impl PqAccount {
         }
     }
 
+    /// ML-DSA-65 account from its 32-byte FIPS 204 seed, the secret key format the
+    /// desktop wallet uses.
+    pub fn from_ml_dsa_seed(seed: &[u8; ML_DSA_65_SEED]) -> Self {
+        let public_key = Self::ml_dsa_key(seed)
+            .expanded_key()
+            .verifying_key()
+            .encode()
+            .to_vec();
+        let address = Self::derive_address(&public_key, PqAccountType::Dilithium3);
+        Self {
+            account_type: PqAccountType::Dilithium3,
+            secret_key: seed.to_vec(),
+            public_key,
+            address,
+        }
+    }
+
     /// Generate a new SLH-DSA-SHA2-192s account (hash-based, FIPS 205)
     pub fn new_sphincsplus() -> Result<Self, String> {
         let mut rng = rand_core_09::UnwrapErr(super::OsRngCompat);
