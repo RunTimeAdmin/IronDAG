@@ -1972,14 +1972,6 @@ impl MiningManager {
 
                 // Skip if no finalized blocks yet or no progress since last prune
                 if finalized_height == 0 || finalized_height <= last_pruned_height {
-                    // Still do in-memory pruning of spent outputs
-                    {
-                        let blockchain = blockchain_prune.read().await;
-                        // Prune spent outputs (uses block_in_place internally)
-                        drop(blockchain);
-                        let blockchain = blockchain_prune.write().await;
-                        blockchain.prune_spent_outputs(current_height);
-                    }
                     debug!(
                         "Pruning cycle: no new finalized blocks (finalized: {}, last_pruned: {})",
                         finalized_height, last_pruned_height
@@ -2039,12 +2031,6 @@ impl MiningManager {
                         // Yield between batches
                         tokio::task::yield_now().await;
                     }
-                }
-
-                // Step 4: Prune spent outputs (existing)
-                {
-                    let blockchain = blockchain_prune.write().await;
-                    blockchain.prune_spent_outputs(current_height);
                 }
 
                 last_pruned_height = finalized_height;
@@ -3623,8 +3609,9 @@ async fn process_blocks(
                     );
                     block_allocator.release(block_number, stream_type).await;
                     // D3a: the block left no state behind, so its other transactions
-                    // are still valid. The one that made it invalid would do the same
-                    // to every later block, so it is dropped, not retried.
+                    // are still valid. The one that made it invalid (on its own, not
+                    // against the state: those are skipped since D3b-1) would do the
+                    // same to every later block, so it is dropped, not retried.
                     let failed_tx = match &e {
                         crate::error::BlockchainError::TransactionFailed { tx_hash, .. } => {
                             Some(*tx_hash)
@@ -3684,6 +3671,15 @@ async fn process_blocks(
         if !block.transactions.is_empty() {
             let senders: std::collections::HashSet<Address> =
                 block.transactions.iter().map(|tx| tx.from).collect();
+            let applied: HashSet<Hash> = {
+                let bc = blockchain.read().await;
+                block
+                    .transactions
+                    .iter()
+                    .filter(|tx| bc.transaction_applied_in(&tx.hash, &block.hash))
+                    .map(|tx| tx.hash)
+                    .collect()
+            };
 
             for sender in senders {
                 // Get the current nonce for this sender
@@ -3692,8 +3688,34 @@ async fn process_blocks(
                     bc.get_nonce(sender)
                 };
 
-                // Try to promote consecutive transactions from future queue
                 let mut futures = future_txs.write().await;
+
+                // D3b-1: the block kept transactions that did not apply. One waits in
+                // the future queue, like any future-nonce transaction, if it ran before
+                // an earlier nonce of its sender: its nonce is still ahead of the
+                // sender's, or equals it and a later transaction of the sender applied
+                // in this block (blocks are filled by fee, not nonce). The rest were
+                // copies of applied transactions, or failed at their turn (balance,
+                // execution), and are dropped.
+                for (index, tx) in block.transactions.iter().enumerate() {
+                    if tx.from != sender || applied.contains(&tx.hash) {
+                        continue;
+                    }
+                    let ran_too_early = tx.nonce > current_nonce
+                        || (tx.nonce == current_nonce
+                            && block.transactions[index + 1..].iter().any(|later| {
+                                later.from == sender && applied.contains(&later.hash)
+                            }));
+                    if ran_too_early {
+                        futures
+                            .entry(sender)
+                            .or_default()
+                            .entry(tx.nonce)
+                            .or_insert_with(|| PooledTransaction::new(tx.clone()));
+                    }
+                }
+
+                // Try to promote consecutive transactions from future queue
                 if let Some(sender_queue) = futures.get_mut(&sender) {
                     let mut next_nonce = current_nonce;
                     let mut promoted = 0;
@@ -4179,18 +4201,17 @@ mod block_processor_tests {
         panic!("timed out waiting until {}", what);
     }
 
-    /// D3a: a transaction that makes a block invalid is dropped after that one block.
-    /// The block's other transactions go back to the stream's pool and are mined in
-    /// the next block.
+    /// D3b-1: a transaction that cannot pay is skipped, not a reason to reject the
+    /// block. The block is mined with the others, and the skipped one is dropped.
     #[tokio::test]
-    async fn test_failing_transaction_is_dropped_and_others_are_mined() {
+    async fn test_transaction_that_cannot_pay_is_skipped_and_dropped() {
         let (good_1, good_2, broke) = (
             PqAccount::new_dilithium3(),
             PqAccount::new_dilithium3(),
             PqAccount::new_dilithium3(),
         );
         // The pool checks signature and nonce, not balance: the transaction of the
-        // account holding 5 gets in and then fails in every block that carries it.
+        // account holding 5 gets in, and cannot pay when the block executes.
         let (blockchain, genesis) =
             funded_chain(&[(&good_1, 10_000), (&good_2, 10_000), (&broke, 5)]).await;
         let (tx_1, tx_2, doomed) = (signed(&good_1, 0), signed(&good_2, 0), signed(&broke, 0));
@@ -4199,15 +4220,69 @@ mod block_processor_tests {
         for tx in [&tx_1, &doomed, &tx_2] {
             manager.add_transaction(tx.clone()).await.unwrap();
         }
-
-        // First block: all three transactions, the doomed one in the middle.
         assert_eq!(take_stream_a_pool(&manager).await.len(), 3);
-        submit(
+        let block = submit(
             &manager,
             genesis,
             1,
             1,
             vec![tx_1.clone(), doomed.clone(), tx_2.clone()],
+        );
+        wait_until("the block is added", || async {
+            blockchain.read().await.has_block_hash(&block.hash)
+        })
+        .await;
+
+        let chain = blockchain.read().await;
+        assert_eq!(chain.get_balance(RECEIVER), 2_000);
+        assert_eq!(chain.get_nonce(good_1.address()), 1);
+        assert_eq!(chain.get_nonce(good_2.address()), 1);
+        assert_eq!(chain.get_balance(broke.address()), 5);
+        assert_eq!(chain.get_nonce(broke.address()), 0);
+        drop(chain);
+        // Nothing is waiting to be mined again.
+        assert!(stream_a_pool_hashes(&manager).await.is_empty());
+        assert!(manager.future_txs.read().await.is_empty());
+        assert!(manager.in_flight_txs.read().await.is_empty());
+        assert!(!manager.pool_tx_hashes.read().await.contains(&doomed.hash));
+    }
+
+    /// D3a: a transaction that makes a block invalid on its own (here: time-locked
+    /// past the block) is dropped after that one block. The block's other
+    /// transactions go back to the stream's pool and are mined in the next block.
+    #[tokio::test]
+    async fn test_invalid_transaction_is_dropped_and_others_are_mined() {
+        let (good_1, good_2, locked_sender) = (
+            PqAccount::new_dilithium3(),
+            PqAccount::new_dilithium3(),
+            PqAccount::new_dilithium3(),
+        );
+        let (blockchain, genesis) = funded_chain(&[
+            (&good_1, 10_000),
+            (&good_2, 10_000),
+            (&locked_sender, 10_000),
+        ])
+        .await;
+        let (tx_1, tx_2) = (signed(&good_1, 0), signed(&good_2, 0));
+        let mut locked = Transaction::new(locked_sender.address(), RECEIVER, 1_000, 10, 0)
+            .with_execute_at_block(100);
+        locked.max_fee_per_gas = Some(1_000_000_000);
+        locked.max_priority_fee_per_gas = Some(1_000_000_000);
+        let locked = locked.with_chain_id(11567).sign_pq(&locked_sender).unwrap();
+
+        let manager = single_stream_manager(&blockchain);
+        for tx in [&tx_1, &tx_2] {
+            manager.add_transaction(tx.clone()).await.unwrap();
+        }
+
+        // First block: the pool's two transactions with the locked one between them.
+        assert_eq!(take_stream_a_pool(&manager).await.len(), 2);
+        submit(
+            &manager,
+            genesis,
+            1,
+            1,
+            vec![tx_1.clone(), locked.clone(), tx_2.clone()],
         );
         wait_until("the valid transactions are back in the pool", || async {
             manager.stream_a_pool_size.load(Ordering::Acquire) == 2
@@ -4221,14 +4296,14 @@ mod block_processor_tests {
             assert_eq!(chain.get_balance(RECEIVER), 0);
             assert_eq!(chain.get_nonce(good_1.address()), 0);
         }
-        // The doomed transaction is in no pool; the others are where Stream A mines from.
+        // The locked transaction is in no pool; the others are where Stream A mines from.
         assert_eq!(
             stream_a_pool_hashes(&manager).await,
             HashSet::from([tx_1.hash, tx_2.hash])
         );
         assert!(manager.tx_pool.read().await.is_empty());
         assert!(manager.in_flight_txs.read().await.is_empty());
-        assert!(!manager.pool_tx_hashes.read().await.contains(&doomed.hash));
+        assert!(!manager.pool_tx_hashes.read().await.contains(&locked.hash));
 
         // Second block: what the pool holds now. It is accepted.
         let txs = take_stream_a_pool(&manager).await;
@@ -4242,8 +4317,45 @@ mod block_processor_tests {
         assert_eq!(chain.get_balance(RECEIVER), 2_000);
         assert_eq!(chain.get_nonce(good_1.address()), 1);
         assert_eq!(chain.get_nonce(good_2.address()), 1);
-        assert_eq!(chain.get_balance(broke.address()), 5);
+        assert_eq!(chain.get_nonce(locked_sender.address()), 0);
         assert_eq!(manager.pending_count().await, 0);
+    }
+
+    /// D3b-1: blocks are filled by fee, not nonce, so a sender's nonce 1 can come
+    /// before its nonce 0. Nonce 1 is then skipped; it waits for nonce 0 like any
+    /// future-nonce transaction, goes back to the pool once nonce 0 is applied, and
+    /// is mined in the next block.
+    #[tokio::test]
+    async fn test_skipped_future_nonce_transaction_is_mined_later() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, genesis) = funded_chain(&[(&sender, 10_000)]).await;
+        let (first, second) = (signed(&sender, 0), signed(&sender, 1));
+        let manager = single_stream_manager(&blockchain);
+        manager.add_transaction(first.clone()).await.unwrap();
+
+        take_stream_a_pool(&manager).await;
+        let block_1 = submit(&manager, genesis, 1, 1, vec![second.clone(), first.clone()]);
+        wait_until("the skipped transaction is back in the pool", || async {
+            manager.stream_a_pool_size.load(Ordering::Acquire) == 1
+        })
+        .await;
+        assert!(blockchain.read().await.has_block_hash(&block_1.hash));
+        assert_eq!(blockchain.read().await.get_nonce(sender.address()), 1);
+        assert_eq!(
+            stream_a_pool_hashes(&manager).await,
+            HashSet::from([second.hash])
+        );
+        assert!(manager.future_txs.read().await.is_empty());
+
+        let txs = take_stream_a_pool(&manager).await;
+        let block_2 = submit(&manager, block_1.hash, 2, 2, txs);
+        wait_until("the second block is added", || async {
+            blockchain.read().await.has_block_hash(&block_2.hash)
+        })
+        .await;
+        let chain = blockchain.read().await;
+        assert_eq!(chain.get_balance(RECEIVER), 2_000);
+        assert_eq!(chain.get_nonce(sender.address()), 2);
     }
 
     /// A block the processor discards before execution (here: its number is not the

@@ -58,7 +58,10 @@ pub mod key_prefix {
     pub const RECEIPT: u8 = 0x0C;
     /// Per-block undo record, keyed by block hash (D3a).
     pub const BLOCK_UNDO: u8 = 0x0D;
-    // Reserve 0x0E-0xFF for future entity types
+    /// Order in which blocks' state was committed: big-endian sequence number to
+    /// block hash (D3b). Undo must take the last entry.
+    pub const APPLIED_BLOCK: u8 = 0x0E;
+    // Reserve 0x0F-0xFF for future entity types
 }
 
 /// Legacy key prefix bytes (v0 format without version byte)
@@ -656,6 +659,21 @@ impl Database {
             .remove(key)
             .map_err(|e| crate::error::BlockchainError::Storage(format!("Remove failed: {}", e)))?;
         Ok(())
+    }
+
+    /// The entry with the greatest key under a binary prefix, if any.
+    pub fn last_with_prefix(
+        &self,
+        prefix: &[u8],
+    ) -> crate::error::BlockchainResult<Option<(Vec<u8>, Vec<u8>)>> {
+        match self.db.scan_prefix(prefix).next_back() {
+            None => Ok(None),
+            Some(Ok((k, v))) => Ok(Some((k.to_vec(), v.to_vec()))),
+            Some(Err(e)) => Err(crate::error::BlockchainError::Storage(format!(
+                "Scan failed: {}",
+                e
+            ))),
+        }
     }
 
     /// Scan all keys with a binary prefix and collect results (for consensus state persistence)

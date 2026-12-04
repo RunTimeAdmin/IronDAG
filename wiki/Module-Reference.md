@@ -53,14 +53,15 @@ pub struct Blockchain {
 A block's state changes are all-or-nothing (design item D3a, `src/blockchain/overlay.rs`):
 
 1. Transactions execute in block order against a `BlockOverlay`. Writes (balances, nonces, contract code and storage, receipts, burned fees) go to the overlay; reads check it before committed state. The coinbase credit goes through it too.
-2. If any transaction fails, the overlay is dropped and the block is rejected with `BlockchainError::TransactionFailed { index, tx_hash, reason }`. Nothing reaches sled or the caches. The miner drops that transaction from its pool and returns the rest.
-3. If all succeed, state, receipts, a `BlockUndo` record and the block are written to sled in one batch, then the caches are updated and the block is added to GhostDAG. Sponsor spend and privacy pool deposits are applied after GhostDAG accepts the block.
+2. Each regular transaction writes to a layer of its own. If it fails against the state (wrong nonce, balance too low, an EVM error), the layer is dropped and the transaction is skipped: no state change, no fee, no receipt, not indexed. The block stays valid (D3b-1). This keeps sibling blocks that carry the same transaction from being rejected. The miner returns a skipped transaction to its future-nonce queue if it ran before an earlier nonce of its sender, and drops it otherwise.
+3. If a transaction is invalid on its own (signature, chain ID, bounds, a time lock the block has not reached), the overlay is dropped and the block is rejected with `BlockchainError::TransactionFailed { index, tx_hash, reason }`. Nothing reaches sled or the caches. The miner drops that transaction from its pool and returns the rest.
+4. Otherwise state, receipts, a `BlockUndo` record, an applied-block log entry and the block are written to sled in one batch, then the caches are updated and the block is added to GhostDAG. Sponsor spend and privacy pool deposits are applied after GhostDAG accepts the block. The coinbase is paid fees only for applied transactions.
 
 Recurring payments (`src/recurring/`) are not executed by blocks. Their schedules are registered over RPC on one node only, so they stay a registry until they become signed on-chain transactions.
 
 A contract call that reverts or runs out of gas does not fail the block: it gets a receipt with `success: false`, pays its fee and advances the sender's nonce.
 
-The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the block's receipts and takes back its pool deposits and sponsor spend; blocks must be undone newest first.
+The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the receipts of the transactions the block applied and takes back its pool deposits and sponsor spend. It refuses any block but the last entry of the applied-block log (`last_applied_block`), so blocks are undone newest first.
 
 #### Block Validation
 
