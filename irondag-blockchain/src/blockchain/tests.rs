@@ -143,12 +143,18 @@ mod tests {
         let block1 = Block::new(block1_header, vec![tx1]);
         futures::executor::block_on(blockchain.add_block(block1)).unwrap();
 
-        // Second transaction with nonce 0 (should fail)
+        // Second transaction with nonce 0: it does not apply. Since D3b-1 it is
+        // skipped and the block is kept.
         let tx2 = signed_transaction(&sender_secret, receiver, 100, 10, 0);
         let block2_header =
             BlockHeader::new(vec![genesis_hash], 2, StreamType::StreamA, 4, 1_000_000_000);
         let block2 = Block::new(block2_header, vec![tx2]);
-        assert!(futures::executor::block_on(blockchain.add_block(block2)).is_err());
+        let block2_hash = block2.hash;
+        futures::executor::block_on(blockchain.add_block(block2)).unwrap();
+        assert!(blockchain.has_block_hash(&block2_hash));
+        assert_eq!(blockchain.get_nonce(sender), 1);
+        assert_eq!(blockchain.get_balance(Address(receiver)), 100);
+        assert_eq!(blockchain.get_balance(sender), 1000 - 100 - 10);
     }
 
     #[test]
@@ -1204,8 +1210,7 @@ mod tests {
             accounts: Vec<(u128, u64)>,
             cached: Vec<Option<(u128, u64)>>,
             burned: u128,
-            spent_outputs: usize,
-            replay_window: usize,
+            last_applied: Option<(u64, Hash)>,
         }
 
         fn snapshot(chain: &Blockchain, addresses: &[Address]) -> StateSnapshot {
@@ -1221,8 +1226,7 @@ mod tests {
                     .map(|a| (chain.get_balance(*a), chain.get_nonce(*a)))
                     .collect(),
                 burned: chain.get_total_fees_burned(),
-                spent_outputs: chain.spent_outputs_read().len(),
-                replay_window: chain.recent_tx_hashes_read().len(),
+                last_applied: chain.last_applied_block().unwrap(),
             }
         }
 
@@ -1232,15 +1236,16 @@ mod tests {
             (reward, share, burned)
         }
 
-        /// Transaction 3 of 4 cannot pay. The block is rejected and nothing it did is
-        /// left behind. A second block with only the valid transactions is accepted.
+        /// Transaction 3 of 4 is time-locked past this block, which makes the block
+        /// invalid (a transaction that only fails against the state is skipped
+        /// instead). The block is rejected and nothing it did is left behind. A
+        /// second block with only the valid transactions is accepted.
         fn failed_block_leaves_no_trace(storage: bool, sync: bool) {
             let dir = tempfile::tempdir().unwrap();
             let genesis = genesis_block();
             let mut chain = test_chain(storage.then(|| dir.path()), &genesis);
             let (alice, bob) = (address_of(&ALICE), address_of(&BOB));
             chain.set_balance(alice, 10 * FEE).unwrap();
-            // Enough for the value or the fee, not for both.
             chain.set_balance(bob, FEE + 50).unwrap();
 
             let good = vec![
@@ -1248,7 +1253,10 @@ mod tests {
                 transfer(&ALICE, RECEIVER, 200, 1),
                 transfer(&ALICE, RECEIVER, 300, 2),
             ];
-            let bad = transfer(&BOB, RECEIVER, 100, 0);
+            let bad = Transaction::new(bob, RECEIVER, 10, FEE, 0)
+                .with_execute_at_block(100)
+                .with_chain_id(11567)
+                .sign(&BOB);
             let watched = [alice, bob, RECEIVER, COINBASE];
             let before = snapshot(&chain, &watched);
 
@@ -1324,6 +1332,156 @@ mod tests {
         #[test]
         fn test_failed_block_leaves_no_trace_in_memory() {
             failed_block_leaves_no_trace(false, false);
+        }
+
+        /// D3b-1: a transaction that does not apply to the state (it cannot pay, or
+        /// its nonce is not the sender's next) is skipped. The block is kept, and the
+        /// skipped transaction changes nothing, pays no fee and gets no receipt.
+        fn failing_transaction_is_skipped(storage: bool, sync: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(storage.then(|| dir.path()), &genesis);
+            let (alice, bob) = (address_of(&ALICE), address_of(&BOB));
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            // Enough for the value or the fee, not for both.
+            chain.set_balance(bob, FEE + 50).unwrap();
+
+            let applied = vec![
+                transfer(&ALICE, RECEIVER, 100, 0),
+                transfer(&ALICE, RECEIVER, 200, 1),
+            ];
+            let cannot_pay = transfer(&BOB, RECEIVER, 100, 0);
+            let wrong_nonce = transfer(&ALICE, RECEIVER, 300, 5);
+            let block = block_on_top(
+                genesis.hash,
+                1,
+                vec![
+                    applied[0].clone(),
+                    cannot_pay.clone(),
+                    wrong_nonce.clone(),
+                    applied[1].clone(),
+                ],
+            );
+            let block = if sync {
+                let block = seal(&chain, block);
+                assert!(block_on(chain.add_block_for_sync(block.clone())).unwrap());
+                block
+            } else {
+                block_on(chain.add_block(block.clone())).unwrap();
+                block
+            };
+
+            let (reward, share, burned) = reward_and_split();
+            assert!(chain.has_block_hash(&block.hash));
+            assert_eq!(chain.get_balance(alice), 10 * FEE - 300 - 2 * FEE);
+            assert_eq!(chain.get_nonce(alice), 2);
+            assert_eq!(chain.get_balance(bob), FEE + 50);
+            assert_eq!(chain.get_nonce(bob), 0);
+            assert_eq!(chain.get_balance(RECEIVER), 300);
+            assert_eq!(chain.get_balance(COINBASE), reward + 2 * share);
+            assert_eq!(chain.get_total_fees_burned(), 2 * burned);
+            for tx in &applied {
+                assert!(chain.get_transaction_by_hash(&tx.hash).is_some());
+            }
+            for tx in [&cannot_pay, &wrong_nonce] {
+                assert!(chain.get_transaction_by_hash(&tx.hash).is_none());
+            }
+            if chain.database().is_some() {
+                for tx in &applied {
+                    assert!(chain.get_tx_receipt(&tx.hash).unwrap().success);
+                }
+                for tx in [&cannot_pay, &wrong_nonce] {
+                    assert!(chain.get_tx_receipt(&tx.hash).is_none());
+                }
+                let undo = chain.get_block_undo(&block.hash).unwrap();
+                assert_eq!(undo.tx_hashes, vec![applied[0].hash, applied[1].hash]);
+            }
+        }
+
+        #[test]
+        fn test_failing_transaction_is_skipped_local() {
+            failing_transaction_is_skipped(true, false);
+        }
+
+        #[test]
+        fn test_failing_transaction_is_skipped_sync() {
+            failing_transaction_is_skipped(true, true);
+        }
+
+        #[test]
+        fn test_failing_transaction_is_skipped_in_memory() {
+            failing_transaction_is_skipped(false, false);
+        }
+
+        /// D3b-1: two sibling blocks that carry the same transaction, as two miners
+        /// sharing a pool produce, are both kept in either arrival order. Before, the
+        /// second to arrive was rejected whole, so two nodes could keep opposite
+        /// siblings and refuse each other's later blocks. The transaction applies
+        /// once, and here both orders end with the same balances.
+        #[test]
+        fn test_sibling_blocks_with_the_same_transaction_are_both_kept() {
+            let genesis = genesis_block();
+            let alice = address_of(&ALICE);
+            let shared = transfer(&ALICE, RECEIVER, 100, 0);
+            let next = transfer(&ALICE, RECEIVER, 200, 1);
+            let sealer = test_chain(None, &genesis);
+            let x = seal(&sealer, block_on_top(genesis.hash, 1, vec![shared.clone()]));
+            let y = seal(
+                &sealer,
+                block_on_top(genesis.hash, 1, vec![shared.clone(), next.clone()]),
+            );
+            let (reward, share, burned) = reward_and_split();
+
+            let mut dirs = Vec::new();
+            let mut chains = Vec::new();
+            for order in [[&x, &y], [&y, &x]] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                chain.set_balance(alice, 10 * FEE).unwrap();
+                for block in order {
+                    assert!(block_on(chain.add_block_for_sync(block.clone())).unwrap());
+                }
+                assert!(chain.has_block_hash(&x.hash) && chain.has_block_hash(&y.hash));
+                assert_eq!(chain.get_nonce(alice), 2);
+                assert_eq!(chain.get_balance(alice), 10 * FEE - 300 - 2 * FEE);
+                assert_eq!(chain.get_balance(RECEIVER), 300);
+                assert_eq!(chain.get_balance(COINBASE), 2 * reward + 2 * share);
+                assert_eq!(chain.get_total_fees_burned(), 2 * burned);
+                assert!(chain.get_tx_receipt(&shared.hash).unwrap().success);
+                assert!(chain.get_tx_receipt(&next.hash).unwrap().success);
+                // The shared transaction belongs to the block that applied it.
+                let first = order[0].hash;
+                let (holder, _, _) = chain.get_transaction_by_hash(&shared.hash).unwrap();
+                assert_eq!(holder.hash, first);
+                dirs.push(dir);
+                chains.push(chain);
+            }
+
+            // x then y: y skipped its copy of the shared transaction, so undoing y
+            // leaves the receipt x wrote. Undo goes newest first only.
+            let chain = &mut chains[0];
+            assert_eq!(
+                chain.get_block_undo(&y.hash).unwrap().tx_hashes,
+                vec![next.hash]
+            );
+            assert_eq!(chain.last_applied_block().unwrap(), Some((2, y.hash)));
+            assert!(block_on(chain.undo_block(&x.hash)).is_err());
+            block_on(chain.undo_block(&y.hash)).unwrap();
+            assert_eq!(chain.last_applied_block().unwrap(), Some((1, x.hash)));
+            assert_eq!(chain.get_nonce(alice), 1);
+            assert!(chain.get_tx_receipt(&shared.hash).unwrap().success);
+            assert!(chain.get_tx_receipt(&next.hash).is_none());
+            block_on(chain.undo_block(&x.hash)).unwrap();
+            assert_eq!(chain.get_nonce(alice), 0);
+            assert!(chain.get_tx_receipt(&shared.hash).is_none());
+            assert_eq!(chain.last_applied_block().unwrap(), Some((0, genesis.hash)));
+
+            // y then x: x applied nothing.
+            assert!(chains[1]
+                .get_block_undo(&x.hash)
+                .unwrap()
+                .tx_hashes
+                .is_empty());
         }
 
         /// A call that reverts does not reject the block: the sender pays the fee, the
@@ -1640,7 +1798,7 @@ mod tests {
 
         /// A sponsor's daily cap counts what earlier transactions of the same block
         /// charged it. Two sponsored transactions that each fit the cap, and together
-        /// exceed it, cannot both be in one block.
+        /// exceed it, cannot both apply in one block: the second is skipped.
         #[test]
         fn test_sponsor_cap_counts_spends_earlier_in_the_block() {
             let genesis = genesis_block();
@@ -1668,18 +1826,16 @@ mod tests {
             // Each one alone is within the cap.
             for tx in [&first, &second] {
                 let _guard = OverlayGuard::begin(&chain.block_overlay);
-                block_on(chain.execute_transaction_in_block(tx, &block)).unwrap();
+                assert!(block_on(chain.execute_transaction_in_block(tx, &block)).unwrap());
             }
 
-            // In one block the second is refused, which rejects the block.
+            // In one block the second would pass the cap, so it is skipped: only the
+            // first fee is charged and Bob's nonce does not move.
             let guard = OverlayGuard::begin(&chain.block_overlay);
-            block_on(chain.execute_transaction_in_block(&first, &block)).unwrap();
-            let err = block_on(chain.execute_transaction_in_block(&second, &block)).unwrap_err();
-            assert!(
-                err.to_string().contains("daily spend limit"),
-                "unexpected error: {}",
-                err
-            );
+            assert!(block_on(chain.execute_transaction_in_block(&first, &block)).unwrap());
+            assert!(!block_on(chain.execute_transaction_in_block(&second, &block)).unwrap());
+            assert_eq!(chain.get_balance(sponsor), 9 * FEE);
+            assert_eq!(chain.get_nonce(address_of(&BOB)), 0);
             drop(guard);
             assert_eq!(chain.get_balance(sponsor), 10 * FEE);
             let spent = |chain: &Blockchain| {
@@ -1695,7 +1851,7 @@ mod tests {
             // the block is committed and accepted, and undoing the block takes it off.
             let block = block_on_top(genesis.hash, 1, vec![first.clone()]);
             let guard = OverlayGuard::begin(&chain.block_overlay);
-            block_on(chain.execute_transaction_in_block(&first, &block)).unwrap();
+            assert!(block_on(chain.execute_transaction_in_block(&first, &block)).unwrap());
             let (undo, effects) =
                 block_on(chain.commit_block_state(&block, guard.finish())).unwrap();
             assert_eq!(spent(&chain), 0);

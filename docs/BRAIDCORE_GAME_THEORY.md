@@ -735,7 +735,7 @@ pub const MAX_STREAM_C_POOL_SIZE: usize = 10_000;  // 10% of global
 |---------------|------------|----------|--------|
 | Block number exhaustion | `MAX_BLOCK_NUMBER_GAP` reset | `mining.rs:2516,2587-2592` | ✅ Implemented |
 | Stale reservations | Periodic cleanup (60s timeout) | `mining.rs:343-367` | ✅ Implemented |
-| Double-spend in DAG | `spent_outputs` tracking | `blockchain/mod.rs:481-510` | ✅ Implemented |
+| Double-spend in DAG | Exact-nonce rule; a conflicting copy in a sibling block is skipped (D3b-1, `POST_QUANTUM_THREAT_MODEL.md` D3) | `blockchain/mod.rs` `execute_transaction_in_block` | ✅ Implemented |
 | Transaction duplication | `in_flight_txs` + `pool_tx_hashes` | `mining.rs:465-472` | ✅ Implemented |
 | GhostDAG memory growth | Hybrid storage + pruning | `consensus/mod.rs:92-96` | ✅ Implemented |
 | TOCTOU race condition | `BLOCK_PROCESSING_LOCK` | `blockchain/mod.rs:51-55` | ✅ Implemented |

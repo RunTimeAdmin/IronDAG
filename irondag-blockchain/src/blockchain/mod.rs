@@ -63,7 +63,7 @@ use crate::storage::{make_key, Database};
 use crate::types::{Address, StreamType, DEFAULT_CHAIN_ID};
 use dashmap::DashMap; // Lock-free concurrent map
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock; // For fine-grained locking
@@ -82,9 +82,6 @@ const MAX_TX_VALUE: u128 = u128::MAX / 2;
 
 /// Maximum gas limit per transaction (30M gas)
 const MAX_GAS_LIMIT: u64 = 30_000_000;
-
-/// Finality depth for spent outputs pruning (blocks older than this are considered final)
-const FINALITY_DEPTH: u64 = 100;
 
 /// Persisted receipt for a processed transaction.
 /// Stored in sled under RECEIPT key prefix, indexed by tx hash.
@@ -132,16 +129,6 @@ pub struct Blockchain {
     // Lock-free cached total transaction count (updated on add_block)
     // Eliminates O(n) iteration in get_dag_stats() over the full block vec
     cached_total_tx_count: Arc<AtomicU64>,
-
-    // Transaction replay protection: recent transaction hashes
-    // Each entry in the VecDeque is a Vec of tx hashes from one block
-    // Pruned when older than 1000 blocks to prevent unbounded growth
-    recent_tx_hashes: Arc<RwLock<VecDeque<Vec<[u8; 32]>>>>,
-
-    // DAG double-spend detection: tracks which (address, nonce) pairs have been spent
-    // Maps (address, nonce) -> (block_hash, block_number) for conflict detection
-    // Pruned after FINALITY_DEPTH blocks to prevent unbounded growth
-    spent_outputs: Arc<RwLock<HashMap<(Address, u64), (crate::types::Hash, u64)>>>,
 
     // Verkle tree for stateless mode
     verkle_state: Option<crate::verkle::VerkleState>,
@@ -293,8 +280,6 @@ impl Blockchain {
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
-            recent_tx_hashes: Arc::new(RwLock::new(VecDeque::new())),
-            spent_outputs: Arc::new(RwLock::new(HashMap::new())),
             verkle_state: None,
             block_overlay: overlay::OverlaySlot::default(),
             evm_enabled: false,
@@ -347,8 +332,6 @@ impl Blockchain {
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
-            recent_tx_hashes: Arc::new(RwLock::new(VecDeque::new())),
-            spent_outputs: Arc::new(RwLock::new(HashMap::new())),
             verkle_state: Some(crate::verkle::VerkleState::new()),
             block_overlay: overlay::OverlaySlot::default(),
             evm_enabled: false,
@@ -422,8 +405,6 @@ impl Blockchain {
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
-            recent_tx_hashes: Arc::new(RwLock::new(VecDeque::new())),
-            spent_outputs: Arc::new(RwLock::new(HashMap::new())),
             verkle_state: None,
             block_overlay: overlay::OverlaySlot::default(),
             evm_enabled: false,
@@ -497,8 +478,6 @@ impl Blockchain {
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
-            recent_tx_hashes: Arc::new(RwLock::new(VecDeque::new())),
-            spent_outputs: Arc::new(RwLock::new(HashMap::new())),
             verkle_state: Some(crate::verkle::VerkleState::new()),
             block_overlay: overlay::OverlaySlot::default(),
             evm_enabled: false,
@@ -571,80 +550,6 @@ impl Blockchain {
         self.blocks.blocking_write()
     }
 
-    fn recent_tx_hashes_read(&self) -> tokio::sync::RwLockReadGuard<'_, VecDeque<Vec<[u8; 32]>>> {
-        if let Ok(guard) = self.recent_tx_hashes.try_read() {
-            return guard;
-        }
-
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if matches!(
-                handle.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::MultiThread
-            ) {
-                return tokio::task::block_in_place(|| self.recent_tx_hashes.blocking_read());
-            }
-        }
-
-        self.recent_tx_hashes.blocking_read()
-    }
-
-    fn recent_tx_hashes_write(&self) -> tokio::sync::RwLockWriteGuard<'_, VecDeque<Vec<[u8; 32]>>> {
-        if let Ok(guard) = self.recent_tx_hashes.try_write() {
-            return guard;
-        }
-
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if matches!(
-                handle.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::MultiThread
-            ) {
-                return tokio::task::block_in_place(|| self.recent_tx_hashes.blocking_write());
-            }
-        }
-
-        self.recent_tx_hashes.blocking_write()
-    }
-
-    /// Read lock for spent_outputs (DAG double-spend detection)
-    fn spent_outputs_read(
-        &self,
-    ) -> tokio::sync::RwLockReadGuard<'_, HashMap<(Address, u64), (crate::types::Hash, u64)>> {
-        if let Ok(guard) = self.spent_outputs.try_read() {
-            return guard;
-        }
-
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if matches!(
-                handle.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::MultiThread
-            ) {
-                return tokio::task::block_in_place(|| self.spent_outputs.blocking_read());
-            }
-        }
-
-        self.spent_outputs.blocking_read()
-    }
-
-    /// Write lock for spent_outputs (DAG double-spend detection)
-    fn spent_outputs_write(
-        &self,
-    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<(Address, u64), (crate::types::Hash, u64)>> {
-        if let Ok(guard) = self.spent_outputs.try_write() {
-            return guard;
-        }
-
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if matches!(
-                handle.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::MultiThread
-            ) {
-                return tokio::task::block_in_place(|| self.spent_outputs.blocking_write());
-            }
-        }
-
-        self.spent_outputs.blocking_write()
-    }
-
     /// Helper for ghostdag write lock - handles both sync and async contexts
     fn with_ghostdag_write<F, R>(&self, f: F) -> Option<R>
     where
@@ -673,81 +578,28 @@ impl Blockchain {
         Some(f(&mut ghostdag.blocking_write()))
     }
 
-    /// Read from the overlay of the block being executed. `None` when no block is
-    /// executing or the overlay has no entry.
-    fn overlay_read<R>(&self, f: impl FnOnce(&overlay::BlockOverlay) -> Option<R>) -> Option<R> {
-        self.block_overlay.lock().as_ref().and_then(f)
+    /// Read from the overlay of the block being executed: the open transaction's
+    /// writes first, then the block's. `None` when no block is executing or the
+    /// overlay has no entry.
+    fn overlay_read<R>(&self, f: impl Fn(&overlay::BlockOverlay) -> Option<R>) -> Option<R> {
+        self.block_overlay.lock().as_ref().and_then(|o| o.read(f))
     }
 
-    /// Write to the overlay of the block being executed. State is only written
-    /// while a block executes, so the overlay is always there.
+    /// Write to the overlay of the block being executed, into the open transaction's
+    /// layer if there is one. State is only written while a block executes, so the
+    /// overlay is always there.
     fn with_overlay<R>(&self, f: impl FnOnce(&mut overlay::BlockOverlay) -> R) -> R {
         let mut slot = self.block_overlay.lock();
-        f(slot.as_mut().expect("state write outside block execution"))
+        f(slot
+            .as_mut()
+            .expect("state write outside block execution")
+            .top_mut())
     }
 
-    /// Rollback spent_outputs entries for a specific block (used during reorg)
-    /// Removes all (address, nonce) entries that were recorded in the given block
-    pub fn rollback_spent_outputs(&self, block_hash: &crate::types::Hash) {
-        let mut spent = self.spent_outputs_write();
-        let before_count = spent.len();
-        spent.retain(|_, (hash, _)| hash != block_hash);
-        let after_count = spent.len();
-        if before_count != after_count {
-            debug!(
-                "Rolled back spent_outputs for block {}: removed {} entries",
-                hex::encode(block_hash),
-                before_count - after_count
-            );
-        }
-    }
-
-    /// Prune spent_outputs entries older than FINALITY_DEPTH blocks
-    pub fn prune_spent_outputs(&self, current_height: u64) {
-        if current_height <= FINALITY_DEPTH {
-            return;
-        }
-        let cutoff = current_height - FINALITY_DEPTH;
-        let mut spent = self.spent_outputs_write();
-        let before_count = spent.len();
-        spent.retain(|_, (_, block_num)| *block_num > cutoff);
-        let after_count = spent.len();
-        if before_count != after_count {
-            debug!(
-                "Pruned spent_outputs: removed {} entries older than block {}",
-                before_count - after_count,
-                cutoff
-            );
-        }
-    }
-
-    /// Check if a transaction would cause a double-spend
-    /// Returns Ok(()) if no conflict, Err if double-spend detected
-    fn check_double_spend(
-        &self,
-        tx: &Transaction,
-        current_block_hash: &crate::types::Hash,
-    ) -> crate::error::BlockchainResult<()> {
-        let spent = self.spent_outputs_read();
-        if let Some((existing_block_hash, _)) = spent.get(&(tx.from, tx.nonce)) {
-            // Same (address, nonce) was spent in another block
-            if existing_block_hash != current_block_hash {
-                warn!(
-                    "Double-spend detected: address={}, nonce={}, existing_block={}, new_block={}",
-                    hex::encode(tx.from),
-                    tx.nonce,
-                    hex::encode(existing_block_hash),
-                    hex::encode(current_block_hash)
-                );
-                return Err(crate::error::BlockchainError::InvalidTransaction(format!(
-                    "Double-spend detected: (address={}, nonce={}) already spent in block {}",
-                    hex::encode(tx.from),
-                    tx.nonce,
-                    hex::encode(existing_block_hash)
-                )));
-            }
-        }
-        Ok(())
+    /// Act on the whole overlay of the block being executed (not just the top layer).
+    fn with_block_overlay<R>(&self, f: impl FnOnce(&mut overlay::BlockOverlay) -> R) -> R {
+        let mut slot = self.block_overlay.lock();
+        f(slot.as_mut().expect("overlay used outside block execution"))
     }
 
     /// Load blocks and state from storage
@@ -1065,10 +917,14 @@ impl Blockchain {
         blocks_data.block_hashes.insert(block.hash);
         blocks_data.block_by_hash.insert(block.hash, block_idx);
         blocks_data.block_by_number.insert(block_number, block_idx);
+        // Only transactions that applied are indexed. A skipped one, such as a copy
+        // of a transaction a sibling block already applied, belongs to that block.
         for (tx_idx, tx) in block.transactions.iter().enumerate() {
-            blocks_data.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
+            if undo.tx_hashes.contains(&tx.hash) {
+                blocks_data.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
+            }
         }
-        let block_tx_count = block.transactions.len() as u64;
+        let block_tx_count = undo.tx_hashes.len() as u64;
         blocks_data.blocks.push(block);
         drop(blocks_data); // Release write lock immediately
 
@@ -1078,8 +934,6 @@ impl Blockchain {
             .fetch_max(block_number, Ordering::Release);
         self.cached_total_tx_count
             .fetch_add(block_tx_count, Ordering::Relaxed);
-
-        self.prune_spent_outputs(block_number);
 
         // Apply any governance actions scheduled at this block height. The scheduler
         // lives in memory and is not part of the atomic commit or the undo record.
@@ -1224,9 +1078,11 @@ impl Blockchain {
             }
         }
 
-        // Record what each key held before the block.
+        // Record what each key held before the block. Every transaction that applied
+        // wrote a receipt; skipped ones wrote nothing.
         let mut undo = BlockUndo {
-            tx_hashes: block.transactions.iter().map(|tx| tx.hash).collect(),
+            tx_hashes: overlay.receipts.iter().map(|(hash, _)| *hash).collect(),
+            applied_seq: self.next_applied_seq()?,
             burned_fees: overlay.burned_fees,
             pool_deposits: pool_deposits.clone(),
             sponsor_spends: overlay.sponsor_spends.clone(),
@@ -1275,6 +1131,10 @@ impl Blockchain {
                 make_key(key_prefix::BLOCK_UNDO, &block.hash.0),
                 bincode::serialize(&undo)?,
             );
+            batch.put_raw(
+                make_key(key_prefix::APPLIED_BLOCK, &undo.applied_seq.to_be_bytes()),
+                block.hash.0.to_vec(),
+            );
             batch
                 .put_block(block)
                 .map_err(crate::error::BlockchainError::Serialization)?;
@@ -1301,24 +1161,6 @@ impl Blockchain {
             }
         }
         *burned_total = burned_total.saturating_add(overlay.burned_fees);
-        {
-            let mut spent = self.spent_outputs_write();
-            for key in overlay.spent_outputs {
-                spent.insert(key, (block.hash, block.header.block_number));
-            }
-        }
-
-        // Record tx hashes for replay protection and prune old entries
-        {
-            let mut recent_hashes = self.recent_tx_hashes_write();
-            recent_hashes.push_back(undo.tx_hashes.iter().map(|hash| hash.0).collect());
-
-            // Prune entries older than 1000 blocks (prevent unbounded growth)
-            const MAX_RECENT_BLOCKS: usize = 1000;
-            while recent_hashes.len() > MAX_RECENT_BLOCKS {
-                recent_hashes.pop_front();
-            }
-        }
 
         let effects = overlay::BlockEffects {
             sponsor_spends: overlay.sponsor_spends,
@@ -1357,6 +1199,35 @@ impl Blockchain {
         }
     }
 
+    /// The last entry of the applied-block log: the sequence number and hash of the
+    /// block whose state was committed most recently and not undone. `None` with no
+    /// database or an empty log.
+    pub fn last_applied_block(
+        &self,
+    ) -> crate::error::BlockchainResult<Option<(u64, crate::types::Hash)>> {
+        let Some(db) = &self.database else {
+            return Ok(None);
+        };
+        let prefix = make_key(crate::storage::key_prefix::APPLIED_BLOCK, &[]);
+        let Some((key, value)) = db.last_with_prefix(&prefix)? else {
+            return Ok(None);
+        };
+        let seq: [u8; 8] = key[prefix.len()..].try_into().map_err(|_| {
+            crate::error::BlockchainError::Storage("Malformed applied-block key".to_string())
+        })?;
+        let hash: [u8; 32] = value.as_slice().try_into().map_err(|_| {
+            crate::error::BlockchainError::Storage("Malformed applied-block entry".to_string())
+        })?;
+        Ok(Some((u64::from_be_bytes(seq), crate::types::Hash(hash))))
+    }
+
+    /// Sequence number for the next block appended to the applied-block log.
+    fn next_applied_seq(&self) -> crate::error::BlockchainResult<u64> {
+        Ok(self
+            .last_applied_block()?
+            .map_or(0, |(seq, _)| seq.saturating_add(1)))
+    }
+
     /// The undo record of a committed block, if one is stored.
     pub fn get_block_undo(&self, block_hash: &crate::types::Hash) -> Option<BlockUndo> {
         let db = self.database.as_ref()?;
@@ -1371,14 +1242,14 @@ impl Blockchain {
     /// item D3a; D3b uses this for reorgs).
     ///
     /// Balances, nonces, contract code and storage go back to their values before
-    /// the block. The block's receipts and its undo record are removed, its fees
-    /// come off the burned total, and its transactions leave the double-spend map
-    /// and the replay window. Its privacy pool deposits are removed from the pool
-    /// and its sponsor spends come off the sponsors' windows. The block itself
-    /// stays stored.
+    /// the block. The block's receipts, its undo record and its applied-block log
+    /// entry are removed, and its fees come off the burned total. Its privacy pool
+    /// deposits are removed from the pool and its sponsor spends come off the
+    /// sponsors' windows. The block itself stays stored.
     ///
-    /// Blocks must be undone newest first. The call fails, and changes nothing, if
-    /// a key no longer holds the value this block wrote.
+    /// Blocks must be undone newest first. The call fails, and changes nothing,
+    /// unless the block is the last entry of the applied-block log and every key
+    /// still holds the value this block wrote.
     ///
     /// Not reverted: governance actions, which live in memory only.
     pub async fn undo_block(
@@ -1417,7 +1288,18 @@ impl Blockchain {
             None
         };
 
-        // Refuse unless every key still holds what this block wrote.
+        // Refuse unless this is the most recently applied block (D3b-1) ...
+        if self.database.is_some() {
+            let last = self.last_applied_block()?;
+            if last != Some((undo.applied_seq, *block_hash)) {
+                return Err(crate::error::BlockchainError::Storage(format!(
+                    "Cannot undo block {}: it is not the most recently applied block",
+                    block_hash
+                )));
+            }
+        }
+
+        // ... and every key still holds what this block wrote.
         let mut current = true;
         for (address, _, new) in &undo.balances {
             current &= self.committed_balance(address)?.unwrap_or(0) == *new;
@@ -1472,6 +1354,10 @@ impl Blockchain {
                 batch.remove_raw(make_key(key_prefix::RECEIPT, &tx_hash.0));
             }
             batch.remove_raw(make_key(key_prefix::BLOCK_UNDO, &block_hash.0));
+            batch.remove_raw(make_key(
+                key_prefix::APPLIED_BLOCK,
+                &undo.applied_seq.to_be_bytes(),
+            ));
             db.commit_batch(batch)?;
         }
 
@@ -1505,17 +1391,6 @@ impl Blockchain {
             }
         }
         *burned_total = burned_total.saturating_sub(undo.burned_fees);
-        self.rollback_spent_outputs(block_hash);
-        {
-            let block_txs: Vec<[u8; 32]> = undo.tx_hashes.iter().map(|hash| hash.0).collect();
-            let mut recent_hashes = self.recent_tx_hashes_write();
-            if let Some(position) = recent_hashes
-                .iter()
-                .rposition(|hashes| *hashes == block_txs)
-            {
-                recent_hashes.remove(position);
-            }
-        }
         if effects_applied {
             if let Some(pool) = privacy_pool.as_mut() {
                 for commitment in &undo.pool_deposits {
@@ -2277,7 +2152,14 @@ impl Blockchain {
 
     /// Validate and process all transactions in the block, then pay the coinbase.
     /// All writes go to the block overlay (D3a).
-    /// A transaction that cannot be executed is reported as `TransactionFailed`.
+    ///
+    /// A transaction that fails against the state (wrong nonce, not enough balance,
+    /// an EVM error) is skipped: it changes nothing and the block stays valid
+    /// (D3b-1). Which transactions apply then depends only on the state the block
+    /// executes on, not on whether a sibling block reached this node first.
+    /// A transaction that is invalid on its own (signature, chain ID, bounds, a time
+    /// lock the block has not reached) makes the block invalid and is reported as
+    /// `TransactionFailed`.
     ///
     /// Recurring payments are not executed here or anywhere else: their schedules
     /// are registered over RPC on one node, so running them in a block would give
@@ -2320,13 +2202,18 @@ impl Blockchain {
                 })?;
         }
 
+        let mut applied = Vec::with_capacity(block.transactions.len());
         for (index, tx) in block.transactions.iter().enumerate() {
-            self.execute_transaction_in_block(tx, block)
+            if self
+                .execute_transaction_in_block(tx, block)
                 .await
-                .map_err(|e| Self::transaction_failed(index, tx, e))?;
+                .map_err(|e| Self::transaction_failed(index, tx, e))?
+            {
+                applied.push(tx);
+            }
         }
 
-        self.credit_coinbase(block);
+        self.credit_coinbase(block, &applied);
 
         Ok(())
     }
@@ -2345,12 +2232,12 @@ impl Blockchain {
     }
 
     /// Validate one transaction of `block` against the state left by the ones before
-    /// it, then execute it into the block overlay.
+    /// it, then execute it into the block overlay. Returns whether it applied.
     async fn execute_transaction_in_block(
         &mut self,
         tx: &Transaction,
         block: &Block,
-    ) -> crate::error::BlockchainResult<()> {
+    ) -> crate::error::BlockchainResult<bool> {
         let current_block = block.header.block_number;
         let current_timestamp = block.header.timestamp;
 
@@ -2363,11 +2250,10 @@ impl Blockchain {
             ));
         }
 
-        // DAG DOUBLE-SPEND DETECTION: Check for conflicting (address, nonce) pairs
-        self.check_double_spend(tx, &block.hash)?;
-
-        // Privacy/multisig txs: full validation (stateless + stateful).
-        // Regular txs: stateful-only, stateless was done in parallel above.
+        // Privacy/multisig txs: full validation (stateless + stateful). They keep the
+        // D3a rule: any failure makes the block invalid.
+        // Regular txs: stateful-only, stateless was done in parallel above. They run
+        // in a layer of their own and are skipped if they fail.
         let is_special = tx.multisig_signatures.is_some() || {
             #[cfg(feature = "privacy")]
             {
@@ -2382,34 +2268,55 @@ impl Blockchain {
         if is_special {
             self.validate_transaction(tx, current_block, current_timestamp)
                 .await?;
+            self.process_transaction(tx, block).await?;
         } else {
-            self.validate_tx_stateful_only(tx, current_block).await?;
+            self.with_block_overlay(|o| o.begin_tx());
+            match self.apply_regular_transaction(tx, block).await {
+                Ok(()) => self.with_block_overlay(|o| o.apply_tx()),
+                Err(reason) => {
+                    self.with_block_overlay(|o| o.discard_tx());
+                    debug!(
+                        tx = %tx.hash,
+                        block = %block.hash,
+                        %reason,
+                        "Transaction skipped: it does not apply to the state"
+                    );
+                    return Ok(false);
+                }
+            }
         }
 
-        self.process_transaction(tx, block).await?;
+        // The sponsor's rolling spend window is updated when the block commits.
+        if let Some(sponsor) = tx.sponsor {
+            self.with_overlay(|o| o.sponsor_spends.push((sponsor, tx.fee)));
+        }
 
-        // Recorded in the double-spend map, and the sponsor's rolling spend window
-        // updated, when the block commits.
-        self.with_overlay(|o| {
-            o.spent_outputs.push((tx.from, tx.nonce));
-            if let Some(sponsor) = tx.sponsor {
-                o.sponsor_spends.push((sponsor, tx.fee));
-            }
-        });
+        Ok(true)
+    }
 
-        Ok(())
+    /// Check a regular transaction against the current state and execute it. Its
+    /// writes go to the open transaction layer.
+    async fn apply_regular_transaction(
+        &mut self,
+        tx: &Transaction,
+        block: &Block,
+    ) -> crate::error::BlockchainResult<()> {
+        self.validate_tx_stateful_only(tx, block.header.block_number)
+            .await?;
+        self.process_transaction(tx, block).await
     }
 
     /// Pay the block reward and the coinbase share of fees to `header.coinbase`, and
     /// count the rest of the fees as burned (D2). Every node does this while executing
     /// the block, so balances agree across nodes. Genesis pays nothing.
-    fn credit_coinbase(&self, block: &Block) {
+    /// Only `applied` transactions count: a skipped one paid no fee.
+    fn credit_coinbase(&self, block: &Block, applied: &[&Transaction]) {
         let header = &block.header;
         if header.block_number == 0 {
             return;
         }
         let (mut coinbase_fees, mut burned) = (0u128, 0u128);
-        for tx in &block.transactions {
+        for tx in applied {
             let (share, burn) =
                 crate::mining::split_transaction_fee(tx.fee, header.base_fee_per_gas, tx.gas_limit);
             coinbase_fees = coinbase_fees.saturating_add(share);
@@ -2545,15 +2452,10 @@ impl Blockchain {
             // What earlier transactions of this block charged the sponsor is still in
             // the overlay, not in the registry's spend window. Count it against the cap.
             let pending_spend = self
-                .overlay_read(|o| {
-                    Some(
-                        o.sponsor_spends
-                            .iter()
-                            .filter(|(s, _)| s == sponsor)
-                            .fold(0u128, |sum, (_, fee)| sum.saturating_add(*fee)),
-                    )
-                })
-                .unwrap_or(0);
+                .block_overlay
+                .lock()
+                .as_ref()
+                .map_or(0, |o| o.sponsor_spend(sponsor));
             self.sponsor_registry
                 .check(sponsor, &tx.from, tx.fee, pending_spend, current_block)
                 .map_err(|e| {
@@ -3128,19 +3030,8 @@ impl Blockchain {
         tx: &Transaction,
         block: &Block,
     ) -> crate::error::BlockchainResult<()> {
-        // === REPLAY PROTECTION: Check for duplicate transaction hash ===
-        {
-            let recent_hashes = self.recent_tx_hashes_read();
-            let tx_hash = tx.hash;
-            // Check if this tx hash has already been processed
-            for block_hashes in recent_hashes.iter() {
-                if block_hashes.contains(&tx_hash.0) {
-                    return Err(crate::error::BlockchainError::InvalidTransaction(
-                        "Transaction already processed (replay detected)".to_string(),
-                    ));
-                }
-            }
-        }
+        // Replay protection is the nonce: a transaction applies only at its sender's
+        // current nonce, which then advances, and its hash commits to the chain ID.
 
         // Handle privacy transactions differently
         #[cfg(feature = "privacy")]
@@ -3574,6 +3465,20 @@ impl Blockchain {
         let len = blocks_data.blocks.len();
         let start = len.saturating_sub(n);
         blocks_data.blocks[start..].to_vec()
+    }
+
+    /// Whether the transaction applied in this block. A transaction a block skipped
+    /// is not indexed under it (D3b-1).
+    pub fn transaction_applied_in(
+        &self,
+        tx_hash: &crate::types::Hash,
+        block_hash: &crate::types::Hash,
+    ) -> bool {
+        let blocks_data = self.blocks_read();
+        blocks_data
+            .tx_by_hash
+            .get(tx_hash)
+            .is_some_and(|&(block_idx, _)| blocks_data.blocks[block_idx].hash == *block_hash)
     }
 
     /// Get transaction by hash — O(1) via index.
