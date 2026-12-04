@@ -231,7 +231,7 @@ The Merkle root is domain separated: interior nodes hash with prefix `0x01`, odd
 - Target block time: 10 seconds (Stream A), 5 seconds (Stream B)
 - Required difficulty: LWMA over the 61 most recent same-stream blocks in the block's ancestry (`pow::lwma_next_difficulty`, `Blockchain::expected_difficulty`)
 - Solve times are clamped to 1 to 6 times the target; the starting values (512 for Stream A, 32 for Stream B) are also the floor
-- Miners cannot choose the value; a block declaring any other difficulty is rejected. When a node lacks the block's ancestry, it logs a warning and checks only the proof of work
+- Miners cannot choose the value; a block declaring any other difficulty is rejected. A peer block is checked only once all its parents are known (until then it is held as an orphan), and a block whose ancestry cannot be walked is rejected
 - A block's timestamp may not precede the median of its 11 most recent ancestors (`Blockchain::median_time_past`), and may be at most 15 seconds ahead of the receiving node's clock
 
 ---

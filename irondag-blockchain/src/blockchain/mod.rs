@@ -1457,43 +1457,43 @@ impl Blockchain {
         let blocks_data = self.blocks_read();
         let current_block_number = block.header.block_number;
 
-        // Accept if ANY parent is known and not too ancient.
-        // In a BlockDAG a block legitimately references multiple tips; a
-        // snapshot-synced node may only have a subset of them.
-        let mut any_valid_parent = false;
+        // Every parent must be known. Consensus rules that read the block's past
+        // (D1 difficulty, D8 median time past) cannot be checked without it, so a
+        // block with any unknown parent is an orphan until its parents arrive.
+        // At least one parent must also be recent (or genesis).
+        let mut any_recent_parent = false;
         for parent_hash in &block.header.parent_hashes {
             if !blocks_data.block_hashes.contains(parent_hash) {
-                continue; // Unknown parent — skip, not an error
+                warn!(
+                    "Block #{} rejected for now: parent {} is not known locally",
+                    block.header.block_number,
+                    hex::encode(&parent_hash.as_ref()[..8])
+                );
+                return Err(BlockValidationError::UnknownParent(hex::encode(
+                    parent_hash,
+                )));
             }
-
-            // Genesis parent is always valid regardless of age
-            if let Some(parent_block) = blocks_data.blocks.iter().find(|b| &b.hash == parent_hash) {
-                if parent_block.header.block_number == 0 {
-                    any_valid_parent = true;
-                    break;
+            match blocks_data.block_by_hash.get(parent_hash) {
+                Some(&idx) => {
+                    let parent_number = blocks_data.blocks[idx].header.block_number;
+                    if parent_number == 0
+                        || current_block_number.saturating_sub(parent_number) <= MAX_PARENT_AGE
+                    {
+                        any_recent_parent = true;
+                    }
                 }
-                let parent_age =
-                    current_block_number.saturating_sub(parent_block.header.block_number);
-                if parent_age <= MAX_PARENT_AGE {
-                    any_valid_parent = true;
-                    break;
-                }
-                // This particular parent is too ancient — keep looking
-            } else {
-                // Parent hash is in block_hashes but not in blocks vec
-                // (e.g. checkpoint installed directly) — accept it
-                any_valid_parent = true;
-                break;
+                // Known but not held in memory: treat as recent, as before
+                None => any_recent_parent = true,
             }
         }
 
-        if !any_valid_parent {
+        if !any_recent_parent {
             warn!(
-                "Block #{} rejected: no valid parent found (all parents unknown or too ancient)",
-                block.header.block_number
+                "Block #{} rejected: all parents are older than {} blocks",
+                block.header.block_number, MAX_PARENT_AGE
             );
             return Err(BlockValidationError::UnknownParent(
-                "no valid parent in local chain".to_string(),
+                "all parents are too old".to_string(),
             ));
         }
 
@@ -1598,11 +1598,12 @@ impl Blockchain {
             });
         }
 
-        self.check_median_time_past(block)
+        Ok(())
     }
 
     /// Reject a block timestamped before the median time past of its own ancestors
-    /// (D8). Skipped, with a warning, when the ancestry is not available locally.
+    /// (D8). A block whose ancestry is not available locally is rejected too: the rule
+    /// must never be skipped. Call after the parent check.
     fn check_median_time_past(&self, block: &Block) -> Result<(), BlockValidationError> {
         if block.header.block_number == 0 || block.header.parent_hashes.is_empty() {
             return Ok(());
@@ -1619,13 +1620,9 @@ impl Blockchain {
                 })
             }
             Some(_) => Ok(()),
-            None => {
-                warn!(
-                    "Block #{}: ancestry not available locally, median time past not checked",
-                    block.header.block_number
-                );
-                Ok(())
-            }
+            None => Err(BlockValidationError::UnknownParent(
+                "ancestry not available locally; median time past cannot be checked".to_string(),
+            )),
         }
     }
 
@@ -1722,6 +1719,9 @@ impl Blockchain {
 
         // 3. Validate parent hashes
         self.validate_parent_hashes_enhanced(block)?;
+
+        // 3b. Not before the median time past of its ancestors (D8; needs the parents)
+        self.check_median_time_past(block)?;
 
         // 4. Validate block number consistency
         self.validate_block_number(block)?;
@@ -1887,11 +1887,12 @@ impl Blockchain {
                 });
             }
             Some(_) => {}
-            None => warn!(
-                "Block #{}: ancestry not fully available locally (checkpoint sync); \
-                 difficulty rule not checked, proof of work still is",
-                block.header.block_number
-            ),
+            // Never accept a block whose difficulty rule cannot be evaluated.
+            None => {
+                return Err(BlockValidationError::UnknownParent(
+                    "ancestry not available locally; difficulty rule cannot be checked".to_string(),
+                ))
+            }
         }
         if !crate::pow::meets_difficulty(&block.hash, difficulty) {
             return Err(BlockValidationError::InsufficientProofOfWork { difficulty });

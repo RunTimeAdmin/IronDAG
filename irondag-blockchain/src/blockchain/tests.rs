@@ -390,6 +390,38 @@ mod tests {
     }
 
     #[test]
+    fn test_unknown_parent_cannot_skip_consensus_rules() {
+        let mut blockchain = Blockchain::new();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let g = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, now - 100);
+        let a1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamA, now - 50);
+        let a2 = local_block(&mut blockchain, vec![a1], 2, StreamType::StreamA, now - 49);
+        let unknown = crate::types::Hash([9u8; 32]);
+
+        // An easy block (difficulty 1, valid work and signature for it) that lists an
+        // unknown parent next to a known one. With part of its ancestry missing, the
+        // difficulty and median-time rules could not be evaluated and used to be skipped.
+        let mut block = Block::new(
+            BlockHeader::new(vec![a2, unknown], 3, StreamType::StreamA, 1, 1_000_000_000),
+            vec![],
+        );
+        block.hash = block.calculate_hash();
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        block.header.pq_signature = Some(
+            miner
+                .sign(&block.header.calculate_signing_hash())
+                .expect("ML-DSA signing"),
+        );
+        block.header.miner_pq_pubkey = Some(miner.public_key().to_vec());
+
+        assert_eq!(
+            blockchain.validate_block_enhanced(&block),
+            Err(BlockValidationError::UnknownParent(hex::encode(unknown)))
+        );
+        assert!(futures::executor::block_on(blockchain.add_block_for_sync(block)).is_err());
+    }
+
+    #[test]
     fn test_median_time_past_follows_ancestry() {
         let mut blockchain = Blockchain::new();
         let base = chrono::Utc::now().timestamp() as u64 - 1_000;
