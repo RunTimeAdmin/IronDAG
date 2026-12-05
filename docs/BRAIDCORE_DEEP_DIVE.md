@@ -1,5 +1,7 @@
 # BraidCore Mining Deep Dive Analysis
 
+> Historical document (early analysis of the BraidCore mining design). Parts are out of date: the issues it describes were addressed in later work, Stream C is removed, and Stream B uses B3MemHash. For current behaviour see README.md and docs/POST_QUANTUM_THREAT_MODEL.md.
+
 ## Executive Summary
 
 **CRITICAL FINDINGS**: The BraidCore mining implementation has fundamental architectural issues that cause blocks to hang and streams to compete without proper coordination. While single-stream mode works perfectly, multi-stream mode lacks a defined mechanism for stream coordination and block acceptance.

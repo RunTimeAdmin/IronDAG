@@ -158,8 +158,8 @@ IronDAG-wallet tx --hash 0xabcd...
 ### **Transaction Fees**
 
 - **Stream A:** 0.001 IronDAG (10s blocks)
-- **Stream B:** 0.001 IronDAG (1s blocks)
-- **Stream C:** 0.0001 IronDAG (100ms checkpoints)
+- **Stream B:** 0.001 IronDAG (5s blocks)
+- **Stream C:** removed; no longer produces blocks
 
 ---
 

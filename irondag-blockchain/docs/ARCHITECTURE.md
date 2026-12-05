@@ -30,12 +30,11 @@ graph TB
             MM["MiningManager"]
             SA["Stream A<br/>Blake3 PoW<br/>10s blocks, 50 IDAG"]
             SB["Stream B<br/>B3MemHash PoW<br/>5s blocks, 25 IDAG"]
-            SC["Stream C<br/>ZK Proof<br/>1s blocks, fees only"]
             POOL["Transaction Pool<br/>SegQueue (lock-free)<br/>100K capacity"]
         end
         
         subgraph "Network Layer"
-            NET["NetworkManager<br/>TCP P2P (port 8080)<br/>Ed25519 signed messages"]
+            NET["NetworkManager<br/>QUIC P2P (port 8080/udp)<br/>ML-DSA-65 node auth"]
             SYNC["Headers-First Sync<br/>Orphan Pool"]
             PEER["Peer Scoring<br/>Latency (median of 5)<br/>Rate limiting"]
         end
@@ -46,8 +45,8 @@ graph TB
         end
         
         subgraph "Cryptography"
-            PQC["Post-Quantum (FIPS 203/204/205)<br/>ML-DSA-65 signatures<br/>ML-KEM-768 key exchange*<br/>SLH-DSA alt signatures"]
-            ECDSA["ECDSA secp256k1<br/>EIP-155 signatures"]
+            PQC["Post-Quantum (FIPS 203/204/205)<br/>ML-DSA-65 signatures<br/>ML-KEM-768 gossip layer*<br/>SLH-DSA alt signatures"]
+            ECDSA["ECDSA secp256k1<br/>parsed at the RPC; consensus<br/>rejects ECDSA signatures"]
         end
     end
     
@@ -63,11 +62,9 @@ graph TB
     EVM --> PEVM
     
     STORE --> VERKLE
-    VERKLE --> |"State Proofs"| SC
     
     MM --> SA
     MM --> SB
-    MM --> SC
     MM --> POOL
     MM --> BC
     
@@ -85,7 +82,7 @@ graph TB
     NET --> PQC
 ```
 
-> **Note:** * ML-KEM-768 key exchange is feature-flagged (`--features kyber`). Uses the `ml-kem` crate (FIPS 203, pure Rust, all platforms). Includes HKDF domain separation and session caching. Capability advertised as `CAP_ML_KEM_768` in the P2P handshake bitmask.
+> **Note:** * The ML-KEM-768 layer is on by default (feature `kyber`). It uses the `ml-kem` crate (FIPS 203, pure Rust, all platforms), runs on stream 0x03 and encrypts gossip frames with AES-256-GCM under an HKDF-SHA256 key. It is not bound to the authenticated session and falls back to plaintext-over-TLS when a handshake fails or is throttled. The QUIC TLS key exchange is classical X25519. Peers are authenticated on the first stream (type 0x04) with ML-DSA-65 node keys.
 
 ---
 
@@ -101,7 +98,7 @@ flowchart LR
     end
     
     subgraph "2. Validation"
-        SIG["Signature Verify<br/>(ECDSA / Dilithium3)"]
+        SIG["Signature Verify<br/>(ML-DSA-65 / SLH-DSA only)"]
         NONCE["Nonce Check<br/>(sequential or queue)"]
         BAL["Balance Check<br/>(value + fee ≤ balance)"]
         GAS["Gas/Fee Check<br/>(gas_limit ≤ 30M, fee > 0)"]
@@ -161,7 +158,6 @@ graph TB
         
         A2["Block A2<br/>Stream A<br/>blue_score: 2"]
         B2["Block B2<br/>Stream B<br/>blue_score: 2"]
-        C1["Block C1<br/>Stream C<br/>blue_score: 2"]
         
         A3["Block A3<br/>Stream A<br/>blue_score: 3"]
         
@@ -170,10 +166,8 @@ graph TB
         A1 --> A2
         A1 --> B2
         B1 --> B2
-        B1 --> C1
         A2 --> A3
         B2 --> A3
-        C1 --> A3
     end
     
     subgraph "Ordering Algorithm"
@@ -199,7 +193,6 @@ graph TB
     style A3 fill:#4a9eff
     style B1 fill:#4a9eff
     style B2 fill:#4a9eff
-    style C1 fill:#ff6b6b
     style G fill:#50c878
 ```
 
@@ -227,14 +220,9 @@ graph TB
         SA_BLOCK["Max 10,000 TXs<br/>10s target block time<br/>Reward: 50 IDAG"]
     end
     
-    subgraph "Stream B - GPU-friendly (Active)"
+    subgraph "Stream B - B3MemHash (Active)"
         SB_MINE["B3MemHash PoW Loop"]
         SB_BLOCK["Max 5,000 TXs<br/>5s target block time<br/>Reward: 25 IDAG"]
-    end
-    
-    subgraph "Stream C - ZK (Experimental)"
-        SC_MINE["ZK Proof Generation"]
-        SC_BLOCK["Max 1,000 TXs<br/>1s target block time<br/>Reward: fees only"]
     end
     
     CHAN["mpsc Channel<br/>BlockSubmission"]
@@ -242,19 +230,15 @@ graph TB
     
     POOL --> SA_MINE
     POOL --> SB_MINE
-    POOL --> SC_MINE
     
     INFLIGHT --> SA_MINE
     INFLIGHT --> SB_MINE
-    INFLIGHT --> SC_MINE
     
     ALLOC --> SA_MINE
     ALLOC --> SB_MINE
-    ALLOC --> SC_MINE
     
     SA_MINE --> SA_BLOCK --> CHAN
     SB_MINE --> SB_BLOCK --> CHAN
-    SC_MINE --> SC_BLOCK --> CHAN
     
     CHAN --> PROC
     PROC --> |"Add to chain"| BC["Blockchain"]
@@ -274,10 +258,10 @@ sequenceDiagram
     participant C as Node C (Peer)
     
     Note over A,C: Connection & Handshake
-    A->>B: TCP Connect (port 8080)
+    A->>B: QUIC Connect (port 8080/udp)
     A->>B: Handshake { node_id, listen_addr, pub_key }
     B->>A: Handshake { node_id, listen_addr, pub_key }
-    Note over A,B: Session established (Ed25519 signed msgs)
+    Note over A,B: Auth stream (0x04): both sides sign with ML-DSA-65 node keys
     
     Note over A,C: Block Propagation (Gossip)
     A->>A: Mine block (Stream A, Blake3 PoW)
@@ -360,7 +344,7 @@ graph TB
 
 ---
 
-## Diagram 7: Verkle State Proofs and Stream C
+## Diagram 7: Verkle State Proofs
 
 Verkle trees provide the foundation for IronDAG's stateless verification architecture,
 enabling light clients to verify state transitions without storing the full blockchain state.
@@ -377,7 +361,7 @@ graph TB
 
     subgraph "Proof Consumers"
         LC["Light Client Proof<br/>(traditional verification)"]
-        ZK["Stream C ZK Input<br/>(public input to circuit)"]
+        ZK["ZK Circuit Input<br/>(privacy feature)"]
     end
 
     TX --> UPDATE
@@ -412,15 +396,16 @@ The `DualCommitment` structure bridges backward compatibility with ZK-friendly p
   with existing light client infrastructure. Used for standard state verification.
 
 - **KZG Polynomial Commitment**: Zero-knowledge-friendly commitment enabling efficient
-  in-circuit verification. Used by Stream C for ZK proof generation.
+  in-circuit verification.
 
 This dual approach allows the same Verkle tree to serve both traditional light clients
 and advanced ZK proving systems without maintaining separate data structures.
 
-### Stream C Integration
+### Stream C (removed)
 
-Stream C (ZK proof mining) uses Verkle state roots as public inputs to the
-`StateTransitionCircuit`. The integration flow:
+Stream C had no proof of work. It was removed: the node does not mine it and Stream C
+blocks are refused on every path. The Verkle state roots remain available as public
+inputs to the `StateTransitionCircuit` (feature `privacy`). The flow:
 
 1. **Pre-state Root**: Current state root before transaction execution (public input)
 2. **State Transition**: Transaction modifies balances, nonces, contract storage
@@ -444,7 +429,7 @@ each consuming constraints. KZG-based Verkle proofs achieve:
 - **MiMC hashing**: ~50 constraints per balance proof vs. thousands for Merkle
 
 This efficiency makes state proofs practical within the constraint budget of
-Stream C's zero-knowledge circuits.
+the zero-knowledge circuits.
 
 ---
 
@@ -462,7 +447,7 @@ Stream C's zero-knowledge circuits.
 
 - **Sharding**: Placeholder framework — all transactions execute on shard 0
 - **DAG Finality**: No BFT finality gadget; deep reorgs possible with sufficient hashrate
-- **PQ Crypto**: Kyber key exchange feature-flagged (optional, enable with `--features kyber`)
+- **PQ Crypto**: the ML-KEM-768 gossip layer (feature `kyber`, on by default) is not bound to the authenticated session and falls back to plaintext-over-TLS; the QUIC TLS key exchange is classical X25519
 - **EVM Revision**: SputnikVM 0.41 with `Config::shanghai()`; PUSH0 (EIP-3855) verified; other Shanghai/Cancun changes untested
 
 ---
@@ -499,7 +484,7 @@ flowchart TD
 
 When a node detects that a peer has significantly more blocks, it enters IBD:
 
-1. **All 3 BraidCore Mining streams pause** via a shared `AtomicBool` flag
+1. **Both BraidCore Mining streams pause** via a shared `AtomicBool` flag
 2. Each stream checks `syncing.load(Ordering::Acquire)` before each round
 3. Blocks are downloaded and processed without interference from local mining
 4. Mining **resumes automatically** after sync completes — guaranteed by `scopeguard`

@@ -224,7 +224,7 @@ irondag-blockchain (crate name: irondag)
 
 ```toml
 [features]
-# ML-KEM P2P key exchange is on by default: every node build is post-quantum.
+# ML-KEM P2P key exchange layer is on by default (it is not bound to the authenticated session and can fall back to plaintext-over-TLS).
 default = ["kyber"]
 privacy = ["ark-groth16", "ark-bn254", "ark-ff", "ark-relations", "ark-serialize", "ark-std", "ark-snark", "ark-ec", "ark-poly"]
 gpu = ["ocl"]

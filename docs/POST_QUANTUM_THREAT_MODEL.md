@@ -198,14 +198,14 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 ## 4. Did we do a good job?
 
-- **Tests.** Library suite: 401 pass after the change. The one failure is a Windows file-lock flake in a storage test that passes when rerun alone. New tests cover:
+- **Tests.** Library suite: 478 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
   - forged PQ sender rejected; owner accepted with both algorithms,
   - classical signatures rejected by the consensus rule,
   - SLH-DSA sizes and context separation, and algorithm relabeling rejected,
   - peer blocks needing real PoW and a valid miner signature,
   - foreign genesis rejected, missing chain ID rejected.
 - **Not verified.**
-  - Multi-node behavior on a live network.
+  - Multi-node behavior across real hosts. A 20-minute 3-node Docker run on 2026-12-05 passed (same tip and equal balances in all 39 snapshots; a node stopped for 45 s rejoined and resynced), but a run across real hosts is still to do.
   - The `privacy`-feature build (`zk_setup`).
   - Whether honest miners' block numbers always satisfy the "parent at n-1" rule under heavy DAG width. Watch for `InvalidBlockNumber` rejections on the relaunched testnet.
 - **Re-check triggers.**

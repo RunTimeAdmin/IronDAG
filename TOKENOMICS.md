@@ -17,7 +17,7 @@
 | **Genesis Allocation** | 3,000,000,000 IDAG (30%) — all non-mining, minted at genesis with vesting |
 | **Mining Emission** | 7,000,000,000 IDAG (70%) — BraidCore mining over ~30 years |
 | **Consensus** | GhostDAG (Proof-of-Work) with post-quantum signatures |
-| **Mining Model** | BraidCore: Target GPU 45% + ASIC 35% + ZK Proving 20%. Current: CPU-only |
+| **Mining Model** | BraidCore: Target GPU 45% + ASIC 35% + ZK Proving 20%. Current: CPU-only (Streams A and B) |
 | **Emission Schedule** | Smooth monthly reduction (Kaspa-style chromatic decay), effective annual halving |
 | **Deflationary** | 50% of transaction fees burned per block |
 | **TGE Circulating** | 1.4% of total supply (20% of IKO allocation at TGE) |
@@ -48,11 +48,11 @@ Every block reward is split across three streams (mainnet target):
 
 | Stream | Target Share | Hardware | Current Status |
 |--------|--------------|----------|----------------|
-| **GPU Mining** | 45% | Consumer GPUs (NVIDIA, AMD) | In development (OpenCL pending) |
+| **GPU Mining** | 45% | Consumer GPUs (NVIDIA, AMD) | Not implemented (`--mining-backend gpu` mines on the CPU) |
 | **ASIC Mining** | 35% | Application-specific integrated circuits | Planned for mainnet |
-| **ZK Proving** | 20% | ZK proof hardware (GPU/FPGA) | Planned for mainnet |
+| **ZK Proving** | 20% | ZK proof hardware (GPU/FPGA) | Stream C removed (it had no proof of work); redesign pending |
 
-**Current Implementation**: CPU-only mining on Streams A and B. GPU mining via OpenCL is planned but not yet implemented.
+**Current Implementation**: CPU-only mining on Streams A and B. GPU mining is not implemented: `--mining-backend gpu` is accepted but mines on the CPU, and there is no OpenCL support. Stream C (the former ZK proving stream) has been removed.
 
 ### Emission Schedule (Kaspa-style)
 

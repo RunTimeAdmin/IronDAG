@@ -9,7 +9,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 **Websites**: [IRONDAG.network](https://irondag.network) | [IRONDAG.io](https://irondag.io) | [IRONDAG.xyz](https://irondag.xyz)
 
 **Key Differentiators:**
-- BraidCore Mining Architecture — IronDAG's multi-stream mining architecture where three parallel mining streams (A, B, C) cross-reference each other at the parent level, braiding into a single GhostDAG consensus layer
+- BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single GhostDAG consensus layer
 - Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-768), FIPS 204 (ML-DSA-65), FIPS 205 (SLH-DSA)
 - Verkle Trees for stateless validation
 - Rule-Based Fraud Detection & Forensics
@@ -21,7 +21,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 
 ## 1. BraidCore Mining Architecture
 
-### Unique Three-Stream BraidCore Design
+### Unique Two-Stream BraidCore Design
 
 **Stream A: ASIC Mining**
 - Algorithm: Blake3
@@ -30,26 +30,23 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 - Reward: 50 IDAG tokens
 - Purpose: Security & decentralization
 
-**Stream B: CPU Mining (GPU in development)**
+**Stream B: CPU Mining**
 - Algorithm: B3MemHash (Blake3 over a 256 KB scratchpad)
 - Block Time: 5 seconds
 - Transactions: 5,000 per block
 - Reward: 25 IDAG tokens
 - Purpose: Accessibility & participation
-- **Note**: Currently CPU-only; GPU mining via OpenCL is planned but not yet implemented
+- **Note**: CPU-only. GPU mining is not implemented: `--mining-backend gpu` is accepted but mines on the CPU, and there is no OpenCL support
 
-**Stream C: ZK Proof Validation**
-- Block Time: 1 second (optimized from 100ms for CPU efficiency on standard hardware)
-- Transactions: 1,000 per block
-- Reward: Fee-based only
-- Purpose: Speed & scalability
+**Stream C: removed**
+- Stream C had no proof of work. The node does not mine it and Stream C blocks are refused on every path.
 
 ### Why BraidCore?
 
 1. **Inclusivity**: Multiple mining algorithms allow various hardware participation
-2. **Speed**: Sub-second blocks via Stream C for fast transactions
+2. **Speed**: Two parallel streams (10 s and 5 s targets) keep blocks arriving frequently
 3. **Security**: Stream A provides Bitcoin-level security through ASIC resistance
-4. **Decentralization**: Three parallel streams prevent single-point centralization
+4. **Decentralization**: Two parallel streams prevent single-point centralization
 
 **Implementation**: `src/mining.rs` - Full BraidCore production code
 
@@ -62,7 +59,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 IronDAG implements all three finalized NIST post-quantum cryptography standards natively at the protocol layer, not as an add-on:
 
 **Key Encapsulation:**
-- **ML-KEM-768 (FIPS 203)** — P2P session key establishment. Pure-Rust `ml-kem` crate, works on Windows, Linux, and macOS without C bindings. Replaces pre-standard Kyber-768.
+- **ML-KEM-768 (FIPS 203)**: Separate P2P layer that keys AES-256-GCM encryption of gossip frames (not sync streams). The QUIC/TLS key exchange itself is classical X25519, so P2P traffic is not post-quantum encrypted end to end; a hybrid X25519MLKEM768 TLS key exchange is planned (D5-3). Pure-Rust `ml-kem` crate, works on Windows, Linux, and macOS without C bindings. Replaces pre-standard Kyber-768.
 
 **Signature Schemes:**
 - **ML-DSA-65 (FIPS 204)** — Lattice-based digital signatures. Mandatory for block signing and the default account type. Consensus accepts no classical (ECDSA or Ed25519) transaction signatures.
@@ -341,7 +338,7 @@ IronDAG uses GhostDAG for high throughput:
 - Blue/Red block classification
 - Topological ordering
 - Byzantine fault tolerance
-- Sub-second block times
+- Fast block times (5 s and 10 s targets)
 
 **Advantages over Chains:**
 - No orphan blocks wasted
@@ -435,10 +432,10 @@ Complete observability out of the box:
 │                                             │
 │  ┌─────────────────────────────────────┐   │
 │  │   BraidCore Mining Manager          │   │
-│  │  ┌─────┐ ┌─────┐ ┌─────┐          │   │
-│  │  │  A  │ │  B  │ │  C  │          │   │
-│  │  │ 10s │ │  5s │ │ 1s  │          │   │
-│  │  └─────┘ └─────┘ └─────┘          │   │
+│  │  ┌─────┐ ┌─────┐                  │   │
+│  │  │  A  │ │  B  │                  │   │
+│  │  │ 10s │ │  5s │                  │   │
+│  │  └─────┘ └─────┘                  │   │
 │  └─────────────────────────────────────┘   │
 │             ↓                               │
 │  ┌─────────────────────────────────────┐   │
@@ -491,14 +488,9 @@ Complete observability out of the box:
   - 10-second block time
   - 1,000 TPS per shard
 
-- **Stream B (CPU)**: 5,000 TPS (GPU planned)
+- **Stream B (CPU)**: 5,000 TPS
   - 5,000 transactions per block
   - 5-second block time
-  - 1,000 TPS per shard
-
-- **Stream C (ZK Proofs)**: 1,000 TPS
-  - 1,000 transactions per block
-  - 1-second block time
   - 1,000 TPS per shard
 
 - **Combined Base**: ~16,000 TPS per shard
@@ -555,7 +547,7 @@ With native sharding enabled (default: 10 shards), throughput scales linearly:
 
 ### Threat Resistance
 
-**Quantum Attacks:** Transaction and block signatures are post-quantum (ML-DSA-65, SLH-DSA). Open items: P2P peer authentication, the experimental Verkle/KZG and Groth16 features (pairing-based, off by default), and the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
+**Quantum Attacks:** Transaction and block signatures are post-quantum (ML-DSA-65, SLH-DSA). P2P peers are authenticated with ML-DSA-65 node keys, but the TLS key exchange is still classical X25519 (hybrid planned, D5-3). Other open items: the experimental Verkle/KZG and Groth16 features (pairing-based, off by default), and the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
 **51% Attacks:** ✅ Mitigated (BraidCore)
 **MEV Exploitation:** ✅ Detected & mitigated
 **Front-Running:** ✅ Preventable (ordering policies)
@@ -567,7 +559,7 @@ With native sharding enabled (default: 10 shards), throughput scales linearly:
 
 - **Hashing**: Blake3, SHA-256, Keccak-256
 - **Signatures**: ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205). Ed25519 and ECDSA are not accepted by consensus.
-- **Key Exchange**: ML-KEM-768 (FIPS 203)
+- **Key Exchange**: X25519 in QUIC/TLS; ML-KEM-768 (FIPS 203) in a separate layer for gossip frames
 - **Commitments**: KZG (for Verkle)
 
 ---
@@ -592,7 +584,7 @@ The IronDAG Protocol implements a **hybrid fair launch model** that balances com
 
 #### 15.2.1 Mining-Based Generation (Fair Launch)
 
-The primary mechanism for token generation is **block mining**. Tokens are created as rewards when miners successfully mine blocks across the three mining streams.
+The primary mechanism for token generation is **block mining**. Tokens are created as rewards when miners successfully mine blocks across the two mining streams.
 
 **Generation Process**:
 ```
@@ -601,14 +593,13 @@ Block Creation → Token Generation → Reward Distribution
 
 **Stream-Specific Generation**:
 - **Stream A (ASIC)**: 50 IDAG per block, 10-second intervals
-- **Stream B (CPU)**: 25 IDAG per block, 5-second intervals (GPU planned)
-- **Stream C (ZK Proofs)**: Fee-based only, 1-second intervals
+- **Stream B (CPU)**: 25 IDAG per block, 5-second intervals
+- Stream C was removed and produces no blocks
 
 **Daily Generation (Year 1)**:
 - Stream A: ~432,000 IDAG/day (50 IDAG × 8,640 blocks)
-- Stream B: ~1,728,000 IDAG/day (20 IDAG × 86,400 blocks)
-- Stream C: ~4,320,000 IDAG/day (5 IDAG × 864,000 blocks)
-- **Total**: ~6,480,000 IDAG/day from mining
+- Stream B: ~432,000 IDAG/day (25 IDAG × 17,280 blocks)
+- **Total**: ~864,000 IDAG/day from mining, before fees, shared by all miners in proportion to hashrate
 
 **Fair Launch Percentage**: 97% of total supply (8.7 billion IDAG) generated through mining
 
@@ -673,15 +664,14 @@ To fund initial development, security audits, and exchange listings, a **communi
 **Ongoing Distribution (Post-Launch)**:
 - **Mining Rewards**: 8,700,000,000 IDAG (87%)
   - Stream A: ~157.68M IDAG/year (Year 1)
-  - Stream B: ~630.72M IDAG/year (Year 1)
-  - Stream C: ~1,576.8M IDAG/year (Year 1)
-  - Total: ~2,128.68M IDAG/year (Year 1)
+  - Stream B: ~157.68M IDAG/year (Year 1)
+  - Total: ~315.36M IDAG/year (Year 1)
   - Fair Launch: All tokens generated through mining
 
 - **Development Fund**: 300,000,000 IDAG (3%)
   - Source: 10% of all mining rewards
-  - Generation: ~259,200 IDAG/day (Year 1)
-  - Annual: ~94.608M IDAG/year (Year 1)
+  - Generation: ~86,400 IDAG/day (Year 1)
+  - Annual: ~31.536M IDAG/year (Year 1)
   - Governance: Multi-sig wallet, community oversight
   - Use: Audits, listings, grants, infrastructure
 
@@ -736,31 +726,27 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 
 **Year 1-4 (Pre-Halving)**:
 - Stream A: 50 IDAG per block
-- Stream B: 20 IDAG per block
-- Stream C: 5 IDAG per block
-- Daily Emission: ~6,480,000 IDAG
-- Annual Emission: ~2,128,680,000 IDAG
+- Stream B: 25 IDAG per block
+- Daily Emission: ~864,000 IDAG
+- Annual Emission: ~315,360,000 IDAG
 
 **Year 5-8 (Post First Halving)**:
 - Stream A: 25 IDAG per block (50% reduction)
-- Stream B: 10 IDAG per block (50% reduction)
-- Stream C: 2.5 IDAG per block (50% reduction)
-- Daily Emission: ~3,240,000 IDAG
-- Annual Emission: ~1,064,340,000 IDAG
+- Stream B: 12.5 IDAG per block (50% reduction)
+- Daily Emission: ~432,000 IDAG
+- Annual Emission: ~157,680,000 IDAG
 
 **Year 9-12 (Post Second Halving)**:
 - Stream A: 12.5 IDAG per block
-- Stream B: 5 IDAG per block
-- Stream C: 1.25 IDAG per block
-- Daily Emission: ~1,620,000 IDAG
-- Annual Emission: ~532,170,000 IDAG
+- Stream B: 6.25 IDAG per block
+- Daily Emission: ~216,000 IDAG
+- Annual Emission: ~78,840,000 IDAG
 
 **Year 13-16 (Post Third Halving)**:
 - Stream A: 6.25 IDAG per block
-- Stream B: 2.5 IDAG per block
-- Stream C: 0.625 IDAG per block
-- Daily Emission: ~810,000 IDAG
-- Annual Emission: ~266,085,000 IDAG
+- Stream B: 3.125 IDAG per block
+- Daily Emission: ~108,000 IDAG
+- Annual Emission: ~39,420,000 IDAG
 
 **Year 20+ (Max Supply Reached)**:
 - Block Rewards: 0 IDAG (cap reached)
@@ -771,7 +757,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 
 #### 15.5.2 Halving Mechanism
 
-**Halving Schedule**:
+**Halving Schedule** (the node halves rewards every 12,614,400 blocks; the year labels are approximate):
 - **First Halving**: Year 5 (after 4 years)
 - **Second Halving**: Year 9 (after 8 years)
 - **Third Halving**: Year 13 (after 12 years)
@@ -800,10 +786,9 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 
 **Generation**:
 - Stream A: 5 IDAG per block (10% of 50)
-- Stream B: 2 IDAG per block (10% of 20)
-- Stream C: 0.5 IDAG per block (10% of 5)
-- Daily Fund: ~259,200 IDAG/day (Year 1)
-- Annual Fund: ~94,608,000 IDAG/year (Year 1)
+- Stream B: 2.5 IDAG per block (10% of 25)
+- Daily Fund: ~86,400 IDAG/day (Year 1)
+- Annual Fund: ~31,536,000 IDAG/year (Year 1)
 
 **Total Fund Over Lifetime**: ~1 billion IDAG (10% of 10B max supply)
 
@@ -1017,7 +1002,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 | **EVM Compatible** | ✅ | ✅ | ❌ | ❌ | ❌ |
 | **Sharding** | ✅ Native | 🟡 Planned | ❌ | ✅ | ❌ |
 | **TPS** | 160,000+ (10 shards)<br>1.6M+ (100 shards) | 15-30 | 65,000 | 250 | 32,000+ |
-| **Block Time** | 0.1-10s | 12s | 0.4s | 20s | 1s |
+| **Block Time** | 5-10s | 12s | 0.4s | 20s | 1s |
 
 ---
 

@@ -63,8 +63,8 @@ Core Mining Tests: 17/17 passing (100%)
 | Stream | Block Time | Txs/Block | Reward | Target Hardware |
 | --- | --- | --- | --- | --- |
 | A | 10 seconds | 10,000 | 50 IDAG | ASIC Miners |
-| B | 1 second | 5,000 | 25 IDAG | CPU Miners (GPU planned) |
-| C | 100ms | 1,000 | Fee-based | ZK Proof Miners |
+| B | 5 seconds | 5,000 | 25 IDAG | CPU Miners (GPU mining not implemented) |
+| C | Removed | n/a | n/a | No proof of work; blocks refused |
 
 ### Throughput Capabilities
 
@@ -85,7 +85,7 @@ Core Mining Tests: 17/17 passing (100%)
 
 ### Post-Quantum Cryptography (NIST FIPS 203 / 204 / 205)
 
--   **ML-KEM-768 (FIPS 203)**: Key encapsulation — P2P session key establishment. Pure-Rust `ml-kem` crate, all platforms. Formerly known as Kyber-768.
+-   **ML-KEM-768 (FIPS 203)**: Key encapsulation. Separate P2P layer that keys AES-256-GCM encryption of gossip frames (the QUIC/TLS key exchange is classical X25519). Pure-Rust `ml-kem` crate, all platforms. Formerly known as Kyber-768.
 -   **ML-DSA-65 (FIPS 204)**: Lattice-based digital signatures — block signing and transaction authentication. Formerly Dilithium3.
 -   **SLH-DSA-SHA2-128f (FIPS 205)**: Stateless hash-based signatures — alternative account type for hash-security-only trust assumptions. Formerly SPHINCS+.
 -   **AES-256-GCM**: Authenticated encryption for session data
@@ -174,7 +174,7 @@ Core Mining Tests: 17/17 passing (100%)
 **NIST-standardized Post-Quantum Cryptography**
 
 -   Future-proof against quantum attacks
--   Standards-based approach (Kyber, Dilithium)
+-   Standards-based approach (ML-KEM, ML-DSA)
 -   Algorithm rotation capability for upgrades
 
 ### 2\. BraidCore Mining
@@ -182,8 +182,7 @@ Core Mining Tests: 17/17 passing (100%)
 **Multi-stream architecture preventing centralization**
 
 -   ASIC stream for high performance
--   CPU stream for accessibility (GPU via OpenCL planned)
--   ZK proof stream for decentralization
+-   CPU stream for accessibility (GPU mining not implemented)
 -   No single hardware monopoly
 
 ### 3. Fraud Detection & Risk Scoring
