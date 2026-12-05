@@ -146,8 +146,14 @@ D3b-4, node consistency (first part done):
 - `get_latest_block` returns the tip the state is applied to, not the last block stored, so RPC's "latest", its default parent for test blocks and the `eth_call` context follow the applied state. `latest_block_number` still reports the highest number seen; miners and sync use it as a height.
 - Governance actions are applied when a block of their height is applied and are not rolled back by undo. Nothing outside tests schedules one (there is no RPC or on-chain path), so this cannot diverge nodes today; an on-chain governance design has to apply actions at finality.
 
+D3b-4, second part (done):
+- Transactions a branch switch undid go back to the pool from a task every node runs (`Node::return_reorged_transactions`), through the pool's admission checks, whatever caused the switch. Before, only a mining node returned them, after its next block.
+- The miner's cross-shard step handles only transactions its block applied, not skipped ones or those in a block on a losing branch.
+- `irondag_restoreSnapshot` is refused: it wrote a snapshot's balances and nonces into the live chain and added the snapshot's blocks on top, which gives state no other node has and breaks undoing those blocks. Nothing else writes the main chain's state outside a block, apart from genesis allocations and a debug-build-only test mode that says it bypasses consensus.
+- Sharding keeps writing balances outside blocks (the cross-shard debit and receipt credit), but only into each shard's own in-memory chain, never the main chain. It is off by default, node-local and not consensus-safe.
+
 Still open:
-- D3b-4 rest: returning transactions undone by a peer-driven switch without waiting for the miner's next block, cross-shard processing that ignores whether a transaction applied, and sync fetching competing branches. A balance written outside a block (sharding, snapshot restore over RPC) to an address a recent block touched makes undoing that block fail; such writes have to go away or into blocks.
+- D3b-4 rest: sync fetching competing branches.
 - D3c: real k-cluster blue-set selection.
 - Verkle mode compiles and runs through the overlay, but was not designed or tested for.
 
