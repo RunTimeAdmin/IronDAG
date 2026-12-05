@@ -1,22 +1,19 @@
 //! Post-Quantum Cryptography Module
 //!
-//! Provides PQ account types (ML-DSA-65/SLH-DSA) and ML-KEM-768 key exchange
-//! for quantum-resistant blockchain operations.
+//! Provides PQ account types (ML-DSA-65/SLH-DSA) for quantum-resistant
+//! blockchain operations. P2P key exchange is the hybrid X25519MLKEM768 in TLS
+//! (see `quic_transport`).
 
 pub mod accounts;
-pub mod encryption;
-pub mod kyber;
 pub mod tooling;
 
 pub use accounts::{PqAccount, PqAccountType, PqSignature};
-pub use encryption::{EncryptedMessage, PqEncryption};
-pub use kyber::{KemAlgorithm, KyberKeyExchange, SessionKey};
 pub use tooling::{
     create_pq_transaction, derive_address_from_pq_account, format_pq_account, generate_pq_account,
     PqAccountExport,
 };
 
-/// Bridge rand 0.8 OsRng to the rand_core 0.10 CryptoRng that ml-kem and slh-dsa expect.
+/// Bridge rand 0.8 OsRng to the rand_core 0.10 CryptoRng that slh-dsa expects.
 pub(crate) struct OsRngCompat;
 
 impl rand_core_09::TryRng for OsRngCompat {

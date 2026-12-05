@@ -405,7 +405,6 @@ Quantum-resistant cryptographic operations, all pure Rust (RustCrypto crates).
 |-----------|--------------|-------|---------|
 | ML-DSA-65 | FIPS 204 | `ml-dsa` =0.1.2 | Block header signing, transaction auth. Secret keys are 32-byte seeds |
 | SLH-DSA-SHA2-192s | FIPS 205 | `slh-dsa` =0.2.0-rc.5 | Hash-based transaction signatures (context `IronDAG-tx-v1`) |
-| ML-KEM-768 | FIPS 203 | `ml-kem` (feature `kyber`, default) | P2P session key establishment |
 
 The enum variants keep their old names for wire compatibility: `PqAccountType::Dilithium3` is ML-DSA-65 and `PqAccountType::SphincsPlus` is SLH-DSA-SHA2-192s. `PqAccountType::Ed25519` is never a valid PQ signature.
 
@@ -415,8 +414,6 @@ The enum variants keep their old names for wire compatibility: `PqAccountType::D
 |------|-------------|
 | `PqAccount` | Post-quantum account (ML-DSA-65 or SLH-DSA) |
 | `PqSignature` | ML-DSA-65 or SLH-DSA signature with public key |
-| `KyberKeyExchange` | ML-KEM-768 key exchange |
-| `PqEncryption` | AES-256-GCM with an HKDF-SHA256 key derived from the ML-KEM session key |
 
 ---
 
@@ -511,7 +508,7 @@ Node identity, longevity tracking, and scheduled protocol upgrades.
 
 **Location**: `src/network.rs`, `src/network/`, `src/quic_transport.rs`
 
-Peer-to-peer networking over QUIC (TLS key exchange X25519, classical). Peers are authenticated with ML-DSA-65 node keys on the first stream of each connection (type 0x04, ALPN `irondag/2`). A separate ML-KEM-768 layer encrypts gossip frames when its handshake succeeds; it is not bound to the authenticated session and falls back to plaintext-over-TLS. Gossip and sync messages are also signed per message with an Ed25519 node key.
+Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768 key exchange only, no plaintext fallback). Peers are authenticated with ML-DSA-65 node keys on the first stream of each connection (type 0x04, ALPN `irondag/3`). Gossip and sync messages are also signed per message with an Ed25519 node key.
 
 #### Features
 

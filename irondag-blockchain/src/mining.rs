@@ -826,7 +826,6 @@ impl MiningManager {
             // QUA-009: Initialize future-nonce transaction queue
             future_txs,
             // Dilithium3 keypair for PQ block signing (None by default, set via set_dilithium_keypair)
-            // Auto-generate when kyber feature is enabled
             // ML-DSA-65 key for block signing. Always present: consensus rejects
             // unsigned blocks.
             dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),
@@ -992,7 +991,6 @@ impl MiningManager {
             // QUA-009: Initialize future-nonce transaction queue
             future_txs,
             // Dilithium3 keypair for PQ block signing
-            // Auto-generate when kyber feature is enabled
             // ML-DSA-65 key for block signing. Always present: consensus rejects
             // unsigned blocks.
             dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),
@@ -1147,7 +1145,6 @@ impl MiningManager {
             // QUA-009: Initialize future-nonce transaction queue
             future_txs,
             // Dilithium3 keypair for PQ block signing
-            // Auto-generate when kyber feature is enabled
             // ML-DSA-65 key for block signing. Always present: consensus rejects
             // unsigned blocks.
             dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),

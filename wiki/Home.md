@@ -66,7 +66,7 @@ irondag-blockchain/
 ### Advanced Features
 - **Account Abstraction**: Smart contract wallets, multi-sig, social recovery
 - **Privacy Layer**: zk-SNARKs for private transfers (Groth16 on BN254; experimental, off by default, not quantum resistant)
-- **Post-Quantum Cryptography**: ML-DSA-65 (FIPS 204) signatures by default, SLH-DSA-SHA2-192s (FIPS 205) hash-based signatures, ML-KEM-768 (FIPS 203) for an extra P2P key exchange layer, and ML-DSA-65 peer authentication. The QUIC TLS key exchange itself is still classical X25519. ECDSA and Ed25519 transaction signatures are rejected.
+- **Post-Quantum Cryptography**: ML-DSA-65 (FIPS 204) signatures by default, SLH-DSA-SHA2-192s (FIPS 205) hash-based signatures, ML-KEM-768 (FIPS 203) inside the hybrid X25519MLKEM768 P2P TLS key exchange, and ML-DSA-65 peer authentication. ECDSA and Ed25519 transaction signatures are rejected.
 - **Built-in Oracles**: Native price feeds and VRF randomness
 - **Rule-Based Security**: Fraud detection, risk scoring, forensic analysis
 

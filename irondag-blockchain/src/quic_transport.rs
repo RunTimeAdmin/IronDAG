@@ -1,6 +1,7 @@
 //! QUIC Transport Module for P2P Communication
 //!
 //! Provides QUIC-based transport with TLS 1.3 for encrypted P2P connections.
+//! The TLS key exchange is the hybrid X25519MLKEM768 only (D5-3).
 //! Uses self-signed certificates; each node then proves its ML-DSA-65 identity over the session (D5-2).
 //!
 //! Copyright (c) 2024-2026 IronDAG Project
@@ -21,12 +22,34 @@ use crate::types::{keccak256, Hash};
 /// This must be called before any QUIC operations
 pub fn init_crypto_provider() {
     // Only install if not already installed
-    if rustls::crypto::ring::default_provider()
+    if rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .is_ok()
     {
-        tracing::debug!("Installed ring crypto provider for rustls");
+        tracing::debug!("Installed aws-lc-rs crypto provider for rustls");
     }
+}
+
+/// The rustls crypto provider for P2P connections: aws-lc-rs with the hybrid
+/// X25519MLKEM768 key exchange as the only group (D5-3). Every node offers it, so
+/// a peer that cannot agree on it fails the handshake instead of falling back to
+/// a classical key exchange.
+fn p2p_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    Arc::new(provider)
+}
+
+/// TLS client config for dialing peers: TLS 1.3, hybrid key exchange, no CA check.
+fn p2p_client_tls_config() -> rustls::ClientConfig {
+    let mut client_config = rustls::ClientConfig::builder_with_provider(p2p_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 with X25519MLKEM768 is supported by aws-lc-rs")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
+        .with_no_client_auth();
+    client_config.alpn_protocols = vec![ALPN.to_vec()];
+    client_config
 }
 
 /// Cached QUIC client config for reuse across all outgoing connections.
@@ -40,14 +63,8 @@ static QUIC_CLIENT_CONFIG: OnceLock<quinn::ClientConfig> = OnceLock::new();
 fn get_or_init_client_config() -> quinn::ClientConfig {
     QUIC_CLIENT_CONFIG
         .get_or_init(|| {
-            let mut client_config = rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
-                .with_no_client_auth();
-            client_config.alpn_protocols = vec![ALPN.to_vec()];
-
             ClientConfig::new(Arc::new(
-                quinn::crypto::rustls::QuicClientConfig::try_from(client_config)
+                quinn::crypto::rustls::QuicClientConfig::try_from(p2p_client_tls_config())
                     .expect("Failed to create QUIC client config"),
             ))
         })
@@ -58,15 +75,14 @@ fn get_or_init_client_config() -> quinn::ClientConfig {
 pub const STREAM_TYPE_GOSSIP: u8 = 0x01;
 /// Stream type identifier for blockchain sync messages
 pub const STREAM_TYPE_SYNC: u8 = 0x02;
-/// Stream type identifier for Kyber key exchange
-pub const STREAM_TYPE_KYBER: u8 = 0x03;
 /// Stream type identifier for the node authentication exchange (D5-2). It is the
 /// first stream of every connection, and nothing else is accepted before it succeeds.
 pub const STREAM_TYPE_AUTH: u8 = 0x04;
 
-/// ALPN of the P2P protocol. Version 2 requires node authentication, so nodes
-/// without it fail the TLS handshake instead of timing out.
-const ALPN: &[u8] = b"irondag/2";
+/// ALPN of the P2P protocol. Version 2 added node authentication; version 3 uses
+/// the hybrid TLS key exchange and drops the separate ML-KEM stream. Older nodes
+/// fail the TLS handshake instead of timing out.
+const ALPN: &[u8] = b"irondag/3";
 /// TLS exporter label of the secret each node signs to prove its identity.
 const AUTH_EXPORTER_LABEL: &[u8] = b"EXPORTER-irondag-p2p-auth-v1";
 /// Role bytes in the signed transcript, so one side's proof cannot be reflected back.
@@ -166,12 +182,11 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        // Use the default crypto provider (ring) to verify the signature
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
@@ -181,12 +196,11 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        // Use the default crypto provider (ring) to verify the signature
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
 
@@ -258,22 +272,14 @@ pub fn create_endpoint(
     // Generate self-signed certificate with node identity
     let (cert_chain, key) = generate_self_signed_cert(node_signing_key)?;
 
-    // Create server TLS config
-    let mut server_config = rustls::ServerConfig::builder()
+    // Create server TLS config: TLS 1.3, hybrid key exchange only
+    let mut server_config = rustls::ServerConfig::builder_with_provider(p2p_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(cert_chain.clone(), key)?;
+        .with_single_cert(cert_chain, key)?;
 
     // Configure ALPN protocols for QUIC (must match on both sides)
     server_config.alpn_protocols = vec![ALPN.to_vec()];
-
-    // Create client TLS config with custom verifier
-    let mut client_config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
-        .with_no_client_auth();
-
-    // Configure ALPN protocols for QUIC (must match on both sides)
-    client_config.alpn_protocols = vec![ALPN.to_vec()];
 
     // Create QUIC server config
     let mut quinn_server_config = ServerConfig::with_crypto(Arc::new(
@@ -541,7 +547,7 @@ mod tests {
     fn test_stream_type_constants() {
         assert_eq!(STREAM_TYPE_GOSSIP, 0x01);
         assert_eq!(STREAM_TYPE_SYNC, 0x02);
-        assert_eq!(STREAM_TYPE_KYBER, 0x03);
+        assert_eq!(STREAM_TYPE_AUTH, 0x04);
     }
 
     #[tokio::test]
@@ -623,6 +629,51 @@ mod tests {
         );
         assert!(verify_proof(&proof, &elsewhere).is_err());
         assert!(verify_proof(&proof, &auth_transcript(&dialed, ROLE_LISTENER).unwrap()).is_err());
+    }
+
+    /// A peer that offers only a classical key exchange cannot connect: the
+    /// listener accepts nothing but X25519MLKEM768, so there is no downgrade.
+    #[tokio::test]
+    async fn test_classical_key_exchange_is_refused() {
+        let (dialer, listener) = (test_endpoint(), test_endpoint());
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(classical))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let config = ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        ));
+
+        let connecting = dialer
+            .connect_with(config, listener.local_addr().unwrap(), "irondag")
+            .unwrap();
+        let accepting = async { listener.accept().await.expect("incoming").await };
+        let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(connecting, accepting)
+        })
+        .await
+        .expect("handshake ends");
+        assert!(dialed.is_err(), "classical dialer connected");
+        assert!(
+            accepted.is_err(),
+            "listener accepted a classical key exchange"
+        );
+    }
+
+    /// The P2P configs offer the hybrid group and nothing else.
+    #[test]
+    fn test_p2p_tls_offers_only_hybrid_key_exchange() {
+        let groups: Vec<_> = p2p_crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups, vec![rustls::NamedGroup::X25519MLKEM768]);
     }
 
     #[test]

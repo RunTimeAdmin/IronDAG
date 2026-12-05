@@ -33,8 +33,8 @@ Cryptographic inventory after this branch:
 | Transaction and block hashes | Keccak-256 | Preimage and collision | Grover gives about 2^128 preimage. Collision stays around 2^85 or more. |
 | Proof of work | Blake3, B3MemHash | Preimage search | Grover gives quadratic mining speedup: a fairness issue, not a break |
 | Addresses | 160-bit Keccak suffix | Collision | See T7 |
-| P2P key exchange | ML-KEM-768, FIPS 203, inside QUIC/TLS 1.3 | Module-LWE | Covers gossip frames only, and is not bound to the authenticated session (T5, D5-3). |
-| P2P node identity | ML-DSA-65 over the TLS exporter secret | Module-LWE/SIS | Each connection is authenticated (D5-2). Holds against quantum attackers once TLS key exchange is hybrid (D5-3). |
+| P2P key exchange | X25519MLKEM768 hybrid (X25519 plus ML-KEM-768, FIPS 203), QUIC/TLS 1.3 via `aws-lc-rs` | Module-LWE, with X25519 as a second layer | The only accepted group: no downgrade, no plaintext fallback. Covers all P2P streams (D5-3). Holds as long as either X25519 or ML-KEM-768 holds. |
+| P2P node identity | ML-DSA-65 over the TLS exporter secret | Module-LWE/SIS | Each connection is authenticated (D5-2). The exporter secret comes from the hybrid key exchange, so the binding also holds against quantum attackers (D5-3). |
 | Verkle proofs (feature `privacy`, off) | KZG on BN254 | Discrete log, pairings | **Broken by Shor** |
 | Privacy proofs (feature `privacy`, off) | Groth16 on BN254 | Discrete log, pairings | **Broken by Shor** |
 
@@ -48,10 +48,10 @@ Ranked by worst outcome.
 | T2 | **Spoofing:** forge a transaction because the PQ key was not tied to `from` | Tx authorization | Accidental (bug) |
 | T3 | **Elevation:** skip signature checks entirely (multisig flag, mempool, faucet mint) | Validation | Accidental (bug) |
 | T4 | **Tampering:** inject blocks with no real work or no accountable signer | Miner to validator | Accidental |
-| T5 | **Spoofing/MITM on P2P:** unauthenticated TLS and ML-KEM let an active attacker sit between peers (eclipse, censorship) | Node to node | Accidental |
+| T5 | **Spoofing/MITM on P2P:** unauthenticated TLS and key exchange let an active attacker sit between peers (eclipse, censorship) | Node to node | Accidental |
 | T6 | **Tampering with proofs:** forge Verkle or Groth16 proofs with Shor, or classically from the fixed KZG seed / logged Groth16 seed | Node to light client | Accidental |
 | T7 | **Spoofing via address collision:** two keys mapping to one 160-bit address (about 2^80 classical, about 2^53 to 2^64 with quantum collision search, attacker must control both keys) | Address scheme | Inherent to EVM 20-byte addresses |
-| T8 | **Implementation flaws in PQ libraries:** side channels, malformed-input bugs. `slh-dsa` and `ml-kem` are release candidates and `ml-dsa` is new; none is audited | Crypto dependencies | Inherent to new crypto |
+| T8 | **Implementation flaws in PQ libraries:** side channels, malformed-input bugs. `slh-dsa` is a release candidate and `ml-dsa` is new; ML-KEM-768 now comes from `aws-lc-rs`; none is audited | Crypto dependencies | Inherent to new crypto |
 | T9 | **Funds locked at relaunch:** genesis allocations or user balances on classical addresses can never be spent under PQ-only rules | Genesis, wallets | Accidental (migration) |
 | T10 | **Replay across networks** of a signature made for another IronDAG chain | Tx authorization | Accidental |
 | T11 | **Contracts that verify ECDSA in Solidity** keep a classical trust root inside a PQ chain | EVM | Inherent to EVM compatibility |
@@ -70,9 +70,9 @@ Ranked by worst outcome.
 | T6 | **Mitigate** | The Groth16 setup no longer logs a 64-bit seed; it seeds from full OS entropy. Verkle/KZG and Groth16 stay behind the off-by-default `privacy` feature. **Open:** replace them (D6). |
 | T8 | **Accept, contain** | Exact version pin for `slh-dsa = "=0.2.0-rc.5"`. SLH-DSA uses a FIPS 205 context string (`IronDAG-tx-v1`) and hedged signing. Secret keys are zeroized on drop. Size checks run before parsing. Plan an external audit before mainnet. |
 | T10 | **Fix** | Every non-system transaction must carry this chain's ID. |
-| T5 | **Mitigate (D5-1, D5-2)** | Every node has a persistent ML-DSA-65 identity key (`node_pq_key`, a 32-byte seed); its node ID is the Keccak-256 of the public key. Every connection starts with an auth stream: each side signs a hash of a secret exported from this TLS session and its role, and nothing else is accepted until both proofs verify. A man in the middle holds two sessions with two different secrets, so it cannot pass. The ALPN is now `irondag/2`, so nodes without this fail the TLS handshake. **Open:** hybrid TLS key exchange (D5-3; until then a quantum attacker who breaks X25519 in real time could still sit in the middle), pinning (D5-4), cleanup (D5-5). |
+| T5 | **Mitigate (D5-1, D5-2, D5-3)** | Every node has a persistent ML-DSA-65 identity key (`node_pq_key`, a 32-byte seed); its node ID is the Keccak-256 of the public key. Every connection starts with an auth stream: each side signs a hash of a secret exported from this TLS session and its role, and nothing else is accepted until both proofs verify. A man in the middle holds two sessions with two different secrets, so it cannot pass. The TLS key exchange is the hybrid X25519MLKEM768 (D5-3), so the exporter secret, and with it the identity binding, also holds against a quantum attacker. The ALPN is now `irondag/3`, so nodes without this fail the TLS handshake. **Open:** pinning (D5-4), cleanup (D5-5). |
 | SLH-DSA | **Fix** | Replaced pre-standard SPHINCS+ round 3.1 (`pqcrypto-sphincsplus`, never compiled in) with FIPS 205 SLH-DSA-SHA2-192s (`slh-dsa`, always compiled in). Corrected the ML-DSA-65 signature size. |
-| ML-KEM | **Fix** | `kyber` is now a default feature, so every build, including the Dockerfile, has ML-KEM-768. |
+| ML-KEM | **Fix** | The separate ML-KEM layer (`kyber` feature) was replaced by the hybrid X25519MLKEM768 TLS key exchange in D5-3, so every build has ML-KEM-768 inside P2P TLS. |
 
 ### Design work before the relaunch (not done here)
 
@@ -172,10 +172,10 @@ D3b-5c, number-based sync removed (done):
 
 **D4. Sponsored fees.** The sponsor signs (with a PQ key) a sponsorship field inside the transaction covering chain ID, sender, fee cap and expiry. Consensus checks it statelessly, with no node-local registry.
 
-**D5. Authenticated hybrid P2P (T5). D5-1 and D5-2 done.**
+**D5. Authenticated hybrid P2P (T5). D5-1, D5-2 and D5-3 done.**
 - D5-1 (done): each node has a persistent ML-DSA-65 identity key, `{data_dir}/node_pq_key`. A key file that cannot be read stops the node instead of giving it a new identity. The node ID, logged at startup, is the Keccak-256 of the public key.
 - D5-2 (done): the first stream of every connection is the auth stream. Each side signs `Keccak-256(label || role || TLS exporter secret)` with its node key, the dialer first; the listener checks the dialer before it answers. Only ML-DSA-65 is accepted. Inbound connections are authenticated in their own tasks, at most 64 at a time, so a stalled peer does not hold up others. The certificate verifier still accepts any certificate: the exporter binding is what authenticates, as long as the TLS key exchange holds.
-- D5-3: switch rustls to the `aws-lc-rs` provider with the X25519MLKEM768 hybrid key exchange, and remove the separate ML-KEM layer (its stream, encrypted frame, session cache and plaintext fallback). Chosen over the earlier plan, `HKDF(TLS exporter secret || ML-KEM shared secret)` over the custom layer: it is the standard construction, covers sync streams too, and removes code.
+- D5-3 (done): rustls moved to the `aws-lc-rs` provider, and the only key-exchange group P2P accepts is the X25519MLKEM768 hybrid (TLS 1.3 only). A peer that offers only classical groups fails the handshake: no downgrade and no plaintext fallback. The ALPN is `irondag/3`. The separate ML-KEM layer is removed (stream 0x03, the encrypted frame, the session cache, the handshake semaphore, the plaintext fallback, the `kyber` feature, the `ml-kem`, `aes-gcm` and `hkdf` dependencies, `src/pqc/kyber.rs` and `src/pqc/encryption.rs`). Chosen over the earlier plan, `HKDF(TLS exporter secret || ML-KEM shared secret)` over the custom layer: it is the standard construction, covers sync streams too, and removes code. Optional RPC TLS uses the same provider and prefers the hybrid group but still accepts classical groups.
 - D5-4: bootstrap and saved peers are configured as `node_id@host:port` and pinned; a peer that proves another ID is dropped.
 - D5-5: remove the per-message Ed25519 signatures on gossip and sync (the channel is authenticated), the Ed25519 node key and certificate SAN, and the address-keyed TOFU maps.
 
@@ -198,18 +198,19 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 ## 4. Did we do a good job?
 
-- **Tests.** Library suite: 478 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
+- **Tests.** Library suite: 477 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
   - forged PQ sender rejected; owner accepted with both algorithms,
   - classical signatures rejected by the consensus rule,
   - SLH-DSA sizes and context separation, and algorithm relabeling rejected,
   - peer blocks needing real PoW and a valid miner signature,
-  - foreign genesis rejected, missing chain ID rejected.
+  - foreign genesis rejected, missing chain ID rejected,
+  - a P2P peer offering only a classical TLS key exchange refused (D5-3).
 - **Not verified.**
-  - Multi-node behavior across real hosts. A 20-minute 3-node Docker run on 2026-12-05 passed (same tip and equal balances in all 39 snapshots; a node stopped for 45 s rejoined and resynced), but a run across real hosts is still to do.
+  - Multi-node behavior across real hosts. A 20-minute 3-node Docker run on 2026-12-05 (PR #32 build, before D5-3) passed (same tip and equal balances in all 39 snapshots; a node stopped for 45 s rejoined and resynced), but a run across real hosts is still to do.
   - The `privacy`-feature build (`zk_setup`).
   - Whether honest miners' block numbers always satisfy the "parent at n-1" rule under heavy DAG width. Watch for `InvalidBlockNumber` rejections on the relaunched testnet.
 - **Re-check triggers.**
   - Any NIST revision to FIPS 203/204/205.
-  - `slh-dsa` / `ml-kem` leaving release-candidate status (move pins).
+  - `slh-dsa` leaving release-candidate status (move pin).
   - Any change touching signature or validation paths.
   - Before mainnet: an external audit of consensus and the PQ integration.

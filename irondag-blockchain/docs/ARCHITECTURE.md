@@ -45,7 +45,7 @@ graph TB
         end
         
         subgraph "Cryptography"
-            PQC["Post-Quantum (FIPS 203/204/205)<br/>ML-DSA-65 signatures<br/>ML-KEM-768 gossip layer*<br/>SLH-DSA alt signatures"]
+            PQC["Post-Quantum (FIPS 203/204/205)<br/>ML-DSA-65 signatures<br/>ML-KEM-768 in hybrid TLS*<br/>SLH-DSA alt signatures"]
             ECDSA["ECDSA secp256k1<br/>parsed at the RPC; consensus<br/>rejects ECDSA signatures"]
         end
     end
@@ -82,7 +82,7 @@ graph TB
     NET --> PQC
 ```
 
-> **Note:** * The ML-KEM-768 layer is on by default (feature `kyber`). It uses the `ml-kem` crate (FIPS 203, pure Rust, all platforms), runs on stream 0x03 and encrypts gossip frames with AES-256-GCM under an HKDF-SHA256 key. It is not bound to the authenticated session and falls back to plaintext-over-TLS when a handshake fails or is throttled. The QUIC TLS key exchange is classical X25519. Peers are authenticated on the first stream (type 0x04) with ML-DSA-65 node keys.
+> **Note:** * ML-KEM-768 (FIPS 203) is part of the hybrid X25519MLKEM768 key exchange of the P2P QUIC TLS 1.3 session, implemented by `aws-lc-rs`. It is the only accepted group (no downgrade, no plaintext fallback) and protects gossip and sync streams alike. Peers are authenticated on the first stream (type 0x04) with ML-DSA-65 node keys.
 
 ---
 
@@ -447,7 +447,7 @@ the zero-knowledge circuits.
 
 - **Sharding**: Placeholder framework — all transactions execute on shard 0
 - **DAG Finality**: No BFT finality gadget; deep reorgs possible with sufficient hashrate
-- **PQ Crypto**: the ML-KEM-768 gossip layer (feature `kyber`, on by default) is not bound to the authenticated session and falls back to plaintext-over-TLS; the QUIC TLS key exchange is classical X25519
+- **PQ Crypto**: P2P TLS uses the hybrid X25519MLKEM768 key exchange, but gossip and sync messages still carry per-message Ed25519 signatures (to be removed in D5-5)
 - **EVM Revision**: SputnikVM 0.41 with `Config::shanghai()`; PUSH0 (EIP-3855) verified; other Shanghai/Cancun changes untested
 
 ---

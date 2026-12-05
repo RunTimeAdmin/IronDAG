@@ -31,17 +31,15 @@ Complete list of external crates and libraries used by IronDAG. "Requirement" is
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `sha3` | 0.10 | 0.10.9 | Keccak256 hashing (Merkle root, addresses) |
-| `sha2` | 0.10 | 0.10.9 | SHA-256 for HKDF |
-| `hkdf` | 0.12 | 0.12.4 | Key derivation from ML-KEM session keys |
+| `sha2` | 0.10 | 0.10.9 | SHA-256 (used by `benches/pq_verify_bench.rs`) |
 | `blake3` | 1.5 | 1.8.9 | Stream A and B3MemHash proof of work |
-| `aes-gcm` | 0.10 | 0.10.3 | AES-256-GCM P2P message encryption |
 | `zeroize` | 1 | 1.9.2 | Wiping key material from memory |
 | `siphasher` | 1 | 1.0.4 | Compact block short IDs |
 | `ed25519-dalek` | 2.1 | 2.2.0 | Ed25519 verification paths and tests; rejected by consensus |
 | `k256` | 0.13 | 0.13.4 | secp256k1 ECDSA verification paths and tests; rejected by consensus |
 | `rand` | 0.8 | 0.8.8 | Random number generation |
 | `rand_core` | 0.6 | 0.6.4 | RNG traits |
-| `rand_core` (as `rand_core_09`) | 0.10 | 0.10.1 | RNG traits expected by `ml-kem` and `slh-dsa` |
+| `rand_core` (as `rand_core_09`) | 0.10 | 0.10.1 | RNG traits expected by `slh-dsa` |
 
 ### Post-Quantum Cryptography
 
@@ -51,7 +49,6 @@ All pure Rust (RustCrypto). No `pqcrypto-*` crates remain.
 |-------|-------------|--------|---------|
 | `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signatures (FIPS 204); replaced `pqcrypto-mldsa`. Same pin as the desktop wallet |
 | `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signatures (FIPS 205); replaced pre-standard SPHINCS+ `pqcrypto-sphincsplus` |
-| `ml-kem` | 0.3.0-rc.2 (optional, feature `kyber`) | 0.3.4 | ML-KEM-768 key encapsulation (FIPS 203) |
 
 ### EVM Integration
 
@@ -105,7 +102,7 @@ All optional, enabled only by the `privacy` feature. Pairing-based, so not post-
 | `hyper` | 1.0 | 1.13.0 | Declared; no direct use in `src/` |
 | `hyper-util` | 0.1 | 0.1.21 | Declared; no direct use in `src/` |
 | `h2` | 0.4 | 0.4.21 | HTTP/2 used by tonic (only h2 0.4 is in the lockfile) |
-| `rustls` | 0.23 | 0.23.47 | TLS for HTTPS RPC and QUIC |
+| `rustls` | 0.23 (`aws_lc_rs` feature) | 0.23.47 | TLS for HTTPS RPC and QUIC; the `aws-lc-rs` provider supplies the X25519MLKEM768 hybrid key exchange |
 | `tokio-rustls` | 0.26 | 0.26.6 | HTTPS for the JSON-RPC server |
 | `rustls-pki-types` | 1 | 1.16.0 | Certificate types (used through `rustls::pki_types`) |
 | `reqwest` | 0.12 | 0.12.28 | HTTP client for the `load_test` binary and examples |
@@ -200,9 +197,9 @@ irondag-blockchain (crate name: irondag)
 │   └── full features
 ├── evm (SputnikVM 0.41)
 │   └── primitive-types
-├── ml-dsa / slh-dsa / ml-kem (PQC, pure Rust)
+├── ml-dsa / slh-dsa (PQC, pure Rust)
 ├── quinn (QUIC P2P)
-│   └── rustls
+│   └── rustls (aws-lc-rs provider, X25519MLKEM768)
 ├── sled (storage)
 ├── zstd (value compression)
 ├── dashmap (concurrency)
@@ -224,14 +221,10 @@ irondag-blockchain (crate name: irondag)
 
 ```toml
 [features]
-# ML-KEM P2P key exchange layer is on by default (it is not bound to the authenticated session and can fall back to plaintext-over-TLS).
-default = ["kyber"]
 privacy = ["ark-groth16", "ark-bn254", "ark-ff", "ark-relations", "ark-serialize", "ark-std", "ark-snark", "ark-ec", "ark-poly"]
 gpu = ["ocl"]
-kyber = ["dep:ml-kem"]
 ```
 
-- `kyber` (default): ML-KEM-768 key exchange for P2P sessions
 - `privacy` (off): `privacy` module, Groth16 state-transition proofs, real KZG in `verkle`, and the `zk_setup` binary
 - `gpu` (off): pulls in `ocl`; the GPU mining backend still falls back to CPU
 
@@ -302,7 +295,6 @@ strip = "symbols"
 | Library | Notes |
 |---------|-------|
 | `ml-dsa`, `slh-dsa` | Pinned with `=` so the node and wallet produce and verify identical signatures. Both are pre-1.0 (`slh-dsa` is a release candidate) |
-| `ml-kem` | Pre-1.0; behind the default `kyber` feature |
 | `k256`, `ed25519-dalek` | Kept for verification code paths and tests only; consensus rejects classical transaction signatures |
 | `arkworks` | Optional (`privacy` feature); pairing-based, not post-quantum |
 | `evm` (SputnikVM) | Pinned to 0.41 |
