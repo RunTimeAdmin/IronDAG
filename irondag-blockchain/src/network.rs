@@ -1138,6 +1138,8 @@ pub struct NetworkManager {
     shard_manager: Option<Arc<crate::sharding::ShardManager>>,
     /// Ed25519 signing key for QUIC certificate generation
     signing_key: ed25519_dalek::SigningKey,
+    /// ML-DSA-65 node identity key, proven to every peer on connect (D5-1, D5-2)
+    identity: Arc<crate::pqc::PqAccount>,
     // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
     // Headers-first sync removed as dead code — DAG block structure makes
     // header-only validation insufficient.
@@ -1173,8 +1175,8 @@ pub struct NetworkManager {
 
     /// Peer Ed25519 public keys for message signature verification (peer_addr -> public_key)
     peer_public_keys: Arc<RwLock<HashMap<SocketAddr, PublicKey>>>,
-    /// TOFU: Peer Noise static public keys for identity tracking (peer_addr -> public_key)
-    peer_identities: Arc<RwLock<HashMap<SocketAddr, Vec<u8>>>>,
+    /// Node ID each connected peer proved on connect (peer_addr -> node ID, D5-2)
+    peer_identities: Arc<RwLock<HashMap<SocketAddr, crate::quic_transport::NodeId>>>,
     /// Shutdown signal sender for graceful shutdown (watch channel)
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Shutdown signal receiver (cloned for accept loop)
@@ -1229,6 +1231,51 @@ pub fn load_or_generate_signing_key(data_dir: &str) -> [u8; 32] {
     bytes
 }
 
+/// Loads the node's ML-DSA-65 identity key (D5-1) from `{data_dir}/node_pq_key`, a
+/// 32-byte FIPS 204 seed, or generates and saves one. Peers know the node by
+/// `quic_transport::node_id` of its public key, so a file that exists but cannot be
+/// read is an error, never silently replaced.
+pub fn load_or_generate_node_identity(data_dir: &str) -> Result<crate::pqc::PqAccount, String> {
+    use std::path::Path;
+
+    let key_path = Path::new(data_dir).join("node_pq_key");
+    match std::fs::read(&key_path) {
+        Ok(bytes) => {
+            let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                format!(
+                    "{:?} holds {} bytes, expected a 32-byte ML-DSA-65 seed",
+                    key_path,
+                    bytes.len()
+                )
+            })?;
+            let identity = crate::pqc::PqAccount::from_ml_dsa_seed(&seed);
+            info!("Loaded node identity key from {:?}", key_path);
+            Ok(identity)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let identity = crate::pqc::PqAccount::new_dilithium3();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&key_path)
+                .map_err(|e| format!("Cannot create {:?}: {}", key_path, e))?;
+            std::io::Write::write_all(&mut file, identity.secret_key())
+                .map_err(|e| format!("Cannot write {:?}: {}", key_path, e))?;
+            info!(
+                "Generated and saved new node identity key to {:?}",
+                key_path
+            );
+            Ok(identity)
+        }
+        Err(e) => Err(format!("Cannot read {:?}: {}", key_path, e)),
+    }
+}
+
 impl NetworkManager {
     /// Creates a new network manager, loading a persisted Ed25519 identity key or generating one.
     ///
@@ -1244,7 +1291,9 @@ impl NetworkManager {
         let secret = load_or_generate_signing_key(data_dir);
         use ed25519_dalek::SigningKey;
         let signing_key = SigningKey::from_bytes(&secret);
-        Self::new_inner(blockchain, listen_addr, signing_key)
+        let identity = load_or_generate_node_identity(data_dir)
+            .unwrap_or_else(|e| panic!("Cannot load the node identity key: {}", e));
+        Self::new_inner(blockchain, listen_addr, signing_key, identity)
     }
 
     /// Creates a new network manager with a freshly-generated Ed25519 identity key.
@@ -1255,7 +1304,12 @@ impl NetworkManager {
         let signing_key = SigningKey::generate(&mut OsRng);
         info!("Generated new node identity key");
 
-        Self::new_inner(blockchain, listen_addr, signing_key)
+        Self::new_inner(
+            blockchain,
+            listen_addr,
+            signing_key,
+            crate::pqc::PqAccount::new_dilithium3(),
+        )
     }
 
     /// Sets the QUIC idle timeout in seconds.
@@ -1284,7 +1338,12 @@ impl NetworkManager {
         // Derive signing key from provided secret key
         let signing_key = SigningKey::from_bytes(&secret_key);
 
-        Self::new_inner(blockchain, listen_addr, signing_key)
+        Self::new_inner(
+            blockchain,
+            listen_addr,
+            signing_key,
+            crate::pqc::PqAccount::new_dilithium3(),
+        )
     }
 
     /// Shared initialization logic for both `new()` and `with_identity()` constructors.
@@ -1292,7 +1351,13 @@ impl NetworkManager {
         blockchain: Arc<RwLock<Blockchain>>,
         listen_addr: SocketAddr,
         signing_key: ed25519_dalek::SigningKey,
+        identity: crate::pqc::PqAccount,
     ) -> Self {
+        let identity = Arc::new(identity);
+        info!(
+            "Node ID: {}",
+            hex::encode(crate::quic_transport::node_id(identity.public_key()))
+        );
         let node_secret_key = signing_key.to_bytes();
         let node_public_key = signing_key.verifying_key().to_bytes().to_vec();
 
@@ -1402,6 +1467,7 @@ impl NetworkManager {
             peer_quic_connections,
             peer_gossip_streams,
             signing_key,
+            identity,
             shard_manager: None,
             // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
             orphan_pool,
@@ -1678,6 +1744,19 @@ impl NetworkManager {
         })
     }
 
+    /// This node's ID: the hash of its ML-DSA-65 identity key (D5-1).
+    pub fn node_id(&self) -> crate::quic_transport::NodeId {
+        crate::quic_transport::node_id(self.identity.public_key())
+    }
+
+    /// The node ID a connected peer proved when it connected (D5-2).
+    pub async fn peer_node_id(
+        &self,
+        peer_addr: SocketAddr,
+    ) -> Option<crate::quic_transport::NodeId> {
+        self.peer_identities.read().await.get(&peer_addr).copied()
+    }
+
     /// Starts the network layer and begins listening for peer connections using QUIC.
     pub async fn start(&self) -> crate::error::BlockchainResult<()> {
         *self.is_running.write().await = true;
@@ -1794,12 +1873,16 @@ impl NetworkManager {
         // Shutdown signal for graceful shutdown
         let mut shutdown_rx = self.shutdown_rx.clone();
 
+        // Inbound connections arrive here only after the peer proved its node identity.
+        let mut authenticated =
+            crate::quic_transport::spawn_acceptor(endpoint.clone(), self.identity.clone());
+
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    conn = crate::quic_transport::accept_connection(&endpoint) => {
+                    conn = authenticated.recv() => {
                         match conn {
-                            Some(connection) => {
+                            Some((connection, peer_node_id)) => {
                                 let addr = connection.remote_address();
 
                                 // Check global peer limit first (memory budgeting)
@@ -1905,18 +1988,8 @@ impl NetworkManager {
                                     log_peer_diversity(peer_count, &subnet_counts);
                                 }
 
-                                // Extract peer identity from QUIC certificate with TOFU check
-                                if let Some(peer_pk) = crate::quic_transport::extract_peer_identity(&connection) {
-                                    let mut identities = peer_identities.write().await;
-                                    if let Some(existing_pk) = identities.get(&addr) {
-                                        if existing_pk != &peer_pk {
-                                            warn!("⚠️ TOFU: Peer {} identity key CHANGED (possible key rotation or MITM). Old: {}..., New: {}...",
-                                                addr, hex::encode(&existing_pk[..8]), hex::encode(&peer_pk[..8]));
-                                        }
-                                    }
-                                    identities.insert(addr, peer_pk);
-                                    debug!("Extracted peer identity from QUIC certificate for {}", addr);
-                                }
+                                info!("Peer {} authenticated as node {}", addr, hex::encode(peer_node_id));
+                                peer_identities.write().await.insert(addr, peer_node_id);
 
                                 // Store the QUIC connection
                                 quic_connections.lock().await.insert(addr, connection.clone());
@@ -2357,9 +2430,9 @@ impl NetworkManager {
             }
         };
 
-        let connection = loop {
-            match crate::quic_transport::connect_to_peer(&endpoint, addr).await {
-                Ok(conn) => break conn,
+        let (connection, peer_node_id) = loop {
+            match crate::quic_transport::connect_to_peer(&endpoint, addr, &self.identity).await {
+                Ok(authenticated) => break authenticated,
                 Err(e) => {
                     // Convert error to string immediately to avoid holding non-Send type across await
                     let error_msg = {
@@ -2411,18 +2484,15 @@ impl NetworkManager {
         // Persist peer for reconnection on restart
         persist_peer(&self.blockchain, &addr).await;
 
-        // Extract peer identity from QUIC TLS certificate with TOFU check
-        if let Some(peer_pk) = crate::quic_transport::extract_peer_identity(&connection) {
-            let mut identities = self.peer_identities.write().await;
-            if let Some(existing_pk) = identities.get(&addr) {
-                if existing_pk != &peer_pk {
-                    warn!("⚠️ TOFU: Peer {} identity key CHANGED (possible key rotation or MITM). Old: {}..., New: {}...",
-                        addr, hex::encode(&existing_pk[..8]), hex::encode(&peer_pk[..8]));
-                }
-            }
-            identities.insert(addr, peer_pk);
-            debug!("Extracted peer identity from QUIC certificate for {}", addr);
-        }
+        info!(
+            "Peer {} authenticated as node {}",
+            addr,
+            hex::encode(peer_node_id)
+        );
+        self.peer_identities
+            .write()
+            .await
+            .insert(addr, peer_node_id);
 
         // Log peer diversity after connecting to new peer
         {
@@ -6386,6 +6456,26 @@ async fn relay_block_to_peers(
 #[allow(clippy::items_after_test_module)] // Kyber handshake helpers follow; moving them is a separate change
 mod tests {
     use super::*;
+
+    /// The node keeps its ML-DSA identity across restarts, and a damaged key file
+    /// stops it instead of silently giving it a new identity (D5-1).
+    #[test]
+    fn test_node_identity_persists_and_bad_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_str().unwrap();
+
+        let first = load_or_generate_node_identity(data_dir).unwrap();
+        let again = load_or_generate_node_identity(data_dir).unwrap();
+        assert_eq!(first.public_key(), again.public_key());
+        assert_eq!(
+            std::fs::read(dir.path().join("node_pq_key")).unwrap().len(),
+            32
+        );
+
+        std::fs::write(dir.path().join("node_pq_key"), [1u8; 31]).unwrap();
+        let err = load_or_generate_node_identity(data_dir).err().unwrap();
+        assert!(err.contains("expected a 32-byte ML-DSA-65 seed"), "{}", err);
+    }
 
     // Tests for ban_duration_for_offense
     #[test]
