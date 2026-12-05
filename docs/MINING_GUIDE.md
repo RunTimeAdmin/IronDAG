@@ -5,7 +5,7 @@
 IronDAG implements a unique **BraidCore Mining** architecture that runs three parallel proof-of-work streams simultaneously. This design provides:
 
 - **ASIC-friendly** mining (Stream A) for network security
-- **CPU/GPU accessible** mining (Stream B) for decentralization
+- **CPU** mining (Stream B) for decentralization
 
 A third stream, Stream C, existed in earlier versions. It had no proof of work, peers rejected its blocks, and the node no longer mines it.
 
@@ -22,7 +22,7 @@ Each stream operates independently with different algorithms, block times, and r
 | Algorithm | Blake3 |
 | Target Block Time | 10 seconds |
 | Block Reward | 50 IDAG |
-| Difficulty Adjustment | Every 100 blocks |
+| Difficulty Adjustment | Every block: LWMA over the stream's last 60 blocks |
 | Hardware | ASICs, high-end CPUs |
 
 ### Purpose
@@ -36,44 +36,44 @@ Stream A provides the **base layer security** for the IronDAG network:
 
 Currently, Stream A is mined internally by the node. External mining software support is planned.
 
-### Expected Performance
+### Expected Rewards
 
-| Hardware | Hash Rate | Blocks/Day | Daily Reward |
-|----------|-----------|------------|--------------|
-| Consumer CPU (8 cores) | ~50 MH/s | ~200 | 10,000 IDAG |
-| High-end CPU (32 cores) | ~200 MH/s | ~800 | 40,000 IDAG |
-| ASIC (projected) | ~10 GH/s+ | ~40,000 | 2,000,000 IDAG |
+Stream A produces about 8,640 blocks a day (one every 10 seconds), shared by all Stream A miners in proportion to their hashrate. Difficulty follows the network's total hashrate, so a miner's blocks per day depend on everyone else's hardware, not only their own.
 
 ---
 
-## Stream B: KHeavyHash (CPU/GPU)
+## Stream B: B3MemHash (CPU)
 
 ### Algorithm Details
 
 | Parameter | Value |
 |-----------|-------|
-| Algorithm | KHeavyHash (Kaspa variant) |
+| Algorithm | B3MemHash (Blake3 over a 256 KB scratchpad) |
 | Target Block Time | 5 seconds |
 | Block Reward | 25 IDAG |
-| Difficulty Adjustment | Every 60 blocks |
-| Hardware | CPU, GPU (OpenCL) |
+| Difficulty Adjustment | Every block: LWMA over the stream's last 60 blocks |
+| Hardware | CPU (GPU mining is not implemented) |
+
+B3MemHash fills a 256 KB buffer with chained Blake3 hashes of the block header, mixes it in two more passes (XOR, SIMD-accelerated on AVX2 and SSE2), then hashes the whole buffer. The scratchpad is filled and mixed in order, so the function is not memory-hard yet; a memory-hard version is open design item D7 in `docs/POST_QUANTUM_THREAT_MODEL.md`.
+
+### Difficulty Adjustment
+
+Both streams use the same consensus rule (`lwma_next_difficulty` in `src/pow.rs`). Each block's difficulty is a linearly weighted moving average of the stream's last 60 blocks in its ancestry, with recent solve times weighted more. A single solve time counts as at most 6 target times, so one late timestamp moves difficulty only so far, and difficulty never drops below the stream's starting value. A miner cannot choose a block's difficulty: peers recompute it and refuse a block that declares another value.
 
 ### Purpose
 
 Stream B ensures **decentralized participation**:
-- GPU-friendly algorithm allows consumer hardware to compete
+- Runs on ordinary CPUs; no special hardware is needed
 - 5-second blocks provide fast confirmation times
 - Lower barrier to entry for individual miners
 
 ### Mining Backends
 
-The node supports multiple backends for Stream B:
-
 | Backend | Status | Description |
 |---------|--------|-------------|
 | CPU | ✅ Available | Multi-threaded CPU mining |
-| GPU | 🚧 Planned | OpenCL GPU acceleration |
-| Auto | ✅ Available | Auto-select best backend |
+| GPU | ❌ Not implemented | `--mining-backend gpu` is accepted but mines on the CPU |
+| Auto | ✅ Available | Uses the CPU until a GPU backend exists |
 
 ### CPU Mining
 
@@ -88,27 +88,9 @@ The node automatically uses all available CPU cores. To limit cores:
 RUST_MIN_THREADS=4 ./node
 ```
 
-### GPU Mining (Planned)
+### Expected Rewards
 
-When available, enable GPU mining:
-```bash
-./node --mining-backend gpu
-```
-
-Requirements:
-- OpenCL 2.0+ compatible GPU
-- AMD RX 5000 series or newer
-- NVIDIA GTX 1000 series or newer
-
-### Expected Performance
-
-| Hardware | Hash Rate | Blocks/Day | Daily Reward |
-|----------|-----------|------------|--------------|
-| 4-core CPU | ~100 KH/s | ~1,000 | 25,000 IDAG |
-| 8-core CPU | ~200 KH/s | ~2,000 | 50,000 IDAG |
-| 16-core CPU | ~400 KH/s | ~4,000 | 100,000 IDAG |
-| GPU (RX 6800) | ~5 MH/s | ~50,000 | 1,250,000 IDAG |
-| GPU (RTX 3080) | ~8 MH/s | ~80,000 | 2,000,000 IDAG |
+Stream B produces about 17,280 blocks a day (one every 5 seconds), shared by all Stream B miners in proportion to their hashrate. As with Stream A, difficulty follows the total hashrate, so blocks per day depend on the rest of the network.
 
 ---
 

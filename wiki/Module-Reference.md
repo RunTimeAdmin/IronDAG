@@ -511,7 +511,7 @@ Node identity, longevity tracking, and scheduled protocol upgrades.
 
 **Location**: `src/network.rs`, `src/network/`, `src/quic_transport.rs`
 
-Peer-to-peer networking over QUIC with an ML-KEM-768 key exchange. Peers are not yet authenticated with post-quantum keys (design item D5).
+Peer-to-peer networking over QUIC (TLS key exchange X25519, classical). Peers are authenticated with ML-DSA-65 node keys on the first stream of each connection (type 0x04, ALPN `irondag/2`). A separate ML-KEM-768 layer encrypts gossip frames when its handshake succeeds; it is not bound to the authenticated session and falls back to plaintext-over-TLS. Gossip and sync messages are also signed per message with an Ed25519 node key.
 
 #### Features
 

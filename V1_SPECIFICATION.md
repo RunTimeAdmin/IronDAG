@@ -19,7 +19,7 @@ This document defines the complete specification for IronDAG Blockchain v1.0, in
 ### **Included Features**
 - ✅ Core blockchain (validation, transactions, state)
 - ✅ GhostDAG consensus
-- ✅ BraidCore mining (3 streams)
+- ✅ BraidCore mining (2 streams: A and B)
 - ✅ Storage persistence
 - ✅ P2P networking
 - ✅ JSON-RPC API
@@ -28,7 +28,7 @@ This document defines the complete specification for IronDAG Blockchain v1.0, in
 
 ### **Excluded Features**
 - ❌ Full sharding (metrics-only)
-- ❌ Post-quantum cryptography
+- ❌ Post-quantum cryptography (superseded: consensus now accepts only ML-DSA-65 and SLH-DSA-SHA2-192s signatures)
 - ❌ Verkle trees
 - ❌ Advanced MEV/fairness logic
 
@@ -46,21 +46,16 @@ BLOCK_REWARD: 50 IronDAG tokens (50_000_000_000_000_000_000 base units)
 MINING_ALGORITHM: Blake3
 ```
 
-#### Stream B (CPU - KHeavyHash; GPU planned)
+#### Stream B (CPU - B3MemHash; GPU mining not implemented)
 ```rust
-BLOCK_TIME: 1 second
+BLOCK_TIME: 5 seconds
 MAX_TRANSACTIONS: 5,000
 BLOCK_REWARD: 25 IronDAG tokens (25_000_000_000_000_000_000 base units)
-MINING_ALGORITHM: KHeavyHash/RandomX
+MINING_ALGORITHM: B3MemHash (Blake3 over a 256 KB scratchpad; not yet memory-hard)
 ```
 
-#### Stream C (ZK Proofs)
-```rust
-BLOCK_TIME: 100 milliseconds
-MAX_TRANSACTIONS: 1,000
-BLOCK_REWARD: 0 IronDAG tokens (fee-based only)
-MINING_ALGORITHM: Zero-knowledge proof generation
-```
+#### Stream C (removed)
+Stream C had no proof of work. The node no longer mines it and Stream C blocks are refused on every path.
 
 ### **Block & Transaction Limits**
 
@@ -515,12 +510,11 @@ struct GenesisBlock {
 
 ### **Emission Schedule**
 
-- **Stream A**: 432,000 tokens/day
-- **Stream B**: 2,160,000 tokens/day
-- **Stream C**: 0 tokens (fee-based only)
-- **Total**: ~2,592,000 tokens/day
-- **Annual**: ~946,080,000 tokens/year
-- **Halving**: TBD (every 4 years or never)
+- **Stream A**: 432,000 tokens/day (about 8,640 blocks)
+- **Stream B**: 432,000 tokens/day (about 17,280 blocks)
+- **Total**: 864,000 tokens/day before fees, shared by all miners in proportion to hashrate
+- **Annual**: ~315,360,000 tokens/year
+- **Halving**: every 12,614,400 blocks
 
 ---
 
@@ -553,13 +547,13 @@ struct GenesisBlock {
 ### **Throughput**
 
 - **Target TPS**: 1,000+ (without sharding)
-- **Peak TPS**: 5,000+ (with all streams)
+- **Peak TPS**: 5,000+ (Streams A and B)
 - **With Sharding**: 10,000+ TPS (10 shards)
 
 ### **Latency**
 
-- **Block Time**: 1s (Stream C), 5s (Stream B), 10s (Stream A)
-- **Finality**: 1s (Stream C with ZK proofs)
+- **Block Time**: 5s (Stream B), 10s (Stream A)
+- **Finality**: Stream C finality (1s, ZK proofs) was removed with Stream C; no replacement figure is specified here
 - **RPC Latency**: <100ms (p95)
 
 ### **Resource Requirements**

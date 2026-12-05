@@ -1,5 +1,7 @@
 # BraidCore Game Theory Analysis
 
+> Historical document (April 2026). Parts are out of date: Stream C is removed (it had no proof of work and its blocks are refused, so the Stream C attacks no longer apply), Stream B uses B3MemHash instead of KHeavyHash, and GPU mining is not implemented. For current behaviour see README.md and docs/POST_QUANTUM_THREAT_MODEL.md.
+
 **Date:** April 2026  
 **Scope:** Formal analysis of BraidCore cross-stream failure modes and game-theoretic attack vectors  
 **Codebase Version:** IronDAG Blockchain (current main)

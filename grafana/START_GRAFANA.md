@@ -20,6 +20,7 @@
 
 ```powershell
 cd D:\IronDAG\grafana
+$env:GRAFANA_ADMIN_PASSWORD = "<choose a password>"
 docker-compose up -d
 ```
 
@@ -35,9 +36,9 @@ You should see:
 
 ### Step 4: Access Services
 
-- **Grafana:** http://localhost:3000
+- **Grafana:** http://localhost:3001
   - Username: `admin`
-  - Password: `admin`
+  - Password: the `GRAFANA_ADMIN_PASSWORD` you set in Step 2
   - Dashboards will be automatically loaded!
 
 - **Prometheus:** http://localhost:9090

@@ -60,11 +60,11 @@ IronDAG uses the three finalized NIST post-quantum standards. Consensus accepts 
 
 | Standard | Algorithm | Use |
 |----------|-----------|-----|
-| FIPS 203 | ML-KEM-768 | P2P session key establishment (not yet authenticated) |
+| FIPS 203 | ML-KEM-768 | Separate P2P layer for gossip frames; not bound to the authenticated session |
 | FIPS 204 | ML-DSA-65 | Mandatory block signatures; default transaction signatures |
 | FIPS 205 | SLH-DSA-SHA2-192s | Alternative account type (hash-only trust) |
 
-**ML-KEM-768 (FIPS 203):** Implemented via the `ml-kem` Rust crate — pure Rust, no C bindings, works identically on Windows, Linux, and macOS. Used exclusively in the P2P handshake for forward-secret session key establishment. Not involved in block or transaction data.
+**ML-KEM-768 (FIPS 203):** Implemented via the `ml-kem` Rust crate: pure Rust, no C bindings, works identically on Windows, Linux, and macOS. Used in a separate P2P layer (stream 0x03) to key AES-256-GCM encryption of gossip frames only, not sync streams. It is not bound to the authenticated session and falls back to plaintext-over-TLS if a handshake fails or is throttled. Peer identity comes from the ML-DSA-65 auth stream (D5-2), and the TLS key exchange is classical X25519, so P2P traffic is not post-quantum encrypted end to end. Not involved in block or transaction data.
 
 **ML-DSA-65 (FIPS 204):** Implemented via RustCrypto `ml-dsa` (pure Rust, strict signature decoding). Secret keys are stored as the 32-byte FIPS 204 seed. The default account type (`PqAccount::new_dilithium3()`). Every non-genesis block must carry a valid ML-DSA-65 signature from the key whose Keccak-256 the header commits to in `miner_key_hash` (covered by the proof-of-work hash). A transaction signature only counts if its public key derives to the sender address.
 
@@ -81,13 +81,13 @@ The protocol is designed so cryptographic algorithms can be upgraded across the 
 ### Classical Security Layer
 
 - **ECDSA secp256k1** (EIP-155): All Ethereum-compatible transaction signing. Chain ID 11567 enforced for replay protection.
-- **AES-256-GCM**: Session encryption after ML-KEM key establishment.
+- **AES-256-GCM**: Gossip frame encryption under an HKDF-SHA256 key from the ML-KEM-768 exchange (gossip only, not sync streams).
 - **BLAKE3**: Block and Merkle hashing; B3MemHash (memory-hard BLAKE3 variant) for Stream B PoW.
 
 ### Scope for Bug Reports
 
 The following are in scope for security reports:
-- Any bypass of ML-KEM handshake authentication
+- Any bypass of P2P peer authentication (ML-DSA-65 auth stream)
 - Signature forgery in ML-DSA-65 or SLH-DSA paths
 - Chain ID replay attacks
 - RPC authentication bypass
