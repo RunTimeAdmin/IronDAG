@@ -577,11 +577,75 @@ pub trait SyncTransportOps: Send + Sync {
         expected_pubkey: &[u8; 32],
     ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>>;
 
+    /// The peer's applied tip and its cumulative work (D3b-5).
+    async fn get_peer_tip(
+        &self,
+        _expected_pubkey: &[u8; 32],
+    ) -> Result<Option<(Hash, u128)>, Box<dyn std::error::Error + Send + Sync>> {
+        Err("this transport does not support locator sync".into())
+    }
+
+    /// Blocks of the peer's applied order after the newest block both selected
+    /// chains share, skipping `offset` of them (D3b-5).
+    async fn download_blocks_after(
+        &self,
+        _locator: &[Hash],
+        _offset: u64,
+        _max: u32,
+        _expected_pubkey: &[u8; 32],
+    ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>> {
+        Err("this transport does not support locator sync".into())
+    }
+
     /// Get a description of the peer for logging purposes.
     fn peer_description(&self) -> String;
 
     /// Get the peer's IP address for fork detection quorum.
     fn peer_ip(&self) -> IpAddr;
+}
+
+impl<'a> QuicTransport<'a> {
+    /// Send one signed (v2) sync request and return the verified response payload.
+    async fn signed_request(
+        &self,
+        request_type: SyncRequestType,
+        body: &[u8],
+        max_response: u64,
+        expected_pubkey: &[u8; 32],
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        let (mut send_stream, mut recv_stream) =
+            tokio::time::timeout(Duration::from_secs(10), self.connection.open_bi()).await??;
+        send_stream.write_all(&[STREAM_TYPE_SYNC]).await?;
+        let mut request = Vec::with_capacity(10 + body.len());
+        request.extend_from_slice(SYNC_MAGIC);
+        request.push(SYNC_VERSION);
+        request.push(request_type as u8);
+        request.extend_from_slice(body);
+        send_stream.write_all(&request).await?;
+        send_stream.flush().await?;
+
+        let mut len_bytes = [0u8; 4];
+        tokio::time::timeout(
+            Duration::from_secs(SYNC_TIMEOUT_SECS),
+            recv_stream.read_exact(&mut len_bytes),
+        )
+        .await??;
+        let response_len = u32::from_le_bytes(len_bytes) as u64;
+        if response_len > max_response {
+            return Err(format!("Response too large ({} bytes)", response_len).into());
+        }
+        let mut response_bytes = vec![0u8; response_len as usize];
+        tokio::time::timeout(
+            Duration::from_secs(SYNC_TIMEOUT_SECS),
+            recv_stream.read_exact(&mut response_bytes),
+        )
+        .await??;
+        let response: SignedSyncResponse = bincode::deserialize(&response_bytes)?;
+        if !response.verify(expected_pubkey) {
+            return Err("Invalid signature on sync response - possible MITM attack".into());
+        }
+        Ok(response.data)
+    }
 }
 
 /// QUIC transport implementation for sync operations.
@@ -771,6 +835,58 @@ impl<'a> SyncTransportOps for QuicTransport<'a> {
         );
 
         Ok(validated_blocks)
+    }
+
+    async fn get_peer_tip(
+        &self,
+        expected_pubkey: &[u8; 32],
+    ) -> Result<Option<(Hash, u128)>, Box<dyn std::error::Error + Send + Sync>> {
+        let data = self
+            .signed_request(SyncRequestType::GetTip, &[], 1024, expected_pubkey)
+            .await?;
+        Ok(decode_tip(&data)?)
+    }
+
+    async fn download_blocks_after(
+        &self,
+        locator: &[Hash],
+        offset: u64,
+        max: u32,
+        expected_pubkey: &[u8; 32],
+    ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>> {
+        let body = encode_blocks_after(locator, offset, max);
+        let data = self
+            .signed_request(
+                SyncRequestType::GetBlocksAfter,
+                &body,
+                MAX_SYNC_RESPONSE_SIZE,
+                expected_pubkey,
+            )
+            .await?;
+        if data.len() < 8 {
+            return Err("Response payload too small".into());
+        }
+        let count = u64::from_le_bytes(data[0..8].try_into().expect("8 bytes"));
+        let blocks: Vec<Block> = bincode::deserialize(&data[8..])?;
+        if blocks.len() as u64 != count {
+            return Err(format!(
+                "Block count mismatch: expected {}, got {}",
+                count,
+                blocks.len()
+            )
+            .into());
+        }
+        // Hash and proof of work are checked here; everything else when added.
+        // A block failing them ends the batch: the rest may build on it.
+        let mut checked = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            if block.calculate_hash() != block.hash || !verify_block_pow(&block) {
+                warn!(block = %block.hash, "Peer sent a block with a bad hash or proof of work");
+                break;
+            }
+            checked.push(block);
+        }
+        Ok(checked)
     }
 
     fn peer_description(&self) -> String {
@@ -1096,6 +1212,100 @@ pub fn select_blocks_for_sync_batch(bc: &Blockchain, from_block: u64, count: u64
 pub enum SyncRequestType {
     GetHeight = 0,
     GetBlocks = 1,
+    /// The peer's applied tip and its cumulative work (D3b-5). Signed only.
+    GetTip = 2,
+    /// Blocks of the peer's applied order after the newest block both selected
+    /// chains share, found from a locator (D3b-5). Signed only.
+    GetBlocksAfter = 3,
+}
+
+/// Most hashes a GetBlocksAfter locator may carry. Ten plus one per doubling back
+/// covers any chain length.
+pub const MAX_LOCATOR_HASHES: usize = 64;
+
+/// GetTip response payload: the tip hash and its work (u128, little-endian). A
+/// node with no blocks sends zeros.
+pub fn encode_tip(tip: Option<(Hash, u128)>) -> Vec<u8> {
+    let (hash, work) = tip.unwrap_or((Hash([0u8; 32]), 0));
+    let mut data = Vec::with_capacity(48);
+    data.extend_from_slice(&hash.0);
+    data.extend_from_slice(&work.to_le_bytes());
+    data
+}
+
+/// Parse a GetTip payload. `Ok(None)` for a node with no blocks.
+pub fn decode_tip(data: &[u8]) -> Result<Option<(Hash, u128)>, String> {
+    if data.len() != 48 {
+        return Err(format!("tip payload is {} bytes, expected 48", data.len()));
+    }
+    let hash = Hash(data[..32].try_into().expect("32 bytes"));
+    let work = u128::from_le_bytes(data[32..].try_into().expect("16 bytes"));
+    Ok((hash != Hash([0u8; 32])).then_some((hash, work)))
+}
+
+#[cfg(test)]
+mod locator_wire_tests {
+    use super::*;
+
+    #[test]
+    fn tip_round_trips() {
+        let tip = (Hash([7u8; 32]), 123_456_789_u128 << 70);
+        assert_eq!(decode_tip(&encode_tip(Some(tip))), Ok(Some(tip)));
+        assert_eq!(decode_tip(&encode_tip(None)), Ok(None));
+        assert!(decode_tip(&[0u8; 47]).is_err());
+    }
+
+    #[test]
+    fn blocks_after_request_round_trips_and_is_bounded() {
+        let locator = vec![Hash([1u8; 32]), Hash([2u8; 32])];
+        let body = encode_blocks_after(&locator, 1_000, 500);
+        let len = u32::from_le_bytes(body[..4].try_into().unwrap());
+        assert_eq!(
+            decode_blocks_after(len, &body[4..]),
+            Ok((locator, 1_000, 500))
+        );
+        // Too many hashes, or a body that does not match its length, is refused.
+        assert!(decode_blocks_after(MAX_LOCATOR_HASHES as u32 + 1, &[]).is_err());
+        assert!(decode_blocks_after(2, &body[4..body.len() - 1]).is_err());
+    }
+}
+
+/// GetBlocksAfter request body: the locator length (u32), the hashes, the number
+/// of blocks after the fork point to skip (u64) and the most to send (u32), all
+/// little-endian.
+pub fn encode_blocks_after(locator: &[Hash], offset: u64, max: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + 32 * locator.len() + 12);
+    body.extend_from_slice(&(locator.len() as u32).to_le_bytes());
+    for hash in locator {
+        body.extend_from_slice(&hash.0);
+    }
+    body.extend_from_slice(&offset.to_le_bytes());
+    body.extend_from_slice(&max.to_le_bytes());
+    body
+}
+
+/// Parse the part of a GetBlocksAfter body after its length prefix, given that
+/// length. Refuses locators longer than `MAX_LOCATOR_HASHES`.
+pub fn decode_blocks_after(locator_len: u32, rest: &[u8]) -> Result<(Vec<Hash>, u64, u32), String> {
+    let len = locator_len as usize;
+    if len > MAX_LOCATOR_HASHES {
+        return Err(format!(
+            "locator has {} hashes, at most {}",
+            len, MAX_LOCATOR_HASHES
+        ));
+    }
+    if rest.len() != 32 * len + 12 {
+        return Err("malformed GetBlocksAfter request".to_string());
+    }
+    let locator = rest[..32 * len]
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|chunk| Hash(*chunk))
+        .collect();
+    let offset = u64::from_le_bytes(rest[32 * len..32 * len + 8].try_into().expect("8 bytes"));
+    let max = u32::from_le_bytes(rest[32 * len + 8..].try_into().expect("4 bytes"));
+    Ok((locator, offset, max))
 }
 
 /// Signed sync response
@@ -1827,10 +2037,15 @@ impl SyncClient {
         Ok(validated_blocks)
     }
 
-    /// Transport-agnostic full sync implementation.
+    /// Transport-agnostic sync with one peer (D3b-5).
     ///
-    /// This is the core sync logic shared between QUIC and TCP transports.
-    /// The `transport` parameter provides transport-specific operations.
+    /// Asks the peer for its applied tip and that tip's cumulative work. If this
+    /// node lacks the tip and the peer claims more work, it sends a locator (hashes
+    /// along its own selected chain) and pages through the peer's applied order
+    /// after the newest block both selected chains share, adding each block
+    /// through `add_block_for_sync`. That covers catching up and a heavier branch
+    /// at heights this node already holds; the branch switch itself is
+    /// `Blockchain::accept_block`'s. Only QUIC supports it.
     async fn full_sync_impl(
         transport: &dyn SyncTransportOps,
         blockchain: Arc<tokio::sync::RwLock<crate::blockchain::Blockchain>>,
@@ -1850,43 +2065,41 @@ impl SyncClient {
             }
         }
 
-        info!(peer = %peer_desc, "Starting full sync");
+        info!(peer = %peer_desc, "Starting sync");
 
-        // Get peer's height (authenticated)
-        debug!("About to get peer height");
-        let mut peer_height = match transport.get_peer_height(expected_pubkey).await {
-            Ok(h) => {
-                debug!(height = h, "Got peer height");
-                h
-            }
-            Err(e) => {
-                error!(error = %e, "get_peer_height failed");
-                return Err(e);
-            }
+        // D3b-5: compare tips, not block numbers. A peer is worth syncing from when
+        // its applied tip is a block this node lacks and the peer claims more work
+        // for it. The claim is not trusted: blocks are added only if they validate,
+        // and state moves to the peer's branch only if it really has more work.
+        let Some((peer_tip, peer_work)) = transport.get_peer_tip(expected_pubkey).await? else {
+            return Ok(0);
         };
-        info!(peer = %peer_desc, peer_height = peer_height, "Peer block count");
-
-        // Get local height (highest block number we have)
-        debug!("Getting local height");
-        let local_height = {
+        let (our_work, locator) = {
             let bc = blockchain.read().await;
-            bc.latest_block_number()
+            if bc.has_block_hash(&peer_tip) {
+                debug!(peer = %peer_desc, "Already hold the peer's tip");
+                return Ok(0);
+            }
+            (bc.sync_tip().map_or(0, |(_, work)| work), bc.sync_locator())
         };
-        info!(local_height = local_height, "Local block height");
-
-        // peer_height is a block count; local_height is the highest block number
-        // We're in sync if peer_height <= local_height + 1 (i.e., peer has no more blocks than us)
-        if peer_height <= local_height + 1 {
-            info!(
-                local_height = local_height,
-                peer_height = peer_height,
-                "Already synced"
+        if peer_work <= our_work {
+            debug!(
+                peer = %peer_desc,
+                peer_work,
+                our_work,
+                "Peer's tip has no more work than ours"
             );
             return Ok(0);
         }
+        info!(
+            peer = %peer_desc,
+            peer_tip = %peer_tip,
+            peer_work,
+            our_work,
+            "Peer's tip has more work: syncing"
+        );
 
-        // SYNC-001: Pause mining during IBD to prevent DAG tip contamination
-        // Mining must be paused BEFORE we determine we need to sync
+        // SYNC-001: Pause mining during sync to prevent DAG tip contamination
         if let Some(ref mm) = mining_manager {
             mm.pause_for_sync();
         }
@@ -1897,351 +2110,50 @@ impl SyncClient {
             }
         });
 
-        // D8: a peer's claimed height is never a reason to discard local blocks.
-        // The old quorum-of-peers chain wipe let a few hostile peers force a resync.
-        // Sync only adds blocks that pass full validation, after the highest we have.
-        let start_from = local_height + 1;
-        debug!(
-            blocks_to_sync = peer_height - start_from,
-            from = start_from,
-            to = peer_height,
-            "Need to sync blocks"
-        );
-
-        // Download missing blocks in batches
-        let mut total_synced = 0;
-        let mut current = start_from;
-        // Accumulated orphans: blocks with unresolvable parents that we'll retry after each batch
-        const MAX_ACCUMULATED_ORPHANS: usize = 10000;
-        let mut accumulated_orphans: Vec<crate::blockchain::Block> = Vec::new();
-        let mut total_orphans_resolved = 0usize;
-
-        while current < peer_height {
-            // Re-query peer tip each batch so a mining peer does not outrun us during IBD
-            // This ensures we catch up to a peer that's actively mining while we sync
-            match transport.get_peer_height(expected_pubkey).await {
-                Ok(h) if h > peer_height => {
-                    info!(
-                        new_height = h,
-                        old_height = peer_height,
-                        "Peer tip advanced"
-                    );
-                    peer_height = h;
-                }
-                Ok(_) => {}
-                Err(e) => warn!(error = %e, "Could not refresh peer height, continuing"),
-            }
-            if current >= peer_height {
-                break;
-            }
-            let count = std::cmp::min(MAX_BLOCKS_PER_REQUEST, peer_height - current);
-            info!(from_block = current, to_block = current + count, peer = %peer_desc,
-                  "Downloading blocks");
-
-            let blocks = match transport
-                .download_blocks(current, count, expected_pubkey)
-                .await
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!(error = %e, "Download failed");
-                    break;
-                }
-            };
-
+        // The locator stays fixed for the session and the offset pages through the
+        // peer's order after the fork point. A branch that is still lighter than
+        // ours does not move our tip, so a fresh locator would ask for the same
+        // blocks again.
+        const MAX_PAGES: u64 = 100_000;
+        let mut added = 0usize;
+        let mut offset = 0u64;
+        for _ in 0..MAX_PAGES {
+            let blocks = transport
+                .download_blocks_after(
+                    &locator,
+                    offset,
+                    MAX_BLOCKS_PER_REQUEST as u32,
+                    expected_pubkey,
+                )
+                .await?;
             if blocks.is_empty() {
-                // The peer may have pruned this range. Blocks beyond it could not be
-                // validated without their ancestry, so stop syncing from this peer.
-                if peer_height > current + 1000 {
-                    warn!(
-                        from = current,
-                        peer_height, "No blocks returned; peer may have pruned this range"
-                    );
-                }
                 break;
             }
-
-            // Sort blocks by number as baseline ordering
-            let mut remaining_blocks = blocks;
-            remaining_blocks.sort_by_key(|b| b.header.block_number);
-
-            // Compute highest block number in this batch BEFORE processing
-            // This is needed to advance past orphaned batches
-            let highest_in_batch = remaining_blocks
-                .iter()
-                .map(|b| b.header.block_number)
-                .max()
-                .unwrap_or(current);
-
-            // Debug: show first block info
-            if let Some(first) = remaining_blocks.first() {
-                debug!(
-                    block_number = first.header.block_number,
-                    hash_prefix = hex::encode(&first.hash.as_ref()[..8]),
-                    "First block to add"
-                );
-            }
-
-            // Topological sort: reorder the batch so parents come before children.
-            // After sorting, most batches complete in a single pass, greatly reducing
-            // the time blockchain.write() is held.
-            remaining_blocks = topological_sort_blocks(remaining_blocks);
-
-            // D8: no unvalidated "checkpoint" blocks from peers. Only hardcoded or
-            // signed checkpoints may ever bypass validation, and none exist yet.
-
-            // Multi-pass insertion for BlockDAG: parents must exist before children.
-            // The write lock is acquired and released once per pass (not held for all passes)
-            // so that process_blocks can commit mined blocks between passes.
-            let mut total_added = 0;
-            let mut pass = 0;
-            const MAX_PASSES: usize = 50; // Increased from 10 for deeper DAG chains
-
-            while !remaining_blocks.is_empty() && pass < MAX_PASSES {
-                pass += 1;
-                let mut added_this_pass = 0;
-                let mut still_remaining = Vec::new();
-
-                let mut bc = blockchain.write().await;
-                for block in remaining_blocks {
-                    let block_num = block.header.block_number;
-
-                    // Skip if already exists
-                    if bc.get_block_by_hash(&block.hash).is_some() {
-                        continue;
-                    }
-
-                    // BlockDAG: accept if ANY parent exists (snapshot-sync nodes
-                    // may not have the full DAG history, but one known ancestor suffices).
-                    let any_parent_exists = block.header.parent_hashes.iter().any(|parent_hash| {
-                        if *parent_hash == crate::types::Hash::default() {
-                            return true; // Genesis-like parent
-                        }
-                        bc.get_block_by_hash(parent_hash).is_some()
-                    });
-
-                    if any_parent_exists {
-                        // At least one parent exists — try to add the block
-                        match bc.add_block_for_sync(block.clone()).await {
-                            Ok(true) => {
-                                added_this_pass += 1;
-                            }
-                            Ok(false) => {
-                                // Block was already present (duplicate)
-                            }
-                            Err(e) => {
-                                warn!(block_number = block_num, error = %e, "Failed to add block");
-                                // Keep block in remaining for retry if it's a transient error
-                                still_remaining.push(block);
-                            }
-                        }
-                    } else {
-                        // Parents don't exist yet, keep for next pass
-                        still_remaining.push(block);
-                    }
-                }
-                drop(bc); // Release write lock between passes so mining can proceed
-
-                total_added += added_this_pass;
-
-                // If no blocks were added this pass, remaining blocks have unresolvable parents
-                if added_this_pass == 0 {
-                    if !still_remaining.is_empty() {
-                        // Save orphaned blocks for retry after future batches
-                        // Enforce max accumulated orphan limit (discard oldest if exceeded)
-                        if accumulated_orphans.len() + still_remaining.len()
-                            > MAX_ACCUMULATED_ORPHANS
-                        {
-                            let overflow = accumulated_orphans.len() + still_remaining.len()
-                                - MAX_ACCUMULATED_ORPHANS;
-                            if overflow < still_remaining.len() {
-                                // Discard oldest accumulated orphans to make room
-                                accumulated_orphans.drain(0..overflow);
-                            }
-                            // If still_remaining itself exceeds limit, truncate it
-                            if still_remaining.len() > MAX_ACCUMULATED_ORPHANS {
-                                warn!(
-                                    truncated = still_remaining.len() - MAX_ACCUMULATED_ORPHANS,
-                                    "Truncating orphaned blocks to fit limit"
-                                );
-                                still_remaining.truncate(MAX_ACCUMULATED_ORPHANS);
-                            }
-                        }
+            offset += blocks.len() as u64;
+            for block in blocks {
+                let hash = block.hash;
+                let result = blockchain.write().await.add_block_for_sync(block).await;
+                match result {
+                    Ok(true) => added += 1,
+                    Ok(false) => {}
+                    Err(e) => {
                         warn!(
-                            orphan_count = still_remaining.len(),
-                            accumulated = accumulated_orphans.len() + still_remaining.len(),
-                            "Blocks have unresolvable parents, saving for retry"
+                            peer = %peer_desc,
+                            block = %hash,
+                            error = %e,
+                            "Sync stopped: block refused"
                         );
-                        accumulated_orphans.extend(still_remaining);
-                    }
-                    break;
-                }
-
-                remaining_blocks = still_remaining;
-
-                // Yield between passes to allow process_blocks to acquire write lock
-                tokio::task::yield_now().await;
-            }
-
-            info!(added = total_added, passes = pass, "Added validated blocks");
-            total_synced += total_added;
-
-            // Try to resolve accumulated orphans now that new blocks were added
-            if total_added > 0 && !accumulated_orphans.is_empty() {
-                let mut resolved_count = 0usize;
-                let mut orphan_pass = 0u32;
-
-                'orphan_resolution: loop {
-                    orphan_pass += 1;
-                    let mut still_orphaned = Vec::new();
-                    let mut added_this_orphan_pass = 0usize;
-
-                    for block in accumulated_orphans.drain(..) {
-                        // BlockDAG: any parent suffices for orphan resolution too
-                        let any_parent_exists = {
-                            let bc = blockchain.read().await;
-                            block.header.parent_hashes.iter().any(|parent_hash| {
-                                if *parent_hash == crate::types::Hash::default() {
-                                    return true;
-                                }
-                                bc.get_block_by_hash(parent_hash).is_some()
-                            })
-                        };
-
-                        if any_parent_exists {
-                            // Parents exist, try to add the block
-                            let mut bc = blockchain.write().await;
-                            match bc.add_block_for_sync(block.clone()).await {
-                                Ok(true) => {
-                                    added_this_orphan_pass += 1;
-                                    resolved_count += 1;
-                                    total_added += 1;
-                                }
-                                _ => {
-                                    // Block failed to add (duplicate or error) - skip it
-                                }
-                            }
-                        } else {
-                            still_orphaned.push(block);
-                        }
-                    }
-
-                    accumulated_orphans = still_orphaned;
-
-                    // Stop if no progress, no orphans left, or too many passes
-                    if added_this_orphan_pass == 0
-                        || accumulated_orphans.is_empty()
-                        || orphan_pass > 50
-                    {
-                        break 'orphan_resolution;
+                        return Ok(added);
                     }
                 }
-
-                if resolved_count > 0 {
-                    info!(
-                        resolved = resolved_count,
-                        "Resolved previously orphaned blocks"
-                    );
-                    total_orphans_resolved += resolved_count;
-                }
-                if !accumulated_orphans.is_empty() {
-                    warn!(
-                        orphan_count = accumulated_orphans.len(),
-                        "Orphaned blocks still unresolved, will keep retrying"
-                    );
-                }
             }
-
-            // Rate limit protection: add delay between sync batches to avoid triggering
-            // rate limits on remote servers (typically 300 msgs/min = 5 msgs/sec)
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-            // Advance sync position: if all blocks were orphaned, jump past this batch
-            // to avoid infinite loop re-requesting the same range
-            current = if total_added == 0 {
-                // All blocks in batch were orphaned - advance past them
-                warn!(
-                    count = count,
-                    from = current,
-                    to = highest_in_batch + 1,
-                    "All blocks in batch orphaned - advancing sync"
-                );
-                highest_in_batch + 1
-            } else {
-                // Some blocks were added - continue from latest block number
-                let bc = blockchain.read().await;
-                bc.latest_block_number() + 1 // Use block NUMBER, not count
-            };
-        }
-
-        // Final attempt to resolve any remaining accumulated orphans
-        if !accumulated_orphans.is_empty() {
-            info!(
-                orphan_count = accumulated_orphans.len(),
-                "Final attempt to resolve accumulated orphans"
-            );
-            let mut resolved_count = 0usize;
-            let mut orphan_pass = 0u32;
-
-            'final_orphan_resolution: loop {
-                orphan_pass += 1;
-                let mut still_orphaned = Vec::new();
-                let mut added_this_orphan_pass = 0usize;
-
-                for block in accumulated_orphans.drain(..) {
-                    let any_parent_exists = {
-                        let bc = blockchain.read().await;
-                        block.header.parent_hashes.iter().any(|parent_hash| {
-                            if *parent_hash == crate::types::Hash::default() {
-                                return true;
-                            }
-                            bc.get_block_by_hash(parent_hash).is_some()
-                        })
-                    };
-
-                    if any_parent_exists {
-                        let mut bc = blockchain.write().await;
-                        match bc.add_block_for_sync(block.clone()).await {
-                            Ok(true) => {
-                                added_this_orphan_pass += 1;
-                                resolved_count += 1;
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        still_orphaned.push(block);
-                    }
-                }
-
-                accumulated_orphans = still_orphaned;
-
-                if added_this_orphan_pass == 0 || accumulated_orphans.is_empty() || orphan_pass > 50
-                {
-                    break 'final_orphan_resolution;
-                }
-            }
-
-            total_orphans_resolved += resolved_count;
-            if resolved_count > 0 {
-                info!(
-                    added = resolved_count,
-                    "Final resolution: added orphan blocks"
-                );
-            }
-            if !accumulated_orphans.is_empty() {
-                warn!(
-                    orphan_count = accumulated_orphans.len(),
-                    "Orphan blocks could not be resolved (missing parents)"
-                );
+            if blockchain.read().await.has_block_hash(&peer_tip) {
+                break;
             }
         }
 
-        info!(
-            total_added = total_synced + total_orphans_resolved,
-            orphans_resolved = total_orphans_resolved,
-            "Full sync complete"
-        );
-        Ok(total_synced)
+        info!(peer = %peer_desc, added, "Sync finished");
+        Ok(added)
     }
 
     /// Perform full sync with peer via QUIC (secure)
@@ -2297,75 +2209,4 @@ fn verify_block_pow(block: &crate::blockchain::Block) -> bool {
     // that difficulty is the consensus value is checked when the block is validated
     // against its ancestry.
     crate::pow::meets_difficulty(&block.hash, block.header.difficulty)
-}
-
-/// Topological sort (Kahn's algorithm) for a batch of DAG blocks.
-///
-/// Returns the same blocks reordered so that every block appears after all of
-/// its parents that are also in the batch. Blocks whose parents are already in
-/// the chain (not in the batch) have in-degree zero and come first. Any blocks
-/// that form a cycle or whose batch-parents are all missing end up appended at
-/// the tail unchanged — the caller's existing retry logic handles them.
-///
-/// Complexity: O(N + E) where N = number of blocks, E = parent edges in batch.
-fn topological_sort_blocks(blocks: Vec<crate::blockchain::Block>) -> Vec<crate::blockchain::Block> {
-    let batch_hashes: HashSet<Hash> = blocks.iter().map(|b| b.hash).collect();
-
-    // Move blocks into a hash-keyed map so we can extract them in order.
-    let mut by_hash: HashMap<Hash, crate::blockchain::Block> =
-        blocks.into_iter().map(|b| (b.hash, b)).collect();
-
-    // in_degree = number of this block's parents that are also in the batch.
-    // Parents already committed to the chain don't count.
-    let mut in_degree: HashMap<Hash, usize> = by_hash
-        .iter()
-        .map(|(hash, block)| {
-            let batch_parents = block
-                .header
-                .parent_hashes
-                .iter()
-                .filter(|p| batch_hashes.contains(*p))
-                .count();
-            (*hash, batch_parents)
-        })
-        .collect();
-
-    // children[p] = list of batch blocks that have p as a parent.
-    let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
-    for (hash, block) in &by_hash {
-        for parent in &block.header.parent_hashes {
-            if batch_hashes.contains(parent) {
-                children.entry(*parent).or_default().push(*hash);
-            }
-        }
-    }
-
-    // Seed queue with roots (no batch parents — ready to insert immediately).
-    let mut queue: VecDeque<Hash> = in_degree
-        .iter()
-        .filter(|(_, &deg)| deg == 0)
-        .map(|(&h, _)| h)
-        .collect();
-
-    let mut sorted = Vec::with_capacity(by_hash.len());
-
-    while let Some(h) = queue.pop_front() {
-        if let Some(block) = by_hash.remove(&h) {
-            if let Some(child_hashes) = children.get(&h) {
-                for child_hash in child_hashes {
-                    if let Some(deg) = in_degree.get_mut(child_hash) {
-                        *deg -= 1;
-                        if *deg == 0 {
-                            queue.push_back(*child_hash);
-                        }
-                    }
-                }
-            }
-            sorted.push(block);
-        }
-    }
-
-    // Append any remaining blocks (genuine orphans or cycles) — handled by caller.
-    sorted.extend(by_hash.into_values());
-    sorted
 }

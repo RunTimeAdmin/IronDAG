@@ -96,7 +96,7 @@ Ranked by worst outcome.
 - Changed from the original plan (pay the address of `miner_pq_pubkey`): nodes regenerate their ML-DSA block-signing key on every start, and neither the proof-of-work hash nor the signed header covered that key, so a relayer could swap it. The header now carries an explicit `coinbase`, set from `--miner-address` and covered by both the proof-of-work hash and the signed header, together with `base_fee_per_gas`, which sets the fee split. Rewards can go to a cold wallet address while the node key only signs blocks.
 - Still open: `miner_pq_pubkey` itself is still outside the hash, so a relayer can re-sign a block with another key without changing its hash. It no longer affects payouts.
 
-**D3. Deterministic execution in DAG order, applied atomically. D3a and D3b-1 to D3b-3 done, D3b-4 in part.**
+**D3. Deterministic execution in DAG order, applied atomically. D3a and D3b-1 to D3b-3 done, D3b-4 and D3b-5a done.**
 
 D3a, atomic blocks (done):
 - A block executes against an overlay (`blockchain::overlay::BlockOverlay`) that buffers balances, nonces, contract code and storage, receipts, burned fees, double-spend entries, sponsor spend and privacy pool deposits. Every read checks the overlay first, including the sponsor cap check, which counts what earlier transactions of the same block charged the sponsor. The EVM reads and writes the same overlay (`evm::BlockState`) and no longer commits to sled on its own, so a transfer and a contract call in one block see each other's balances, nonces, code and storage.
@@ -153,7 +153,13 @@ D3b-4, second part (done):
 - Sharding keeps writing balances outside blocks (the cross-shard debit and receipt credit), but only into each shard's own in-memory chain, never the main chain. It is off by default, node-local and not consensus-safe.
 
 Still open:
-- D3b-4 rest: sync fetching competing branches.
+D3b-5a, locator sync (done):
+- Sync compares tips, not block numbers. A node asks a peer for its applied tip and that tip's cumulative work (`GetTip`); if it lacks the tip and the peer claims more work, it sends a locator, hashes along its own selected chain (ten newest, then every 2nd, 4th, 8th... back to the oldest), and pages through the peer's applied order after the newest block both selected chains share (`GetBlocksAfter`, `Blockchain::blocks_after`). That covers a new node catching up and a heavier branch at heights the node already holds, which number-based sync never fetched. Blocks are added through the normal checks, so a peer that overstates its work only wastes a request.
+- Both requests are signed and v2 only. A locator has at most 64 hashes; a reply at most 500 blocks and fits the 5 MiB response limit.
+- `blocks_after` walks the peer's selected chain back from its tip to the fork point on every page, which costs time proportional to that distance: a new node syncing a long chain makes the first pages slow.
+
+Still open:
+- D3b-5b: a block with an unknown parent starts a locator sync with its sender (today it fetches only the direct parents); no peer penalty for a block refused only because the switch would be too deep (three refusals ban an honest peer on the other side of a deep fork); tip checks for every connected peer, inbound and discovered ones included (only saved and bootstrap peers run a catch-up loop); removing number-based requests (`GetHeight`, `GetBlocks`, gossip `RequestBlocks`) and the dead headers-first and TCP sync code.
 - D3c: real k-cluster blue-set selection.
 - Verkle mode compiles and runs through the overlay, but was not designed or tested for.
 
@@ -177,7 +183,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 - Median time past: a block may not be stamped before the median of its 11 most recent ancestors (`Blockchain::median_time_past`), on the peer and local paths alike. It replaces a median over the last 11 blocks received. Miners stamp at least that median.
 - Peer claims no longer change local state. The wipe-and-resync after 3 peers claimed a higher height is removed (the "attestations" were that map), and unvalidated sync checkpoints from peers are refused. A node can only sync from peers that hold the full history it needs.
 - Full ancestry before validation: a peer block is checked only once all its parents are known, and it is rejected if the difficulty or median-time rule cannot be evaluated. Gossip requests for missing parents and blocks, and the replies to them, are now signed and framed like every other gossip message; before, the receiver dropped them, so orphans could only be resolved by the separate sync stream.
-- Switching branches by verified work works for any block a node receives (D3b-3). Still open: sync only asks for block numbers above its own, so a competing branch arrives through gossip or missing-parent requests (D3b-4). Hardcoded or signed checkpoints for fast sync. Peer-claimed height still sets how far a sync tries to download, but only validated blocks are added.
+- Switching branches by verified work works for any block a node receives (D3b-3). Sync fetches a peer's heavier branch by locator, at any height (D3b-5a). Still open: the rest of D3b-5. Hardcoded or signed checkpoints for fast sync. A peer's claimed tip work decides whether a node syncs from it; a sync ends when the peer has no more blocks after the fork point, and only validated blocks are added.
 
 **D9. Address size (T7).** Accepted for now: 20-byte addresses are required for EVM compatibility, and the attack needs the attacker to own both colliding keys (it matters for counterfactual addresses such as CREATE2). Revisit if quantum collision search becomes practical.
 
