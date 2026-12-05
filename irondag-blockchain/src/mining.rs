@@ -18,9 +18,7 @@ use crate::consensus::GhostDAG;
 use crate::pow;
 use crate::sharding::ShardManager;
 use crate::types::{Address, Hash, StreamType};
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -400,7 +398,6 @@ async fn return_to_pool<'a>(
 struct BlockSubmission {
     block: Block,
     stream_type: StreamType,
-    block_number: u64,
     reward: u128,
     fees: u128,
 }
@@ -420,137 +417,6 @@ impl StreamPriority {
             StreamType::StreamB => StreamPriority::StreamB,
             StreamType::StreamC => StreamPriority::StreamC,
         }
-    }
-}
-
-/// Block number allocator: reserve before validation, confirm on success, release on failure.
-/// Prevents block number gaps when validation fails.
-pub struct BlockNumberAllocator {
-    next_available: Arc<AtomicU64>,
-    pending_reservations: Arc<RwLock<HashMap<u64, (StreamType, std::time::Instant)>>>,
-    failed_reservations: Arc<AtomicU64>,
-    /// Free-list of released block numbers available for reuse (SEC-015)
-    free_list: Arc<Mutex<BinaryHeap<Reverse<u64>>>>,
-}
-
-impl BlockNumberAllocator {
-    pub fn new(starting_block: u64) -> Self {
-        Self {
-            next_available: Arc::new(AtomicU64::new(starting_block)),
-            pending_reservations: Arc::new(RwLock::new(HashMap::new())),
-            failed_reservations: Arc::new(AtomicU64::new(0)),
-            free_list: Arc::new(Mutex::new(BinaryHeap::new())),
-        }
-    }
-
-    /// Set next available block number (e.g. from blockchain height at startup).
-    pub fn set_next_available(&self, n: u64) {
-        self.next_available.store(n, Ordering::SeqCst);
-    }
-
-    /// Reset allocator to a specific block number, clearing the free-list.
-    /// Used when the gap between allocated numbers and committed height grows too large.
-    pub async fn reset_to(&self, n: u64) {
-        self.next_available.store(n, Ordering::SeqCst);
-        self.free_list.lock().await.clear();
-        self.pending_reservations.write().await.clear();
-        warn!("BlockAllocator reset to block number {}", n);
-    }
-
-    /// Reserve a block number (tentative; release if validation fails).
-    pub async fn reserve(&self, stream_type: StreamType) -> u64 {
-        // SEC-015: Try to reuse a released block number from free-list first
-        let recycled = self.free_list.lock().await.pop();
-        if let Some(Reverse(num)) = recycled {
-            self.pending_reservations
-                .write()
-                .await
-                .insert(num, (stream_type, std::time::Instant::now()));
-            return num;
-        }
-        // No recycled numbers available — allocate new
-        let mut pending = self.pending_reservations.write().await;
-        let num = self.next_available.fetch_add(1, Ordering::SeqCst);
-        pending.insert(num, (stream_type, std::time::Instant::now()));
-        num
-    }
-
-    /// Confirm reservation (block validated successfully).
-    pub async fn confirm(&self, block_number: u64) -> Result<(), String> {
-        let mut pending = self.pending_reservations.write().await;
-        if pending.remove(&block_number).is_none() {
-            return Err(format!(
-                "Block number {} was not reserved or already confirmed",
-                block_number
-            ));
-        }
-        Ok(())
-    }
-
-    /// Release reservation (block validation failed; number is abandoned as a gap).
-    /// Not pushed back to free-list — cross-stream recycling caused spurious
-    /// "too far ahead" resets when A picked up B's released low numbers.
-    pub async fn release(&self, block_number: u64, _stream_type: StreamType) {
-        if self
-            .pending_reservations
-            .write()
-            .await
-            .remove(&block_number)
-            .is_some()
-        {
-            self.failed_reservations.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Clean up stale reservations that have been pending for too long.
-    pub async fn cleanup_stale_reservations(&self) -> Vec<u64> {
-        let mut pending = self.pending_reservations.write().await;
-        let timeout = std::time::Duration::from_secs(300);
-        let now = std::time::Instant::now();
-        let stale: Vec<u64> = pending
-            .iter()
-            .filter(|(_, (_, created_at))| now.duration_since(*created_at) > timeout)
-            .map(|(num, _)| *num)
-            .collect();
-        for num in &stale {
-            warn!("Releasing stale block number reservation: {}", num);
-            pending.remove(num);
-        }
-        stale
-    }
-
-    pub async fn get_stats(&self) -> (u64, usize, u64) {
-        let next = self.next_available.load(Ordering::SeqCst);
-        let pending_count = self.pending_reservations.read().await.len();
-        let failed = self.failed_reservations.load(Ordering::SeqCst);
-        (next, pending_count, failed)
-    }
-
-    /// Start a background task for periodic cleanup of stale reservations.
-    /// Runs every 60 seconds and removes reservations older than 60 seconds.
-    pub fn start_periodic_cleanup(self: &Arc<Self>) {
-        let reservations = self.pending_reservations.clone();
-        let failed_counter = self.failed_reservations.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
-            loop {
-                interval.tick().await;
-                let mut pending = reservations.write().await;
-                let timeout = std::time::Duration::from_secs(300);
-                let now = std::time::Instant::now();
-                let stale_count = pending
-                    .iter()
-                    .filter(|(_, (_, created_at))| now.duration_since(*created_at) > timeout)
-                    .count();
-                if stale_count > 0 {
-                    let before = pending.len();
-                    pending.retain(|_, (_, created_at)| now.duration_since(*created_at) <= timeout);
-                    failed_counter.fetch_add(stale_count as u64, Ordering::SeqCst);
-                    warn!("[PERIODIC_CLEANUP] Cleaned up {} stale block number reservations ({} → {})",
-                             stale_count, before, pending.len());
-                }
-            }
-        });
     }
 }
 
@@ -624,7 +490,6 @@ pub struct MiningManager {
     // Streams that are mining: bit 0 Stream A, bit 1 Stream B. New transactions go
     // only to their pools. Both until mining starts.
     mining_streams: Arc<std::sync::atomic::AtomicU8>,
-    block_allocator: Arc<BlockNumberAllocator>,
     parent_coordinator: Arc<ParentHashCoordinator>,
     miner_address: Address, // Address that receives block rewards
     is_mining: Arc<RwLock<bool>>,
@@ -722,16 +587,8 @@ impl MiningManager {
             BTreeMap<u64, PooledTransaction>,
         >::new()));
 
-        // Initialize block allocator at 0 — the mining loop's is_ready() barrier ensures
-        // blockchain is fully loaded before mining starts, and the existing allocator sync in
-        // start_mining() will set the correct height from the loaded blockchain state.
-        let block_allocator = Arc::new(BlockNumberAllocator::new(0));
         let parent_coordinator = Arc::new(ParentHashCoordinator::new());
-        let block_allocator_processor = block_allocator.clone();
         let parent_coordinator_processor = parent_coordinator.clone();
-
-        // Start periodic cleanup of stale block number reservations
-        block_allocator.start_periodic_cleanup();
 
         // Create network Arc (initially None, set later via set_network())
         let network = Arc::new(RwLock::new(None));
@@ -762,7 +619,6 @@ impl MiningManager {
                 node_registry_processor,
                 node_identity_processor,
                 network_processor,
-                block_allocator_processor,
                 parent_coordinator_processor,
                 None, // No shard manager
                 in_flight_txs_processor,
@@ -786,7 +642,6 @@ impl MiningManager {
             tx_distribution_counter,
             single_stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             mining_streams: Arc::new(std::sync::atomic::AtomicU8::new(0b11)),
-            block_allocator,
             parent_coordinator,
             miner_address,
             is_mining: Arc::new(RwLock::new(false)),
@@ -887,16 +742,8 @@ impl MiningManager {
             BTreeMap<u64, PooledTransaction>,
         >::new()));
 
-        // Initialize block allocator at 0 — the mining loop's is_ready() barrier ensures
-        // blockchain is fully loaded before mining starts, and the existing allocator sync in
-        // start_mining() will set the correct height from the loaded blockchain state.
-        let block_allocator = Arc::new(BlockNumberAllocator::new(0));
         let parent_coordinator = Arc::new(ParentHashCoordinator::new());
-        let block_allocator_processor = block_allocator.clone();
         let parent_coordinator_processor = parent_coordinator.clone();
-
-        // Start periodic cleanup of stale block number reservations
-        block_allocator.start_periodic_cleanup();
 
         // Create network Arc (initially None, set later via set_network())
         let network = Arc::new(RwLock::new(None));
@@ -927,7 +774,6 @@ impl MiningManager {
                 node_registry_processor,
                 node_identity_processor,
                 network_processor,
-                block_allocator_processor,
                 parent_coordinator_processor,
                 None, // No shard manager
                 in_flight_txs_processor,
@@ -951,7 +797,6 @@ impl MiningManager {
             tx_distribution_counter,
             single_stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             mining_streams: Arc::new(std::sync::atomic::AtomicU8::new(0b11)),
-            block_allocator,
             parent_coordinator,
             miner_address,
             is_mining: Arc::new(RwLock::new(false)),
@@ -1040,16 +885,8 @@ impl MiningManager {
             BTreeMap<u64, PooledTransaction>,
         >::new()));
 
-        // Initialize block allocator at 0 — the mining loop's is_ready() barrier ensures
-        // blockchain is fully loaded before mining starts, and the existing allocator sync in
-        // start_mining() will set the correct height from the loaded blockchain state.
-        let block_allocator = Arc::new(BlockNumberAllocator::new(0));
         let parent_coordinator = Arc::new(ParentHashCoordinator::new());
-        let block_allocator_processor = block_allocator.clone();
         let parent_coordinator_processor = parent_coordinator.clone();
-
-        // Start periodic cleanup of stale block number reservations
-        block_allocator.start_periodic_cleanup();
 
         // Create network Arc (initially None, set later via set_network())
         let network = Arc::new(RwLock::new(None));
@@ -1081,7 +918,6 @@ impl MiningManager {
                 node_registry_processor,
                 node_identity_processor,
                 network_processor,
-                block_allocator_processor,
                 parent_coordinator_processor,
                 shard_manager_processor,
                 in_flight_txs_processor,
@@ -1105,7 +941,6 @@ impl MiningManager {
             tx_distribution_counter,
             single_stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             mining_streams: Arc::new(std::sync::atomic::AtomicU8::new(0b11)),
-            block_allocator,
             parent_coordinator,
             miner_address,
             is_mining: Arc::new(RwLock::new(false)),
@@ -1216,7 +1051,6 @@ impl MiningManager {
             tx_distribution_counter: self.tx_distribution_counter.clone(),
             single_stream_mode: self.single_stream_mode.clone(),
             mining_streams: self.mining_streams.clone(),
-            block_allocator: self.block_allocator.clone(),
             parent_coordinator: self.parent_coordinator.clone(),
             miner_address: self.miner_address,
             is_mining: self.is_mining.clone(),
@@ -1875,18 +1709,6 @@ impl MiningManager {
             Ordering::Release,
         );
 
-        // Sync block allocator from current blockchain height (process_blocks also syncs at start)
-        // FIX: Use get_max_block_number() for accurate chain height (not cached atomic)
-        {
-            let blockchain = self.blockchain.read().await;
-            let block_num = blockchain.get_max_block_number();
-            let current_height = block_num + 1;
-            let (next_available, _, _) = self.block_allocator.get_stats().await;
-            if next_available < current_height {
-                self.block_allocator.set_next_available(current_height);
-            }
-        }
-
         // Clone the MiningManager for each enabled stream
         if stream_a {
             let self_a = self.clone_for_mining();
@@ -2050,24 +1872,6 @@ impl MiningManager {
     /// SYNC-001: Check if node is currently syncing
     pub fn is_syncing(&self) -> bool {
         self.syncing.load(Ordering::Acquire)
-    }
-
-    /// Sync block allocator to current blockchain height
-    /// Called after IBD completes to ensure mining starts at correct height
-    pub async fn sync_block_allocator_to_chain_height(&self) {
-        let blockchain = self.blockchain.read().await;
-        let block_num = blockchain.latest_block_number();
-        let current_height = block_num + 1;
-        drop(blockchain);
-
-        let (next_available, _, _) = self.block_allocator.get_stats().await;
-        if next_available < current_height {
-            self.block_allocator.set_next_available(current_height);
-            info!(
-                "[SYNC] Updated block allocator from {} to height {}",
-                next_available, current_height
-            );
-        }
     }
 
     /// Check if mining is active
@@ -2312,19 +2116,23 @@ impl MiningManager {
                 sleep(Duration::from_millis(200)).await;
                 continue;
             }
-            // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here.
-            // None means an ancestor is not available locally; retry like invalid parents.
-            let expected_difficulty = self
-                .blockchain
-                .read()
-                .await
-                .expected_difficulty(&parent_hashes, StreamType::StreamA);
+            // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here,
+            // and the number is the highest parent's plus one. None means an ancestor is
+            // not available locally; retry like invalid parents.
+            let (expected_difficulty, expected_number) = {
+                let chain = self.blockchain.read().await;
+                (
+                    chain.expected_difficulty(&parent_hashes, StreamType::StreamA),
+                    chain.expected_block_number(&parent_hashes),
+                )
+            };
             if !parent_hashes.is_empty() {
                 let valid = self
                     .parent_coordinator
                     .are_parents_valid(&self.blockchain, &parent_hashes)
                     .await
-                    && expected_difficulty.is_some();
+                    && expected_difficulty.is_some()
+                    && expected_number.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream A's pool before retrying
                     {
@@ -2345,12 +2153,10 @@ impl MiningManager {
                     continue;
                 }
             }
-            let Some(difficulty) = expected_difficulty else {
+            let (Some(difficulty), Some(block_number)) = (expected_difficulty, expected_number)
+            else {
                 continue; // unreachable: checked with the parents above
             };
-
-            // Reserve block number BEFORE creating the block to ensure hash stability
-            let block_number = self.block_allocator.reserve(StreamType::StreamA).await;
 
             // EIP-1559: Get current base fee for this stream
             let base_fee = self.get_current_base_fee(StreamType::StreamA).await;
@@ -2439,7 +2245,6 @@ impl MiningManager {
                     let _ = self.block_sender.send(BlockSubmission {
                         block,
                         stream_type: StreamType::StreamA,
-                        block_number,
                         reward: STREAM_A_REWARD,
                         fees: 0,
                     });
@@ -2456,10 +2261,6 @@ impl MiningManager {
                         "Stream A: Mining failed for block #{} (difficulty too high?)",
                         block_number
                     );
-                    // Release the reserved block number since mining failed
-                    self.block_allocator
-                        .release(block_number, StreamType::StreamA)
-                        .await;
                     // Task 50: Return transactions to Stream A's pool (ERR-005: wrap with timestamp)
                     // QUA-004: Use write lock to return transactions
                     {
@@ -2481,10 +2282,6 @@ impl MiningManager {
                 }
                 Err(e) => {
                     error!("Stream A: Mining error: {:?}", e);
-                    // Release the reserved block number since mining failed
-                    self.block_allocator
-                        .release(block_number, StreamType::StreamA)
-                        .await;
                     // Task 50: Return transactions to Stream A's pool (ERR-005: wrap with timestamp)
                     // QUA-004: Use write lock to return transactions
                     {
@@ -2743,19 +2540,23 @@ impl MiningManager {
                 sleep(Duration::from_millis(200)).await;
                 continue;
             }
-            // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here.
-            // None means an ancestor is not available locally; retry like invalid parents.
-            let expected_difficulty = self
-                .blockchain
-                .read()
-                .await
-                .expected_difficulty(&parent_hashes, StreamType::StreamB);
+            // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here,
+            // and the number is the highest parent's plus one. None means an ancestor is
+            // not available locally; retry like invalid parents.
+            let (expected_difficulty, expected_number) = {
+                let chain = self.blockchain.read().await;
+                (
+                    chain.expected_difficulty(&parent_hashes, StreamType::StreamB),
+                    chain.expected_block_number(&parent_hashes),
+                )
+            };
             if !parent_hashes.is_empty() {
                 let valid = self
                     .parent_coordinator
                     .are_parents_valid(&self.blockchain, &parent_hashes)
                     .await
-                    && expected_difficulty.is_some();
+                    && expected_difficulty.is_some()
+                    && expected_number.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream B's pool before retrying
                     {
@@ -2776,12 +2577,10 @@ impl MiningManager {
                     continue;
                 }
             }
-            let Some(difficulty) = expected_difficulty else {
+            let (Some(difficulty), Some(block_number)) = (expected_difficulty, expected_number)
+            else {
                 continue; // unreachable: checked with the parents above
             };
-
-            // Reserve block number BEFORE creating the block to ensure hash stability
-            let block_number = self.block_allocator.reserve(StreamType::StreamB).await;
 
             // EIP-1559: Get current base fee for this stream
             let base_fee = self.get_current_base_fee(StreamType::StreamB).await;
@@ -2852,7 +2651,6 @@ impl MiningManager {
                     let _ = self.block_sender.send(BlockSubmission {
                         block,
                         stream_type: StreamType::StreamB,
-                        block_number,
                         reward: STREAM_B_REWARD,
                         fees: 0,
                     });
@@ -2871,9 +2669,6 @@ impl MiningManager {
                         "Stream B: no solution in this batch for block #{} (difficulty {})",
                         block_number, difficulty
                     );
-                    self.block_allocator
-                        .release(block_number, StreamType::StreamB)
-                        .await;
                     // Task 50: Return transactions to Stream B's pool (ERR-005: wrap with timestamp)
                     // QUA-004: Use write lock to return transactions
                     {
@@ -2890,15 +2685,11 @@ impl MiningManager {
                             in_flight.remove(&tx.hash);
                         }
                     }
-                    // Minimal pause; outer loop will get a fresh reservation + fresh timestamp
+                    // Minimal pause; the outer loop builds a fresh template + fresh timestamp
                     sleep(Duration::from_millis(10)).await;
                 }
                 Err(e) => {
                     error!("Stream B: Mining error: {:?}", e);
-                    // Release the reserved block number since mining failed
-                    self.block_allocator
-                        .release(block_number, StreamType::StreamB)
-                        .await;
                     // Task 50: Return transactions to Stream B's pool (ERR-005: wrap with timestamp)
                     // QUA-004: Use write lock to return transactions
                     {
@@ -2922,9 +2713,6 @@ impl MiningManager {
     }
 }
 
-/// Maximum allowed gap between new block number and current blockchain height
-const MAX_BLOCK_NUMBER_GAP: u64 = 50;
-
 /// Process blocks from channel - serializes block additions to prevent deadlock
 async fn process_blocks(
     mut receiver: mpsc::UnboundedReceiver<BlockSubmission>,
@@ -2934,7 +2722,6 @@ async fn process_blocks(
     node_registry: Option<Arc<tokio::sync::RwLock<crate::governance::NodeRegistry>>>,
     node_identity: Option<crate::governance::NodeIdentity>,
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>,
-    block_allocator: Arc<BlockNumberAllocator>,
     _parent_coordinator: Arc<ParentHashCoordinator>,
     shard_manager: Option<Arc<ShardManager>>,
     in_flight_txs: Arc<RwLock<HashSet<Hash>>>, // SEC-015: In-flight transactions to clear on commit
@@ -2945,34 +2732,28 @@ async fn process_blocks(
     // Transactions of a block that is not added, and future-nonce transactions that
     // become executable, go back to the shard manager or the stream pools
     // (return_to_pool), never to the legacy tx_pool, which no stream loop reads.
-    // Sync allocator from latest block number in blockchain
-    // FIX: Use get_max_block_number() for accurate chain height (not cached atomic)
-    {
-        let blockchain = blockchain.read().await;
-        let max_block_num = blockchain.get_max_block_number();
-        block_allocator.set_next_available(max_block_num + 1);
-    }
 
     while let Some(submission) = receiver.recv().await {
         let BlockSubmission {
             block,
             stream_type,
-            block_number,
             reward: _,
             fees,
         } = submission;
+        let block_number = block.header.block_number;
 
-        // Block number was already reserved by the mining stream before hashing
-        // Verify the block number matches what was reserved
-        let actual_block_number = block.header.block_number;
-        if actual_block_number != block_number {
+        // A block's number is its highest parent's plus one (consensus rule). The loop
+        // took it from the same parents, so a mismatch means a bug; peers would refuse
+        // the block, so it is not added.
+        let expected_number = blockchain
+            .read()
+            .await
+            .expected_block_number(&block.header.parent_hashes);
+        if block_number > 0 && expected_number != Some(block_number) {
             warn!(
-                "MiningManager: Block number mismatch (expected {}, got {})",
-                block_number, actual_block_number
+                "MiningManager: block number {} does not follow its parents (expected {:?})",
+                block_number, expected_number
             );
-            // Release the reservation since we're rejecting this block
-            block_allocator.release(block_number, stream_type).await;
-            // Return transactions to pool (ERR-005: wrap with timestamp)
             return_to_pool(
                 block.transactions.iter(),
                 stream_type,
@@ -2981,7 +2762,6 @@ async fn process_blocks(
                 &pool_tx_hashes,
             )
             .await;
-            // SEC-015: Clear in-flight transactions on block number mismatch
             let mut in_flight = in_flight_txs.write().await;
             for tx in &block.transactions {
                 in_flight.remove(&tx.hash);
@@ -2989,39 +2769,7 @@ async fn process_blocks(
             continue;
         }
 
-        // Calculate actual reward based on block height and halving schedule
         let actual_reward = get_block_reward(block_number, stream_type);
-
-        // Validate block number gap to prevent excessive jumps
-        // FIX: Use get_max_block_number() for accurate chain height (not cached atomic)
-        let current_height = {
-            let blockchain = blockchain.read().await;
-            blockchain.get_max_block_number()
-        };
-        if block_number > current_height + MAX_BLOCK_NUMBER_GAP {
-            error!("MiningManager: Block number {} too far ahead of current height {} — resetting allocator to {}",
-                   block_number, current_height, current_height + 1);
-            // Reset the allocator to current_height + 1 so future blocks get valid numbers.
-            // Without this, the free-list recycles too-high numbers and mining can never recover.
-            block_allocator.reset_to(current_height + 1).await;
-            // Return transactions to pool (ERR-005: wrap with timestamp)
-            return_to_pool(
-                block.transactions.iter(),
-                stream_type,
-                &shard_manager,
-                &stream_pools,
-                &pool_tx_hashes,
-            )
-            .await;
-            // SEC-015: Clear in-flight transactions on block number gap validation failure
-            let mut in_flight = in_flight_txs.write().await;
-            for tx in &block.transactions {
-                in_flight.remove(&tx.hash);
-            }
-            // Backoff to prevent tight error loop
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-            continue;
-        }
 
         // The reward and fee split are paid to block.header.coinbase by every node
         // while executing the block (D2, Blockchain::credit_coinbase), not here.
@@ -3067,7 +2815,6 @@ async fn process_blocks(
                 "MiningManager: Block #{} stream {:?} failed PoW hash verification — discarding",
                 block_number, stream_type
             );
-            block_allocator.release(block_number, stream_type).await;
             return_to_pool(
                 block.transactions.iter(),
                 stream_type,
@@ -3098,7 +2845,6 @@ async fn process_blocks(
                         "MiningManager: Block validation failed for Stream {:?} block #{}: {}",
                         stream_type, block_number, e
                     );
-                    block_allocator.release(block_number, stream_type).await;
                     // D3a: the block left no state behind, so its other transactions
                     // are still valid. The one that made it invalid (on its own, not
                     // against the state: those are skipped since D3b-1) would do the
@@ -3257,13 +3003,6 @@ async fn process_blocks(
                     }
                 }
             }
-        }
-
-        if let Err(e) = block_allocator.confirm(block_number).await {
-            warn!(
-                "MiningManager: Failed to confirm block {}: {}",
-                block_number, e
-            );
         }
 
         // Phase 6: Notify shards of new block height (StateSync) for cross-shard consistency
@@ -3672,14 +3411,7 @@ mod block_processor_tests {
     }
 
     /// Hand a Stream A block to the block processor the way a stream loop does.
-    /// `reserved_number` is the block number the loop says it reserved.
-    fn submit(
-        manager: &MiningManager,
-        parent: Hash,
-        number: u64,
-        reserved_number: u64,
-        txs: Vec<Transaction>,
-    ) -> Block {
+    fn submit(manager: &MiningManager, parent: Hash, number: u64, txs: Vec<Transaction>) -> Block {
         let header = BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, 1_000_000_000);
         let block = Block::new(header, txs);
         manager
@@ -3687,7 +3419,6 @@ mod block_processor_tests {
             .send(BlockSubmission {
                 block: block.clone(),
                 stream_type: StreamType::StreamA,
-                block_number: reserved_number,
                 reward: STREAM_A_REWARD,
                 fees: 0,
             })
@@ -3825,7 +3556,6 @@ mod block_processor_tests {
             &manager,
             genesis,
             1,
-            1,
             vec![tx_1.clone(), doomed.clone(), tx_2.clone()],
         );
         wait_until("the block is added", || async {
@@ -3881,7 +3611,6 @@ mod block_processor_tests {
             &manager,
             genesis,
             1,
-            1,
             vec![tx_1.clone(), locked.clone(), tx_2.clone()],
         );
         wait_until("the valid transactions are back in the pool", || async {
@@ -3908,7 +3637,7 @@ mod block_processor_tests {
         // Second block: what the pool holds now. It is accepted.
         let txs = take_stream_a_pool(&manager).await;
         assert_eq!(txs.len(), 2);
-        let block = submit(&manager, genesis, 1, 1, txs);
+        let block = submit(&manager, genesis, 1, txs);
         wait_until("the second block is added", || async {
             blockchain.read().await.has_block_hash(&block.hash)
         })
@@ -3934,7 +3663,7 @@ mod block_processor_tests {
         manager.add_transaction(first.clone()).await.unwrap();
 
         take_stream_a_pool(&manager).await;
-        let block_1 = submit(&manager, genesis, 1, 1, vec![second.clone(), first.clone()]);
+        let block_1 = submit(&manager, genesis, 1, vec![second.clone(), first.clone()]);
         wait_until("the skipped transaction is back in the pool", || async {
             manager.stream_a_pool_size.load(Ordering::Acquire) == 1
         })
@@ -3948,7 +3677,7 @@ mod block_processor_tests {
         assert!(manager.future_txs.read().await.is_empty());
 
         let txs = take_stream_a_pool(&manager).await;
-        let block_2 = submit(&manager, block_1.hash, 2, 2, txs);
+        let block_2 = submit(&manager, block_1.hash, 2, txs);
         wait_until("the second block is added", || async {
             blockchain.read().await.has_block_hash(&block_2.hash)
         })
@@ -3958,8 +3687,8 @@ mod block_processor_tests {
         assert_eq!(chain.get_nonce(sender.address()), 2);
     }
 
-    /// A block the processor discards before execution (here: its number is not the
-    /// one that was reserved) gives its transactions back to the stream's pool, where
+    /// A block the processor discards before execution (here: its number is not its
+    /// parent's plus one) gives its transactions back to the stream's pool, where
     /// they are mined, not to the legacy pool, where they would be stranded.
     #[tokio::test]
     async fn test_discarded_block_returns_transactions_to_stream_pool() {
@@ -3969,9 +3698,9 @@ mod block_processor_tests {
         let manager = single_stream_manager(&blockchain);
         manager.add_transaction(tx.clone()).await.unwrap();
 
-        // The block says 1, the loop says it reserved 2.
+        // The block says 2; its only parent is genesis, so it must be 1.
         let txs = take_stream_a_pool(&manager).await;
-        submit(&manager, genesis, 1, 2, txs);
+        submit(&manager, genesis, 2, txs);
         wait_until("the transaction is back in the pool", || async {
             manager.stream_a_pool_size.load(Ordering::Acquire) == 1
         })
@@ -3986,7 +3715,7 @@ mod block_processor_tests {
 
         // It is mined in the next block.
         let txs = take_stream_a_pool(&manager).await;
-        let block = submit(&manager, genesis, 1, 1, txs);
+        let block = submit(&manager, genesis, 1, txs);
         wait_until("the block is added", || async {
             blockchain.read().await.has_block_hash(&block.hash)
         })
@@ -4011,7 +3740,7 @@ mod block_processor_tests {
         );
 
         let txs = take_stream_a_pool(&manager).await;
-        let block_1 = submit(&manager, genesis, 1, 1, txs);
+        let block_1 = submit(&manager, genesis, 1, txs);
         wait_until("the waiting transaction is promoted", || async {
             manager.stream_a_pool_size.load(Ordering::Acquire) == 1
         })
@@ -4024,7 +3753,7 @@ mod block_processor_tests {
         assert!(manager.future_txs.read().await.is_empty());
 
         let txs = take_stream_a_pool(&manager).await;
-        let block_2 = submit(&manager, block_1.hash, 2, 2, txs);
+        let block_2 = submit(&manager, block_1.hash, 2, txs);
         wait_until("the second block is added", || async {
             blockchain.read().await.has_block_hash(&block_2.hash)
         })

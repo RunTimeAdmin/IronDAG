@@ -234,7 +234,6 @@ Rewards halve every 12,614,400 blocks (`HALVING_INTERVAL`). Every node, while ex
 | Type | Description |
 |------|-------------|
 | `MiningManager` | Main mining coordinator and per-stream transaction pools |
-| `BlockNumberAllocator` | Assigns block numbers across streams |
 | `ParentHashCoordinator` | Parent selection across streams |
 | `OrderingPolicy` | Transaction ordering: `Fifo` (default), `Random`, `FeeBased`, `Hybrid`, `TimeWeighted` |
 | `FairnessAnalyzer` / `FairnessMetrics` | Reordering distance and front-run, back-run and sandwich detection |

@@ -427,6 +427,44 @@ mod tests {
         assert!(futures::executor::block_on(blockchain.add_block_for_sync(block)).is_err());
     }
 
+    /// A block's number is its highest parent's number plus one, so every node derives
+    /// the same number for it. Numbers used to come from each miner's own counter, which
+    /// ran ahead of the parents after branch switches; peers then refused that miner's
+    /// blocks for good and the network split (3-node run on 2026-12-05).
+    #[test]
+    fn test_block_number_is_highest_parent_plus_one() {
+        let mut blockchain = Blockchain::new();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let g = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, now - 100);
+        let a1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamA, now - 50);
+        let a2 = local_block(&mut blockchain, vec![a1], 2, StreamType::StreamA, now - 49);
+        let b1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamB, now - 48);
+        let unknown = crate::types::Hash([9u8; 32]);
+
+        assert_eq!(blockchain.expected_block_number(&[a2, b1]), Some(3));
+        assert_eq!(blockchain.expected_block_number(&[b1]), Some(2));
+        assert_eq!(blockchain.expected_block_number(&[a2, unknown]), None);
+        assert_eq!(blockchain.expected_block_number(&[]), None);
+
+        let numbered = |n| {
+            Block::new(
+                BlockHeader::new(vec![a2, b1], n, StreamType::StreamA, 1, 1_000_000_000),
+                vec![],
+            )
+        };
+        assert_eq!(blockchain.validate_block_number(&numbered(3)), Ok(()));
+        // 4 and 40 were accepted before (any number up to 50 above the highest parent).
+        for n in [2, 4, 40] {
+            assert_eq!(
+                blockchain.validate_block_number(&numbered(n)),
+                Err(BlockValidationError::InvalidBlockNumber {
+                    block_number: n,
+                    expected: 3
+                })
+            );
+        }
+    }
+
     #[test]
     fn test_median_time_past_follows_ancestry() {
         let mut blockchain = Blockchain::new();
