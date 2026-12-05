@@ -9,12 +9,12 @@ This directory contains Grafana dashboard configurations for monitoring the Iron
 1. **Start the monitoring stack:**
    ```bash
    cd grafana
-   docker-compose up -d
+   GRAFANA_ADMIN_PASSWORD=<choose a password> docker-compose up -d
    ```
 
 2. **Access Grafana:**
    - Open http://localhost:3001 (Note: Port 3001 is used if 3000 is already in use)
-   - Login with: `admin` / `admin`
+   - Login with: `admin` and the `GRAFANA_ADMIN_PASSWORD` you set
    - Dashboards will be automatically loaded
 
 3. **Access Prometheus:**

@@ -31,7 +31,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 - Purpose: Security & decentralization
 
 **Stream B: CPU Mining (GPU in development)**
-- Algorithm: KHeavyHash
+- Algorithm: B3MemHash (Blake3 over a 256 KB scratchpad)
 - Block Time: 5 seconds
 - Transactions: 5,000 per block
 - Reward: 25 IDAG tokens
@@ -391,7 +391,7 @@ Complete observability out of the box:
 
 **Access:**
 - Prometheus: `http://localhost:9090`
-- Grafana: `http://localhost:3001` (admin/admin)
+- Grafana: `http://localhost:3001` (user `admin`, password from `GRAFANA_ADMIN_PASSWORD`)
 
 **Implementation**: `src/metrics.rs`, `grafana/`
 
