@@ -4956,6 +4956,91 @@ async fn handle_sync_stream(
             }
             send_stream.flush().await?;
         }
+        2 | 3 if !use_signing => {
+            warn!(
+                "Unsigned (v1) request type {} from {} refused",
+                request_type, peer_addr
+            );
+            return Ok(());
+        }
+        2 => {
+            // GetTip (D3b-5): the applied tip and its cumulative work.
+            let tip = blockchain.read().await.sync_tip();
+            let payload = crate::network::sync::encode_tip(tip);
+            let response = SignedSyncResponse::sign(payload, &signing_key.to_bytes());
+            let response_bytes = bincode::serialize(&response)?;
+            send_stream
+                .write_all(&(response_bytes.len() as u32).to_le_bytes())
+                .await?;
+            send_stream.write_all(&response_bytes).await?;
+            send_stream.flush().await?;
+        }
+        3 => {
+            // GetBlocksAfter (D3b-5): the applied order after the newest block both
+            // selected chains share, found from the peer's locator.
+            use crate::network::sync::{decode_blocks_after, MAX_LOCATOR_HASHES};
+            let mut len_bytes = [0u8; 4];
+            tokio::time::timeout(
+                Duration::from_secs(SYNC_TIMEOUT_SECS),
+                recv_stream.read_exact(&mut len_bytes),
+            )
+            .await??;
+            let locator_len = u32::from_le_bytes(len_bytes);
+            if locator_len as usize > MAX_LOCATOR_HASHES {
+                warn!(
+                    "{} sent a locator of {} hashes, refused",
+                    peer_addr, locator_len
+                );
+                return Ok(());
+            }
+            let mut rest = vec![0u8; 32 * locator_len as usize + 12];
+            tokio::time::timeout(
+                Duration::from_secs(SYNC_TIMEOUT_SECS),
+                recv_stream.read_exact(&mut rest),
+            )
+            .await??;
+            let (locator, offset, max) = match decode_blocks_after(locator_len, &rest) {
+                Ok(request) => request,
+                Err(e) => {
+                    warn!("{} sent a bad GetBlocksAfter request: {}", peer_addr, e);
+                    return Ok(());
+                }
+            };
+            let max = (max as u64).min(MAX_BLOCKS_PER_REQUEST) as usize;
+            let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+            let candidates = blockchain.read().await.blocks_after(&locator, offset, max);
+
+            // Keep the reply under the client's response limit, with room for the
+            // signature envelope.
+            const BUDGET: u64 = crate::network::sync::MAX_SYNC_RESPONSE_SIZE - 64 * 1024;
+            let mut blocks = Vec::with_capacity(candidates.len());
+            let mut size = 8u64;
+            for block in candidates {
+                let block_size = bincode::serialized_size(&block)?;
+                if size + block_size > BUDGET {
+                    break;
+                }
+                size += block_size;
+                blocks.push(block);
+            }
+            info!(
+                "Sending {} blocks after the fork point (offset {}) to {}",
+                blocks.len(),
+                offset,
+                peer_addr
+            );
+
+            let mut payload = Vec::with_capacity(size as usize);
+            payload.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+            payload.extend_from_slice(&bincode::serialize(&blocks)?);
+            let response = SignedSyncResponse::sign(payload, &signing_key.to_bytes());
+            let response_bytes = bincode::serialize(&response)?;
+            send_stream
+                .write_all(&(response_bytes.len() as u32).to_le_bytes())
+                .await?;
+            send_stream.write_all(&response_bytes).await?;
+            send_stream.flush().await?;
+        }
         _ => {
             warn!(
                 "Unknown request type {} from {} - possible attack",

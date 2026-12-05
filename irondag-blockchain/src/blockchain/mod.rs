@@ -1462,6 +1462,85 @@ impl Blockchain {
         self.applied.as_slice()
     }
 
+    /// The tip the state is applied to and its cumulative work, for a peer deciding
+    /// whether to sync from this node (D3b-5). `None` before genesis.
+    pub fn sync_tip(&self) -> Option<(crate::types::Hash, u128)> {
+        let tip = self.applied.last()?;
+        Some((tip, self.dag.work(&tip).unwrap_or(0)))
+    }
+
+    /// Hashes along this node's selected chain, newest first, for a peer to find
+    /// the newest block both selected chains share (D3b-5): the ten newest, then
+    /// every 2nd, 4th, 8th... block further back, and always the oldest.
+    pub fn sync_locator(&self) -> Vec<crate::types::Hash> {
+        let mut locator = Vec::new();
+        let Some(mut cursor) = self.applied.last() else {
+            return locator;
+        };
+        let mut step = 1usize;
+        loop {
+            locator.push(cursor);
+            if locator.len() >= 10 {
+                step = step.saturating_mul(2);
+            }
+            let mut next = cursor;
+            let mut at_root = false;
+            for _ in 0..step {
+                match self.dag.selected_parent(&next) {
+                    Some(parent) => next = parent,
+                    None => {
+                        at_root = true;
+                        break;
+                    }
+                }
+            }
+            if at_root {
+                if next != cursor {
+                    locator.push(next);
+                }
+                return locator;
+            }
+            cursor = next;
+        }
+    }
+
+    /// Blocks of this node's applied order after the newest `locator` hash on its
+    /// selected chain, skipping `offset` of them and returning at most `max`, oldest
+    /// first (D3b-5). That hash is the newest block both nodes' selected chains
+    /// share, so the asking node holds its whole past: these are the blocks of this
+    /// node's order it may lack, in an order it can add them. Empty if no locator
+    /// hash is on this chain.
+    pub fn blocks_after(
+        &self,
+        locator: &[crate::types::Hash],
+        offset: usize,
+        max: usize,
+    ) -> Vec<Block> {
+        let wanted: HashSet<&crate::types::Hash> = locator.iter().collect();
+        let Some(mut cursor) = self.applied.last() else {
+            return Vec::new();
+        };
+        while !wanted.contains(&cursor) {
+            match self.dag.selected_parent(&cursor) {
+                Some(parent) => cursor = parent,
+                None => return Vec::new(),
+            }
+        }
+        let Some(fork) = self.applied.position(&cursor) else {
+            return Vec::new();
+        };
+        let blocks_data = self.blocks_read();
+        self.applied.as_slice()[fork + 1..]
+            .iter()
+            .skip(offset)
+            .take(max)
+            .filter_map(|hash| {
+                let &idx = blocks_data.block_by_hash.get(hash)?;
+                Some(blocks_data.blocks[idx].clone())
+            })
+            .collect()
+    }
+
     /// Transactions a branch switch undid and no applied block holds now (D3b-3).
     /// The miner puts them back in its pool; one that no longer fits is skipped
     /// when mined.

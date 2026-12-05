@@ -1675,6 +1675,116 @@ mod tests {
             assert!(chain.is_block_applied(&next.hash));
         }
 
+        /// Sync `client` from `server` the way `full_sync_impl` does, without the
+        /// network: a locator fixed for the session, pages of `page` blocks.
+        fn sync_from(server: &Blockchain, client: &mut Blockchain, page: usize) {
+            let locator = client.sync_locator();
+            let mut offset = 0;
+            loop {
+                let blocks = server.blocks_after(&locator, offset, page);
+                if blocks.is_empty() {
+                    return;
+                }
+                offset += blocks.len();
+                for block in blocks {
+                    match block_on(client.add_block(block)) {
+                        Ok(()) => {}
+                        Err(e) if e.to_string().contains("already exists") => {}
+                        Err(e) => panic!("sync refused a block: {}", e),
+                    }
+                }
+            }
+        }
+
+        /// D3b-5: the locator runs back along the selected chain, dense near the tip
+        /// and doubling after, and always ends at the oldest block.
+        #[test]
+        fn test_sync_locator_runs_back_along_the_selected_chain() {
+            let genesis = genesis_block();
+            let mut chain = test_chain(None, &genesis);
+            let mut hashes = vec![genesis.hash];
+            for number in 1..=40 {
+                let block = block_with_work(vec![*hashes.last().unwrap()], number, 1, vec![]);
+                hashes.push(block.hash);
+                block_on(chain.add_block(block)).unwrap();
+            }
+            let locator = chain.sync_locator();
+            let newest_first: Vec<Hash> = hashes.iter().rev().copied().collect();
+            assert_eq!(&locator[..10], &newest_first[..10]);
+            assert_eq!(locator.last(), Some(&genesis.hash));
+            assert!(locator.len() < 20, "{} hashes", locator.len());
+            // Each hash is further back than the one before it.
+            let position = |h: &Hash| newest_first.iter().position(|x| x == h).unwrap();
+            assert!(locator
+                .windows(2)
+                .all(|w| position(&w[0]) < position(&w[1])));
+            // Genesis has difficulty 4, then forty blocks of difficulty 1.
+            assert_eq!(chain.sync_tip(), Some((*hashes.last().unwrap(), 44)));
+        }
+
+        /// D3b-5: a node holding only genesis catches up, in pages.
+        #[test]
+        fn test_sync_catches_up_a_new_node() {
+            let genesis = genesis_block();
+            let alice = address_of(&ALICE);
+            let mut server = test_chain(None, &genesis);
+            server.set_balance(alice, 10 * FEE).unwrap();
+            let mut parent = genesis.hash;
+            for number in 1..=7 {
+                let txs = if number == 3 {
+                    vec![transfer(&ALICE, RECEIVER, 100, 0)]
+                } else {
+                    vec![]
+                };
+                let block = block_with_work(vec![parent], number, 1, txs);
+                parent = block.hash;
+                block_on(server.add_block(block)).unwrap();
+            }
+            let mut client = test_chain(None, &genesis);
+            client.set_balance(alice, 10 * FEE).unwrap();
+
+            sync_from(&server, &mut client, 3);
+            assert_eq!(client.applied_blocks(), server.applied_blocks());
+            assert_eq!(client.get_balance(RECEIVER), 100);
+            assert_eq!(client.get_balance(COINBASE), server.get_balance(COINBASE));
+        }
+
+        /// D3b-5: the case number-based sync missed. The node holds its own block at
+        /// height 1; the peer's heavier branch has blocks at heights 1 and 2 and has
+        /// merged the node's block. Sync fetches the branch, the node switches to it,
+        /// and both end with the same applied order.
+        #[test]
+        fn test_sync_fetches_a_heavier_branch_at_known_heights() {
+            let genesis = genesis_block();
+            let a1 = block_with_work(vec![genesis.hash], 1, 10, vec![]);
+            let b1 = block_with_work(vec![genesis.hash], 1, 5, vec![]);
+            let b2 = block_with_work(vec![b1.hash], 2, 20, vec![]);
+            let merge = block_with_work(vec![b2.hash, a1.hash], 3, 10, vec![]);
+
+            let mut server = test_chain(None, &genesis);
+            for block in [&b1, &b2, &a1, &merge] {
+                block_on(server.add_block(block.clone())).unwrap();
+            }
+            let mut client = test_chain(None, &genesis);
+            block_on(client.add_block(a1.clone())).unwrap();
+            assert_eq!(client.applied_blocks(), &[genesis.hash, a1.hash]);
+            // The peer's tip is unknown here and claims more work.
+            let (peer_tip, peer_work) = server.sync_tip().unwrap();
+            assert!(!client.has_block_hash(&peer_tip));
+            assert!(peer_work > client.sync_tip().unwrap().1);
+
+            sync_from(&server, &mut client, 3);
+            assert_eq!(client.applied_blocks(), server.applied_blocks());
+            assert_eq!(
+                client.applied_blocks(),
+                &[genesis.hash, b1.hash, b2.hash, a1.hash, merge.hash]
+            );
+            // Nothing more to fetch.
+            assert!(server
+                .blocks_after(&client.sync_locator(), 0, 100)
+                .is_empty());
+        }
+
         /// D3b-4: a node that stopped after storing a block and before applying it
         /// applies it in `resume`, which also fills the EVM's BLOCKHASH ring (it is
         /// empty after a restart).
