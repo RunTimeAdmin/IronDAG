@@ -66,7 +66,7 @@ IronDAG uses the three finalized NIST post-quantum standards. Consensus accepts 
 
 **ML-KEM-768 (FIPS 203):** Implemented via the `ml-kem` Rust crate — pure Rust, no C bindings, works identically on Windows, Linux, and macOS. Used exclusively in the P2P handshake for forward-secret session key establishment. Not involved in block or transaction data.
 
-**ML-DSA-65 (FIPS 204):** Implemented via RustCrypto `ml-dsa` (pure Rust, strict signature decoding). Secret keys are stored as the 32-byte FIPS 204 seed. The default account type (`PqAccount::new_dilithium3()`). Every non-genesis block must carry a valid ML-DSA-65 signature from the key named in `miner_pq_pubkey`. A transaction signature only counts if its public key derives to the sender address.
+**ML-DSA-65 (FIPS 204):** Implemented via RustCrypto `ml-dsa` (pure Rust, strict signature decoding). Secret keys are stored as the 32-byte FIPS 204 seed. The default account type (`PqAccount::new_dilithium3()`). Every non-genesis block must carry a valid ML-DSA-65 signature from the key whose Keccak-256 the header commits to in `miner_key_hash` (covered by the proof-of-work hash). A transaction signature only counts if its public key derives to the sender address.
 
 **SLH-DSA-SHA2-192s (FIPS 205):** Implemented via the pure-Rust `slh-dsa` crate (FIPS 205 final, NIST category 3, pinned release candidate, not yet independently audited). Available as `PqAccount::new_sphincsplus()` for accounts that want security resting only on hash functions, independent of lattice hardness. Signatures use the FIPS 205 context string `IronDAG-tx-v1` and hedged randomness.
 
