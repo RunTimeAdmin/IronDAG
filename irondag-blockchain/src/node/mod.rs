@@ -183,7 +183,8 @@ pub struct Node {
     metrics: Option<crate::metrics::MetricsHandle>,
     shutdown_signal: Arc<tokio::sync::Notify>,
     ready: Arc<tokio::sync::RwLock<bool>>, // Ready flag for startup sequencing
-    /// Active catch-up loop peers (deduplication to prevent multiple loops per peer)
+    /// Peers this node dialled (`connect_peer`). The sync task redials them when
+    /// their connection drops.
     active_catchup_peers: Arc<tokio::sync::RwLock<HashSet<SocketAddr>>>,
     /// ZK proving key for state transition circuit (if loaded)
     #[cfg(feature = "privacy")]
@@ -1097,6 +1098,7 @@ impl Node {
         }
 
         self.return_reorged_transactions();
+        self.sync_with_peers();
 
         // Broadcast blocks when mined (disabled for minimal/testing nodes)
         if self.config.enable_mining {
@@ -1180,102 +1182,58 @@ impl Node {
             .await
             .map_err(|e| e.to_string())?;
 
-        // Check if a catch-up loop is already running for this peer (deduplication)
-        {
-            let mut active = self.active_catchup_peers.write().await;
-            if active.contains(&addr) {
-                debug!("Catch-up loop already active for {}, skipping spawn", addr);
-                return Ok(());
-            }
-            active.insert(addr);
-        }
+        // Dialled peers are redialled when their connection drops; the sync task
+        // checks this one's tip soon (D3b-5).
+        self.active_catchup_peers.write().await.insert(addr);
+        self.network_manager.request_sync(addr).await;
+        Ok(())
+    }
 
-        // Trigger sync in background (uses QUIC stream type 0x02)
+    /// Sync from peers (D3b-5). Every 2 s it syncs from the peers asked for (one
+    /// sent a block whose parents this node lacks, or was just dialled); every 16 s
+    /// from every connected peer, inbound and discovered ones included, and it
+    /// redials dialled peers whose connection dropped. A sync only downloads when
+    /// the peer's tip claims more work (`SyncClient::full_sync_quic`), and one sync
+    /// per peer runs at a time.
+    fn sync_with_peers(&self) {
         let blockchain = self.blockchain.clone();
         let mining_manager = self.mining_manager.clone();
         let network_manager = self.network_manager.clone();
+        let dialled = self.active_catchup_peers.clone();
+        let syncing: Arc<RwLock<HashSet<SocketAddr>>> = Arc::new(RwLock::new(HashSet::new()));
         tokio::spawn(async move {
-            const CATCHUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-            // Wait for QUIC + gossip handshake
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
+            let mut round: u64 = 0;
             loop {
-                let connection = {
-                    let mut conn = None;
-                    for attempt in 1..=10 {
-                        if let Some(c) = network_manager.get_peer_connection(addr).await {
-                            conn = Some(c);
-                            break;
-                        }
-                        if attempt < 10 {
-                            debug!(
-                                "Waiting for QUIC connection to {} (attempt {}/10)",
-                                addr, attempt
-                            );
-                            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                        }
-                    }
-                    match conn {
-                        Some(c) => c,
-                        None => {
-                            warn!("No QUIC connection to {} — attempting reconnect", addr);
+                interval.tick().await;
+                round += 1;
+                let mut peers = network_manager.take_sync_wanted().await;
+                if round % 8 == 0 {
+                    peers.extend(network_manager.get_peers().await);
+                    for addr in dialled.read().await.iter().copied().collect::<Vec<_>>() {
+                        if network_manager.get_peer_connection(addr).await.is_none() {
+                            debug!("Redialling {}", addr);
                             let _ = network_manager.connect_peer(addr).await;
-                            tokio::time::sleep(CATCHUP_INTERVAL).await;
-                            continue;
                         }
-                    }
-                };
-
-                // VULN-006: Get peer's expected public key for signature verification
-                let expected_pubkey = {
-                    let mut pubkey = None;
-                    for attempt in 1..=5 {
-                        if let Some(pk) = network_manager.get_peer_public_key(addr).await {
-                            pubkey = Some(pk);
-                            break;
-                        }
-                        if attempt < 5 {
-                            debug!(
-                                "Waiting for public key from {} (attempt {}/5)",
-                                addr, attempt
-                            );
-                            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                        }
-                    }
-                    match pubkey {
-                        Some(pk) => pk,
-                        None => {
-                            warn!("No public key for {} yet — will retry next cycle", addr);
-                            tokio::time::sleep(CATCHUP_INTERVAL).await;
-                            continue;
-                        }
-                    }
-                };
-
-                match crate::network::sync::SyncClient::full_sync_quic(
-                    &connection,
-                    blockchain.clone(),
-                    Some(mining_manager.clone()),
-                    &expected_pubkey,
-                )
-                .await
-                {
-                    Ok(blocks_synced) => {
-                        if blocks_synced > 0 {
-                            info!("Catch-up: synced {} blocks from {}", blocks_synced, addr);
-                            mining_manager.sync_block_allocator_to_chain_height().await;
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Catch-up sync failed for {}: {}", addr, e);
                     }
                 }
-
-                tokio::time::sleep(CATCHUP_INTERVAL).await;
+                for addr in peers {
+                    if !syncing.write().await.insert(addr) {
+                        continue;
+                    }
+                    let (blockchain, mining_manager, network_manager, syncing) = (
+                        blockchain.clone(),
+                        mining_manager.clone(),
+                        network_manager.clone(),
+                        syncing.clone(),
+                    );
+                    tokio::spawn(async move {
+                        sync_with_peer(addr, &blockchain, &mining_manager, &network_manager).await;
+                        syncing.write().await.remove(&addr);
+                    });
+                }
             }
         });
-
-        Ok(())
     }
 
     /// Shutdown the node gracefully
@@ -1320,6 +1278,38 @@ const RPC_HEADER_DEADLINE_SECS: u64 = 10;
 const RPC_BODY_DEADLINE_SECS: u64 = 30;
 /// Open RPC connections at once; further connections are closed on accept.
 const RPC_MAX_CONNECTIONS: usize = 256;
+
+/// One locator sync with a connected peer (D3b-5). A peer whose QUIC connection
+/// or public key is not known yet is skipped; the next round tries again.
+async fn sync_with_peer(
+    addr: SocketAddr,
+    blockchain: &Arc<RwLock<Blockchain>>,
+    mining_manager: &Arc<MiningManager>,
+    network_manager: &Arc<NetworkManager>,
+) {
+    let Some(connection) = network_manager.get_peer_connection(addr).await else {
+        return;
+    };
+    // VULN-006: responses are checked against the peer's handshake key.
+    let Some(expected_pubkey) = network_manager.get_peer_public_key(addr).await else {
+        return;
+    };
+    match crate::network::sync::SyncClient::full_sync_quic(
+        &connection,
+        blockchain.clone(),
+        Some(mining_manager.clone()),
+        &expected_pubkey,
+    )
+    .await
+    {
+        Ok(0) => {}
+        Ok(added) => {
+            info!("Synced {} blocks from {}", added, addr);
+            mining_manager.sync_block_allocator_to_chain_height().await;
+        }
+        Err(e) => warn!("Sync with {} failed: {}", addr, e),
+    }
+}
 
 /// Refuse to serve an unauthenticated RPC on a non-loopback address: every
 /// method, including key export, would be open to anyone who can reach it.

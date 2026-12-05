@@ -36,6 +36,13 @@ pub enum BlockchainError {
     #[error("Consensus error: {0}")]
     Consensus(String),
 
+    /// A valid block refused because accepting it would switch branches further
+    /// back than the node allows (`MAX_REORG_UNDO`, D3b-3). It says nothing bad
+    /// about the peer that sent it: an honest peer on the other side of a deep fork
+    /// sends such blocks.
+    #[error("Branch switch refused: {0}")]
+    ReorgRefused(String),
+
     #[error("Validation error: {0}")]
     Validation(String),
 
