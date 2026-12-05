@@ -386,17 +386,6 @@ impl HybridDagStorage {
         self.blocks_since_checkpoint
     }
 
-    /// Save a single blue score to sled
-    pub fn save_blue_score(&self, hash: &Hash, score: u64) -> crate::error::BlockchainResult<()> {
-        if let Some(ref db) = self.database {
-            let mut key = vec![PREFIX_BLUE_SCORE];
-            key.extend_from_slice(hash.as_ref());
-            let value = score.to_le_bytes().to_vec();
-            db.insert_raw(key, value)?;
-        }
-        Ok(())
-    }
-
     /// Load all blue scores from sled
     pub fn load_blue_scores(&self) -> crate::error::BlockchainResult<HashMap<Hash, u64>> {
         let mut scores = HashMap::new();
@@ -414,29 +403,6 @@ impl HybridDagStorage {
         Ok(scores)
     }
 
-    /// Save the blue set to sled
-    pub fn save_blue_set(&self, blue_set: &HashSet<Hash>) -> crate::error::BlockchainResult<()> {
-        if let Some(ref db) = self.database {
-            // Clear old blue set entries first
-            let keys_to_remove: Vec<Vec<u8>> = db
-                .scan_prefix_collect(&[PREFIX_BLUE_SET])
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
-            for key in keys_to_remove {
-                db.remove_raw(&key)?;
-            }
-
-            // Insert new blue set entries
-            for hash in blue_set {
-                let mut key = vec![PREFIX_BLUE_SET];
-                key.extend_from_slice(hash.as_ref());
-                db.insert_raw(key, vec![])?;
-            }
-        }
-        Ok(())
-    }
-
     /// Load the blue set from sled
     pub fn load_blue_set(&self) -> crate::error::BlockchainResult<HashSet<Hash>> {
         let mut blue_set = HashSet::new();
@@ -450,29 +416,6 @@ impl HybridDagStorage {
             }
         }
         Ok(blue_set)
-    }
-
-    /// Save the ordering to sled
-    pub fn save_ordering(&self, ordering: &[Hash]) -> crate::error::BlockchainResult<()> {
-        if let Some(ref db) = self.database {
-            // Clear old ordering entries first
-            let keys_to_remove: Vec<Vec<u8>> = db
-                .scan_prefix_collect(&[PREFIX_ORDERING])
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect();
-            for key in keys_to_remove {
-                db.remove_raw(&key)?;
-            }
-
-            // Insert new ordering entries (index -> hash)
-            for (idx, hash) in ordering.iter().enumerate() {
-                let mut key = vec![PREFIX_ORDERING];
-                key.extend_from_slice(&(idx as u64).to_be_bytes());
-                db.insert_raw(key, hash.as_ref().to_vec())?;
-            }
-        }
-        Ok(())
     }
 
     /// Load the ordering from sled
@@ -502,7 +445,11 @@ impl HybridDagStorage {
         Ok(ordering)
     }
 
-    /// Atomically save a checkpoint of all consensus state
+    /// Save a checkpoint of all consensus state as one atomic sled batch.
+    ///
+    /// No explicit flush: this runs under the consensus lock, and an fsync here
+    /// froze block processing and RPC for minutes on a slow disk. sled's
+    /// background flusher (`flush_every_ms`) makes the batch durable shortly after.
     pub fn save_checkpoint(
         &self,
         genesis_hash: Option<Hash>,
@@ -526,21 +473,32 @@ impl HybridDagStorage {
                 meta_value.extend_from_slice(&[0u8; 32]);
             }
             meta_value.extend_from_slice(&(ordering.len() as u64).to_be_bytes());
-            db.insert_raw(KEY_CHECKPOINT_META.to_vec(), meta_value)?;
+            let mut batch = db.begin_batch();
+            batch.put_raw(KEY_CHECKPOINT_META.to_vec(), meta_value);
 
-            // Save blue set
-            self.save_blue_set(blue_set)?;
-
-            // Save blue scores
-            for (hash, score) in blue_scores {
-                self.save_blue_score(hash, *score)?;
+            // Replace the stored blue set and ordering. A later insert of the
+            // same key in the batch overrides its removal.
+            for prefix in [PREFIX_BLUE_SET, PREFIX_ORDERING] {
+                for (key, _) in db.scan_prefix_collect(&[prefix]) {
+                    batch.remove_raw(key);
+                }
             }
-
-            // Save ordering
-            self.save_ordering(ordering)?;
-
-            // Flush to ensure durability
-            let _ = db.flush();
+            for hash in blue_set {
+                let mut key = vec![PREFIX_BLUE_SET];
+                key.extend_from_slice(hash.as_ref());
+                batch.put_raw(key, vec![]);
+            }
+            for (hash, score) in blue_scores {
+                let mut key = vec![PREFIX_BLUE_SCORE];
+                key.extend_from_slice(hash.as_ref());
+                batch.put_raw(key, score.to_le_bytes().to_vec());
+            }
+            for (idx, hash) in ordering.iter().enumerate() {
+                let mut key = vec![PREFIX_ORDERING];
+                key.extend_from_slice(&(idx as u64).to_be_bytes());
+                batch.put_raw(key, hash.as_ref().to_vec());
+            }
+            db.commit_batch(batch)?;
 
             info!("[Checkpoint] Consensus state saved successfully");
         }
@@ -600,5 +558,45 @@ impl HybridDagStorage {
             return Ok(Some((genesis_hash, blue_set, blue_scores, ordering)));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn h(n: u8) -> Hash {
+        Hash([n; 32])
+    }
+
+    #[test]
+    fn test_checkpoint_replaces_old_state_and_survives_reopen() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("db");
+        {
+            let db = Arc::new(Database::open(&path).unwrap());
+            let storage = HybridDagStorage::with_database(db, DagStorageConfig::default());
+            let blue: HashSet<Hash> = [h(1), h(2), h(3)].into();
+            let scores: HashMap<Hash, u64> = [(h(1), 0), (h(2), 1), (h(3), 2)].into();
+            storage
+                .save_checkpoint(Some(h(1)), &blue, &scores, &[h(3), h(2), h(1)])
+                .unwrap();
+
+            // A smaller later checkpoint must not leave stale blue set or ordering entries.
+            let blue: HashSet<Hash> = [h(1), h(4)].into();
+            let scores: HashMap<Hash, u64> = [(h(1), 0), (h(4), 1)].into();
+            storage
+                .save_checkpoint(Some(h(1)), &blue, &scores, &[h(4), h(1)])
+                .unwrap();
+        }
+
+        let db = Arc::new(Database::open(&path).unwrap());
+        let storage = HybridDagStorage::with_database(db, DagStorageConfig::default());
+        let (genesis, blue, scores, ordering) = storage.load_checkpoint().unwrap().unwrap();
+        assert_eq!(genesis, Some(h(1)));
+        assert_eq!(blue, [h(1), h(4)].into());
+        assert_eq!(ordering, vec![h(4), h(1)]);
+        assert_eq!(scores.get(&h(4)), Some(&1));
     }
 }
