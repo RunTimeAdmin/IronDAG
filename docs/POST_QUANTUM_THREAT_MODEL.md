@@ -96,7 +96,7 @@ Ranked by worst outcome.
 - Changed from the original plan (pay the address of `miner_pq_pubkey`): nodes regenerate their ML-DSA block-signing key on every start, and neither the proof-of-work hash nor the signed header covered that key, so a relayer could swap it. The header now carries an explicit `coinbase`, set from `--miner-address` and covered by both the proof-of-work hash and the signed header, together with `base_fee_per_gas`, which sets the fee split. Rewards can go to a cold wallet address while the node key only signs blocks.
 - Still open: `miner_pq_pubkey` itself is still outside the hash, so a relayer can re-sign a block with another key without changing its hash. It no longer affects payouts.
 
-**D3. Deterministic execution in DAG order, applied atomically. D3a and D3b-1 to D3b-3 done, D3b-4 and D3b-5 done, apart from removing the old number-based sync.**
+**D3. Deterministic execution in DAG order, applied atomically. D3a and D3b done; D3c open.**
 
 D3a, atomic blocks (done):
 - A block executes against an overlay (`blockchain::overlay::BlockOverlay`) that buffers balances, nonces, contract code and storage, receipts, burned fees, double-spend entries, sponsor spend and privacy pool deposits. Every read checks the overlay first, including the sponsor cap check, which counts what earlier transactions of the same block charged the sponsor. The EVM reads and writes the same overlay (`evm::BlockState`) and no longer commits to sled on its own, so a transfer and a contract call in one block see each other's balances, nonces, code and storage.
@@ -163,8 +163,8 @@ D3b-5b, sync from every peer (done):
 - A gossiped block (full or compact) whose parents this node lacks asks for a sync with its sender, besides the existing request for its direct parents, so the whole branch arrives instead of one level.
 - A valid block refused only because the branch switch would be too deep returns its own error (`BlockchainError::ReorgRefused`), and the gossip handler does not penalise the sender for it. Three such blocks used to ban an honest peer on the other side of a deep fork.
 
-Still open:
-- Removing number-based requests (`GetHeight`, `GetBlocks`, gossip `RequestBlocks` and its follow-ups) and the dead headers-first and TCP sync code.
+D3b-5c, number-based sync removed (done):
+- The `GetHeight` and `GetBlocks` sync requests, the server's number-sorted batch builder, the gossip `RequestBlocks` (sent on connect and after every `Blocks` reply) and its handler are gone, with the unused headers-first, TCP sync client and dedicated sync server code. Sync is locator-only and needs protocol version 2. A new outbound peer, and a `Blocks` reply that left blocks without their parents, ask the sync task to sync from that peer.
 - D3c: real k-cluster blue-set selection.
 - Verkle mode compiles and runs through the overlay, but was not designed or tested for.
 

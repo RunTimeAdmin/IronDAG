@@ -1,16 +1,16 @@
-# QUIC P2P and block sync — operations
+# QUIC P2P and block sync: operations
 
-**Last Updated: 2026-04-10 (Deployed on Testnet)**
+**Last updated: 2026-12-05 (locator sync, design item D3b-5)**
 
-**Purpose:** Explain how peering relates to sync, QUIC settings, and what to check when `net_peerCount > 0` but the chain does not catch up.
+**Purpose:** Explain how peering relates to sync, QUIC settings, and what to check when `net_peerCount > 0` but a node does not catch up.
 
 ## Transport
 
 - **P2P uses QUIC over UDP** on the port passed to `--port` (not TCP).
 - **Gossip** uses bidirectional streams with leading byte `0x01` (`STREAM_TYPE_GOSSIP`).
-- **IBD / height / block batch sync** uses separate bidirectional streams with leading byte `0x02` (`STREAM_TYPE_SYNC`).
+- **Sync** uses separate bidirectional streams with leading byte `0x02` (`STREAM_TYPE_SYNC`), on any QUIC connection, inbound or outbound.
 
-Files of interest: `src/quic_transport.rs`, `src/network.rs` (`handle_connection_streams`, `connect_peer`), `src/network/sync.rs` (`SyncClient::full_sync_quic`).
+Files of interest: `src/quic_transport.rs`, `src/network.rs` (`handle_connection_streams`, `handle_sync_stream`), `src/network/sync.rs` (`SyncClient::full_sync_quic`), `src/node/mod.rs` (`Node::sync_with_peers`).
 
 ## QUIC configuration (CLI)
 
@@ -26,119 +26,68 @@ Internal tuning (see `quic_transport::create_endpoint`):
 
 If sync stalls on large chains, try `--quic-idle-timeout 120` on both ends.
 
-## Staying in sync after IBD
+## How sync works
 
-- Nodes with `--peer` run a **background catch-up loop**: `full_sync_quic` runs, then again every **15 seconds** while the QUIC session to that peer exists.
-- During a single `full_sync_quic` run, the client **re-queries peer height before each download batch**, so a mining peer’s tip does not outrun one IBD pass.
-- **GetBlocks** responses are built in **ascending `block_number` order** (not sled append order), with **transitive parents** included so BraidCore / BlockDAG edges are not missing when fast streams interleave in storage.
-- The sync client advances the next `from_block` from **max known block number + 1**, not “batch size”, so failed inserts do not skip ranges.
+A node's state is the canonical order of its best tip (design item D3b). Sync fetches blocks by **locator**, never by block number: block numbers come from each miner's counter and do not order a DAG.
+
+1. **Which peers.** `Node::sync_with_peers` checks every connected peer, inbound and discovered ones included, every 16 s, and a peer as soon as it is dialled or sends a block whose parents this node lacks. One sync per peer runs at a time.
+2. **Tip check (`GetTip`).** The peer replies with its applied tip and that tip's cumulative work. If this node already holds the tip, or the peer claims no more work than this node's tip, nothing is downloaded.
+3. **Locator (`GetBlocksAfter`).** Otherwise the node sends a locator: hashes along its own selected chain, the ten newest, then every 2nd, 4th, 8th... back to genesis. The peer finds the newest locator hash on its own selected chain, the newest block both chains share, and returns its applied order after it, at most 500 blocks per reply (and under 5 MiB). The node pages through with an offset until the peer has nothing more.
+4. **Adding blocks.** Each block goes through `add_block_for_sync`, with full validation. If the peer's branch has more work, the node switches to it by undoing back to the fork and applying the branch, up to 200 blocks deep (`MAX_REORG_UNDO`). Mining is paused while a sync downloads.
+
+Both requests are signed by the serving node (`SignedSyncResponse`) and require protocol version 2. A peer's claimed work is not trusted: an overstated claim costs one request and adds nothing that fails validation.
 
 ## Firewall and hosting
 
-- Open **UDP** (and optionally TCP only if you run something else on TCP — P2P here is **UDP**).
+- Open **UDP** for `--port`. P2P does not use TCP.
 - Source and destination must match the same IP family (IPv4 vs IPv6) and port you pass in `--peer`.
 
 ## When peering works but sync does not
 
-### 1. Sync only runs from the node that called `connect_peer`
+### 1. "Peer's tip has no more work than ours"
 
-`Node::connect_peer` (wired from `--peer`) schedules repeated `SyncClient::full_sync_quic` (after handshake, then every 15s).
+Sync downloads only from a peer whose tip claims more work. Two nodes that each hold a different tip with equal work do not sync from each other until one of them extends its branch. Check `irondag` logs on both sides for the tip each one reports.
 
-- **Follower** nodes must use `--peer <miner-public-ip>:<miner-udp-port>`.
-- The **miner** accepting inbound peers does not pull followers; followers pull from configured peers.
+### 2. Sync stopped: block refused
 
-### 2. "Already synced" (0 blocks added)
+A sync stops at the first block that fails validation, or that would switch branches more than 200 blocks deep (`Branch switch refused` in the logs). A deeper fork is not switched to: the node keeps its branch. The other node is not penalised for such a block.
 
-`full_sync_quic` compares heights using `blockchain.get_blocks().len()` as the peer height (from signed `GetHeight`). If **local length ≥ peer length**, sync exits with 0 new blocks. That can happen if:
+### 3. No connection or no public key yet
 
-- Follower already has the same blocks (e.g. same genesis + local mining).
-- Different **data dirs** / wiped miner vs stale follower — verify both sides point at the intended `--data-dir`.
+A sync with a peer whose QUIC connection or handshake key is not known yet is skipped; the next round, 16 s later, tries again. Dialled peers whose connection dropped are redialled by the same task.
 
-### 3. `No QUIC connection found for peer` (logs)
+### 4. Signature or time skew
 
-The background sync task uses `get_peer_connection(addr)` for the **exact** `SocketAddr` passed to `connect_peer`. If setup is wrong (e.g. connection dropped before 500ms, or address mismatch), sync aborts. Check logs on the follower for this warning.
-
-### 4. Signature / time skew
-
-Signed sync responses use a **±5 minute** timestamp window (`SignedSyncResponse::verify`). Severe clock skew between VPS nodes can cause verify failures and apparent “no sync”. Keep NTP enabled on all nodes.
+Signed sync responses use a **±5 minute** timestamp window (`SignedSyncResponse::verify`). Severe clock skew between nodes causes verification failures and apparent "no sync". Keep NTP enabled on all nodes.
 
 ### 5. Inbound sync handler
 
-The mining/listening node answers sync on **incoming** QUIC streams: `handle_sync_stream` reads `MSHWSYNC` + version + request. If you see `Invalid magic` or `Sync stream handling failed` in logs on the **peer that should serve blocks**, investigate version/bincode mismatches or corrupted stream framing.
+The serving node answers on incoming QUIC streams in `handle_sync_stream`, which reads `MSHWSYNC`, the version and the request type. `Invalid magic`, `Unsupported sync version` or `Sync stream handling failed` on the **serving** node point at a version mismatch or corrupted framing.
 
 ## What to look for in logs
 
-**Follower (sync client):**
+**Syncing node:**
 
-- `🔄 [SYNC] Starting QUIC full sync with ...`
-- `✅ [SYNC] Verified height ...` or `❌ [SYNC DEBUG] get_peer_height_quic failed: ...`
-- `✅ [SYNC] Already synced (local: X, peer: Y)` — explains zero progress when Y ≤ X
+- `Starting sync` with the peer's address.
+- `Peer's tip has more work: syncing`, then `Sync finished` with the number of blocks added.
+- `Peer's tip has no more work than ours` or `Already hold the peer's tip`: nothing to do.
+- `Sync stopped: block refused` with the block and the reason.
+- `The best tip moved to another branch: undoing blocks after the fork` when a sync switches branches.
 
-**Miner / serving node:**
+**Serving node:**
 
-- `📤 [SYNC] Sending height N to ...`
-- `📥 [SYNC] ... requesting blocks from ...`
+- `Sending N blocks after the fork point (offset M) to ...`
 
-## Next steps (recommended)
+## Mining during sync
 
-1. Confirm **UDP** is open for `--port` on the miner and that `--peer` uses the **same port** the miner listens on.
-2. On a follower, run with `tracing`/`RUST_LOG` if enabled, or watch stdout for the `[SYNC]` lines above.
-3. If idle drops occur mid-IBD, raise `--quic-idle-timeout` on both peers.
-4. If heights look wrong, compare `eth_blockNumber` / local block count on both nodes and verify `--data-dir`.
+Mining is paused while a sync downloads and resumed when it ends, so a node does not mine on a tip it is about to leave.
 
----
+## Recovering a node
 
-## Troubleshooting: Sync Stall Recovery
+The node does not wipe its chain on its own: peers' claims never discard local blocks. If a node's data directory is damaged, or was written before the D3b-3 relaunch (the node refuses to start on it), stop the node, move the data directory aside and start it again; it syncs from its peers.
 
-### Symptom: "blocks have unresolvable parents" repeating
-
-**Root Cause:** All blocks in a downloaded batch reference parents the node doesn't have. Fixed in commits 235d484/da30fc6/cb79df4.
-
-**Current Behavior:** Orphaned blocks are retained across batches and retried. Sync advances past all-orphaned batches. No operator intervention needed.
-
-**If running old binary:** Update to latest, wipe data, restart:
 ```bash
 systemctl stop irondag-node
-cd /opt/irondag/irondag-blockchain
-git pull origin feature/alpha-hardening
-cargo build --release --features kyber
-rm -rf data
+mv /opt/irondag/irondag-blockchain/data /opt/irondag/irondag-blockchain/data.old
 systemctl start irondag-node
 ```
-
-## Troubleshooting: Fork Recovery
-
-### Symptom: Node rejects all peer blocks after restart
-
-**Root Cause:** Stale DAG edges in sled storage from previous chain. Fixed in commit 16105c7.
-
-**Current Behavior:** When peer has 50+ more blocks than local, all sled data is automatically cleared and resync starts from genesis. No operator intervention needed.
-
-**Manual recovery:**
-```bash
-systemctl stop irondag-node
-rm -rf /opt/irondag/irondag-blockchain/data
-systemctl start irondag-node
-```
-
-## Troubleshooting: Mining During Sync
-
-### Symptom: Node mines blocks that peers reject
-
-**Root Cause:** Mining produces blocks on stale DAG tips while syncing a larger chain. Fixed in commit cb1b2b4.
-
-**Current Behavior:** Mining is automatically paused during IBD and resumed after sync completes. Look for these log lines:
-```
-⏸️ [MINING] Paused during initial block download
-▶️ [MINING] Resumed after sync complete
-```
-
----
-
-## Testnet Status (Apr 2026)
-
-- QUIC P2P active with 3 connected peers
-- Full IBD sync working (Frankfurt syncs full chain from .31)
-- Gossip block propagation working
-- All sync stall fixes deployed and verified
-- Block height 150+
