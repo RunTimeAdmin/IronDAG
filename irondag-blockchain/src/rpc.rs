@@ -10008,7 +10008,7 @@ impl RpcServer {
     /// CRIT-03: Requires authentication and path validation
     async fn irondag_restore_snapshot(
         &self,
-        params: Option<Value>,
+        _params: Option<Value>,
         api_key_header: Option<&str>,
     ) -> Result<Value, JsonRpcError> {
         // CRIT-03: Auth guard - require authentication for this sensitive operation
@@ -10032,104 +10032,15 @@ impl RpcServer {
             }
         }
 
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Missing params".to_string(),
+        // D3b: state is what executing the blocks produces. Writing a snapshot's
+        // balances and nonces into the live chain and then adding its blocks on top
+        // would give state no other node has, and break undoing those blocks.
+        warn!("[AUDIT] Snapshot restore refused: not supported since D3b");
+        Err(JsonRpcError {
+            code: -32000,
+            message: "Snapshot restore is not supported: state is derived from executing blocks. Sync from peers, or restore a copy of the data directory while the node is stopped.".to_string(),
             data: None,
-        })?;
-
-        let filename = params
-            .as_object()
-            .and_then(|obj| obj.get("filename"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing filename parameter".to_string(),
-                data: None,
-            })?;
-
-        // CRIT-03: Path traversal protection - validate path is inside snapshots directory
-        let snapshots_dir = std::path::Path::new("data/snapshots");
-        let resolved = snapshots_dir
-            .join(filename)
-            .canonicalize()
-            .map_err(|e| JsonRpcError {
-                code: -32602,
-                message: format!("Invalid snapshot path: {}", e),
-                data: None,
-            })?;
-        let snapshots_dir_canonical = snapshots_dir
-            .canonicalize()
-            .unwrap_or_else(|_| snapshots_dir.to_path_buf());
-        if !resolved.starts_with(&snapshots_dir_canonical) {
-            warn!(
-                "[AUDIT] Path traversal attempt in irondag_restoreSnapshot: {}",
-                filename
-            );
-            return Err(JsonRpcError {
-                code: -32602,
-                message: "Path traversal detected".to_string(),
-                data: None,
-            });
-        }
-
-        // CRIT-03: Audit logging
-        info!("[AUDIT] Snapshot restore initiated: {}", filename);
-
-        // Load snapshot
-        let snapshot = crate::storage::BlockchainSnapshot::load_from_file(
-            resolved.to_str().unwrap_or(filename),
-        )
-        .map_err(|e| JsonRpcError {
-            code: -32603,
-            message: format!("Failed to load snapshot: {}", e),
-            data: None,
-        })?;
-
-        // Get write lock on blockchain
-        let mut blockchain = self.blockchain.write().await;
-
-        // Restore accounts
-        for account in &snapshot.accounts {
-            let _ = blockchain.set_balance(account.address, account.balance);
-            let _ = blockchain.set_nonce(account.address, account.nonce);
-        }
-
-        // Validate chain continuity before adding blocks
-        for (expected_number, block) in snapshot.blocks.iter().enumerate() {
-            if block.header.block_number != expected_number as u64 {
-                return Err(JsonRpcError {
-                    code: -32000,
-                    message: format!(
-                        "Snapshot block chain discontinuity: expected block {}, got {}",
-                        expected_number, block.header.block_number
-                    ),
-                    data: None,
-                });
-            }
-        }
-
-        // Restore blocks (add to chain)
-        for block in &snapshot.blocks {
-            // Skip if block already exists
-            if blockchain.get_block_by_hash(&block.hash).is_none() {
-                let _ = blockchain.add_block(block.clone()).await;
-            }
-        }
-
-        // CRIT-03: Audit logging on success
-        warn!(
-            "[AUDIT] Snapshot restored successfully: {} at block 0x{:x}",
-            filename, snapshot.metadata.block_number
-        );
-
-        Ok(json!({
-            "success": true,
-            "restoredBlockNumber": format!("0x{:x}", snapshot.metadata.block_number),
-            "restoredAccounts": snapshot.accounts.len(),
-            "restoredBlocks": snapshot.blocks.len(),
-            "message": "Snapshot restored successfully"
-        }))
+        })
     }
 }
 
@@ -10992,6 +10903,21 @@ mod tests {
         // When no auth is configured, verification should pass
         assert!(server.verify_api_key(&request, None));
         assert!(server.verify_api_key(&request, Some("any_key")));
+    }
+
+    /// D3b-4: state is derived from executing blocks, so a snapshot is not written
+    /// into the live chain. The call is refused and the chain is untouched.
+    #[tokio::test]
+    async fn test_restore_snapshot_is_refused() {
+        let blockchain = create_test_blockchain();
+        let blocks_before = blockchain.read().await.get_blocks().len();
+        let server = RpcServer::with_auth(blockchain.clone(), "test_key".to_string());
+        let err = server
+            .irondag_restore_snapshot(Some(json!({ "filename": "snap.json" })), Some("test_key"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("not supported"), "{}", err.message);
+        assert_eq!(blockchain.read().await.get_blocks().len(), blocks_before);
     }
 
     #[test]

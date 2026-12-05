@@ -4,7 +4,8 @@
 //! - Stream A: ASIC mining (Blake3), 10s blocks, 10,000 txs/block, 50 IDAG reward
 //! - Stream B: CPU mining (B3MemHash), 5s blocks, 5,000 txs/block, 25 IDAG reward
 //!   (GPU mining via OpenCL is planned but not yet implemented)
-//! - Stream C: ZK proofs, 100ms blocks, 1,000 txs/block, 0 IDAG (fee-based only)
+//!
+//! Stream C (no proof of work) is not mined, and its blocks are refused.
 //!
 //! EIP-1559: Dynamic base fee mechanism is implemented for fee market optimization.
 //! Transactions are ordered by effective priority fee (tip) after base fee is deducted.
@@ -3153,24 +3154,14 @@ async fn process_blocks(
             }
         }
 
-        // D3b-3: transactions a branch switch undid go back to the pool, and so do
-        // this block's if it is on a losing branch: it is stored and applies once a
-        // later block merges it, and a copy mined before then is skipped there.
-        let (reorged, block_applied) = {
-            let mut bc = blockchain.write().await;
-            (
-                bc.take_reorged_transactions(),
-                bc.is_block_applied(&block.hash),
-            )
-        };
-        let unapplied: &[Transaction] = if block_applied {
-            &[]
-        } else {
-            &block.transactions
-        };
-        if !reorged.is_empty() || !unapplied.is_empty() {
+        // D3b-3: this block's transactions go back to the pool if it is on a losing
+        // branch: it is stored and applies once a later block merges it, and a copy
+        // mined before then is skipped there. (Transactions a branch switch undid
+        // are returned by the node's own task, `Node::return_reorged_transactions`.)
+        let block_applied = blockchain.read().await.is_block_applied(&block.hash);
+        if !block_applied && !block.transactions.is_empty() {
             return_to_pool(
-                reorged.iter().chain(unapplied),
+                block.transactions.iter(),
                 stream_type,
                 &shard_manager,
                 &stream_pools,
@@ -3279,9 +3270,20 @@ async fn process_blocks(
         }
 
         // Cross-Shard Execution Bridge: Process cross-shard transactions in the mined block
-        // For each transaction, check if it's cross-shard and process accordingly
+        // For each transaction, check if it's cross-shard and process accordingly.
+        // Only transactions the block applied count: a skipped one, or one in a block
+        // on a losing branch, moved nothing (D3b-4).
         if let Some(ref sm) = shard_manager {
-            for tx in &block.transactions {
+            let applied_txs: Vec<Transaction> = {
+                let bc = blockchain.read().await;
+                block
+                    .transactions
+                    .iter()
+                    .filter(|tx| bc.transaction_applied_in(&tx.hash, &block.hash))
+                    .cloned()
+                    .collect()
+            };
+            for tx in &applied_txs {
                 // Determine if this is a cross-shard transaction
                 let from_shard = sm.get_shard_for_address(&tx.from);
                 let to_shard = if !tx.to.is_zero() {
@@ -3712,6 +3714,58 @@ mod block_processor_tests {
             sleep(Duration::from_millis(10)).await;
         }
         panic!("timed out waiting until {}", what);
+    }
+
+    /// D3b-4: a transaction a branch switch undid comes back through the pool's
+    /// admission checks, as the node's return task does it.
+    #[tokio::test]
+    async fn test_undone_transaction_returns_to_the_pool() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, genesis) = funded_chain(&[(&sender, 10_000)]).await;
+        let tx = signed(&sender, 0);
+        let block = |parents: Vec<Hash>, number: u64, difficulty: u64, txs: Vec<Transaction>| {
+            Block::new(
+                BlockHeader::new(
+                    parents,
+                    number,
+                    StreamType::StreamA,
+                    difficulty,
+                    1_000_000_000,
+                ),
+                txs,
+            )
+        };
+        let a1 = block(vec![genesis], 1, 10, vec![tx.clone()]);
+        let b1 = block(vec![genesis], 1, 5, vec![]);
+        let b2 = block(vec![b1.hash], 2, 20, vec![]);
+        {
+            let mut chain = blockchain.write().await;
+            for b in [a1, b1, b2] {
+                chain.add_block(b).await.unwrap();
+            }
+            // The heavier b-branch replaced a1: the transfer is undone.
+            assert_eq!(chain.get_nonce(sender.address()), 0);
+        }
+
+        let manager = single_stream_manager(&blockchain);
+        let reorged = blockchain.write().await.take_reorged_transactions();
+        assert_eq!(
+            reorged.iter().map(|t| t.hash).collect::<Vec<_>>(),
+            vec![tx.hash]
+        );
+        for t in reorged {
+            manager.add_transaction(t).await.unwrap();
+        }
+        assert_eq!(
+            stream_a_pool_hashes(&manager).await,
+            HashSet::from([tx.hash])
+        );
+        // Taken once: nothing left to return.
+        assert!(blockchain
+            .write()
+            .await
+            .take_reorged_transactions()
+            .is_empty());
     }
 
     /// New transactions go only to the pools of streams that mine: A and B take
