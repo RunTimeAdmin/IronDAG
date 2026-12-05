@@ -43,14 +43,16 @@ pub struct BlockHeader {
     /// A governance vote at block height N can bump this to 0x02 for a new algo.
     #[serde(default = "default_hash_version")]
     pub hash_version: u8,
-    /// Post-Quantum signature (optional Dilithium3 signature from miner)
-    /// If present, provides quantum-resistant authentication of the block header
+    /// Keccak-256 of the miner's ML-DSA-65 public key (`miner_key_hash_for`). Committed
+    /// in the proof-of-work hash and the signed header, so a relayer cannot re-sign the
+    /// block with another key. Zero in genesis, which is not signed.
+    #[serde(default)]
+    pub miner_key_hash: Hash,
+    /// The miner's ML-DSA-65 signature over `calculate_signing_hash`. It carries the
+    /// public key, whose hash must equal `miner_key_hash`. Required in every
+    /// non-genesis block.
     #[serde(default)]
     pub pq_signature: Option<crate::pqc::PqSignature>,
-    /// Miner's Dilithium3 public key (required if pq_signature is present)
-    /// Used to verify the PQ signature during block validation
-    #[serde(default)]
-    pub miner_pq_pubkey: Option<Vec<u8>>,
 }
 
 impl BlockHeader {
@@ -75,8 +77,8 @@ impl BlockHeader {
             coinbase: Address::default(),
             state_root: Hash::default(),
             hash_version: HASH_VERSION_BLAKE3,
+            miner_key_hash: Hash::default(),
             pq_signature: None,
-            miner_pq_pubkey: None,
         }
     }
 
@@ -103,8 +105,8 @@ impl BlockHeader {
             coinbase: Address::default(),
             state_root: Hash::default(),
             hash_version: HASH_VERSION_BLAKE3,
+            miner_key_hash: Hash::default(),
             pq_signature: None,
-            miner_pq_pubkey: None,
         }
     }
 
@@ -125,15 +127,21 @@ impl BlockHeader {
         hasher.update(&self.coinbase.0);
         hasher.update(&self.state_root);
         hasher.update(&[self.hash_version]);
+        hasher.update(&self.miner_key_hash);
         let result = hasher.finalize();
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&result);
         Hash(hash)
     }
 
+    /// The hash a miner of this header commits to: Keccak-256 of its public key.
+    pub fn miner_key_hash_for(public_key: &[u8]) -> Hash {
+        keccak256(public_key)
+    }
+
     /// Calculate signing hash for PQ signature
-    /// This excludes the pq_signature and miner_pq_pubkey fields
-    /// Used when signing/verifying the block header with Dilithium3
+    /// This excludes the pq_signature field, which carries the signature itself.
+    /// Used when signing/verifying the block header with ML-DSA-65
     pub fn calculate_signing_hash(&self) -> Hash {
         let mut hasher = Keccak256::new();
         for parent in &self.parent_hashes {
@@ -147,7 +155,8 @@ impl BlockHeader {
         hasher.update(&self.base_fee_per_gas.to_le_bytes());
         hasher.update(&self.coinbase.0);
         hasher.update(&self.state_root);
-        // Note: pq_signature and miner_pq_pubkey are intentionally excluded
+        hasher.update(&self.miner_key_hash);
+        // Note: pq_signature is intentionally excluded
         let result = hasher.finalize();
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&result);

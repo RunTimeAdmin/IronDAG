@@ -18,7 +18,7 @@ The core blockchain implementation with fine-grained locking for high concurrenc
 |------|-------------|
 | `Blockchain` | Main blockchain struct with state management |
 | `Block` | Header, transactions, hash, optional `zk_proof` |
-| `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `coinbase`, `hash_version`, miner PQ signature and `miner_pq_pubkey` |
+| `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `coinbase`, `hash_version`, `miner_key_hash` (Keccak-256 of the miner's ML-DSA-65 key) and the miner's PQ signature |
 | `Transaction` | Transfer or contract call with a PQ signature (`pq_signature`); optional sponsor, multisig, time lock and (with `privacy`) privacy data |
 
 #### Architecture
@@ -66,7 +66,7 @@ The undo record holds the value before and after for every key the block wrote. 
 
 #### Block Validation
 
-Blocks from peers must pass, in order: timestamp, parent hashes, block number, duplicate transactions, transaction root, proof of work, and the miner's post-quantum header signature. Every non-genesis block must be signed; nodes sign with ML-DSA-65 (`PqAccount::new_dilithium3`), and the key in the signature must equal `miner_pq_pubkey`. Stream C blocks are rejected, from peers and on the local path.
+Blocks from peers must pass, in order: timestamp, parent hashes, block number, duplicate transactions, transaction root, proof of work, and the miner's post-quantum header signature. Every non-genesis block must be signed; nodes sign with ML-DSA-65 (`PqAccount::new_dilithium3`), and the key in the signature must hash to `miner_key_hash`. Stream C blocks are rejected, from peers and on the local path.
 
 Transactions without a post-quantum signature are rejected unless `allow_classical_signatures` is set, which only test and dev chains do (`Transaction::verify_signature_for_consensus`).
 

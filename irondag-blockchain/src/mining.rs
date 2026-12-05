@@ -2368,6 +2368,11 @@ impl MiningManager {
             );
             header_template.hash_version = hash_version;
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
+            if let Some(ref keypair) = self.dilithium_keypair {
+                // Committed before the work, so no relayer can re-sign with another key.
+                header_template.miner_key_hash =
+                    BlockHeader::miner_key_hash_for(keypair.public_key());
+            }
             self.stamp_not_before_median_time_past(&mut header_template)
                 .await;
             let header_template_clone = header_template.clone(); // preserve timestamp for final header
@@ -2422,8 +2427,6 @@ impl MiningManager {
                         match dilithium_keypair.sign(&signing_hash) {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
-                                block.header.miner_pq_pubkey =
-                                    Some(dilithium_keypair.public_key().to_vec());
                                 debug!(
                                     "Stream A: Block {} signed with Dilithium3 PQ signature",
                                     block_number
@@ -2796,6 +2799,11 @@ impl MiningManager {
             );
             header_template.hash_version = hash_version;
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
+            if let Some(ref keypair) = self.dilithium_keypair {
+                // Committed before the work, so no relayer can re-sign with another key.
+                header_template.miner_key_hash =
+                    BlockHeader::miner_key_hash_for(keypair.public_key());
+            }
             self.stamp_not_before_median_time_past(&mut header_template)
                 .await;
             let header_template_clone = header_template.clone();
@@ -2833,8 +2841,6 @@ impl MiningManager {
                         match dilithium_keypair.sign(&signing_hash) {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
-                                block.header.miner_pq_pubkey =
-                                    Some(dilithium_keypair.public_key().to_vec());
                                 debug!(
                                     "Stream B: Block {} signed with Dilithium3 PQ signature",
                                     block_number

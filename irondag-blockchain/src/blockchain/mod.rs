@@ -2456,7 +2456,7 @@ impl Blockchain {
     /// Validate the miner's ML-DSA-65 signature on the header.
     ///
     /// Mandatory for every non-genesis block. The signature must be ML-DSA-65, it must
-    /// verify, and its key must be the key the header names in `miner_pq_pubkey`.
+    /// verify, and its key must hash to the `miner_key_hash` the header commits to.
     /// Other schemes are refused by name, so a scheme added for transactions is never
     /// accepted in headers by accident.
     fn validate_pq_signature(&self, block: &Block) -> Result<(), BlockValidationError> {
@@ -2471,12 +2471,9 @@ impl Blockchain {
                 "header signatures must be ML-DSA-65".to_string(),
             ));
         }
-        let miner_pubkey = block.header.miner_pq_pubkey.as_ref().ok_or_else(|| {
-            BlockValidationError::InvalidMinerSignature("miner_pq_pubkey missing".to_string())
-        })?;
-        if &pq_sig.public_key != miner_pubkey {
+        if BlockHeader::miner_key_hash_for(&pq_sig.public_key) != block.header.miner_key_hash {
             return Err(BlockValidationError::InvalidMinerSignature(
-                "signature key does not match miner_pq_pubkey".to_string(),
+                "signature key does not match miner_key_hash".to_string(),
             ));
         }
         let signing_hash = block.header.calculate_signing_hash();

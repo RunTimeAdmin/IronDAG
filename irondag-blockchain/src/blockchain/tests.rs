@@ -26,6 +26,7 @@ mod tests {
     /// parents, mine a nonce that meets it, then add the miner's ML-DSA-65 signature.
     fn seal(chain: &Blockchain, mut block: Block) -> Block {
         let miner = crate::pqc::PqAccount::new_dilithium3();
+        block.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         block.header.difficulty = chain
             .expected_difficulty(&block.header.parent_hashes, block.header.stream_type)
             .expect("parents known");
@@ -40,7 +41,6 @@ mod tests {
             .sign(&block.header.calculate_signing_hash())
             .expect("ML-DSA signing");
         block.header.pq_signature = Some(sig);
-        block.header.miner_pq_pubkey = Some(miner.public_key().to_vec());
         block
     }
 
@@ -373,6 +373,7 @@ mod tests {
             vec![],
         );
         let miner = crate::pqc::PqAccount::new_dilithium3();
+        easy.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         loop {
             easy.hash = easy.calculate_hash();
             if crate::pow::meets_difficulty(&easy.hash, 512) {
@@ -385,7 +386,6 @@ mod tests {
                 .sign(&easy.header.calculate_signing_hash())
                 .expect("ML-DSA signing"),
         );
-        easy.header.miner_pq_pubkey = Some(miner.public_key().to_vec());
         assert_eq!(
             blockchain.validate_block_enhanced(&easy),
             Err(BlockValidationError::UnexpectedDifficulty {
@@ -411,14 +411,14 @@ mod tests {
             BlockHeader::new(vec![a2, unknown], 3, StreamType::StreamA, 1, 1_000_000_000),
             vec![],
         );
-        block.hash = block.calculate_hash();
         let miner = crate::pqc::PqAccount::new_dilithium3();
+        block.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
+        block.hash = block.calculate_hash();
         block.header.pq_signature = Some(
             miner
                 .sign(&block.header.calculate_signing_hash())
                 .expect("ML-DSA signing"),
         );
-        block.header.miner_pq_pubkey = Some(miner.public_key().to_vec());
 
         assert_eq!(
             blockchain.validate_block_enhanced(&block),
@@ -566,11 +566,13 @@ mod tests {
         let block = seal(&blockchain, Block::new(header, vec![]));
         assert!(blockchain.validate_block_enhanced(&block).is_ok());
 
-        // A relayer redirecting the payout, or changing the base fee that sets the fee
-        // split, changes both the proof-of-work hash and the signed header.
-        let tampers: [fn(&mut BlockHeader); 2] = [
+        // A relayer redirecting the payout, changing the base fee that sets the fee
+        // split, or swapping in its own signing key, changes both the proof-of-work hash
+        // and the signed header.
+        let tampers: [fn(&mut BlockHeader); 3] = [
             |h| h.coinbase = Address([8u8; 20]),
             |h| h.base_fee_per_gas += 1,
+            |h| h.miner_key_hash = crate::types::Hash([1u8; 32]),
         ];
         for tamper in tampers {
             let mut forged = block.clone();
@@ -619,8 +621,8 @@ mod tests {
         let block = seal(&blockchain, Block::new(header, vec![]));
         assert!(blockchain.validate_block_enhanced(&block).is_ok());
 
-        // The same block re-signed with a valid SLH-DSA key. Neither the signature nor
-        // the key is covered by the proof-of-work hash, so only the scheme differs.
+        // The same block re-signed with a valid SLH-DSA key. The scheme is checked
+        // before the committed key hash, so the scheme is what it is refused for.
         let slh = crate::pqc::PqAccount::new_sphincsplus().expect("SLH-DSA keygen");
         let signing_hash = block.header.calculate_signing_hash();
         let slh_sig = slh.sign(&signing_hash).expect("SLH-DSA signing");
@@ -630,11 +632,41 @@ mod tests {
         ));
         let mut resigned = block.clone();
         resigned.header.pq_signature = Some(slh_sig);
-        resigned.header.miner_pq_pubkey = Some(slh.public_key().to_vec());
         assert_eq!(
             blockchain.validate_block_enhanced(&resigned),
             Err(BlockValidationError::InvalidMinerSignature(
                 "header signatures must be ML-DSA-65".to_string()
+            ))
+        );
+    }
+
+    /// A relayer cannot re-sign a block with its own ML-DSA key: the header commits to
+    /// the hash of the miner's key, and changing that hash breaks the work.
+    #[test]
+    fn test_header_resigned_with_another_key_is_refused() {
+        let mut blockchain = Blockchain::new();
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let genesis_hash = genesis.hash;
+        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+
+        let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
+        let block = seal(&blockchain, Block::new(header, vec![]));
+        assert!(blockchain.validate_block_enhanced(&block).is_ok());
+
+        let relayer = crate::pqc::PqAccount::new_dilithium3();
+        let mut resigned = block.clone();
+        resigned.header.pq_signature = Some(
+            relayer
+                .sign(&block.header.calculate_signing_hash())
+                .expect("ML-DSA signing"),
+        );
+        assert_eq!(
+            blockchain.validate_block_enhanced(&resigned),
+            Err(BlockValidationError::InvalidMinerSignature(
+                "signature key does not match miner_key_hash".to_string()
             ))
         );
     }
