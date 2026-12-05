@@ -989,8 +989,8 @@ impl Blockchain {
                 Ok(transition) => transition,
                 Err(e) => {
                     self.dag.remove_tip(&hash);
-                    return Err(crate::error::BlockchainError::Consensus(format!(
-                        "Block {} refused: {}",
+                    return Err(crate::error::BlockchainError::ReorgRefused(format!(
+                        "block {}: {}",
                         hash, e
                     )));
                 }

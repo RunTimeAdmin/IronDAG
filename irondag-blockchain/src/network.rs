@@ -1091,6 +1091,9 @@ pub struct NetworkContext {
     pub kyber_handshake_semaphore: Arc<Semaphore>,
     /// Cached sorted peer list for fanout (timestamp, peer list)
     pub cached_fanout_peers: Arc<RwLock<Option<(Instant, Vec<SocketAddr>)>>>,
+    /// Peers to sync from soon: they sent a block whose parents this node lacks
+    /// (D3b-5). The node's sync task drains it (`NetworkManager::take_sync_wanted`).
+    pub sync_wanted: Arc<Mutex<HashSet<SocketAddr>>>,
 }
 
 /// Network manager for P2P communication.
@@ -1191,6 +1194,8 @@ pub struct NetworkManager {
     /// Cached sorted peer list for fanout (timestamp, peer list)
     /// Invalidated on peer join/leave or latency change
     cached_fanout_peers: Arc<RwLock<Option<(Instant, Vec<SocketAddr>)>>>,
+    /// Peers to sync from soon (D3b-5), shared with the message handlers.
+    sync_wanted: Arc<Mutex<HashSet<SocketAddr>>>,
     /// Explicitly configured public IP (skips UDP discovery)
     public_ip: Option<std::net::IpAddr>,
     /// Shared network context for handle_peer/process_message (bundled Arc state)
@@ -1342,6 +1347,7 @@ impl NetworkManager {
         let subnet_peer_counts = Arc::new(RwLock::new(HashMap::new()));
         let connection_types = Arc::new(RwLock::new(HashMap::new()));
         let peer_exchange_lists = Arc::new(RwLock::new(HashMap::new()));
+        let sync_wanted = Arc::new(Mutex::new(HashSet::new()));
 
         let ctx = Arc::new(NetworkContext {
             blockchain: blockchain.clone(),
@@ -1378,6 +1384,7 @@ impl NetworkManager {
             kyber_session_cache: kyber_session_cache.clone(),
             kyber_handshake_semaphore: kyber_handshake_semaphore.clone(),
             cached_fanout_peers: Arc::new(RwLock::new(None)),
+            sync_wanted: sync_wanted.clone(),
         });
 
         Self {
@@ -1425,6 +1432,7 @@ impl NetworkManager {
             peer_exchange_lists,
             quic_idle_timeout_secs: 30, // Default 30 seconds
             cached_fanout_peers: Arc::new(RwLock::new(None)),
+            sync_wanted,
             public_ip: None,
             ctx,
         }
@@ -1776,6 +1784,7 @@ impl NetworkManager {
         let connection_types = self.connection_types.clone();
         // Jaccard Sybil detection
         let peer_exchange_lists = self.peer_exchange_lists.clone();
+        let sync_wanted = self.sync_wanted.clone();
         // Kyber key exchange for PQ security
         let kyber_keys = self.kyber_keys.clone();
         // Kyber session keys for hybrid PQ encryption
@@ -1957,6 +1966,7 @@ impl NetworkManager {
                                     kyber_session_cache: kyber_session_cache.clone(),
                                     kyber_handshake_semaphore: kyber_handshake_semaphore.clone(),
                                     cached_fanout_peers: Arc::new(RwLock::new(None)),
+                                    sync_wanted: sync_wanted.clone(),
                                 });
 
                                 let connection_clone = connection.clone();
@@ -3192,6 +3202,16 @@ impl NetworkManager {
         self.peers.read().await.iter().copied().collect()
     }
 
+    /// Ask the node's sync task to sync from this peer soon (D3b-5).
+    pub async fn request_sync(&self, peer_addr: SocketAddr) {
+        self.sync_wanted.lock().await.insert(peer_addr);
+    }
+
+    /// Peers whose sync was asked for since the last call (D3b-5).
+    pub async fn take_sync_wanted(&self) -> Vec<SocketAddr> {
+        self.sync_wanted.lock().await.drain().collect()
+    }
+
     /// Sends a ping to a specific peer for latency measurement.
     pub async fn send_ping_to_peer(
         &self,
@@ -4124,6 +4144,7 @@ async fn handle_peer(
                         &ctx.peer_advertised_addrs,
                         &ctx.peer_request_peers_time,
                         &ctx.peer_exchange_lists,
+                        &ctx.sync_wanted,
                     )
                     .await
                     {
@@ -5083,6 +5104,8 @@ async fn process_message_with_arc(
     peer_request_peers_time: &Arc<RwLock<HashMap<SocketAddr, Instant>>>,
     // Jaccard Sybil detection
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
+    // Peers to sync from soon (D3b-5)
+    sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
 ) -> crate::error::BlockchainResult<()> {
     process_message(
         message,
@@ -5109,6 +5132,7 @@ async fn process_message_with_arc(
         peer_advertised_addrs,
         peer_request_peers_time,
         peer_exchange_lists,
+        sync_wanted,
     )
     .await
 }
@@ -5144,6 +5168,8 @@ async fn process_message(
     peer_request_peers_time: &Arc<RwLock<HashMap<SocketAddr, Instant>>>,
     // Jaccard Sybil detection
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
+    // Peers to sync from soon (D3b-5)
+    sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
 ) -> crate::error::BlockchainResult<()> {
     match message {
         NetworkMessage::Handshake {
@@ -5261,6 +5287,9 @@ async fn process_message(
                     )?)?;
                     let _ = write_framed(&mut *send_stream.lock().await, &data).await;
                 }
+                // The direct parents may not be enough: the sender is on a branch
+                // this node lacks. Sync from it (D3b-5).
+                sync_wanted.lock().await.insert(from_addr);
             } else {
                 match bc.add_block_for_sync(block.clone()).await {
                     Ok(true) => {
@@ -5336,6 +5365,15 @@ async fn process_message(
                         .await;
                     }
                     Ok(false) => { /* duplicate, already had block */ }
+                    Err(crate::error::BlockchainError::ReorgRefused(reason)) => {
+                        // A valid block on a branch forked deeper than this node will
+                        // switch. An honest peer on the other side sends these: no
+                        // penalty (D3b-5).
+                        warn!(
+                            "Block #{} from {} refused: {}",
+                            block.header.block_number, from_addr, reason
+                        );
+                    }
                     Err(e) => {
                         error!("Failed to add block #{}: {}", block.header.block_number, e);
                         // The seen-set is keyed on a hash the block itself declared. Forget it
@@ -5417,6 +5455,8 @@ async fn process_message(
                             )?)?;
                             let _ = write_framed(&mut *send_stream.lock().await, &data).await;
                         }
+                        // As for a full block: sync from the sender (D3b-5).
+                        sync_wanted.lock().await.insert(from_addr);
                     } else {
                         match bc.add_block_for_sync(block.clone()).await {
                             Ok(true) => {

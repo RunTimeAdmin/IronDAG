@@ -1664,6 +1664,8 @@ mod tests {
 
             let heavy = block_with_work(vec![genesis.hash], 1, 1_000_000, vec![]);
             let err = block_on(chain.add_block(heavy.clone())).unwrap_err();
+            // Its own error kind, so the network layer does not penalise the sender.
+            assert!(matches!(err, BlockchainError::ReorgRefused(_)), "{:?}", err);
             assert!(err.to_string().contains("would undo more than"), "{}", err);
             assert!(!chain.has_block_hash(&heavy.hash));
             assert_eq!(chain.applied_blocks(), &applied[..]);
@@ -1673,6 +1675,18 @@ mod tests {
             let next = block_with_work(vec![parent], applied.len() as u64, 1, vec![]);
             block_on(chain.add_block(next.clone())).unwrap();
             assert!(chain.is_block_applied(&next.hash));
+        }
+
+        /// Reopen the database a chain in `dir` just closed. sled can release its
+        /// file lock a moment after the last handle is dropped, so retry briefly.
+        fn reopen(dir: &std::path::Path) -> Arc<Database> {
+            for _ in 0..100 {
+                if let Ok(db) = Database::open(dir.join("db")) {
+                    return Arc::new(db);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Arc::new(Database::open(dir.join("db")).unwrap())
         }
 
         /// Sync `client` from `server` the way `full_sync_impl` does, without the
@@ -1806,7 +1820,7 @@ mod tests {
                     .unwrap();
             }
 
-            let db = Arc::new(Database::open(dir.path().join("db")).unwrap());
+            let db = reopen(dir.path());
             let mut chain = Blockchain::with_storage(db.clone()).unwrap();
             chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
             chain.set_allow_classical_signatures(true);
@@ -1842,7 +1856,7 @@ mod tests {
             };
             assert_eq!(applied, vec![genesis.hash, a1.hash]);
 
-            let db = Arc::new(Database::open(dir.path().join("db")).unwrap());
+            let db = reopen(dir.path());
             let mut chain = Blockchain::with_storage(db).unwrap();
             chain.set_allow_classical_signatures(true);
             assert_eq!(chain.applied_blocks(), &applied[..]);
