@@ -9,7 +9,7 @@
 │                                                                         │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌────────────┐   │
 │  │  JSON-RPC    │  │  gRPC v1/v2  │  │  P2P (QUIC)  │  │  Metrics   │   │
-│  │  Server      │  │  127.0.0.1   │  │  + ML-KEM    │  │  /metrics  │   │
+│  │  Server      │  │  127.0.0.1   │  │  + hybrid KEM│  │  /metrics  │   │
 │  │  (8546)      │  │  (9546/9547) │  │  (8080/udp)  │  │  on 8546   │   │
 │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘  └────────────┘   │
 │         │                 │                 │                           │
@@ -208,9 +208,9 @@ A block's balances, nonces, contract code, contract storage, receipts and undo r
 
 ### P2P Protocol
 
-- **Transport**: QUIC (`quinn` 0.11, rustls 0.23 on the `ring` provider) with TLS 1.3. The TLS key exchange is X25519 only (classical, not post-quantum). Certificates are self-signed and only their structure and validity period are checked; identity is proven on the auth stream instead
-- **Authentication**: each node has a persistent ML-DSA-65 key in `{data_dir}/node_pq_key`, and its node ID is the Keccak-256 of the public key. The first stream of every connection (type 0x04) is the auth stream: each side signs Keccak-256(label || role || TLS exporter secret), dialer first, and a peer that fails is closed. ALPN is `irondag/2`
-- **Key exchange**: a separate ML-KEM-768 layer on stream 0x03 (`kyber` feature, on by default). Once a session key exists, gossip frames (not sync streams) are encrypted with AES-256-GCM under an HKDF-SHA256 key. This layer is not bound to the authenticated session and falls back to plaintext-over-TLS when a handshake fails or is throttled, so P2P traffic is not post-quantum encrypted end to end. Gossip and sync messages are also signed per message with an Ed25519 node key. Planned: move to the `aws-lc-rs` provider with the X25519MLKEM768 hybrid key exchange (D5-3) and remove the per-message Ed25519 signatures (D5-5)
+- **Transport**: QUIC (`quinn` 0.11, rustls 0.23 on the `aws-lc-rs` provider) with TLS 1.3 only. The only key-exchange group is the hybrid X25519MLKEM768 (X25519 plus ML-KEM-768); a peer offering only classical groups fails the handshake, with no plaintext fallback. Certificates are self-signed and only their structure and validity period are checked; identity is proven on the auth stream instead
+- **Authentication**: each node has a persistent ML-DSA-65 key in `{data_dir}/node_pq_key`, and its node ID is the Keccak-256 of the public key. The first stream of every connection (type 0x04) is the auth stream: each side signs Keccak-256(label || role || TLS exporter secret), dialer first, and a peer that fails is closed. ALPN is `irondag/3`
+- **Encryption**: all P2P traffic, gossip and sync streams alike, is encrypted by the TLS 1.3 session, which stays confidential as long as either X25519 or ML-KEM-768 holds. Because the exporter secret comes from the hybrid key exchange, the auth stream binding also holds against a quantum attacker. Gossip and sync messages are also signed per message with an Ed25519 node key. Planned: peer pinning (D5-4) and removal of the per-message Ed25519 signatures (D5-5)
 - **Discovery**: bootstrap peers plus `RequestPeers` / `Peers` exchange; optional STUN lookup of the public IP
 - **Gossip**: full blocks, compact blocks (6-byte short IDs), and transactions
 - **Sync**: block-range and by-hash requests, plus missing-parent requests for DAG gaps

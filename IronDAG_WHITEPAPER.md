@@ -59,7 +59,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 IronDAG implements all three finalized NIST post-quantum cryptography standards natively at the protocol layer, not as an add-on:
 
 **Key Encapsulation:**
-- **ML-KEM-768 (FIPS 203)**: Separate P2P layer that keys AES-256-GCM encryption of gossip frames (not sync streams). The QUIC/TLS key exchange itself is classical X25519, so P2P traffic is not post-quantum encrypted end to end; a hybrid X25519MLKEM768 TLS key exchange is planned (D5-3). Pure-Rust `ml-kem` crate, works on Windows, Linux, and macOS without C bindings. Replaces pre-standard Kyber-768.
+- **ML-KEM-768 (FIPS 203)**: Used inside the P2P TLS 1.3 key exchange, the hybrid X25519MLKEM768 group (X25519 plus ML-KEM-768), implemented by `aws-lc-rs`. It protects all P2P traffic, gossip and sync streams alike, and there is no separate ML-KEM layer. Replaces pre-standard Kyber-768.
 
 **Signature Schemes:**
 - **ML-DSA-65 (FIPS 204)** — Lattice-based digital signatures. Mandatory for block signing and the default account type. Consensus accepts no classical (ECDSA or Ed25519) transaction signatures.
@@ -79,7 +79,7 @@ PqAccount::new_ed25519()      // Ed25519 — Ethereum compatibility
 - Account type auto-detection
 - Backward compatibility with Ethereum wallets
 
-**Implementation**: `src/pqc/accounts.rs`, `src/pqc/kyber.rs`
+**Implementation**: `src/pqc/accounts.rs`, `src/quic_transport.rs`
 
 ### Crypto-Agility
 
@@ -547,7 +547,7 @@ With native sharding enabled (default: 10 shards), throughput scales linearly:
 
 ### Threat Resistance
 
-**Quantum Attacks:** Transaction and block signatures are post-quantum (ML-DSA-65, SLH-DSA). P2P peers are authenticated with ML-DSA-65 node keys, but the TLS key exchange is still classical X25519 (hybrid planned, D5-3). Other open items: the experimental Verkle/KZG and Groth16 features (pairing-based, off by default), and the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
+**Quantum Attacks:** Transaction and block signatures are post-quantum (ML-DSA-65, SLH-DSA). P2P peers are authenticated with ML-DSA-65 node keys, and the TLS key exchange is the hybrid X25519MLKEM768, so recorded traffic stays confidential as long as either X25519 or ML-KEM-768 holds (D5-3). Gossip and sync messages still carry per-message Ed25519 signatures until D5-5. Other open items: the experimental Verkle/KZG and Groth16 features (pairing-based, off by default), and the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
 **51% Attacks:** ✅ Mitigated (BraidCore)
 **MEV Exploitation:** ✅ Detected & mitigated
 **Front-Running:** ✅ Preventable (ordering policies)
@@ -559,7 +559,7 @@ With native sharding enabled (default: 10 shards), throughput scales linearly:
 
 - **Hashing**: Blake3, SHA-256, Keccak-256
 - **Signatures**: ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205). Ed25519 and ECDSA are not accepted by consensus.
-- **Key Exchange**: X25519 in QUIC/TLS; ML-KEM-768 (FIPS 203) in a separate layer for gossip frames
+- **Key Exchange**: hybrid X25519MLKEM768 (X25519 plus ML-KEM-768, FIPS 203) in QUIC/TLS 1.3, the only group P2P accepts
 - **Commitments**: KZG (for Verkle)
 
 ---
@@ -1112,7 +1112,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 - **Language**: Rust 1.75+
 - **Database**: Sled (embedded)
 - **Networking**: Tokio async runtime
-- **Cryptography**: RustCrypto (including `ml-dsa`, `slh-dsa`, `ml-kem`)
+- **Cryptography**: RustCrypto (including `ml-dsa`, `slh-dsa`), `aws-lc-rs` for the P2P TLS provider
 - **EVM**: SputnikVM (evm 0.41)
 - **Monitoring**: Prometheus
 
@@ -1290,7 +1290,6 @@ IronDAG/
 │   │   │   └── ordering.rs          # Tx ordering
 │   │   ├── pqc/                     # Post-quantum crypto
 │   │   │   ├── accounts.rs          # PQ accounts
-│   │   │   ├── kyber.rs             # Key exchange
 │   │   │   └── tooling.rs           # PQ utilities
 │   │   ├── verkle/                  # Verkle trees
 │   │   │   ├── tree.rs              # Tree implementation

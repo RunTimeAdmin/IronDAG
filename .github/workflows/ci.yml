@@ -139,7 +139,7 @@ jobs:
           restore-keys: ${{ runner.os }}-release-
 
       - name: Build release binary
-        run: cargo build --release --bin irondagd --features kyber
+        run: cargo build --release --bin irondagd
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

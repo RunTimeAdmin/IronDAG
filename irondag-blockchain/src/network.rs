@@ -11,14 +11,14 @@ pub mod stun;
 pub mod sync;
 
 use crate::blockchain::{Block, Blockchain, PublicKey, Transaction};
-use crate::quic_transport::{STREAM_TYPE_GOSSIP, STREAM_TYPE_KYBER, STREAM_TYPE_SYNC};
+use crate::quic_transport::{STREAM_TYPE_GOSSIP, STREAM_TYPE_SYNC};
 use crate::types::Hash;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -44,35 +44,18 @@ const MAX_PEERS_PER_SUBNET_16: usize = 10;
 /// Tighten for testnet (e.g., 100), raise for mainnet (e.g., 2000).
 const MAX_TOTAL_PEERS: usize = 500;
 
-/// Timeout in seconds for each read operation during Kyber key exchange
-/// A peer that can't complete a sub-100ms exchange within this window is a liability
-#[cfg(feature = "kyber")]
-const KYBER_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
-
-/// Maximum concurrent Kyber handshake tasks (prevents blocking threadpool exhaustion)
-const MAX_CONCURRENT_KYBER_HANDSHAKES: usize = 50;
-
 /// Capability bit flags advertised in the P2P handshake.
 /// Add a new bit when a protocol feature or algorithm variant is introduced.
 /// Never reuse a bit — retired bits must stay 0 forever to avoid false positives.
 pub const CAP_BLAKE3_POW: u32 = 1 << 0; // Blake3 PoW (Stream A/C)
 pub const CAP_B3MEMHASH: u32 = 1 << 1; // B3MemHash PoW (Stream B)
-pub const CAP_ML_KEM_768: u32 = 1 << 2; // ML-KEM-768 post-quantum KEM
+pub const CAP_ML_KEM_768: u32 = 1 << 2; // Retired: separate ML-KEM-768 layer, replaced by hybrid TLS (D5-3)
 pub const CAP_DILITHIUM3: u32 = 1 << 3; // Dilithium3 / ML-DSA-65 signatures
 pub const CAP_SPHINCS_PLUS: u32 = 1 << 4; // SPHINCS+-SHA256-128f signatures
 pub const CAP_COMPACT_BLOCKS: u32 = 1 << 5; // BIP-152 style compact block relay
 pub const CAP_SHARDING: u32 = 1 << 6; // Horizontal sharding protocol
 
 /// Bitmask of capabilities this node advertises. Update when new features ship.
-#[cfg(feature = "kyber")]
-pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
-    | CAP_B3MEMHASH
-    | CAP_ML_KEM_768
-    | CAP_DILITHIUM3
-    | CAP_SPHINCS_PLUS
-    | CAP_COMPACT_BLOCKS;
-
-#[cfg(not(feature = "kyber"))]
 pub const LOCAL_CAPABILITIES: u32 =
     CAP_BLAKE3_POW | CAP_B3MEMHASH | CAP_DILITHIUM3 | CAP_SPHINCS_PLUS | CAP_COMPACT_BLOCKS;
 
@@ -80,21 +63,12 @@ pub const LOCAL_CAPABILITIES: u32 =
 /// Peers missing these bits cannot validate IronDAG blocks and are rejected
 /// during the handshake. Kept conservative: only the two PoW algorithms
 /// required for Stream A/B/C validation.
-/// CAP_ML_KEM_768 is NOT required here because the kyber feature is optional.
 pub const REQUIRED_CAPABILITIES: u32 = CAP_BLAKE3_POW | CAP_B3MEMHASH;
 
 /// Returns true if `peer_caps` satisfies `REQUIRED_CAPABILITIES`.
 pub fn meets_required_capabilities(peer_caps: u32) -> bool {
     peer_caps & REQUIRED_CAPABILITIES == REQUIRED_CAPABILITIES
 }
-
-/// Grace period in seconds for Kyber session key cache (reuse on quick reconnect)
-#[cfg(feature = "kyber")]
-const KYBER_SESSION_CACHE_TTL_SECS: u64 = 60;
-
-/// Maximum number of entries in the Kyber session cache (prevents unbounded growth)
-#[cfg(feature = "kyber")]
-const MAX_KYBER_SESSION_CACHE_SIZE: usize = 1000;
 
 /// Ratio of peer slots reserved for outbound connections (eclipse attack prevention)
 const OUTBOUND_SLOT_RATIO: f64 = 0.7; // 70% of slots reserved for outbound
@@ -124,127 +98,6 @@ const JACCARD_REPUTATION_PENALTY: f64 = 5.0;
 
 /// Sled key prefix for persisting known peers
 const PEER_PREFIX: &[u8] = b"peer:";
-
-/// Kyber public key size (ML-KEM-768 / Kyber768)
-#[cfg(feature = "kyber")]
-const KYBER_PUBLIC_KEY_SIZE: usize = 1184;
-
-/// Kyber ciphertext size (ML-KEM-768 / Kyber768)
-#[cfg(feature = "kyber")]
-const KYBER_CIPHERTEXT_SIZE: usize = 1088;
-
-/// Role in Kyber key exchange handshake
-#[cfg(feature = "kyber")]
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum KyberRole {
-    /// Initiator: Sends public key first, receives ciphertext, then decapsulates
-    Initiator,
-    /// Responder: Receives public key first, encapsulates, sends ciphertext back
-    Responder,
-}
-
-/// Perform Kyber key exchange handshake
-///
-/// Returns the shared secret session key on success.
-///
-/// # Protocol
-/// - Initiator: Send PK -> Receive peer PK -> Encapsulate -> Send CT -> Receive ACK
-/// - Responder: Receive peer PK -> Send PK -> Receive CT -> Decapsulate -> Send ACK
-#[cfg(feature = "kyber")]
-async fn perform_kyber_handshake(
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
-    role: KyberRole,
-    our_kyber: crate::pqc::KyberKeyExchange,
-    peer_addr: SocketAddr,
-) -> Result<crate::pqc::SessionKey, String> {
-    match role {
-        KyberRole::Initiator => {
-            // Send our public key first
-            let our_pk = our_kyber.public_key_bytes();
-            send.write_all(&our_pk)
-                .await
-                .map_err(|e| format!("Failed to send Kyber PK to {}: {}", peer_addr, e))?;
-
-            // Receive responder's public key
-            let mut pk_buf = [0u8; KYBER_PUBLIC_KEY_SIZE];
-            tokio::time::timeout(
-                std::time::Duration::from_secs(KYBER_HANDSHAKE_TIMEOUT_SECS),
-                recv.read_exact(&mut pk_buf),
-            )
-            .await
-            .map_err(|e| format!("Timeout receiving PK from {}: {:?}", peer_addr, e))?
-            .map_err(|e| format!("Failed to receive PK from {}: {}", peer_addr, e))?;
-
-            // Encapsulate to get ciphertext and shared secret
-            let (ciphertext, session_key) = our_kyber
-                .encapsulate_async(pk_buf.to_vec())
-                .await
-                .map_err(|e| format!("Kyber encapsulation failed for {}: {}", peer_addr, e))?;
-
-            // Send ciphertext
-            send.write_all(&ciphertext)
-                .await
-                .map_err(|e| format!("Failed to send Kyber CT to {}: {}", peer_addr, e))?;
-
-            // Wait for ACK
-            let mut ack_buf = [0u8; 1];
-            tokio::time::timeout(
-                std::time::Duration::from_secs(KYBER_HANDSHAKE_TIMEOUT_SECS),
-                recv.read_exact(&mut ack_buf),
-            )
-            .await
-            .map_err(|e| format!("Timeout receiving ACK from {}: {:?}", peer_addr, e))?
-            .map_err(|e| format!("Failed to receive ACK from {}: {}", peer_addr, e))?;
-
-            if ack_buf[0] != 0x01 {
-                return Err(format!("Invalid ACK from {}", peer_addr));
-            }
-
-            Ok(session_key)
-        }
-        KyberRole::Responder => {
-            // Receive initiator's public key first
-            let mut pk_buf = [0u8; KYBER_PUBLIC_KEY_SIZE];
-            tokio::time::timeout(
-                std::time::Duration::from_secs(KYBER_HANDSHAKE_TIMEOUT_SECS),
-                recv.read_exact(&mut pk_buf),
-            )
-            .await
-            .map_err(|e| format!("Timeout receiving PK from {}: {:?}", peer_addr, e))?
-            .map_err(|e| format!("Failed to receive PK from {}: {}", peer_addr, e))?;
-
-            // Send our public key
-            let our_pk = our_kyber.public_key_bytes();
-            send.write_all(&our_pk)
-                .await
-                .map_err(|e| format!("Failed to send Kyber PK to {}: {}", peer_addr, e))?;
-
-            // Receive ciphertext
-            let mut ct_buf = [0u8; KYBER_CIPHERTEXT_SIZE];
-            tokio::time::timeout(
-                std::time::Duration::from_secs(KYBER_HANDSHAKE_TIMEOUT_SECS),
-                recv.read_exact(&mut ct_buf),
-            )
-            .await
-            .map_err(|e| format!("Timeout receiving CT from {}: {:?}", peer_addr, e))?
-            .map_err(|e| format!("Failed to receive CT from {}: {}", peer_addr, e))?;
-
-            // Decapsulate to get shared secret
-            let session_key = our_kyber
-                .decapsulate_async(ct_buf.to_vec())
-                .await
-                .map_err(|e| format!("Kyber decapsulation failed for {}: {}", peer_addr, e))?;
-
-            // Send ACK
-            send.write_all(&[0x01])
-                .await
-                .map_err(|e| format!("Failed to send ACK to {}: {}", peer_addr, e))?;
-
-            Ok(session_key)
-        }
-    }
-}
 
 /// Connection type for tracking inbound vs outbound peers
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -925,10 +778,9 @@ const MAX_ORPHAN_RESOLUTION_PASSES: usize = 50;
 // v1 peers (without framing) will fail to connect - this is intentional
 // as we're pre-mainnet and can break wire format
 
-/// Frame byte for plaintext messages (no encryption)
+/// Frame byte for messages. Encryption is the QUIC TLS session (hybrid key
+/// exchange, D5-3); 0x01, the frame of the removed ML-KEM layer, is refused.
 const MSG_FRAME_PLAINTEXT: u8 = 0x00;
-/// Frame byte for Kyber-encrypted messages (AES-256-GCM wrapped)
-const MSG_FRAME_KYBER_ENCRYPTED: u8 = 0x01;
 
 /// Authenticated network message wrapper
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -998,15 +850,6 @@ pub enum NetworkMessage {
         block_hash: Hash,
         transactions: Vec<Transaction>,
     },
-    /// Kyber public key exchange (post-handshake, over encrypted Noise channel)
-    /// Sent after Noise XX handshake to establish hybrid PQ session
-    KyberPublicKey { public_key: Vec<u8> },
-    /// Kyber ciphertext (encapsulated shared secret)
-    /// Sent by initiator after receiving responder's Kyber public key
-    KyberCiphertext { ciphertext: Vec<u8> },
-    /// Kyber handshake acknowledgment
-    /// Sent by responder after successful decapsulation to confirm session establishment
-    KyberHandshakeAck,
 }
 
 /// Shared network context for P2P communication.
@@ -1073,18 +916,6 @@ pub struct NetworkContext {
     pub peer_exchange_lists: Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
     /// QUIC connections map
     pub quic_connections: Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
-    /// Kyber key exchange
-    pub kyber_keys: Arc<Mutex<Option<crate::pqc::KyberKeyExchange>>>,
-    /// Kyber session keys for PQ-encrypted communication
-    #[cfg(feature = "kyber")]
-    pub kyber_session_keys:
-        Arc<RwLock<std::collections::HashMap<SocketAddr, zeroize::Zeroizing<Vec<u8>>>>>,
-    /// Cached Kyber session keys for quick reconnection (TTL-based)
-    #[cfg(feature = "kyber")]
-    pub kyber_session_cache:
-        Arc<RwLock<std::collections::HashMap<SocketAddr, (zeroize::Zeroizing<Vec<u8>>, Instant)>>>,
-    /// Semaphore for limiting concurrent Kyber handshakes
-    pub kyber_handshake_semaphore: Arc<Semaphore>,
     /// Cached sorted peer list for fanout (timestamp, peer list)
     pub cached_fanout_peers: Arc<RwLock<Option<(Instant, Vec<SocketAddr>)>>>,
     /// Peers to sync from soon: they sent a block whose parents this node lacks
@@ -1114,20 +945,6 @@ pub struct NetworkManager {
     /// Node's public key (derived from secret key)
     #[allow(dead_code)]
     node_public_key: PublicKey,
-    /// Kyber key exchange for PQ-encrypted P2P communication (Arc for sharing with accept loop)
-    kyber_keys: Arc<Mutex<Option<crate::pqc::KyberKeyExchange>>>,
-    /// Kyber session keys for hybrid PQ encryption (peer_addr -> 32-byte key)
-    /// Used for additional AES-256-GCM layer on top of QUIC transport
-    /// Wrapped in Zeroizing to ensure secure memory clearing on drop
-    #[cfg(feature = "kyber")]
-    kyber_session_keys:
-        Arc<RwLock<std::collections::HashMap<SocketAddr, zeroize::Zeroizing<Vec<u8>>>>>,
-    /// Cached Kyber session keys for quick reconnection (TTL-based)
-    #[cfg(feature = "kyber")]
-    kyber_session_cache:
-        Arc<RwLock<std::collections::HashMap<SocketAddr, (zeroize::Zeroizing<Vec<u8>>, Instant)>>>,
-    /// Semaphore for limiting concurrent Kyber handshakes
-    kyber_handshake_semaphore: Arc<Semaphore>,
     /// QUIC endpoint for P2P connections (set up during start())
     quic_endpoint: Arc<RwLock<Option<quinn::Endpoint>>>,
     /// Active QUIC connections (peer_addr -> connection)
@@ -1364,32 +1181,10 @@ impl NetworkManager {
         // Create shutdown signal channel (watch channel for graceful shutdown)
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-        // Generate Kyber keys for PQ-encrypted communication
-        // Feature-gated: only generate if kyber feature is enabled
-        // Note: This is called during initialization (not in async runtime), so blocking is OK
-        #[cfg(feature = "kyber")]
-        let kyber_keys = {
-            let keys = crate::pqc::KyberKeyExchange::generate();
-            info!("Kyber PQ key exchange enabled for P2P handshake");
-            Arc::new(Mutex::new(Some(keys)))
-        };
-        #[cfg(not(feature = "kyber"))]
-        let kyber_keys: Arc<Mutex<Option<crate::pqc::KyberKeyExchange>>> =
-            Arc::new(Mutex::new(None));
-
         // Create shared Arc instances once, then reuse for both NetworkManager and ctx
         let peers = Arc::new(RwLock::new(HashSet::new()));
         let peer_count_atomic = Arc::new(AtomicUsize::new(0));
         let is_running = Arc::new(RwLock::new(false));
-        #[allow(unused_variables)]
-        let kyber_session_keys: Arc<
-            RwLock<std::collections::HashMap<SocketAddr, zeroize::Zeroizing<Vec<u8>>>>,
-        > = Arc::new(RwLock::new(std::collections::HashMap::new()));
-        #[allow(unused_variables)]
-        let kyber_session_cache: Arc<
-            RwLock<std::collections::HashMap<SocketAddr, (zeroize::Zeroizing<Vec<u8>>, Instant)>>,
-        > = Arc::new(RwLock::new(std::collections::HashMap::new()));
-        let kyber_handshake_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_KYBER_HANDSHAKES));
         let peer_quic_connections = Arc::new(Mutex::new(HashMap::new()));
         let peer_gossip_streams = Arc::new(Mutex::new(HashMap::new()));
         let orphan_pool = Arc::new(sync::OrphanPool::new(1000));
@@ -1438,12 +1233,6 @@ impl NetworkManager {
             connection_types: connection_types.clone(),
             peer_exchange_lists: peer_exchange_lists.clone(),
             quic_connections: peer_quic_connections.clone(),
-            kyber_keys: kyber_keys.clone(),
-            #[cfg(feature = "kyber")]
-            kyber_session_keys: kyber_session_keys.clone(),
-            #[cfg(feature = "kyber")]
-            kyber_session_cache: kyber_session_cache.clone(),
-            kyber_handshake_semaphore: kyber_handshake_semaphore.clone(),
             cached_fanout_peers: Arc::new(RwLock::new(None)),
             sync_wanted: sync_wanted.clone(),
         });
@@ -1457,12 +1246,6 @@ impl NetworkManager {
             is_running,
             node_secret_key,
             node_public_key,
-            kyber_keys,
-            #[cfg(feature = "kyber")]
-            kyber_session_keys,
-            #[cfg(feature = "kyber")]
-            kyber_session_cache,
-            kyber_handshake_semaphore,
             quic_endpoint: Arc::new(RwLock::new(None)),
             peer_quic_connections,
             peer_gossip_streams,
@@ -1558,23 +1341,6 @@ impl NetworkManager {
     /// Sets the shard manager for shard-aware block propagation.
     pub fn set_shard_manager(&mut self, shard_manager: Arc<crate::sharding::ShardManager>) {
         self.shard_manager = Some(shard_manager);
-    }
-
-    /// Enables post-quantum encrypted P2P communication (currently disabled).
-    pub fn enable_pq_encryption(&mut self) {
-        // NOTE: Kyber is currently disabled
-        // if self.kyber_keys.is_none() {
-        //     self.kyber_keys = Some(crate::pqc::KyberKeyExchange::generate());
-        // }
-    }
-
-    /// Returns the Kyber public key for handshake if available.
-    /// Note: This uses try_lock() which is non-blocking. Use in async context for reliable access.
-    pub fn get_kyber_public_key(&self) -> Option<Vec<u8>> {
-        self.kyber_keys
-            .try_lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|k| k.public_key_bytes()))
     }
 
     /// Sign a network message
@@ -1860,16 +1626,6 @@ impl NetworkManager {
         // Jaccard Sybil detection
         let peer_exchange_lists = self.peer_exchange_lists.clone();
         let sync_wanted = self.sync_wanted.clone();
-        // Kyber key exchange for PQ security
-        let kyber_keys = self.kyber_keys.clone();
-        // Kyber session keys for hybrid PQ encryption
-        #[cfg(feature = "kyber")]
-        let kyber_session_keys = self.kyber_session_keys.clone();
-        // Kyber session cache for quick reconnection
-        #[cfg(feature = "kyber")]
-        let kyber_session_cache = self.kyber_session_cache.clone();
-        // Kyber handshake semaphore for concurrency limiting
-        let kyber_handshake_semaphore = self.kyber_handshake_semaphore.clone();
         // Shutdown signal for graceful shutdown
         let mut shutdown_rx = self.shutdown_rx.clone();
 
@@ -1995,7 +1751,7 @@ impl NetworkManager {
                                 quic_connections.lock().await.insert(addr, connection.clone());
 
                                 // Spawn the connection stream handler immediately
-                                // This handler accepts ALL streams (gossip, sync, kyber) in a single loop
+                                // This handler accepts ALL streams (gossip, sync) in a single loop
                                 // to avoid the race condition where sync streams arrive before gossip handshake completes
                                 debug!("Spawning connection stream handler for {}", addr);
 
@@ -2028,12 +1784,6 @@ impl NetworkManager {
                                     connection_types: connection_types.clone(),
                                     peer_exchange_lists: peer_exchange_lists.clone(),
                                     quic_connections: quic_connections.clone(),
-                                    kyber_keys: kyber_keys.clone(),
-                                    #[cfg(feature = "kyber")]
-                                    kyber_session_keys: kyber_session_keys.clone(),
-                                    #[cfg(feature = "kyber")]
-                                    kyber_session_cache: kyber_session_cache.clone(),
-                                    kyber_handshake_semaphore: kyber_handshake_semaphore.clone(),
                                     cached_fanout_peers: Arc::new(RwLock::new(None)),
                                     sync_wanted: sync_wanted.clone(),
                                 });
@@ -2085,9 +1835,6 @@ impl NetworkManager {
         let is_running = self.is_running.clone();
         let signing_key = self.signing_key.clone();
         let node_public_key = self.node_public_key.clone();
-        // Kyber session cache for cleanup
-        #[cfg(feature = "kyber")]
-        let kyber_session_cache = self.kyber_session_cache.clone();
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(90)); // 90 seconds
@@ -2098,24 +1845,6 @@ impl NetworkManager {
 
                 if !*is_running.read().await {
                     break;
-                }
-
-                // Cleanup expired Kyber session cache entries
-                #[cfg(feature = "kyber")]
-                {
-                    let mut cache = kyber_session_cache.write().await;
-                    let before = cache.len();
-                    cache.retain(|addr, (_, cached_at)| {
-                        let expired = cached_at.elapsed().as_secs() >= KYBER_SESSION_CACHE_TTL_SECS;
-                        if expired {
-                            debug!("Kyber session cache expired for {}", addr);
-                        }
-                        !expired
-                    });
-                    let evicted = before - cache.len();
-                    if evicted > 0 {
-                        debug!("Evicted {} expired Kyber session cache entries", evicted);
-                    }
                 }
 
                 // BPR-008: Cleanup expired bans
@@ -2666,104 +2395,10 @@ impl NetworkManager {
         let stored_send = gossip_stream.clone();
         let stored_recv = recv_stream;
 
-        // Spawn Kyber upgrade on a separate stream if enabled
-        #[cfg(feature = "kyber")]
-        {
-            // Check session cache first — reuse key if peer reconnected within TTL
-            let cached = {
-                let mut cache = self.kyber_session_cache.write().await;
-                if let Some((key, cached_at)) = cache.remove(&addr) {
-                    if cached_at.elapsed().as_secs() < KYBER_SESSION_CACHE_TTL_SECS {
-                        Some(key)
-                    } else {
-                        None // Expired — perform fresh exchange
-                    }
-                } else {
-                    None
-                }
-            };
-
-            if let Some(cached_key) = cached {
-                // Reuse cached session key — skip ML-KEM exchange
-                self.kyber_session_keys
-                    .write()
-                    .await
-                    .insert(addr, cached_key);
-                info!("Kyber session reused for {} (cached)", addr);
-            } else {
-                // No cache hit — perform full Kyber exchange with semaphore throttle
-                let connection_clone = connection.clone();
-                let kyber_k_clone = self.kyber_keys.clone();
-                let kyber_sk_clone = self.kyber_session_keys.clone();
-                let addr_clone = addr;
-                let semaphore_clone = self.kyber_handshake_semaphore.clone();
-
-                tokio::spawn(async move {
-                    // Acquire semaphore permit — skip Kyber if too many concurrent handshakes
-                    let _permit = match semaphore_clone.try_acquire() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            info!(
-                                "Kyber handshake throttled for {} — too many concurrent exchanges",
-                                addr_clone
-                            );
-                            return;
-                        }
-                    };
-
-                    // Open a separate stream for Kyber exchange
-                    match connection_clone.open_bi().await {
-                        Ok((mut kyber_send, mut kyber_recv)) => {
-                            // Write Kyber stream type
-                            if let Err(e) = kyber_send.write_all(&[STREAM_TYPE_KYBER]).await {
-                                debug!("Failed to open Kyber stream to {}: {}", addr_clone, e);
-                                return;
-                            }
-
-                            // Get our Kyber keys
-                            let our_kyber = {
-                                let guard = kyber_k_clone.lock().await;
-                                match guard.as_ref() {
-                                    Some(k) => k.clone(),
-                                    None => return,
-                                }
-                            };
-
-                            // Perform Kyber handshake as initiator using unified function
-                            match perform_kyber_handshake(
-                                &mut kyber_send,
-                                &mut kyber_recv,
-                                KyberRole::Initiator,
-                                our_kyber,
-                                addr_clone,
-                            )
-                            .await
-                            {
-                                Ok(session_key) => {
-                                    // Store session key with automatic zeroization on drop
-                                    kyber_sk_clone.write().await.insert(
-                                        addr_clone,
-                                        zeroize::Zeroizing::new(session_key.as_bytes().to_vec()),
-                                    );
-                                    debug!("Kyber session established with {}", addr_clone);
-                                }
-                                Err(e) => {
-                                    debug!("Kyber handshake failed for {}: {}", addr_clone, e);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            return;
-                        }
-                    }
-                });
-            }
-        }
-
         // Use ctx for handle_connection_streams and handle_peer
         let ctx = self.ctx.clone();
 
-        // Spawn incoming stream handler for all stream types (gossip, sync, kyber)
+        // Spawn incoming stream handler for all stream types (gossip, sync)
         let connection_clone = connection.clone();
         let ctx_for_streams = ctx.clone();
         let addr_for_streams = addr;
@@ -3005,7 +2640,7 @@ impl NetworkManager {
         }
 
         for &peer_addr in selected_peers {
-            // Use send_to_peer which properly handles frame bytes and Kyber encryption
+            // Use send_to_peer which properly handles frame bytes
             if let Err(e) = self.send_to_peer(&peer_addr, &data).await {
                 warn!("Failed to send full block to {}: {}", peer_addr, e);
             }
@@ -3108,7 +2743,7 @@ impl NetworkManager {
         for &peer_addr in &selected_peers {
             debug!("[BROADCAST_TX] Attempting to send to peer: {}", peer_addr);
 
-            // Use send_to_peer which properly handles frame bytes and Kyber encryption
+            // Use send_to_peer which properly handles frame bytes
             if let Err(e) = self.send_to_peer(&peer_addr, &data).await {
                 warn!(
                     "[BROADCAST_TX] Failed to send transaction to {}: {}",
@@ -3580,63 +3215,12 @@ impl NetworkManager {
     ///
     /// Tries to use an existing connection from peer_connections first.
     /// If no stored connection exists, skips sending with a warning.
-    ///
-    /// When Kyber feature is enabled and a session key exists for the peer,
-    /// applies an additional AES-256-GCM encryption layer on top of the data
-    /// for hybrid post-quantum security.
     async fn send_to_peer(
         &self,
         addr: &SocketAddr,
         data: &[u8],
     ) -> crate::error::BlockchainResult<()> {
-        // Determine frame byte and payload based on Kyber encryption
-        #[cfg(feature = "kyber")]
-        let (frame_byte, payload) = {
-            if let Some(kyber_key) = self.kyber_session_keys.read().await.get(addr) {
-                use crate::pqc::encryption::PqEncryption;
-                use crate::pqc::SessionKey;
-
-                let session_key =
-                    SessionKey::new(kyber_key.as_slice().try_into().map_err(|_| {
-                        crate::error::BlockchainError::Network(
-                            "Invalid Kyber key length".to_string(),
-                        )
-                    })?);
-
-                match PqEncryption::encrypt(data, &session_key) {
-                    Ok(encrypted) => {
-                        info!("[KYBER DEBUG] Sending Kyber-encrypted message to {} (hybrid PQ encryption active)", addr);
-                        let encrypted_bytes = bincode::serialize(&encrypted).map_err(|e| {
-                            crate::error::BlockchainError::Serialization(e.to_string())
-                        })?;
-                        (MSG_FRAME_KYBER_ENCRYPTED, encrypted_bytes)
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Kyber encryption failed for {}: {} - sending without PQ layer",
-                            addr, e
-                        );
-                        (MSG_FRAME_PLAINTEXT, data.to_vec())
-                    }
-                }
-            } else {
-                let keys: Vec<SocketAddr> = self
-                    .kyber_session_keys
-                    .read()
-                    .await
-                    .keys()
-                    .cloned()
-                    .collect();
-                info!(
-                    "[KYBER DEBUG] No session key for {}, sending plaintext. Available keys: {:?}",
-                    addr, keys
-                );
-                (MSG_FRAME_PLAINTEXT, data.to_vec())
-            }
-        };
-
-        #[cfg(not(feature = "kyber"))]
-        let (frame_byte, payload) = (MSG_FRAME_PLAINTEXT, data.to_vec());
+        let (frame_byte, payload) = (MSG_FRAME_PLAINTEXT, data);
 
         // Try to use existing QUIC gossip stream
         let gossip_streams = self.peer_gossip_streams.lock().await;
@@ -3728,14 +3312,6 @@ async fn handle_peer(
                     &ctx.peer_request_peers_time,
                     &ctx.peer_exchange_lists,
                     &ctx.cached_fanout_peers,
-                    #[cfg(feature = "kyber")]
-                    &ctx.kyber_session_keys,
-                    #[cfg(feature = "kyber")]
-                    &ctx.kyber_session_cache,
-                    #[cfg(not(feature = "kyber"))]
-                    &(),
-                    #[cfg(not(feature = "kyber"))]
-                    &(),
                     addr,
                 )
                 .await;
@@ -3774,14 +3350,6 @@ async fn handle_peer(
                     &ctx.peer_request_peers_time,
                     &ctx.peer_exchange_lists,
                     &ctx.cached_fanout_peers,
-                    #[cfg(feature = "kyber")]
-                    &ctx.kyber_session_keys,
-                    #[cfg(feature = "kyber")]
-                    &ctx.kyber_session_cache,
-                    #[cfg(not(feature = "kyber"))]
-                    &(),
-                    #[cfg(not(feature = "kyber"))]
-                    &(),
                     addr,
                 )
                 .await;
@@ -3819,14 +3387,6 @@ async fn handle_peer(
                     &ctx.peer_request_peers_time,
                     &ctx.peer_exchange_lists,
                     &ctx.cached_fanout_peers,
-                    #[cfg(feature = "kyber")]
-                    &ctx.kyber_session_keys,
-                    #[cfg(feature = "kyber")]
-                    &ctx.kyber_session_cache,
-                    #[cfg(not(feature = "kyber"))]
-                    &(),
-                    #[cfg(not(feature = "kyber"))]
-                    &(),
                     addr,
                 )
                 .await;
@@ -3924,55 +3484,6 @@ async fn handle_peer(
 
                 // Process message based on frame byte
                 let message_bytes = match frame_byte {
-                    MSG_FRAME_KYBER_ENCRYPTED => {
-                        #[cfg(feature = "kyber")]
-                        {
-                            if let Some(kyber_key) = ctx.kyber_session_keys.read().await.get(&addr)
-                            {
-                                use crate::pqc::encryption::PqEncryption;
-                                use crate::pqc::SessionKey;
-
-                                let encrypted_msg: crate::pqc::EncryptedMessage =
-                                    match bincode::deserialize(&buffer[..payload_len]) {
-                                        Ok(msg) => msg,
-                                        Err(e) => {
-                                            warn!("Failed to deserialize Kyber-encrypted message from {}: {}", addr, e);
-                                            continue;
-                                        }
-                                    };
-
-                                let session_key = SessionKey::new(
-                                    kyber_key.as_slice().try_into().unwrap_or([0u8; 32]),
-                                );
-
-                                match PqEncryption::decrypt(&encrypted_msg, &session_key) {
-                                    Ok(decrypted) => {
-                                        debug!("Decrypted Kyber AEAD layer from peer {} (hybrid PQ encryption active)", addr);
-                                        decrypted
-                                    }
-                                    Err(e) => {
-                                        warn!("Kyber decryption failed from {}: {} - dropping message", addr, e);
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                let keys: Vec<SocketAddr> = ctx
-                                    .kyber_session_keys
-                                    .read()
-                                    .await
-                                    .keys()
-                                    .cloned()
-                                    .collect();
-                                warn!("[KYBER DEBUG] Received Kyber-encrypted message from {} but no session key. Available keys: {:?}", addr, keys);
-                                continue;
-                            }
-                        }
-                        #[cfg(not(feature = "kyber"))]
-                        {
-                            warn!("Received Kyber-encrypted message but kyber feature not enabled");
-                            continue;
-                        }
-                    }
                     MSG_FRAME_PLAINTEXT => buffer[..payload_len].to_vec(),
                     unknown => {
                         warn!("Unknown message frame byte 0x{:02x} from {}", unknown, addr);
@@ -4022,14 +3533,6 @@ async fn handle_peer(
                                         &ctx.peer_request_peers_time,
                                         &ctx.peer_exchange_lists,
                                         &ctx.cached_fanout_peers,
-                                        #[cfg(feature = "kyber")]
-                                        &ctx.kyber_session_keys,
-                                        #[cfg(feature = "kyber")]
-                                        &ctx.kyber_session_cache,
-                                        #[cfg(not(feature = "kyber"))]
-                                        &(),
-                                        #[cfg(not(feature = "kyber"))]
-                                        &(),
                                         addr,
                                     )
                                     .await;
@@ -4158,14 +3661,6 @@ async fn handle_peer(
                                     &ctx.peer_request_peers_time,
                                     &ctx.peer_exchange_lists,
                                     &ctx.cached_fanout_peers,
-                                    #[cfg(feature = "kyber")]
-                                    &ctx.kyber_session_keys,
-                                    #[cfg(feature = "kyber")]
-                                    &ctx.kyber_session_cache,
-                                    #[cfg(not(feature = "kyber"))]
-                                    &(),
-                                    #[cfg(not(feature = "kyber"))]
-                                    &(),
                                     addr,
                                 )
                                 .await;
@@ -4191,14 +3686,6 @@ async fn handle_peer(
                     &ctx.peer_request_peers_time,
                     &ctx.peer_exchange_lists,
                     &ctx.cached_fanout_peers,
-                    #[cfg(feature = "kyber")]
-                    &ctx.kyber_session_keys,
-                    #[cfg(feature = "kyber")]
-                    &ctx.kyber_session_cache,
-                    #[cfg(not(feature = "kyber"))]
-                    &(),
-                    #[cfg(not(feature = "kyber"))]
-                    &(),
                     addr,
                 )
                 .await;
@@ -4249,7 +3736,7 @@ fn sign_message_with_key(
 
 /// Handle incoming streams opened by the peer
 /// This handles sync streams (type 0x02) and potentially other stream types
-/// Handle all streams for a QUIC connection (gossip, sync, kyber)
+/// Handle all streams for a QUIC connection (gossip, sync)
 /// This is the single entry point for all streams on a connection to avoid race conditions.
 async fn handle_connection_streams(
     connection: quinn::Connection,
@@ -4315,116 +3802,6 @@ async fn handle_connection_streams(
                                             )
                                             .await;
                                         });
-
-                                        // Spawn Kyber upgrade on a separate stream if enabled
-                                        #[cfg(feature = "kyber")]
-                                        {
-                                            // Check session cache first
-                                            let cached = {
-                                                let mut cache =
-                                                    ctx.kyber_session_cache.write().await;
-                                                if let Some((key, cached_at)) =
-                                                    cache.remove(&peer_addr)
-                                                {
-                                                    if cached_at.elapsed().as_secs()
-                                                        < KYBER_SESSION_CACHE_TTL_SECS
-                                                    {
-                                                        Some(key)
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            };
-
-                                            if let Some(cached_key) = cached {
-                                                ctx.kyber_session_keys
-                                                    .write()
-                                                    .await
-                                                    .insert(peer_addr, cached_key);
-                                                info!(
-                                                    "Kyber session reused for {} (cached)",
-                                                    peer_addr
-                                                );
-                                            } else {
-                                                let connection_clone = connection.clone();
-                                                let kyber_k_clone = ctx.kyber_keys.clone();
-                                                let kyber_sk_clone = ctx.kyber_session_keys.clone();
-                                                let addr_clone = peer_addr;
-                                                let semaphore_clone =
-                                                    ctx.kyber_handshake_semaphore.clone();
-
-                                                tokio::spawn(async move {
-                                                    let _permit = match semaphore_clone
-                                                        .try_acquire()
-                                                    {
-                                                        Ok(permit) => permit,
-                                                        Err(_) => {
-                                                            info!("Kyber handshake throttled for {} — too many concurrent exchanges", addr_clone);
-                                                            return;
-                                                        }
-                                                    };
-
-                                                    // Open a separate stream for Kyber exchange
-                                                    match connection_clone.open_bi().await {
-                                                        Ok((mut kyber_send, mut kyber_recv)) => {
-                                                            // Write Kyber stream type
-                                                            if let Err(e) = kyber_send
-                                                                .write_all(&[STREAM_TYPE_KYBER])
-                                                                .await
-                                                            {
-                                                                debug!("Failed to open Kyber stream to {}: {}", addr_clone, e);
-                                                                return;
-                                                            }
-
-                                                            // Get our Kyber keys
-                                                            let our_kyber = {
-                                                                let guard =
-                                                                    kyber_k_clone.lock().await;
-                                                                match guard.as_ref() {
-                                                                    Some(k) => k.clone(),
-                                                                    None => return,
-                                                                }
-                                                            };
-
-                                                            // Perform Kyber handshake as responder using unified function
-                                                            match perform_kyber_handshake(
-                                                                &mut kyber_send,
-                                                                &mut kyber_recv,
-                                                                KyberRole::Responder,
-                                                                our_kyber,
-                                                                addr_clone,
-                                                            )
-                                                            .await
-                                                            {
-                                                                Ok(session_key) => {
-                                                                    // Store session key with automatic zeroization on drop
-                                                                    kyber_sk_clone
-                                                                        .write()
-                                                                        .await
-                                                                        .insert(
-                                                                            addr_clone,
-                                                                            zeroize::Zeroizing::new(
-                                                                                session_key
-                                                                                    .as_bytes()
-                                                                                    .to_vec(),
-                                                                            ),
-                                                                        );
-                                                                    debug!("Kyber session established with {}", addr_clone);
-                                                                }
-                                                                Err(e) => {
-                                                                    debug!("Kyber handshake failed for {}: {}", addr_clone, e);
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(_) => {
-                                                            return;
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        }
                                     }
                                     Err(e) => {
                                         warn!("Gossip handshake failed for {}: {}", peer_addr, e);
@@ -4442,14 +3819,6 @@ async fn handle_connection_streams(
                                             &ctx.peer_request_peers_time,
                                             &ctx.peer_exchange_lists,
                                             &ctx.cached_fanout_peers,
-                                            #[cfg(feature = "kyber")]
-                                            &ctx.kyber_session_keys,
-                                            #[cfg(feature = "kyber")]
-                                            &ctx.kyber_session_cache,
-                                            #[cfg(not(feature = "kyber"))]
-                                            &(),
-                                            #[cfg(not(feature = "kyber"))]
-                                            &(),
                                             peer_addr,
                                         )
                                         .await;
@@ -4479,65 +3848,6 @@ async fn handle_connection_streams(
                                         );
                                     }
                                 });
-                            }
-                            STREAM_TYPE_KYBER => {
-                                debug!("Received Kyber stream from {}", peer_addr);
-                                #[cfg(feature = "kyber")]
-                                {
-                                    // Handle incoming Kyber stream (peer initiated)
-                                    let kyber_k_clone = ctx.kyber_keys.clone();
-                                    let kyber_sk_clone = ctx.kyber_session_keys.clone();
-                                    let addr_clone = peer_addr;
-
-                                    tokio::spawn(async move {
-                                        // Get our Kyber keys
-                                        let our_kyber = {
-                                            let guard = kyber_k_clone.lock().await;
-                                            match guard.as_ref() {
-                                                Some(k) => k.clone(),
-                                                None => return,
-                                            }
-                                        };
-
-                                        // Perform Kyber handshake as responder using unified function
-                                        // Note: This uses the already-opened stream (peer initiated)
-                                        let mut send = send_stream;
-                                        let mut recv = recv_stream;
-                                        match perform_kyber_handshake(
-                                            &mut send,
-                                            &mut recv,
-                                            KyberRole::Responder,
-                                            our_kyber,
-                                            addr_clone,
-                                        )
-                                        .await
-                                        {
-                                            Ok(session_key) => {
-                                                // Store session key with automatic zeroization on drop
-                                                kyber_sk_clone.write().await.insert(
-                                                    addr_clone,
-                                                    zeroize::Zeroizing::new(
-                                                        session_key.as_bytes().to_vec(),
-                                                    ),
-                                                );
-                                                debug!(
-                                                    "Kyber session established with {} (inbound)",
-                                                    addr_clone
-                                                );
-                                            }
-                                            Err(e) => {
-                                                debug!(
-                                                    "Kyber handshake failed for {} (inbound): {}",
-                                                    addr_clone, e
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
-                                #[cfg(not(feature = "kyber"))]
-                                {
-                                    warn!("Received Kyber stream from {} but Kyber feature not enabled", peer_addr);
-                                }
                             }
                             _ => {
                                 warn!(
@@ -4749,14 +4059,6 @@ async fn cleanup_peer_state_on_error(
     peer_request_peers_time: &Arc<RwLock<HashMap<SocketAddr, Instant>>>,
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
     cached_fanout_peers: &Arc<RwLock<Option<(Instant, Vec<SocketAddr>)>>>,
-    #[cfg(feature = "kyber")] kyber_session_keys: &Arc<
-        RwLock<std::collections::HashMap<SocketAddr, zeroize::Zeroizing<Vec<u8>>>>,
-    >,
-    #[cfg(feature = "kyber")] kyber_session_cache: &Arc<
-        RwLock<std::collections::HashMap<SocketAddr, (zeroize::Zeroizing<Vec<u8>>, Instant)>>,
-    >,
-    #[cfg(not(feature = "kyber"))] _kyber_session_keys: &(),
-    #[cfg(not(feature = "kyber"))] _kyber_session_cache: &(),
     peer_addr: SocketAddr,
 ) -> bool {
     use std::sync::atomic::Ordering;
@@ -4776,28 +4078,6 @@ async fn cleanup_peer_state_on_error(
     peer_advertised_addrs.write().await.remove(&peer_addr);
     peer_request_peers_time.write().await.remove(&peer_addr);
     peer_exchange_lists.write().await.remove(&peer_addr);
-    #[cfg(feature = "kyber")]
-    {
-        // Move session key to cache instead of deleting (60s grace period for reconnection)
-        if let Some(session_key) = kyber_session_keys.write().await.remove(&peer_addr) {
-            let mut cache = kyber_session_cache.write().await;
-            // Evict oldest if at capacity
-            if cache.len() >= MAX_KYBER_SESSION_CACHE_SIZE {
-                if let Some(oldest_addr) = cache
-                    .iter()
-                    .min_by_key(|(_, (_, cached_at))| *cached_at)
-                    .map(|(addr, _)| *addr)
-                {
-                    cache.remove(&oldest_addr);
-                }
-            }
-            cache.insert(peer_addr, (session_key, Instant::now()));
-            debug!(
-                "Kyber session key cached for {} ({}s TTL)",
-                peer_addr, KYBER_SESSION_CACHE_TTL_SECS
-            );
-        }
-    }
     if let Some(prefix) = subnet_prefix_16(&peer_addr) {
         let mut subnet_counts = subnet_peer_counts.write().await;
         if let Some(count) = subnet_counts.get_mut(&prefix) {
@@ -6285,51 +5565,6 @@ async fn process_message(
                     .map_err(crate::error::BlockchainError::Network)?;
             }
         }
-        NetworkMessage::KyberPublicKey { .. } => {
-            // Route to Kyber upgrade task if one is pending for this peer
-            #[cfg(feature = "kyber")]
-            {
-                if route_kyber_message(from_addr, message).await {
-                    debug!("Routed KyberPublicKey from {} to upgrade task", from_addr);
-                } else {
-                    debug!(
-                        "Received KyberPublicKey from {} but no upgrade task pending",
-                        from_addr
-                    );
-                }
-            }
-        }
-        NetworkMessage::KyberCiphertext { .. } => {
-            // Route to Kyber upgrade task if one is pending for this peer
-            #[cfg(feature = "kyber")]
-            {
-                if route_kyber_message(from_addr, message).await {
-                    debug!("Routed KyberCiphertext from {} to upgrade task", from_addr);
-                } else {
-                    debug!(
-                        "Received KyberCiphertext from {} but no upgrade task pending",
-                        from_addr
-                    );
-                }
-            }
-        }
-        NetworkMessage::KyberHandshakeAck => {
-            // Route to Kyber upgrade task if one is pending for this peer
-            #[cfg(feature = "kyber")]
-            {
-                if route_kyber_message(from_addr, message).await {
-                    debug!(
-                        "Routed KyberHandshakeAck from {} to upgrade task",
-                        from_addr
-                    );
-                } else {
-                    debug!(
-                        "Received KyberHandshakeAck from {} but no upgrade task pending",
-                        from_addr
-                    );
-                }
-            }
-        }
     }
 
     Ok(())
@@ -6453,7 +5688,6 @@ async fn relay_block_to_peers(
 }
 
 #[cfg(test)]
-#[allow(clippy::items_after_test_module)] // Kyber handshake helpers follow; moving them is a separate change
 mod tests {
     use super::*;
 
@@ -6549,7 +5783,6 @@ mod tests {
     #[test]
     fn test_frame_byte_constants() {
         assert_eq!(MSG_FRAME_PLAINTEXT, 0x00);
-        assert_eq!(MSG_FRAME_KYBER_ENCRYPTED, 0x01);
     }
 
     /// Every gossip message must be signed over message bytes plus timestamp, the payload
@@ -7833,57 +7066,5 @@ mod tests {
             REQUIRED_CAPABILITIES,
             "LOCAL_CAPABILITIES must include all REQUIRED_CAPABILITIES"
         );
-    }
-}
-
-// =============================================================================
-// Kyber Post-Quantum Handshake Upgrade (Background Session Upgrade)
-// =============================================================================
-
-/// Channel types for coordinating Kyber handshake messages between handle_peer and upgrade tasks
-#[cfg(feature = "kyber")]
-type KyberMessageTx = tokio::sync::mpsc::Sender<NetworkMessage>;
-#[cfg(feature = "kyber")]
-#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
-type KyberMessageRx = tokio::sync::mpsc::Receiver<NetworkMessage>;
-
-/// Global registry for pending Kyber upgrades: peer_addr -> sender channel
-/// This allows handle_peer to route incoming Kyber messages to the upgrade task
-#[cfg(feature = "kyber")]
-static KYBER_UPGRADE_CHANNELS: std::sync::OnceLock<
-    tokio::sync::Mutex<std::collections::HashMap<SocketAddr, KyberMessageTx>>,
-> = std::sync::OnceLock::new();
-
-#[cfg(feature = "kyber")]
-fn get_kyber_channels(
-) -> &'static tokio::sync::Mutex<std::collections::HashMap<SocketAddr, KyberMessageTx>> {
-    KYBER_UPGRADE_CHANNELS.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Register a channel for receiving Kyber messages from handle_peer
-#[cfg(feature = "kyber")]
-#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
-async fn register_kyber_channel(addr: SocketAddr, tx: KyberMessageTx) {
-    get_kyber_channels().lock().await.insert(addr, tx);
-}
-
-/// Unregister a channel when Kyber upgrade completes or fails
-#[cfg(feature = "kyber")]
-#[allow(dead_code)] // Unused since the Kyber upgrade moved into the QUIC handshake; kept for review.
-async fn unregister_kyber_channel(addr: &SocketAddr) {
-    get_kyber_channels().lock().await.remove(addr);
-}
-
-/// Route an incoming Kyber message to the upgrade task if one is pending
-/// Returns true if the message was routed to an upgrade task
-#[cfg(feature = "kyber")]
-async fn route_kyber_message(addr: SocketAddr, msg: NetworkMessage) -> bool {
-    if let Some(tx) = get_kyber_channels().lock().await.get(&addr) {
-        if let Err(_) = tx.send(msg).await {
-            return false; // Channel closed, upgrade task done
-        }
-        true
-    } else {
-        false // No upgrade task registered
     }
 }

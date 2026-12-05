@@ -60,11 +60,11 @@ IronDAG uses the three finalized NIST post-quantum standards. Consensus accepts 
 
 | Standard | Algorithm | Use |
 |----------|-----------|-----|
-| FIPS 203 | ML-KEM-768 | Separate P2P layer for gossip frames; not bound to the authenticated session |
+| FIPS 203 | ML-KEM-768 | Inside the P2P TLS 1.3 hybrid key exchange (X25519MLKEM768) |
 | FIPS 204 | ML-DSA-65 | Mandatory block signatures; default transaction signatures |
 | FIPS 205 | SLH-DSA-SHA2-192s | Alternative account type (hash-only trust) |
 
-**ML-KEM-768 (FIPS 203):** Implemented via the `ml-kem` Rust crate: pure Rust, no C bindings, works identically on Windows, Linux, and macOS. Used in a separate P2P layer (stream 0x03) to key AES-256-GCM encryption of gossip frames only, not sync streams. It is not bound to the authenticated session and falls back to plaintext-over-TLS if a handshake fails or is throttled. Peer identity comes from the ML-DSA-65 auth stream (D5-2), and the TLS key exchange is classical X25519, so P2P traffic is not post-quantum encrypted end to end. Not involved in block or transaction data.
+**ML-KEM-768 (FIPS 203):** Implemented by `aws-lc-rs` as part of the hybrid X25519MLKEM768 key exchange in P2P TLS 1.3. It is the only key-exchange group P2P accepts: a peer that offers only classical groups fails the handshake, with no downgrade and no plaintext fallback. All P2P traffic, gossip and sync streams alike, is encrypted by that session, and it stays confidential as long as either X25519 or ML-KEM-768 holds. Peer identity comes from the ML-DSA-65 auth stream (D5-2), bound to the TLS session. TLS certificates are self-signed ECDSA P-256 and carry no trust. Per-message Ed25519 signatures on gossip and sync remain until D5-5. Not involved in block or transaction data.
 
 **ML-DSA-65 (FIPS 204):** Implemented via RustCrypto `ml-dsa` (pure Rust, strict signature decoding). Secret keys are stored as the 32-byte FIPS 204 seed. The default account type (`PqAccount::new_dilithium3()`). Every non-genesis block must carry a valid ML-DSA-65 signature from the key whose Keccak-256 the header commits to in `miner_key_hash` (covered by the proof-of-work hash). A transaction signature only counts if its public key derives to the sender address.
 
@@ -81,7 +81,7 @@ The protocol is designed so cryptographic algorithms can be upgraded across the 
 ### Classical Security Layer
 
 - **ECDSA secp256k1** (EIP-155): All Ethereum-compatible transaction signing. Chain ID 11567 enforced for replay protection.
-- **AES-256-GCM**: Gossip frame encryption under an HKDF-SHA256 key from the ML-KEM-768 exchange (gossip only, not sync streams).
+- **TLS 1.3 (rustls on `aws-lc-rs`)**: P2P transport encryption with the hybrid X25519MLKEM768 key exchange, ALPN `irondag/3`.
 - **BLAKE3**: Block and Merkle hashing; B3MemHash (memory-hard BLAKE3 variant) for Stream B PoW.
 
 ### Scope for Bug Reports

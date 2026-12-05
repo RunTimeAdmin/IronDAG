@@ -30,7 +30,7 @@
 | **Consensus** | GhostDAG (BlockDAG, parallel block production) |
 | **Mining** | BraidCore: Stream A (Blake3, ~10s, 50 IDAG) + Stream B (B3MemHash, ~5s, 25 IDAG) |
 | **Smart Contracts** | EVM via SputnikVM (evm 0.41, Shanghai rules) |
-| **Security** | Post-quantum signatures only: FIPS 204 ML-DSA-65 (default), FIPS 205 SLH-DSA-SHA2-192s · P2P peers authenticated with ML-DSA-65 node keys (gossip frames also use an ML-KEM-768 layer; TLS key exchange is still classical X25519) |
+| **Security** | Post-quantum signatures only: FIPS 204 ML-DSA-65 (default), FIPS 205 SLH-DSA-SHA2-192s · P2P peers authenticated with ML-DSA-65 node keys (TLS 1.3 key exchange is the hybrid X25519MLKEM768, so P2P traffic is encrypted against recorded-traffic attacks) |
 | **Fee Model** | Of the fee a sender pays, the base-fee part is burned and the rest is split 50% burned, 50% to the block's coinbase |
 
 ---
@@ -53,7 +53,7 @@ Both streams run by default; `--single-stream` mines Stream A only. Block diffic
 - **GhostDAG Consensus**: DAG-based consensus allowing parallel block production with blue-score ordering
 - **EVM Compatible**: Deploy and call Solidity contracts. Transactions must be signed with a post-quantum key, so MetaMask and other ECDSA wallets can read state but cannot send transactions.
 - **SIMD-Accelerated Mining**: AVX2/SSE2 optimized B3MemHash for Stream B
-- **Post-Quantum Signatures**: Consensus accepts only ML-DSA-65 (FIPS 204) or SLH-DSA-SHA2-192s (FIPS 205) transaction signatures; ECDSA and Ed25519 are rejected. Every non-genesis block carries the miner's post-quantum signature (nodes sign with ML-DSA-65). P2P peers are authenticated with their persistent ML-DSA-65 node key (D5-2). The QUIC/TLS key exchange itself is classical X25519; a separate ML-KEM-768 (FIPS 203) layer protects gossip frames only, so P2P traffic is not post-quantum encrypted end to end (the hybrid TLS key exchange is planned, D5-3). See [the PQ threat model](docs/POST_QUANTUM_THREAT_MODEL.md) for what is and is not covered.
+- **Post-Quantum Signatures**: Consensus accepts only ML-DSA-65 (FIPS 204) or SLH-DSA-SHA2-192s (FIPS 205) transaction signatures; ECDSA and Ed25519 are rejected. Every non-genesis block carries the miner's post-quantum signature (nodes sign with ML-DSA-65). P2P peers are authenticated with their persistent ML-DSA-65 node key (D5-2). The QUIC/TLS 1.3 key exchange is the hybrid X25519MLKEM768 (X25519 plus ML-KEM-768, FIPS 203, via `aws-lc-rs`) with no classical fallback, so gossip and sync traffic is protected against an attacker who records it now and has a quantum computer later (D5-3). Per-message Ed25519 signatures on gossip and sync remain until D5-5. See [the PQ threat model](docs/POST_QUANTUM_THREAT_MODEL.md) for what is and is not covered.
 - **Verkle State Proofs (experimental, off by default)**: KZG commitments on BN254. Pairing-based, so not quantum resistant; to be replaced with hash-based commitments.
 - **Account Abstraction (native, not ERC-4337)**: Smart contract wallets with multisig, social recovery and batched transactions. Gas sponsorship is disabled pending a consensus-level redesign.
 - **Privacy Layer (experimental, off by default)**: Groth16 zk-SNARKs on BN254, behind the `privacy` cargo feature. Not quantum resistant.
@@ -162,7 +162,7 @@ IronDAG/
 │       ├── evm/            # EVM integration (SputnikVM)
 │       ├── mining.rs       # BraidCore mining (Stream A + B)
 │       ├── pow.rs          # Blake3 and B3MemHash proof of work
-│       ├── network/        # P2P networking (QUIC, TLS 1.3, ML-KEM-768 gossip layer)
+│       ├── network/        # P2P networking (QUIC, TLS 1.3 hybrid X25519MLKEM768)
 │       ├── sharding/       # Horizontal sharding
 │       ├── security/       # Rule-based fraud detection
 │       └── rpc/            # gRPC servers and RPC rate limiting (JSON-RPC is rpc.rs)
@@ -198,7 +198,7 @@ The public testnet is retired and a relaunch with post-quantum-only signatures i
 | **Nodes** | Primary miner + sync node |
 | **Explorer** | Offline while the testnet is retired |
 | **Faucet** | Disabled in the node |
-| **P2P Transport** | QUIC (TLS 1.3, X25519 key exchange) with ML-DSA-65 peer authentication; gossip frames also use an ML-KEM-768 layer |
+| **P2P Transport** | QUIC (TLS 1.3, hybrid X25519MLKEM768 key exchange) with ML-DSA-65 peer authentication |
 
 ---
 
@@ -213,7 +213,7 @@ The public testnet is retired and a relaunch with post-quantum-only signatures i
 | EVM (SputnikVM) | ✅ evm 0.41, Shanghai rules |
 | Parallel EVM Execution | ✅ Multi-threaded with conflict detection |
 | Verkle State Proofs | ⚠️ Experimental, off by default; KZG on BN254 is not quantum resistant |
-| P2P (QUIC, TLS 1.3 + ML-KEM-768) | ⚠️ Peers authenticated with ML-DSA-65 (D5-2); TLS key exchange is classical X25519, so not post-quantum end to end (D5-3 planned) |
+| P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid post-quantum key exchange (D5-3) and ML-DSA-65 peer authentication (D5-2); per-message Ed25519 signatures remain (D5-5), peer pinning is open (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, irondag_ namespace, API key auth, optional TLS; faucet, sponsor-policy registration and server-side key generation disabled |
 | gRPC API | ⚠️ v1 binds localhost (loopback) only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
