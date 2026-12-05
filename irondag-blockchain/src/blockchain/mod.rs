@@ -2179,39 +2179,26 @@ impl Blockchain {
         }
     }
 
-    /// Validate block number consistency with parent
+    /// A block's number is its highest parent's number plus one (genesis is 0). The
+    /// number is derived from the parents, so every node computes the same one; it is
+    /// a consensus rule like `expected_difficulty`. The reward schedule reads it.
     fn validate_block_number(&self, block: &Block) -> Result<(), BlockValidationError> {
         if block.header.block_number == 0 {
             // Genesis block is always valid
             return Ok(());
         }
 
-        // Block numbers come from a counter shared by both mining streams: abandoned
-        // reservations leave gaps, and a number is reserved before parents are chosen, so
-        // an honest block may sit below a parent or well above n-1. Only bound it from
-        // above, within the gap the miner itself tolerates. Accepting any number let a
-        // peer poison height tracking (e.g. claim height 10^12).
-        const MAX_BLOCK_NUMBER_GAP: u64 = 50;
-        let blocks_data = self.blocks_read();
-        let highest_parent = block
-            .header
-            .parent_hashes
-            .iter()
-            .filter_map(|p| blocks_data.blocks.iter().find(|b| &b.hash == p))
-            .map(|b| b.header.block_number)
-            .max();
-
-        if let Some(highest) = highest_parent {
-            let n = block.header.block_number;
-            if n > highest.saturating_add(MAX_BLOCK_NUMBER_GAP) {
-                return Err(BlockValidationError::InvalidBlockNumber {
-                    block_number: n,
-                    expected: highest.saturating_add(1),
-                });
-            }
+        let n = block.header.block_number;
+        match self.expected_block_number(&block.header.parent_hashes) {
+            Some(expected) if n == expected => Ok(()),
+            Some(expected) => Err(BlockValidationError::InvalidBlockNumber {
+                block_number: n,
+                expected,
+            }),
+            None => Err(BlockValidationError::UnknownParent(
+                "parent not available locally; block number cannot be checked".to_string(),
+            )),
         }
-
-        Ok(())
     }
 
     /// Validate block size and transaction count limits
@@ -2329,6 +2316,31 @@ impl Blockchain {
         window.sort_unstable_by_key(|a| (a.0, a.1));
         let window: Vec<(u64, u64)> = window.into_iter().map(|(ts, _, d)| (ts, d)).collect();
         Some(crate::pow::lwma_next_difficulty(stream_type, &window))
+    }
+
+    /// Number for a new block with these parents: the highest parent number plus one.
+    /// Returns `None` when there are no parents or a parent is not available locally.
+    pub fn expected_block_number(&self, parent_hashes: &[crate::types::Hash]) -> Option<u64> {
+        if parent_hashes.is_empty() {
+            return None;
+        }
+        let data = self.blocks_read();
+        let mut highest = 0u64;
+        for parent in parent_hashes {
+            let number = match data.block_by_hash.get(parent) {
+                Some(&idx) => data.blocks[idx].header.block_number,
+                None => {
+                    let db = self.database.as_ref()?;
+                    crate::storage::BlockStore::new(db)
+                        .get(parent)
+                        .ok()??
+                        .header
+                        .block_number
+                }
+            };
+            highest = highest.max(number);
+        }
+        highest.checked_add(1)
     }
 
     /// Median timestamp of the `MEDIAN_TIME_PAST_WINDOW` most recent blocks in the past

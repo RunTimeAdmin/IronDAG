@@ -105,7 +105,7 @@ D3a, atomic blocks (done):
 - The overlay is committed only when every transaction and the coinbase credit succeed. State, receipts, the undo record and the block go to sled in one batch; the in-memory caches are updated after it. A rejected block leaves nothing on disk or in memory, so "a rejected block leaves earlier transactions applied" is closed.
 - Every committed block has an undo record (`BlockUndo`, key prefix `0x0D` plus the block hash) with the value before and after for each key it wrote. `Blockchain::undo_block` reverts a block from its record, newest block first, and removes its receipts. Today it runs only in tests and when GhostDAG rejects a block whose state was already committed.
 - An EVM revert, or an execution error such as out of gas, is a failed receipt: the sender pays `tx.fee`, the nonce advances, the call's state is dropped and the block stays valid. A fault in the VM itself, or a call to an address with no code, still rejects the block.
-- A block rejected because of one transaction returns `BlockchainError::TransactionFailed` naming it. Since D3b-1 this happens only for a transaction that is invalid on its own; one that fails against the state is skipped. The miner drops that transaction and returns the others to the pool the stream mines from (or the shard manager), so "one failing tx halts a stream" is closed. Blocks the miner discards before execution (wrong block number, number too far ahead, failed proof-of-work check) and future-nonce transactions that become executable go to the same place. Before, all of these went to a legacy pool that no stream reads, and were never mined. Until D3b-1, each transaction that could not pay cost one rejected block, since the pool does not check balances on admission; it is now skipped and takes only block space.
+- A block rejected because of one transaction returns `BlockchainError::TransactionFailed` naming it. Since D3b-1 this happens only for a transaction that is invalid on its own; one that fails against the state is skipped. The miner drops that transaction and returns the others to the pool the stream mines from (or the shard manager), so "one failing tx halts a stream" is closed. Blocks the miner discards before execution (a block number that does not follow its parents, a failed proof-of-work check) and future-nonce transactions that become executable go to the same place. Before, all of these went to a legacy pool that no stream reads, and were never mined. Until D3b-1, each transaction that could not pay cost one rejected block, since the pool does not check balances on admission; it is now skipped and takes only block space.
 - The node that mined a block and a peer that received it run the same function (`Blockchain::execute_and_store_block`), including governance actions. Contract calls see the number and timestamp of the block they are in.
 - Sponsor spend and privacy pool deposits change memory only after GhostDAG has accepted the block, and `undo_block` takes them back: a block that is reverted never leaves a pool commitment without its deposit. Pool deposits are recorded at the height of their block.
 
@@ -187,6 +187,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 **D8. Sync and timestamps. First step done.**
 - Fork choice ranks by cumulative work. Each block's work is its parent with the most work plus its own difficulty (`GhostDAG::get_blue_work`). Mining tips, the block ordering and the finalized block use it, with ties broken by blue score, timestamp, then hash, so every node agrees. The score is rebuilt from stored blocks on restart; parents older than the retained window count as zero, which keeps comparisons exact while the fork point is retained.
+- Block numbers follow the parents: a block's number is its highest parent's number plus one (`Blockchain::expected_block_number`), checked exactly on peer blocks and set that way by the miner. Before, each miner took numbers from its own counter, and peers accepted anything up to 50 above the highest parent. After branch switches a miner's counter ran past that bound, every peer refused its blocks for good, and a 3-node run across real hosts on 2026-12-05 split into separate chains while each node still saw two peers. The counter (`BlockNumberAllocator`) is removed.
 - Median time past: a block may not be stamped before the median of its 11 most recent ancestors (`Blockchain::median_time_past`), on the peer and local paths alike. It replaces a median over the last 11 blocks received. Miners stamp at least that median.
 - Peer claims no longer change local state. The wipe-and-resync after 3 peers claimed a higher height is removed (the "attestations" were that map), and unvalidated sync checkpoints from peers are refused. A node can only sync from peers that hold the full history it needs.
 - Full ancestry before validation: a peer block is checked only once all its parents are known, and it is rejected if the difficulty or median-time rule cannot be evaluated. Gossip requests for missing parents and blocks, and the replies to them, are now signed and framed like every other gossip message; before, the receiver dropped them, so orphans could only be resolved by the separate sync stream.
@@ -198,7 +199,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 ## 4. Did we do a good job?
 
-- **Tests.** Library suite: 477 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
+- **Tests.** Library suite: 478 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
   - forged PQ sender rejected; owner accepted with both algorithms,
   - classical signatures rejected by the consensus rule,
   - SLH-DSA sizes and context separation, and algorithm relabeling rejected,
@@ -206,9 +207,8 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
   - foreign genesis rejected, missing chain ID rejected,
   - a P2P peer offering only a classical TLS key exchange refused (D5-3).
 - **Not verified.**
-  - Multi-node behavior across real hosts. A 20-minute 3-node Docker run on 2026-12-05 (PR #32 build, before D5-3) passed (same tip and equal balances in all 39 snapshots; a node stopped for 45 s rejoined and resynced), but a run across real hosts is still to do.
+  - Multi-node behavior across real hosts. A 20-minute 3-node Docker run on 2026-12-05 (PR #32 build, before D5-3) passed (same tip and equal balances in all 39 snapshots; a node stopped for 45 s rejoined and resynced), A 28-minute run across two VPS hosts and one local node on 2026-12-05 (D5-3 build) found the block-number split described under D8, now fixed; that run is to be repeated with the fix.
   - The `privacy`-feature build (`zk_setup`).
-  - Whether honest miners' block numbers always satisfy the "parent at n-1" rule under heavy DAG width. Watch for `InvalidBlockNumber` rejections on the relaunched testnet.
 - **Re-check triggers.**
   - Any NIST revision to FIPS 203/204/205.
   - `slh-dsa` leaving release-candidate status (move pin).

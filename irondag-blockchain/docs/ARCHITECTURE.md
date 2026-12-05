@@ -208,7 +208,6 @@ graph TB
 ```mermaid
 graph TB
     subgraph "MiningManager"
-        ALLOC["BlockNumberAllocator<br/>AtomicU64 (shared counter)"]
         POOL["Transaction Pool<br/>SegQueue + RwLock&lt;Vec&gt;<br/>Fee-based eviction<br/>10-min TTL"]
         INFLIGHT["In-Flight Dedup<br/>HashSet&lt;[u8;32]&gt;"]
         POOLDEDUP["Pool Dedup<br/>pool_tx_hashes"]
@@ -234,8 +233,6 @@ graph TB
     INFLIGHT --> SA_MINE
     INFLIGHT --> SB_MINE
     
-    ALLOC --> SA_MINE
-    ALLOC --> SB_MINE
     
     SA_MINE --> SA_BLOCK --> CHAN
     SB_MINE --> SB_BLOCK --> CHAN

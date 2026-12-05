@@ -1303,10 +1303,7 @@ async fn sync_with_peer(
     .await
     {
         Ok(0) => {}
-        Ok(added) => {
-            info!("Synced {} blocks from {}", added, addr);
-            mining_manager.sync_block_allocator_to_chain_height().await;
-        }
+        Ok(added) => info!("Synced {} blocks from {}", added, addr),
         Err(e) => warn!("Sync with {} failed: {}", addr, e),
     }
 }
