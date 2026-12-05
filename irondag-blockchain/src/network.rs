@@ -11,7 +11,6 @@ pub mod stun;
 pub mod sync;
 
 use crate::blockchain::{Block, Blockchain, PublicKey, Transaction};
-use crate::network::sync::MAX_BLOCKS_PER_REQUEST;
 use crate::quic_transport::{STREAM_TYPE_GOSSIP, STREAM_TYPE_KYBER, STREAM_TYPE_SYNC};
 use crate::types::Hash;
 use std::collections::HashSet;
@@ -963,11 +962,8 @@ pub enum NetworkMessage {
     NewShardBlock { block: Block, shard_id: usize },
     /// Announce a new transaction
     NewTransaction { transaction: Transaction },
-    /// Request blocks (for sync)
-    RequestBlocks { from_block: u64, count: u64 },
-    // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
-    // Headers-first sync removed as dead code — DAG block structure makes
-    // header-only validation insufficient.
+    // Sync by block number (RequestBlocks) was removed in D3b-5: block numbers do
+    // not order a DAG. Catching up uses locator sync on the QUIC sync stream.
     /// Request full blocks by hash (for sync)
     RequestBlocksByHash { hashes: Vec<Hash> },
     /// Request missing parent blocks (for orphan pool)
@@ -978,7 +974,7 @@ pub enum NetworkMessage {
         from_block: u64,
         count: u64,
     },
-    /// Send blocks (response to RequestBlocks)
+    /// Send blocks (response to RequestBlocksByHash and RequestMissingParents)
     Blocks { blocks: Vec<Block> },
     /// Send blocks from a specific shard
     ShardBlocks { shard_id: usize, blocks: Vec<Block> },
@@ -2709,96 +2705,9 @@ impl NetworkManager {
             handle_peer(stored_send, stored_recv, addr, ctx).await;
         });
 
-        // Initiate block sync with the new peer
-        // This triggers block download if the peer has blocks we don't have
-        // Use a small delay to ensure the connection is fully established and stored
-        let blockchain_clone = self.blockchain.clone();
-        let gossip_streams_clone = self.peer_gossip_streams.clone();
-        let signing_key = self.signing_key.clone();
-        let node_public_key = self.node_public_key.clone();
-        let peer_addr = addr;
-        tokio::spawn(async move {
-            // Wait for handle_peer to store the connection (it stores it immediately)
-            // Give it a moment to ensure the connection is in the map
-            tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
-
-            // Verify connection exists before sending
-            let streams_map = gossip_streams_clone.lock().await;
-            if !streams_map.contains_key(&peer_addr) {
-                warn!(
-                    "Connection not yet stored for peer {}, skipping sync initiation",
-                    peer_addr
-                );
-                return;
-            }
-            drop(streams_map);
-
-            // Get local height (highest block number we have)
-            let local_height = {
-                let bc = blockchain_clone.read().await;
-                bc.latest_block_number()
-            };
-
-            // For BlockDAG: Use simple block range request instead of headers-first sync
-            // Headers-first doesn't work well with multi-parent DAG blocks
-            // from_block is a block_number filter: request blocks with block_number >= start_height
-            let start_height = local_height + 1; // Request blocks AFTER the highest we have
-            debug!(
-                "SYNC: Requesting blocks from {} (local height: {}) from peer {}",
-                start_height, local_height, peer_addr
-            );
-
-            // Request blocks directly instead of headers
-            let request = NetworkMessage::RequestBlocks {
-                from_block: start_height,
-                count: MAX_BLOCKS_PER_REQUEST,
-            };
-
-            // Sign message + timestamp, the payload verify_message checks (the message
-            // bytes alone failed verification, so the peer dropped this request)
-            let authenticated =
-                match sign_message_with_key(request, &signing_key.to_bytes(), &node_public_key) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        warn!("Failed to sign sync request: {}", e);
-                        return;
-                    }
-                };
-
-            let data = match bincode::serialize(&authenticated) {
-                Ok(d) => d,
-                Err(e) => {
-                    warn!("Failed to serialize authenticated message: {}", e);
-                    return;
-                }
-            };
-
-            // Send via stored gossip stream
-            let streams_map = gossip_streams_clone.lock().await;
-            debug!(
-                "SYNC: streams_map has {} entries, looking for {}",
-                streams_map.len(),
-                peer_addr
-            );
-            if let Some(stream_arc) = streams_map.get(&peer_addr) {
-                let mut send_stream = stream_arc.lock().await;
-
-                if let Err(e) = write_framed(&mut send_stream, &data).await {
-                    warn!("Failed to send sync request to {}: {}", peer_addr, e);
-                } else {
-                    debug!(
-                        "SYNC: Successfully sent block sync request to {} ({} bytes)",
-                        peer_addr,
-                        data.len()
-                    );
-                }
-            } else {
-                warn!(
-                    "No connection found for peer {} when trying to start sync",
-                    peer_addr
-                );
-            }
-        });
+        // The node's sync task checks the new peer's tip and syncs if it is ahead
+        // (D3b-5).
+        self.sync_wanted.lock().await.insert(addr);
 
         Ok(())
     }
@@ -4879,111 +4788,13 @@ async fn handle_sync_stream(
     let version = header[8];
     let request_type = header[9];
 
-    // Accept both v1 (legacy) and v2 (authenticated) clients
-    if version != SYNC_VERSION && version != 1 {
-        warn!("Unsupported version {} from {}", version, peer_addr);
+    // Only the signed (v2) protocol: tip and locator requests (D3b-5).
+    if version != SYNC_VERSION {
+        warn!("Unsupported sync version {} from {}", version, peer_addr);
         return Ok(());
     }
 
-    let use_signing = version >= 2; // Sign responses for v2+ clients
-
     match request_type {
-        0 => {
-            // GetHeight - respond with highest block NUMBER (not count)
-            // CRITICAL: The client uses this as from_block which filters by block_number.
-            // In BraidCore DAG, block_count >> max_block_number (multiple blocks per number).
-            // Sending block_count would cause the client to request blocks far beyond its chain tip.
-            let bc = blockchain.read().await;
-            let height = bc.latest_block_number();
-            drop(bc);
-
-            info!("Sending height {} to {}", height, peer_addr);
-
-            if use_signing {
-                let node_secret_key = signing_key.to_bytes();
-                let response =
-                    SignedSyncResponse::sign(height.to_le_bytes().to_vec(), &node_secret_key);
-                let response_bytes = bincode::serialize(&response)?;
-                let len = response_bytes.len() as u32;
-                send_stream.write_all(&len.to_le_bytes()).await?;
-                send_stream.write_all(&response_bytes).await?;
-            } else {
-                send_stream.write_all(&height.to_le_bytes()).await?;
-            }
-            send_stream.flush().await?;
-        }
-        1 => {
-            // GetBlocks - read from_block (u64) and count (u64)
-            let mut params = [0u8; 16];
-            tokio::time::timeout(
-                Duration::from_secs(SYNC_TIMEOUT_SECS),
-                recv_stream.read_exact(&mut params),
-            )
-            .await??;
-
-            let from_block = u64::from_le_bytes(params[0..8].try_into().unwrap());
-            let mut count = u64::from_le_bytes(params[8..16].try_into().unwrap());
-
-            // Rate limit: cap blocks per request
-            if count > MAX_BLOCKS_PER_REQUEST {
-                warn!(
-                    "{} requested {} blocks, capping to {}",
-                    peer_addr, count, MAX_BLOCKS_PER_REQUEST
-                );
-                count = MAX_BLOCKS_PER_REQUEST;
-            }
-
-            info!(
-                "{} requesting blocks from_block={} count={}",
-                peer_addr, from_block, count
-            );
-
-            // BlockDAG: must not use storage-order `.take(N)` — fast streams can starve parents.
-            // Sort by block_number, take N, then include transitive parents for validation.
-            let bc = blockchain.read().await;
-            let blocks = crate::network::sync::select_blocks_for_sync_batch(&bc, from_block, count);
-            drop(bc);
-
-            // Serialize blocks
-            let blocks_data = bincode::serialize(&blocks)?;
-            let block_count = blocks.len() as u64;
-
-            info!(
-                "Sending {} blocks ({} bytes) to {}",
-                block_count,
-                blocks_data.len(),
-                peer_addr
-            );
-
-            if use_signing {
-                // Send signed response
-                let mut payload = Vec::new();
-                payload.extend_from_slice(&block_count.to_le_bytes());
-                payload.extend_from_slice(&blocks_data);
-
-                let node_secret_key = signing_key.to_bytes();
-                let response = SignedSyncResponse::sign(payload, &node_secret_key);
-                let response_bytes = bincode::serialize(&response)?;
-                let len = response_bytes.len() as u32;
-                send_stream.write_all(&len.to_le_bytes()).await?;
-                send_stream.write_all(&response_bytes).await?;
-            } else {
-                // Legacy unsigned response
-                send_stream.write_all(&block_count.to_le_bytes()).await?;
-                send_stream
-                    .write_all(&(blocks_data.len() as u64).to_le_bytes())
-                    .await?;
-                send_stream.write_all(&blocks_data).await?;
-            }
-            send_stream.flush().await?;
-        }
-        2 | 3 if !use_signing => {
-            warn!(
-                "Unsigned (v1) request type {} from {} refused",
-                request_type, peer_addr
-            );
-            return Ok(());
-        }
         2 => {
             // GetTip (D3b-5): the applied tip and its cumulative work.
             let tip = blockchain.read().await.sync_tip();
@@ -5679,45 +5490,6 @@ async fn process_message(
                 .await
                 .map_err(crate::error::BlockchainError::Network)?;
         }
-        NetworkMessage::RequestBlocks { from_block, count } => {
-            // Peer block range request
-            debug!(
-                "SYNC: Peer {} requested blocks from {} (count: {})",
-                from_addr, from_block, count
-            );
-            let (blocks, local_height) = {
-                let bc = blockchain.read().await;
-                // CRITICAL: Sort by block_number BEFORE taking to ensure lowest block numbers are returned first
-                let mut candidates: Vec<Block> = bc.with_blocks(|bs| {
-                    bs.iter()
-                        .filter(|b| b.header.block_number >= from_block)
-                        .cloned()
-                        .collect()
-                });
-                candidates.sort_by_key(|b| b.header.block_number);
-                candidates.truncate(count as usize);
-                let height = bc.get_block_count();
-                (candidates, height)
-                // Lock released here - CRITICAL: release before network I/O
-            };
-
-            debug!(
-                "SYNC: Sending {} blocks to {} (local height: {})",
-                blocks.len(),
-                from_addr,
-                local_height
-            );
-            let response = NetworkMessage::Blocks { blocks };
-            let node_secret_key = signing_key.to_bytes();
-            let authenticated =
-                sign_message_with_key(response, &node_secret_key, &node_public_key)?;
-            let data = bincode::serialize(&authenticated)?;
-
-            // Send response back through the same stream
-            write_framed(&mut *send_stream.lock().await, &data)
-                .await
-                .map_err(crate::error::BlockchainError::Network)?;
-        }
         NetworkMessage::RequestShardBlocks {
             shard_id,
             from_block,
@@ -5785,7 +5557,6 @@ async fn process_message(
 
             // Track the highest block number in the received batch for sync advancement
             // Used when all blocks are orphaned to advance past current batch
-            let highest_in_batch: Option<u64> = blocks.iter().map(|b| b.header.block_number).max();
 
             // Process blocks ONE AT A TIME, releasing lock between each
             // This allows mining to interleave and prevents lock starvation
@@ -5912,7 +5683,6 @@ async fn process_message(
                             match result {
                                 Ok(Some(true)) => {
                                     processed_any = true;
-                                    blocks_added += 1;
                                 }
                                 Ok(Some(false)) | Ok(None) => { /* duplicate or no-op */ }
                                 Err(_) => {
@@ -5932,48 +5702,10 @@ async fn process_message(
                 // Summary only when we processed orphans
             }
 
-            // CONTINUOUS SYNC (Kaspa-style): request next batch if we added blocks OR orphaned blocks
-            // Previously we only requested once after connect; sync stopped after first 2000 blocks
-            // CRITICAL FIX: Also advance when blocks_added == 0 but blocks_orphaned > 0
-            // This prevents sync stall when all blocks in a batch have unresolvable parents
-            if blocks_added > 0 || blocks_orphaned > 0 {
-                // from_block is a block_number filter: request blocks with block_number >= next_from
-                let next_from = if blocks_added > 0 {
-                    // Normal case: continue from latest block + 1
-                    let bc = blockchain.read().await;
-                    bc.latest_block_number() + 1
-                } else if let Some(highest) = highest_in_batch {
-                    // All blocks were orphaned: advance past current batch to avoid re-requesting same range
-                    // Use the highest block number in the received batch + 1
-                    highest + 1
-                } else {
-                    // Fallback: shouldn't happen if blocks_orphaned > 0, but be safe
-                    let bc = blockchain.read().await;
-                    bc.latest_block_number() + 1
-                };
-
-                if blocks_added == 0 && blocks_orphaned > 0 {
-                    warn!("SYNC: All {} blocks in batch orphaned (missing parents) - advancing to request from block {}", blocks_orphaned, next_from);
-                }
-
-                let request = NetworkMessage::RequestBlocks {
-                    from_block: next_from,
-                    count: MAX_BLOCKS_PER_REQUEST,
-                };
-                if let Ok(data) = bincode::serialize(&sign_message_with_key(
-                    request,
-                    &signing_key.to_bytes(),
-                    &node_public_key,
-                )?) {
-                    if let Err(e) = write_framed(&mut *send_stream.lock().await, &data).await {
-                        warn!("SYNC: Failed to send follow-up RequestBlocks: {}", e);
-                    } else {
-                        debug!(
-                            "SYNC: Requested next batch from block {} (count {})",
-                            next_from, MAX_BLOCKS_PER_REQUEST
-                        );
-                    }
-                }
+            // Blocks whose parents are still missing mean the peer has a branch this
+            // node lacks: the sync task fetches it by locator (D3b-5).
+            if blocks_orphaned > 0 {
+                sync_wanted.lock().await.insert(from_addr);
             }
         }
         NetworkMessage::ShardBlocks { shard_id, blocks } => {
@@ -6731,8 +6463,9 @@ mod tests {
     }
 
     /// Every gossip message must be signed over message bytes plus timestamp, the payload
-    /// verify_message checks. RequestPeers, the connect-time RequestBlocks, Ping and Pong
-    /// were signed over the message bytes alone, so peers rejected and penalized them.
+    /// verify_message checks. RequestPeers, the connect-time block request (since
+    /// removed), Ping and Pong were signed over the message bytes alone, so peers
+    /// rejected and penalized them.
     #[test]
     fn test_signed_gossip_messages_verify() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
@@ -6740,9 +6473,8 @@ mod tests {
         let pinned = key.verifying_key().to_bytes();
         for message in [
             NetworkMessage::RequestPeers,
-            NetworkMessage::RequestBlocks {
-                from_block: 1,
-                count: 10,
+            NetworkMessage::RequestMissingParents {
+                hashes: vec![Hash([1u8; 32])],
             },
             NetworkMessage::Ping { nonce: 9 },
             NetworkMessage::Pong { nonce: 9 },
