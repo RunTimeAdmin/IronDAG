@@ -82,7 +82,6 @@ By contributing to IronDAG, you agree that:
 
 - **GitHub Issues**: For bug reports and feature requests
 - **Discussions**: For questions and general discussion
-- **Email**: dev@irondag.io
 
 ---
 

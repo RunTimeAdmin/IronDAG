@@ -37,7 +37,7 @@ Add any other context about the problem here.
 
 ## Security Note
 **If this is a security vulnerability, please do NOT post it here.**
-Instead, email security@irondag.io or see [SECURITY.md](../../SECURITY.md)
+Instead, [report it privately on GitHub](https://github.com/RunTimeAdmin/IronDAG/security/advisories/new) or see [SECURITY.md](../../SECURITY.md)
 
 ---
 

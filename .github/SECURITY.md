@@ -13,9 +13,8 @@
 
 Instead, please report them via one of the following methods:
 
-### Email Security Team
-- **Email**: security@irondag.io
-- **Subject**: "Security Vulnerability Report"
+### Private report on GitHub
+- **Report**: [open a private vulnerability report](https://github.com/RunTimeAdmin/IronDAG/security/advisories/new). Only you and the maintainers can see it.
 - **Response Time**: We aim to respond within 48 hours
 
 ### Security Advisory Format
