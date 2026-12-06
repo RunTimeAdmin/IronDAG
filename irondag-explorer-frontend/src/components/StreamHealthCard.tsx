@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import { Badge, StreamBadge } from '@/components/ui/Badge'
-import { streamHealth, type BlockSample, type HealthState } from '@/lib/health'
+import { blockIntervals, streamHealth, type BlockSample, type HealthState } from '@/lib/health'
 import { useNow } from '@/lib/useNow'
 import type { RpcBlock } from '@/lib/types'
 import { hexToDecimal } from '@/lib/utils'
@@ -29,7 +29,9 @@ export function StreamHealthCard({ stream, name, target, blocks }: Props) {
   const h = streamHealth(samples, Math.floor(now / 1000), target)
   const st = STATE[h.state]
   const newest = blocks?.reduce<RpcBlock | undefined>((m, b) => (!m || hexToDecimal(b.number) > hexToDecimal(m.number) ? b : m), undefined)
-  const maxTx = Math.max(1, ...h.txs)
+  // Seconds between consecutive blocks, drawn against the target; the scale tops out at 3x target.
+  const gaps = blockIntervals(samples)
+  const top = target * 3
 
   return (
     <section className="bg-brand-card/90 border border-brand-border rounded-xl shadow-panel p-4" aria-label={`Stream ${stream} health`}>
@@ -59,13 +61,22 @@ export function StreamHealthCard({ stream, name, target, blocks }: Props) {
           </dd>
         </div>
       </dl>
-      {/* Transactions per block, oldest to newest. */}
-      <div className="mt-3 flex items-end gap-[3px] h-8" aria-label={`Transactions in the last ${h.count} blocks`} role="img">
-        {h.txs.map((t, i) => (
+      <div className="mt-4 flex items-baseline justify-between text-[11px] text-brand-muted">
+        <span>Seconds between blocks</span>
+        <span className="font-mono tnum">target {target}s</span>
+      </div>
+      <div
+        className="relative mt-1.5 flex items-end gap-[3px] h-12"
+        role="img"
+        aria-label={`Seconds between the last ${gaps.length + 1} blocks: ${gaps.join(', ')}. Target ${target}.`}
+      >
+        <span aria-hidden className="absolute inset-x-0 border-t border-dashed border-white/20" style={{ bottom: `${(target / top) * 100}%` }} />
+        {gaps.map((g, i) => (
           <span
             key={i}
-            className={`flex-1 rounded-[2px] ${stream === 'A' ? 'bg-[#60A5FA]' : 'bg-[#B48CF8]'}`}
-            style={{ height: `${Math.max(8, (t / maxTx) * 100)}%`, opacity: t ? 0.85 : 0.25 }}
+            title={`${g}s`}
+            className={`flex-1 min-w-[3px] rounded-[2px] ${g >= top ? 'bg-amber-400' : stream === 'A' ? 'bg-[#60A5FA]' : 'bg-[#B48CF8]'}`}
+            style={{ height: `${Math.max(6, Math.min(1, g / top) * 100)}%`, opacity: 0.85 }}
           />
         ))}
         {!blocks && <div className="skeleton h-full w-full" />}
