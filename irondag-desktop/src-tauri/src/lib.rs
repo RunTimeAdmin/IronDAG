@@ -493,21 +493,25 @@ fn resolve_node_binary(repo_root: &PathBuf) -> Result<PathBuf, String> {
     Err("Node binary not found. Build irondag-blockchain first.".to_string())
 }
 
-/// Resolve a node data directory. Only plain relative paths inside `irondag-blockchain/`
-/// are allowed: this path is later passed to `remove_dir_all`, so the webview must not be
-/// able to point it at an arbitrary directory.
+/// Resolve a node data directory. Only a single folder name inside `irondag-blockchain/`
+/// that starts with `data-` and holds only letters, digits, `-` and `_` is allowed: this
+/// path is later passed to `remove_dir_all`, so the webview must not be able to point it at
+/// source, build output or any other directory.
 fn resolve_data_dir(repo_root: &PathBuf, data_dir: &str) -> Result<PathBuf, String> {
-    use std::path::Component;
-    let candidate = PathBuf::from(data_dir);
-    let plain = !data_dir.trim().is_empty()
-        && candidate.components().all(|c| matches!(c, Component::Normal(_)));
-    if !plain {
+    let allowed = data_dir.len() <= 64
+        && data_dir
+            .strip_prefix("data-")
+            .is_some_and(|rest| !rest.is_empty())
+        && data_dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !allowed {
         return Err(format!(
-            "Data directory must be a relative path inside irondag-blockchain/ (got '{}')",
+            "Data directory must be a folder name like data-node1 (letters, digits, - and _), got '{}'",
             data_dir
         ));
     }
-    Ok(repo_root.join("irondag-blockchain").join(candidate))
+    Ok(repo_root.join("irondag-blockchain").join(data_dir))
 }
 
 #[tauri::command]
@@ -2303,8 +2307,11 @@ mod node_compat_tests {
     fn data_dir_must_stay_inside_the_repo() {
         let root = PathBuf::from("repo");
         assert!(resolve_data_dir(&root, "data-node1").is_ok());
-        assert!(resolve_data_dir(&root, "nodes/a").is_ok());
-        for bad in ["", "..", "../x", "a/../../x", "/etc", "./x"] {
+        assert!(resolve_data_dir(&root, "data-test_2").is_ok());
+        for bad in [
+            "", "..", "../x", "a/../../x", "/etc", "./x", "nodes/a", "src", "target",
+            "data-", "data-a/b", "data-..", "data-a b", "Data-node1",
+        ] {
             assert!(resolve_data_dir(&root, bad).is_err(), "accepted {:?}", bad);
         }
         #[cfg(windows)]
