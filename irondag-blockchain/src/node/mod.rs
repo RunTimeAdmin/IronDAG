@@ -1744,21 +1744,42 @@ async fn start_rpc_server(
             }
 
             // Extract Content-Length from headers
-            let content_length = header_str.lines().find_map(|line| {
-                if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
-                    line.split(':').nth(1)?.trim().parse::<usize>().ok()
-                } else {
-                    None
+            // Header names are case-insensitive (RFC 7230 section 3.2). Reject
+            // conflicting duplicates and unparsable values instead of guessing:
+            // ambiguous framing is a request-smuggling primitive.
+            let mut content_length: Option<usize> = None;
+            for line in header_str.lines() {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                if !name.eq_ignore_ascii_case("content-length") {
+                    continue;
                 }
-            });
+                let Ok(parsed) = value.trim().parse::<usize>() else {
+                    warn!("Invalid Content-Length header from {}", peer_addr);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                match content_length {
+                    Some(existing) if existing != parsed => {
+                        warn!("Conflicting Content-Length headers from {}", peer_addr);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    Some(_) => {}
+                    None => content_length = Some(parsed),
+                }
+            }
 
             // Extract X-API-Key header if present
             let api_key = header_str.lines().find_map(|line| {
-                if line.starts_with("X-API-Key:") || line.starts_with("x-api-key:") {
-                    line.splitn(2, ':').nth(1).map(|k| k.trim().to_string())
-                } else {
-                    None
-                }
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-api-key")
+                    .then(|| value.trim().to_string())
             });
 
             // Extract Origin header for CORS validation

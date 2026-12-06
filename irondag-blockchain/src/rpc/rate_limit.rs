@@ -5,7 +5,7 @@
 use dashmap::DashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 /// Rate limiter using token bucket algorithm
@@ -73,6 +73,12 @@ pub struct PerIpRateLimiter {
     max_tokens: u32,
     refill_rate: f64,
     buckets: DashMap<IpAddr, (u32, Instant)>,
+    /// Buckets idle for longer than this are dropped during a sweep.
+    idle_ttl: Duration,
+    /// Minimum time between sweeps.
+    sweep_interval: Duration,
+    /// Last sweep time. A std mutex is fine: it is held only for a comparison.
+    last_sweep: std::sync::Mutex<Instant>,
 }
 
 impl PerIpRateLimiter {
@@ -81,18 +87,45 @@ impl PerIpRateLimiter {
             max_tokens,
             refill_rate: tokens_per_second,
             buckets: DashMap::new(),
+            idle_ttl: Duration::from_secs(600),
+            sweep_interval: Duration::from_secs(60),
+            last_sweep: std::sync::Mutex::new(Instant::now()),
         }
+    }
+
+    /// Drop buckets that have refilled to capacity or have been idle beyond the TTL.
+    ///
+    /// A full bucket behaves exactly like a missing bucket: the next request
+    /// inserts a full one. Dropping it therefore does not change admission
+    /// behavior. This bounds memory use under many-source-IP traffic.
+    fn maybe_sweep(&self, now: Instant) {
+        let mut last = match self.last_sweep.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if now.duration_since(*last) < self.sweep_interval {
+            return;
+        }
+        *last = now;
+        drop(last);
+
+        let max_tokens = self.max_tokens;
+        let idle_ttl = self.idle_ttl;
+        self.buckets.retain(|_, (tokens, last_refill)| {
+            *tokens < max_tokens && last_refill.elapsed() < idle_ttl
+        });
     }
 
     /// Try to acquire a token for this IP. Returns true if allowed, false if rate limited.
     pub async fn try_acquire(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
+        self.maybe_sweep(now);
         if let Some(mut entry) = self.buckets.get_mut(&ip) {
             let (tokens, last_refill) = &mut *entry;
             let elapsed = now.duration_since(*last_refill);
             let tokens_to_add = (elapsed.as_secs_f64() * self.refill_rate) as u32;
             if tokens_to_add > 0 {
-                *tokens = (*tokens + tokens_to_add).min(self.max_tokens);
+                *tokens = tokens.saturating_add(tokens_to_add).min(self.max_tokens);
                 *last_refill = now;
             }
             if *tokens > 0 {
@@ -306,6 +339,27 @@ mod tests {
 
         // Should have at least 1 token
         assert!(limiter.try_acquire(ip).await);
+    }
+
+    #[tokio::test]
+    async fn test_per_ip_rate_limiter_sweep() {
+        let mut limiter = PerIpRateLimiter::new(2, 0.0);
+        limiter.sweep_interval = Duration::ZERO;
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+
+        // A used bucket stays; a full one is dropped (a missing bucket acts the same).
+        assert!(limiter.try_acquire(ip(1)).await);
+        limiter.buckets.insert(ip(2), (2, Instant::now()));
+        assert!(limiter.try_acquire(ip(3)).await);
+        assert!(limiter.buckets.contains_key(&ip(1)));
+        assert!(!limiter.buckets.contains_key(&ip(2)));
+        assert!(limiter.buckets.contains_key(&ip(3)));
+
+        // Past the idle TTL every bucket goes, so the map cannot grow without bound.
+        limiter.idle_ttl = Duration::ZERO;
+        assert!(limiter.try_acquire(ip(4)).await);
+        assert_eq!(limiter.buckets.len(), 1);
+        assert!(limiter.buckets.contains_key(&ip(4)));
     }
 
     #[tokio::test]
