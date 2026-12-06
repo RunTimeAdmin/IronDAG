@@ -206,8 +206,12 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
   - peer blocks needing real PoW and a valid miner signature,
   - foreign genesis rejected, missing chain ID rejected,
   - a P2P peer offering only a classical TLS key exchange refused (D5-3).
+- **Multi-node runs** (three nodes, each mining both streams to its own address):
+  - 2026-12-05, Docker on one machine, PR #32 build, 20 minutes: same tip and equal balances in all 39 snapshots; a node stopped for 45 s rejoined and resynced.
+  - 2026-12-05, two VPS hosts and one local node, D5-3 build, 28 minutes: the network split for good over block numbers (D8). Fixed in PR #36.
+  - 2026-12-05, same hosts, PR #36 build, 22 minutes: no split and no block refused for its number; the nodes stayed within 4 blocks, at least two shared a tip in every snapshot, and every miner's blocks were accepted by the others. Re-read with the tip held still, balances matched at every shared tip. Found and fixed: peer exchange spread a node's private Docker address (PR #37). Seen: each node switched branches about 100 times, up to 43 blocks deep, the same switches at the same moments on all three, so the nodes agree; how often the execution order changes is a D3c question.
 - **Not verified.**
-  - Multi-node behavior across real hosts. A 20-minute 3-node Docker run on 2026-12-05 (PR #32 build, before D5-3) passed (same tip and equal balances in all 39 snapshots; a node stopped for 45 s rejoined and resynced), A 28-minute run across two VPS hosts and one local node on 2026-12-05 (D5-3 build) found the block-number split described under D8, now fixed; that run is to be repeated with the fix.
+  - Longer runs, more nodes, and nodes restarting or joining late across real hosts. A hostile peer.
   - The `privacy`-feature build (`zk_setup`).
 - **Re-check triggers.**
   - Any NIST revision to FIPS 203/204/205.
