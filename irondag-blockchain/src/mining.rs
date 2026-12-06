@@ -13,7 +13,9 @@
 pub mod fairness;
 pub mod ordering;
 
-use crate::blockchain::{Block, BlockHeader, Blockchain, Transaction, MAX_BLOCK_SIZE};
+use crate::blockchain::{
+    Block, BlockHeader, Blockchain, Transaction, MAX_BLOCK_GAS, MAX_BLOCK_SIZE,
+};
 use crate::consensus::GhostDAG;
 use crate::pow;
 use crate::sharding::ShardManager;
@@ -368,6 +370,20 @@ impl StreamPools {
         pool.write().await.push(pooled_tx);
         size.fetch_add(1, Ordering::Release);
     }
+}
+
+/// Split candidates, in order, into those that fit the block gas limit and the rest
+/// (SEC-01). One that does not fit is passed over, so smaller ones behind it still can.
+fn split_by_block_gas(txs: Vec<Transaction>) -> (Vec<Transaction>, Vec<Transaction>) {
+    let mut gas = 0u64;
+    txs.into_iter()
+        .partition(|tx| match gas.checked_add(tx.gas_limit) {
+            Some(next) if next <= MAX_BLOCK_GAS => {
+                gas = next;
+                true
+            }
+            _ => false,
+        })
 }
 
 /// Give the transactions of a block that was not added back to where the stream
@@ -1115,6 +1131,41 @@ impl MiningManager {
     ///
     /// # Returns
     /// The current base fee per gas for the stream
+    /// Keep only the candidates that fit the block gas limit and put the rest back
+    /// where the stream draws from, no longer marked in flight.
+    async fn take_within_block_gas(
+        &self,
+        txs: Vec<Transaction>,
+        stream_type: StreamType,
+    ) -> Vec<Transaction> {
+        let (fit, rest) = split_by_block_gas(txs);
+        if !rest.is_empty() {
+            debug!(
+                "{:?}: {} transactions wait for a later block (block gas limit)",
+                stream_type,
+                rest.len()
+            );
+            let pools = StreamPools {
+                a: (self.stream_a_pool.clone(), self.stream_a_pool_size.clone()),
+                b: (self.stream_b_pool.clone(), self.stream_b_pool_size.clone()),
+                c: (self.stream_c_pool.clone(), self.stream_c_pool_size.clone()),
+            };
+            return_to_pool(
+                rest.iter(),
+                stream_type,
+                &self.shard_manager,
+                &pools,
+                &self.pool_tx_hashes,
+            )
+            .await;
+            let mut in_flight = self.in_flight_txs.write().await;
+            for tx in &rest {
+                in_flight.remove(&tx.hash);
+            }
+        }
+        fit
+    }
+
     async fn get_current_base_fee(&self, stream_type: StreamType) -> u128 {
         let blockchain = self.blockchain.read().await;
         let gas_limit = match stream_type {
@@ -2196,6 +2247,7 @@ impl MiningManager {
 
             // Pre-PoW block size validation - prevent wasted mining on oversized blocks
             // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
+            txs = self.take_within_block_gas(txs, StreamType::StreamA).await;
             txs = trim_block_transactions(&header_template_clone, &txs, "Stream A");
             // Calculate hashes and root for trimmed transactions
             let tx_hashes: Vec<Hash> = txs.iter().map(|tx| tx.hash).collect();
@@ -2611,6 +2663,7 @@ impl MiningManager {
 
             // Pre-PoW block size validation - prevent wasted mining on oversized blocks
             // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
+            txs = self.take_within_block_gas(txs, StreamType::StreamB).await;
             txs = trim_block_transactions(&header_template_clone, &txs, "Stream B");
             // Calculate hashes and root for trimmed transactions
             let tx_hashes: Vec<Hash> = txs.iter().map(|tx| tx.hash).collect();
@@ -3766,5 +3819,31 @@ mod block_processor_tests {
         let chain = blockchain.read().await;
         assert_eq!(chain.get_balance(RECEIVER), 2_000);
         assert_eq!(chain.get_nonce(sender.address()), 2);
+    }
+}
+
+#[cfg(test)]
+mod block_gas_tests {
+    use super::*;
+
+    #[test]
+    fn test_template_keeps_within_block_gas() {
+        let with_gas = |nonce: u64, gas: u64| {
+            let mut tx = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), 0, 0, nonce);
+            tx.gas_limit = gas;
+            tx
+        };
+        let gas = |txs: &[Transaction]| txs.iter().map(|tx| tx.gas_limit).collect::<Vec<_>>();
+
+        // 15M does not fit after 20M, but the 10M behind it does; then nothing fits.
+        let (fit, rest) = split_by_block_gas(vec![
+            with_gas(0, 20_000_000),
+            with_gas(1, 15_000_000),
+            with_gas(2, 10_000_000),
+            with_gas(3, 21_000),
+        ]);
+        assert_eq!(gas(&fit), vec![20_000_000, 10_000_000]);
+        assert_eq!(gas(&rest), vec![15_000_000, 21_000]);
+        assert!(fit.iter().map(|tx| tx.gas_limit).sum::<u64>() <= MAX_BLOCK_GAS);
     }
 }

@@ -682,8 +682,8 @@ impl EvmTransactionExecutor {
         let vicinity = SputnikVicinity {
             block_number,
             block_timestamp,
-            block_gas_limit: tx.gas_limit,
-            block_coinbase: Address::zero(), // Default coinbase
+            block_gas_limit: crate::blockchain::MAX_BLOCK_GAS, // GASLIMIT opcode: the block's limit
+            block_coinbase: Address::zero(),                   // Default coinbase
             chain_id: tx.chain_id.unwrap_or(DEFAULT_CHAIN_ID_LOCAL),
             origin: tx.from,
             gas_price,
