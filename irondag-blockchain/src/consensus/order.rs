@@ -1170,6 +1170,72 @@ mod tests {
         assert!(stream_b > 200 && merges > 200, "{stream_b} {merges}");
     }
 
+    /// A GhostDAG rebuild scores blocks parents first, so a child's score exceeds
+    /// each parent's and work still matches the canonical order's. The work rule's
+    /// walk (`merge_set_within`) relies on that. Both rebuilds are checked: from
+    /// genesis by children (`rebuild_from_scratch`, also the stale-checkpoint
+    /// path), and from stored blocks at startup.
+    #[test]
+    fn ghostdag_rebuild_scores_parents_first() {
+        fn rebuilt_matches(blocks: &[Block], context: &str) {
+            let mut ghostdag = GhostDAG::new();
+            for b in blocks {
+                ghostdag.add_block(b).unwrap();
+            }
+            ghostdag.rebuild_from_scratch().unwrap();
+            matches_canonical(&ghostdag, blocks, context);
+
+            // Fewer blocks than a checkpoint needs: a second GhostDAG on the same
+            // database rebuilds from the stored blocks.
+            let dir = tempfile::tempdir().unwrap();
+            let database =
+                std::sync::Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+            let mut first = GhostDAG::with_database(database.clone());
+            for b in blocks {
+                first.add_block(b).unwrap();
+            }
+            drop(first);
+            let reopened = GhostDAG::with_database(database);
+            matches_canonical(&reopened, blocks, context);
+        }
+
+        fn matches_canonical(ghostdag: &GhostDAG, blocks: &[Block], context: &str) {
+            let dag = dag_of(blocks);
+            for b in blocks {
+                let score = ghostdag.get_blue_score(&b.hash);
+                for p in &b.header.parent_hashes {
+                    assert!(score > ghostdag.get_blue_score(p), "{context}");
+                }
+                assert_eq!(score, dag.score(&b.hash), "{context}");
+                assert_eq!(
+                    ghostdag.get_blue_work(&b.hash),
+                    dag.work(&b.hash),
+                    "{context}"
+                );
+            }
+            assert_eq!(
+                ghostdag.get_tips().first().copied(),
+                dag.best_tip(),
+                "{context}"
+            );
+        }
+
+        // A walk from genesis by children reaches `m` before its parent `b`. If it
+        // scored `m` then, below `b`, the work rule would not find `b` in the past
+        // of `c` and would count `b` twice for `n`, which names `c` and `b`.
+        let g = block(vec![], 0, 1, T0);
+        let a = block(vec![g.hash], 1, 5, T0 + 1);
+        let b = block(vec![a.hash], 2, 7, T0 + 2);
+        let m = stream_block(StreamType::StreamB, vec![g.hash, b.hash], 3, 2, T0 + 3);
+        let c = block(vec![m.hash], 4, 5, T0 + 4);
+        let n = block(vec![c.hash, b.hash], 5, 5, T0 + 5);
+        rebuilt_matches(&[g, a, b, m, c, n], "walk order differs from parents first");
+
+        for seed in 0..20 {
+            rebuilt_matches(&random_dag(seed, 60), &format!("seed {seed}"));
+        }
+    }
+
     /// Fork 1: a block's work is the total own work of the block and its whole
     /// past, each block counted once however many paths lead to it.
     #[test]
