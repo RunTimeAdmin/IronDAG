@@ -201,7 +201,3 @@ export type TabType =
   | "stop-loss"
   | "settings";
 
-export type UpdateInfo = {
-  version: string;
-  body: string;
-} | null;

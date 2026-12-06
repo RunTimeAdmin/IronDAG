@@ -204,19 +204,3 @@ input::placeholder {
 }
 .btn-confirm:hover { background: #4f46e5; }
 
-/* Update Banner */
-.update-banner {
-  background: linear-gradient(135deg, #6366f1, #06b6d4);
-  color: white; padding: 10px 20px; display: flex; align-items: center;
-  gap: 12px; font-size: 14px; border-radius: 0 0 8px 8px;
-}
-.update-banner button {
-  background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.3);
-  color: white; padding: 4px 12px; border-radius: 6px; cursor: pointer;
-}
-.update-banner button:hover { background: rgba(255,255,255,0.3); }
-.update-banner .dismiss {
-  margin-left: auto; background: none; border: none; font-size: 18px;
-  padding: 0 4px; opacity: 0.7;
-}
-.update-banner .dismiss:hover { opacity: 1; }

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import logoHero from "../assets/logo-hero.png?url";
-import type { TabType, NodeStatus, UpdateInfo } from "../types";
+import type { TabType, NodeStatus } from "../types";
 import { ErrorBoundary, ConfirmDialog, ToastContainer } from "./common";
 import { Dashboard } from "./Dashboard";
 import { Wallet } from "./Wallet";
@@ -34,8 +34,6 @@ export const Layout: React.FC = () => {
   const [nodeStatus, setNodeStatus] = useState<NodeStatus | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [updateAvailable, setUpdateAvailable] = useState<UpdateInfo>(null);
-  const [updateProgress, setUpdateProgress] = useState<number | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
@@ -133,44 +131,6 @@ export const Layout: React.FC = () => {
       }
     }
   }, [activeTab]);
-
-  // Auto-update check
-  useEffect(() => {
-    const checkUpdate = async () => {
-      try {
-        const { check } = await import("@tauri-apps/plugin-updater");
-        const update = await check();
-        if (update) {
-          setUpdateAvailable({ version: update.version, body: update.body || "" });
-        }
-      } catch (e) {
-        console.log("Update check skipped:", e);
-      }
-    };
-    const timer = setTimeout(checkUpdate, 5000);
-    return () => clearTimeout(timer);
-  }, []);
-
-  const installUpdate = async () => {
-    try {
-      const { check } = await import("@tauri-apps/plugin-updater");
-      const update = await check();
-      if (update) {
-        setUpdateProgress(0);
-        await update.downloadAndInstall((event) => {
-          if (event.event === "Progress") {
-            const progress = event.data.chunkLength;
-            setUpdateProgress((prev) => (prev || 0) + progress);
-          }
-        });
-        const { relaunch } = await import("@tauri-apps/plugin-process");
-        await relaunch();
-      }
-    } catch (e) {
-      console.error("Update failed:", e);
-      setUpdateProgress(null);
-    }
-  };
 
   // Refresh node status
   const refresh = useCallback(async () => {
@@ -292,25 +252,6 @@ export const Layout: React.FC = () => {
         >
           Skip to main content
         </a>
-
-        {/* Update Banner */}
-        {updateAvailable && (
-          <div className="update-banner" role="alert" aria-live="polite">
-            <span>Update v{updateAvailable.version} available</span>
-            {updateProgress !== null ? (
-              <span>Downloading...</span>
-            ) : (
-              <button onClick={installUpdate} aria-label="Install update now">Install Now</button>
-            )}
-            <button 
-              className="dismiss" 
-              onClick={() => setUpdateAvailable(null)}
-              aria-label="Dismiss update notification"
-            >
-              ×
-            </button>
-          </div>
-        )}
 
         {/* Reconnection Banner */}
         {showReconnectBanner && (

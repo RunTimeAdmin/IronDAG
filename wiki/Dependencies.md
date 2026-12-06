@@ -175,7 +175,7 @@ All optional, enabled only by the `privacy` feature. Pairing-based, so not post-
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `tauri` | 2 | 2.13.0 | Desktop app framework |
-| `tauri-plugin-opener`, `-updater`, `-process`, `-dialog`, `-fs` | 2 | 2.7.3, 2.14.1, 2.4.0, 2.9.0, 2.8.0 | Tauri plugins |
+| `tauri-plugin-opener`, `-dialog`, `-fs` | 2 | 2.7.3, 2.9.0, 2.8.0 | Tauri plugins |
 | `tauri-build` (build) | 2 | 2.8.0 | Tauri build script |
 | `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signing; pinned to match the node |
 | `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signing; pinned to match the node |
