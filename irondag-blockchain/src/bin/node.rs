@@ -267,7 +267,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut generate_test_txs = false; // Disabled by default for production; use --test-txs to enable
     let mut skip_next = false;
     let mut http_api_port_set = false;
-    let mut initial_peers: Vec<std::net::SocketAddr> = Vec::new();
     let mut quic_idle_timeout_secs: u64 = 30; // Default 30 seconds
     let mut skip_indices: HashSet<usize> = HashSet::new(); // Track consumed flag value indices
 
@@ -577,8 +576,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if arg == "--peer" && idx + 1 < args.len() {
             if let Ok(peer_addr) = args[idx + 1].parse::<std::net::SocketAddr>() {
                 info!("Will connect to peer: {}", peer_addr);
-                initial_peers.push(peer_addr);
-                // Also add to bootstrap_peers for initial connection during node.start()
+                // Dialled by node.start() with the bootstrap peers
                 config.bootstrap_peers.push(peer_addr.to_string());
             } else {
                 warn!("Invalid peer address: {}", args[idx + 1]);
@@ -1047,16 +1045,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // === NODE STARTUP ===
     let node = Arc::new(Node::new(config.clone()).await);
 
-    // Start the node (this also starts mining if enabled)
+    // Start the node (this also starts mining if enabled). It dials --peer and
+    // bootstrap peers in the background.
     node.start().await?;
-
-    // Connect to initial peers from --peer flags
-    for peer_addr in &initial_peers {
-        info!("Connecting to peer: {}", peer_addr);
-        if let Err(e) = node.connect_peer(*peer_addr).await {
-            warn!("Failed to connect to {}: {}", peer_addr, e);
-        }
-    }
 
     // Connect to peers if provided as raw addresses (skip flags and their values)
     // NOTE: This second pass processes positional arguments as peer addresses.

@@ -850,17 +850,8 @@ impl Node {
             .map_err(|e| e.to_string())?;
         info!("P2P Network started on port {}", self.config.port);
 
-        // Load and reconnect to saved peers (peer persistence)
-        if let Ok(saved) = load_peers(&self.config.data_dir).await {
-            if !saved.is_empty() {
-                info!("Loaded {} saved peer(s), reconnecting...", saved.len());
-                for addr in saved {
-                    if let Err(e) = self.connect_peer(addr).await {
-                        warn!("  Reconnect {}: {}", addr, e);
-                    }
-                }
-            }
-        }
+        // Saved peers (peer persistence) are dialled with the bootstrap peers below.
+        let saved_peers = load_peers(&self.config.data_dir).await.unwrap_or_default();
 
         // Start JSON-RPC server before bootstrap so RPC is immediately available
         // even if all bootstrap peers are unreachable or slow to respond.
@@ -931,62 +922,11 @@ impl Node {
         info!("gRPC server starting on http://127.0.0.1:{}", grpc_port);
         info!("  Supports: HTTP/2, Binary Protobuf, Streaming");
 
-        // Connect to bootstrap peers from config with retry logic
-        if !self.config.bootstrap_peers.is_empty() {
-            info!(
-                "Connecting to {} bootstrap peers...",
-                self.config.bootstrap_peers.len()
-            );
-            let mut connected = 0;
-            for peer_addr in &self.config.bootstrap_peers {
-                let addr = match peer_addr.parse::<std::net::SocketAddr>() {
-                    Ok(a) => a,
-                    Err(e) => {
-                        warn!("Invalid bootstrap peer address '{}': {}", peer_addr, e);
-                        continue;
-                    }
-                };
-
-                let mut success = false;
-                for attempt in 1..=3 {
-                    match self.connect_peer(addr).await {
-                        Ok(_) => {
-                            info!(
-                                "Connected to bootstrap peer: {} (attempt {})",
-                                addr, attempt
-                            );
-                            connected += 1;
-                            success = true;
-                            break;
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Bootstrap peer {} attempt {}/3 failed: {}",
-                                addr, attempt, e
-                            );
-                            if attempt < 3 {
-                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                            }
-                        }
-                    }
-                }
-                if !success {
-                    error!(
-                        "Failed to connect to bootstrap peer {} after 3 attempts",
-                        addr
-                    );
-                }
-            }
-            if connected == 0 {
-                warn!("WARNING: Could not connect to any bootstrap peers. Node is isolated.");
-            } else {
-                info!(
-                    "Connected to {}/{} bootstrap peers",
-                    connected,
-                    self.config.bootstrap_peers.len()
-                );
-            }
-        }
+        // Dial saved and bootstrap peers in the background, all at once. Each failed
+        // try waits out the QUIC timeout, so one unreachable peer used to hold up
+        // mining and the rest of startup for minutes. Starting to mine first is safe:
+        // mining pauses while the node syncs from a peer whose tip has more work.
+        self.dial_startup_peers(saved_peers);
 
         // Periodic peer discovery (request peers from connected peers every 5 minutes)
         let network_for_discovery = self.network_manager.clone();
@@ -1177,16 +1117,95 @@ impl Node {
 
     /// Connect to a peer and trigger sync
     pub async fn connect_peer(&self, addr: SocketAddr) -> Result<(), String> {
-        self.network_manager
-            .connect_peer(addr)
-            .await
-            .map_err(|e| e.to_string())?;
+        dial_peer(&self.network_manager, &self.active_catchup_peers, addr).await
+    }
 
-        // Dialled peers are redialled when their connection drops; the sync task
-        // checks this one's tip soon (D3b-5).
-        self.active_catchup_peers.write().await.insert(addr);
-        self.network_manager.request_sync(addr).await;
-        Ok(())
+    /// Dial the saved peers once and the bootstrap peers up to three times each,
+    /// all at the same time, in a background task. Bootstrap peers that are also
+    /// saved are dialled once, so two connections to one peer never race.
+    fn dial_startup_peers(&self, saved: Vec<SocketAddr>) {
+        let mut bootstrap: Vec<SocketAddr> = Vec::new();
+        for peer in &self.config.bootstrap_peers {
+            match peer.parse::<SocketAddr>() {
+                Ok(addr) if !bootstrap.contains(&addr) => bootstrap.push(addr),
+                Ok(_) => {}
+                Err(e) => warn!("Invalid bootstrap peer address '{}': {}", peer, e),
+            }
+        }
+        let saved: Vec<SocketAddr> = saved
+            .into_iter()
+            .filter(|addr| !bootstrap.contains(addr))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if saved.is_empty() && bootstrap.is_empty() {
+            return;
+        }
+        if !saved.is_empty() {
+            info!("Loaded {} saved peer(s), reconnecting...", saved.len());
+        }
+        if !bootstrap.is_empty() {
+            info!("Connecting to {} bootstrap peers...", bootstrap.len());
+        }
+
+        let network_manager = self.network_manager.clone();
+        let catchup = self.active_catchup_peers.clone();
+        tokio::spawn(async move {
+            let saved_dials = saved.into_iter().map(|addr| {
+                let (nm, catchup) = (network_manager.clone(), catchup.clone());
+                async move {
+                    if let Err(e) = dial_peer(&nm, &catchup, addr).await {
+                        warn!("  Reconnect {}: {}", addr, e);
+                    }
+                }
+            });
+            let bootstrap_dials = bootstrap.iter().map(|&addr| {
+                let (nm, catchup) = (network_manager.clone(), catchup.clone());
+                async move {
+                    for attempt in 1..=3 {
+                        match dial_peer(&nm, &catchup, addr).await {
+                            Ok(()) => {
+                                info!(
+                                    "Connected to bootstrap peer: {} (attempt {})",
+                                    addr, attempt
+                                );
+                                return true;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Bootstrap peer {} attempt {}/3 failed: {}",
+                                    addr, attempt, e
+                                );
+                                if attempt < 3 {
+                                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                                }
+                            }
+                        }
+                    }
+                    error!(
+                        "Failed to connect to bootstrap peer {} after 3 attempts",
+                        addr
+                    );
+                    false
+                }
+            });
+            let (_, results) = tokio::join!(
+                futures::future::join_all(saved_dials),
+                futures::future::join_all(bootstrap_dials)
+            );
+            if !bootstrap.is_empty() {
+                let connected = results.iter().filter(|ok| **ok).count();
+                if connected == 0 {
+                    warn!("WARNING: Could not connect to any bootstrap peers. Node is isolated.");
+                } else {
+                    info!(
+                        "Connected to {}/{} bootstrap peers",
+                        connected,
+                        bootstrap.len()
+                    );
+                }
+            }
+        });
     }
 
     /// Sync from peers (D3b-5). Every 2 s it syncs from the peers asked for (one
@@ -1278,6 +1297,22 @@ const RPC_HEADER_DEADLINE_SECS: u64 = 10;
 const RPC_BODY_DEADLINE_SECS: u64 = 30;
 /// Open RPC connections at once; further connections are closed on accept.
 const RPC_MAX_CONNECTIONS: usize = 256;
+
+/// Connect to a peer and ask the sync task to check its tip soon (D3b-5).
+/// Dialled peers are redialled when their connection drops.
+async fn dial_peer(
+    network_manager: &Arc<NetworkManager>,
+    catchup_peers: &Arc<tokio::sync::RwLock<HashSet<SocketAddr>>>,
+    addr: SocketAddr,
+) -> Result<(), String> {
+    network_manager
+        .connect_peer(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    catchup_peers.write().await.insert(addr);
+    network_manager.request_sync(addr).await;
+    Ok(())
+}
 
 /// One locator sync with a connected peer (D3b-5). A peer whose QUIC connection
 /// or public key is not known yet is skipped; the next round tries again.

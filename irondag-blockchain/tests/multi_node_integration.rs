@@ -918,3 +918,42 @@ async fn test_block_height_tracking() {
     // Clean up
     let _ = node.shutdown().await;
 }
+
+/// A node whose bootstrap peer cannot be reached starts at once and mines. Startup
+/// used to dial every bootstrap peer first, three tries each and every try waiting
+/// out the QUIC timeout three times, so one dead peer held mining back for minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_unreachable_bootstrap_peer_does_not_delay_mining() {
+    let temp_dir = TempDir::new().unwrap();
+    let config = NodeConfig {
+        port: 50901,
+        rpc_port: 51901,
+        http_api_port: 52901,
+        miner_address: Address([9; 20]),
+        data_dir: temp_dir.path().to_str().unwrap().to_string(),
+        enable_mining: true,
+        single_stream: true,
+        // Documentation range: nothing answers, so every dial times out.
+        bootstrap_peers: vec!["192.0.2.1:30480".to_string()],
+        max_peers: 10,
+        ..Default::default()
+    };
+    let node = Node::new(config).await;
+
+    timeout(Duration::from_secs(15), node.start())
+        .await
+        .expect("start() waited for the unreachable bootstrap peer")
+        .expect("Failed to start node");
+
+    let mined = timeout(Duration::from_secs(30), async {
+        loop {
+            if node.blockchain().read().await.latest_block_number() >= 1 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let _ = node.shutdown().await;
+    assert!(mined.is_ok(), "no block mined within 30 s of startup");
+}
