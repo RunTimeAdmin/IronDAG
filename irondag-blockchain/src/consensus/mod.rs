@@ -11,6 +11,8 @@ pub mod storage;
 use crate::blockchain::Block;
 use crate::storage::Database;
 use crate::types::Hash;
+use order::DagNode;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -38,11 +40,14 @@ pub struct GhostDAG {
     blue_set: HashSet<Hash>,        // Blue blocks (selected for consensus)
     red_set: HashSet<Hash>,         // Red blocks (not selected)
     blue_score: HashMap<Hash, u64>, // Blue score for each block
-    // Cumulative proof-of-work along each block's heaviest blue-parent path (D8).
-    // Fork choice (tips, ordering, finality) ranks by this, not by block count.
+    // Cumulative work of each blue block: its own work and that of its whole blue
+    // past (Fork 1, `order::cumulative_work`). Fork choice (tips, ordering,
+    // finality) ranks by this, not by block count.
     blue_work: HashMap<Hash, u128>,
-    block_timestamps: HashMap<Hash, u64>, // Timestamp cache for sort comparator (avoids disk reads)
-    ordering: Vec<Hash>,                  // Final block ordering
+    // Header fields of retained blocks, so the work rule (parents, stream,
+    // difficulty) and the sort comparator (timestamp) need no disk reads
+    nodes: HashMap<Hash, DagNode>,
+    ordering: Vec<Hash>,            // Final block ordering
     checkpoint_stale_rebuilt: bool, // Guard: stale-checkpoint BFS rebuild fires at most once per session
 }
 
@@ -77,7 +82,7 @@ impl GhostDAG {
             red_set: HashSet::new(),
             blue_score: HashMap::new(),
             blue_work: HashMap::new(),
-            block_timestamps: HashMap::new(),
+            nodes: HashMap::new(),
             checkpoint_stale_rebuilt: false,
             ordering: Vec::new(),
         }
@@ -145,7 +150,7 @@ impl GhostDAG {
             red_set: HashSet::new(), // Red set is recomputed on demand
             blue_score,
             blue_work: HashMap::new(), // Not persisted; rebuilt from stored blocks below
-            block_timestamps: HashMap::new(), // Timestamps will be populated as blocks are added
+            nodes: HashMap::new(),     // Filled below and as blocks are added
             ordering,
             checkpoint_stale_rebuilt: false,
         };
@@ -173,22 +178,11 @@ impl GhostDAG {
         ghostdag
     }
 
-    /// Work a block contributes: its difficulty (expected hash count), at least 1
-    /// so cumulative work strictly increases from parent to child.
-    fn block_work(block: &Block) -> u128 {
-        u128::from(block.header.difficulty.max(1))
-    }
-
-    /// Cumulative work of the block's heaviest blue parent (0 when none is known).
-    fn parent_work(&self, block: &Block) -> u128 {
-        block
-            .header
-            .parent_hashes
-            .iter()
-            .filter(|p| self.blue_set.contains(*p))
-            .filter_map(|p| self.blue_work.get(p).copied())
-            .max()
-            .unwrap_or(0)
+    /// Cumulative work of a block over the blue blocks ranked so far (Fork 1): its
+    /// selected parent's work, plus the own work of every block in its merge set,
+    /// plus its own. `CanonicalDag` calls the same function, so the two agree.
+    fn cumulative_work(&self, block: &Block) -> u128 {
+        order::cumulative_work(self, &DagNode::of(block).1)
     }
 
     /// Fork-choice order: most cumulative work first, then higher blue score,
@@ -196,7 +190,7 @@ impl GhostDAG {
     fn fork_choice_cmp(&self, a: &Hash, b: &Hash) -> std::cmp::Ordering {
         let work = |h: &Hash| self.blue_work.get(h).copied().unwrap_or(0);
         let score = |h: &Hash| self.blue_score.get(h).copied().unwrap_or(0);
-        let time = |h: &Hash| self.block_timestamps.get(h).copied().unwrap_or(0);
+        let time = |h: &Hash| self.nodes.get(h).map_or(0, |n| n.timestamp);
         work(b)
             .cmp(&work(a))
             .then_with(|| score(b).cmp(&score(a)))
@@ -213,8 +207,9 @@ impl GhostDAG {
 
     /// Rebuild cumulative work for the blue set from stored blocks, then re-sort
     /// the ordering. Needed after loading a checkpoint, which does not persist work.
-    /// Parents older than the retained window count as zero work; comparing two
-    /// tips stays exact whenever their common ancestor is still retained.
+    /// Blocks older than the retained window count as zero work; comparing two
+    /// tips stays exact while the blocks only one of them has in its past are
+    /// still retained.
     fn recompute_blue_work(&mut self) -> crate::error::BlockchainResult<()> {
         let mut blocks: HashMap<Hash, Block> = HashMap::new();
         for hash in &self.blue_set {
@@ -253,9 +248,9 @@ impl GhostDAG {
         self.blue_work.clear();
         while let Some(h) = queue.pop_front() {
             let block = &blocks[&h];
-            let work = self.parent_work(block) + Self::block_work(block);
+            let work = self.cumulative_work(block);
             self.blue_work.insert(h, work);
-            self.block_timestamps.insert(h, block.header.timestamp);
+            self.nodes.insert(h, DagNode::of(block).1);
             for child in children.get(&h).into_iter().flatten() {
                 if let Some(d) = in_degree.get_mut(child) {
                     *d -= 1;
@@ -299,8 +294,9 @@ impl GhostDAG {
         // PERF: Storage receives &Block to avoid redundant clone
         self.storage.add_block(block)?;
 
-        // Cache block timestamp for sort comparator (avoids disk reads in hot path)
-        self.block_timestamps.insert(hash, block.header.timestamp);
+        // Cache the header fields the work rule and the sort comparator read
+        // (avoids disk reads in hot path)
+        self.nodes.insert(hash, DagNode::of(block).1);
 
         // Build parent-child relationships (stored in storage, not here)
         for parent_hash in &block.header.parent_hashes {
@@ -370,7 +366,7 @@ impl GhostDAG {
             self.blue_score.remove(h);
             self.blue_work.remove(h);
             self.red_set.remove(h);
-            self.block_timestamps.remove(h);
+            self.nodes.remove(h);
         }
         self.ordering.truncate(high_water_mark);
         self.storage.prune_blocks_by_hash(&to_prune);
@@ -506,7 +502,7 @@ impl GhostDAG {
         self.blue_set.clear();
         self.red_set.clear();
         self.blue_score.clear();
-        self.block_timestamps.clear();
+        self.nodes.clear();
         self.ordering.clear();
 
         // Rebuild ordering, blue_set, blue_score from sorted blocks
@@ -517,7 +513,7 @@ impl GhostDAG {
 
             self.blue_set.insert(hash);
             self.blue_score.insert(hash, blue_score);
-            self.block_timestamps.insert(hash, block.header.timestamp);
+            self.nodes.insert(hash, DagNode::of(block).1);
             self.ordering.push(hash);
 
             // Detect genesis (no parents)
@@ -579,8 +575,7 @@ impl GhostDAG {
                         for p in parents.iter() {
                             if let Some(parent_block) = hot_blocks.get(p) {
                                 if !self.blue_set.contains(p) {
-                                    let work = self.parent_work(parent_block)
-                                        + Self::block_work(parent_block);
+                                    let work = self.cumulative_work(parent_block);
                                     self.blue_set.insert(*p);
                                     self.blue_score.entry(*p).or_insert(next_score);
                                     self.blue_work.entry(*p).or_insert(work);
@@ -683,13 +678,13 @@ impl GhostDAG {
                 .filter(|p| self.blue_set.contains(*p))
                 .filter_map(|p| self.blue_score.get(p).copied())
                 .collect();
-            self.block_timestamps.insert(hash, block.header.timestamp);
+            self.nodes.insert(hash, DagNode::of(&block).1);
             if parent_scores.is_empty() {
                 // Special case: genesis block has no parents, always blue with score 1
                 if block.header.parent_hashes.is_empty() {
                     self.blue_set.insert(hash);
                     self.blue_score.insert(hash, 1);
-                    self.blue_work.insert(hash, Self::block_work(&block));
+                    self.blue_work.insert(hash, self.cumulative_work(&block));
                 } else {
                     self.red_set.insert(hash);
                     // Track if this block was previously blue (now moved to red)
@@ -700,7 +695,7 @@ impl GhostDAG {
             } else {
                 let max_parent = parent_scores.into_iter().max().unwrap_or(0);
                 let score = max_parent + 1;
-                let work = self.parent_work(&block) + Self::block_work(&block);
+                let work = self.cumulative_work(&block);
                 self.blue_score.insert(hash, score);
                 self.blue_work.insert(hash, work);
                 self.blue_set.insert(hash);
@@ -722,17 +717,17 @@ impl GhostDAG {
 
         // Collect information about blocks that might need reclassification
         // We do this in separate steps to avoid borrow checker issues with closures
-        let mut new_block_parents: Option<(Vec<Hash>, u128)> = None;
-        let mut affected_red_blocks: Vec<(Hash, Vec<Hash>, u128)> = Vec::new();
+        let mut new_block_node: Option<DagNode> = None;
+        let mut affected_red_blocks: Vec<(Hash, DagNode)> = Vec::new();
 
         // Check the new block if it wasn't added to blue_set
         let new_block_in_blue = self.blue_set.contains(&new_block_hash);
         if !new_block_in_blue {
             if let Ok(Some(block)) = self.storage.get_block(&new_block_hash) {
-                let parents = block.header.parent_hashes.clone();
+                let parents = &block.header.parent_hashes;
                 let all_parents_blue = parents.iter().all(|p| self.blue_set.contains(p));
                 if all_parents_blue || parents.is_empty() {
-                    new_block_parents = Some((parents, Self::block_work(&block)));
+                    new_block_node = Some(DagNode::of(&block).1);
                 }
             }
         }
@@ -741,34 +736,29 @@ impl GhostDAG {
         for hash in &affected {
             if self.red_set.contains(hash) && !self.blue_set.contains(hash) {
                 if let Ok(Some(block)) = self.storage.get_block(hash) {
-                    let parents = block.header.parent_hashes.clone();
+                    let parents = &block.header.parent_hashes;
                     let all_parents_blue = parents.iter().all(|p| self.blue_set.contains(p));
                     if all_parents_blue || parents.is_empty() {
-                        affected_red_blocks.push((*hash, parents, Self::block_work(&block)));
+                        affected_red_blocks.push((*hash, DagNode::of(&block).1));
                     }
                 }
             }
         }
 
         // Score and cumulative work for a block reclassified as blue
-        let reclassify = |this: &Self, parents: &[Hash], own_work: u128| -> (u64, u128) {
-            let score = parents
+        let reclassify = |this: &Self, node: &DagNode| -> (u64, u128) {
+            let score = node
+                .parents
                 .iter()
                 .filter_map(|p| this.blue_score.get(p).copied())
                 .max()
                 .map_or(1, |s| s + 1);
-            let work = parents
-                .iter()
-                .filter_map(|p| this.blue_work.get(p).copied())
-                .max()
-                .unwrap_or(0)
-                + own_work;
-            (score, work)
+            (score, order::cumulative_work(this, node))
         };
 
         // Process the new block if it needs to be classified as blue
-        if let Some((parents, own_work)) = new_block_parents {
-            let (score, work) = reclassify(self, &parents, own_work);
+        if let Some(node) = new_block_node {
+            let (score, work) = reclassify(self, &node);
             self.blue_score.insert(new_block_hash, score);
             self.blue_work.insert(new_block_hash, work);
             self.blue_set.insert(new_block_hash);
@@ -777,8 +767,8 @@ impl GhostDAG {
         }
 
         // Process affected blocks that should be blue
-        for (hash, parents, own_work) in affected_red_blocks {
-            let (score, work) = reclassify(self, &parents, own_work);
+        for (hash, node) in affected_red_blocks {
+            let (score, work) = reclassify(self, &node);
             self.blue_score.insert(hash, score);
             self.blue_work.insert(hash, work);
             self.blue_set.insert(hash);
@@ -846,8 +836,8 @@ impl GhostDAG {
         self.blue_score.get(hash).copied()
     }
 
-    /// Cumulative proof-of-work along the block's heaviest blue-parent path.
-    /// This is what fork choice ranks by.
+    /// Cumulative work of the block: its own work and that of its whole blue past
+    /// (Fork 1). This is what fork choice ranks by.
     pub fn get_blue_work(&self, hash: &Hash) -> Option<u128> {
         self.blue_work.get(hash).copied()
     }
@@ -903,7 +893,7 @@ impl GhostDAG {
         self.red_set.clear();
         self.blue_score.clear();
         self.blue_work.clear();
-        self.block_timestamps.clear();
+        self.nodes.clear();
         self.ordering.clear();
         self.storage.clear();
     }
@@ -1074,6 +1064,26 @@ impl GhostDAG {
         tips.dedup(); // red_set can hold stale entries that are also blue
         tips.truncate(self.k);
         tips
+    }
+}
+
+/// The work rule reads the blue blocks whose work is known.
+impl order::WorkSet for GhostDAG {
+    fn fork_choice_key(&self, hash: &Hash) -> Option<order::ForkChoiceKey> {
+        if !self.blue_set.contains(hash) {
+            return None;
+        }
+        let node = self.nodes.get(hash)?;
+        Some((
+            *self.blue_work.get(hash)?,
+            self.blue_score.get(hash).copied().unwrap_or(0),
+            Reverse(node.timestamp),
+            Reverse(*hash),
+        ))
+    }
+
+    fn node(&self, hash: &Hash) -> Option<&DagNode> {
+        self.nodes.get(hash)
     }
 }
 

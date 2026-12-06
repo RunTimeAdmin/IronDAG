@@ -3,14 +3,21 @@
 //! Every node holding the same blocks computes the same order, whatever order the
 //! blocks arrived in. The construction follows Kaspa's:
 //!
-//! - A block's work is its heaviest parent's work plus its own difficulty, and its
-//!   score is the highest parent score plus one, as in `GhostDAG` (D8).
-//! - Its selected parent is the parent ranked first by fork choice: most work, then
-//!   highest score, then oldest timestamp, then lowest hash.
+//! - A block's selected parent is the parent ranked first by fork choice: most
+//!   work, then highest score, then oldest timestamp, then lowest hash.
+//! - Its merge set is the blocks in its past that are neither its selected parent
+//!   nor in its selected parent's past.
+//! - Its own work is its difficulty times its stream's weight (`own_work`). Its
+//!   work is its selected parent's work, plus the own work of every block in its
+//!   merge set, plus its own (Fork 1, `cumulative_work`). Every block counts until
+//!   there is a k-cluster rule (Fork 2), so a block's work is the total own work of
+//!   the block and its whole past, each block counted once. Its score is the
+//!   highest parent score plus one. `GhostDAG` ranks by the same function.
 //! - The order of a block is the order of its selected parent, then its merge set
-//!   (the blocks in its past that are not in its selected parent's past) sorted by
-//!   work and then hash, then the block itself. A child always has more work than
-//!   each of its parents, so that sort puts parents first.
+//!   sorted by work and then hash, then the block itself. A block's work is its
+//!   selected parent's work, the most among its parents, plus at least 1, so a
+//!   child always has more work than each of its parents and that sort puts
+//!   parents first.
 //! - The order of the DAG is the order of its best tip, the tip ranked first by the
 //!   same fork choice.
 //!
@@ -24,14 +31,45 @@
 //! apply to reach the best tip's order when blocks arrive.
 
 use crate::blockchain::Block;
-use crate::types::Hash;
+use crate::types::{Hash, StreamType};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+
+/// Work of one unit of Stream B difficulty, in units of Stream A difficulty
+/// (Fork 1). A consensus constant: changing it is a hard fork.
+///
+/// Difficulty counts expected hashes, and one Stream B hash (B3MemHash) costs far
+/// more than one Stream A hash (Blake3). This is the measured cost ratio for an
+/// honest CPU miner: release build, one core of an AMD EPYC 9354P, 2026-12-06,
+/// with `examples/pow_ratio.rs` (three rounds on each of two hosts gave 28,500 to
+/// 31,800).
+///
+/// It is also an assumption about what an attacker pays. B3MemHash is not
+/// memory-hard (D7), so GPUs may make Stream B cheaper than this says. Check it
+/// again when D7 lands, or when GPU or ASIC miners appear.
+pub const STREAM_B_WORK_WEIGHT: u128 = 31_000;
+
+/// The work a block adds by itself (Fork 1): its difficulty times its stream's
+/// weight, 1 for Stream A and `STREAM_B_WORK_WEIGHT` for Stream B. A difficulty of
+/// 0 counts as 1, so work always grows from parent to child.
+///
+/// Stream C has no proof of work, so its difficulty measures no hashing and earns
+/// no weight: a Stream C block counts as 1 whatever it declares. Every accept path
+/// refuses Stream C blocks, so none reaches fork choice today.
+pub fn own_work(stream: StreamType, difficulty: u64) -> u128 {
+    let weight = match stream {
+        StreamType::StreamA => 1,
+        StreamType::StreamB => STREAM_B_WORK_WEIGHT,
+        StreamType::StreamC => return 1,
+    };
+    u128::from(difficulty.max(1)) * weight
+}
 
 /// The parts of a block header the order depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DagNode {
     pub parents: Vec<Hash>,
+    pub stream: StreamType,
     pub difficulty: u64,
     pub timestamp: u64,
 }
@@ -43,15 +81,145 @@ impl DagNode {
             block.hash,
             DagNode {
                 parents: block.header.parent_hashes.clone(),
+                stream: block.header.stream_type,
                 difficulty: block.header.difficulty,
                 timestamp: block.header.timestamp,
             },
         )
     }
+
+    /// The work this block adds by itself (`own_work`).
+    pub fn own_work(&self) -> u128 {
+        own_work(self.stream, self.difficulty)
+    }
 }
 
-/// Fork-choice rank: a greater key is preferred.
-type ForkChoiceKey = (u128, u64, Reverse<u64>, Reverse<Hash>);
+/// Fork-choice rank: a greater key is preferred. Work, score, timestamp (older
+/// first), hash (lower first).
+pub(crate) type ForkChoiceKey = (u128, u64, Reverse<u64>, Reverse<Hash>);
+
+/// A set of blocks with their work and score, as the work rule reads it.
+/// `CanonicalDag` and `GhostDAG` each hold one, so both rank by one rule.
+pub(crate) trait WorkSet {
+    /// The fork-choice key of a block in the set, `None` for a block outside it.
+    fn fork_choice_key(&self, hash: &Hash) -> Option<ForkChoiceKey>;
+    /// The header fields of a block in the set.
+    fn node(&self, hash: &Hash) -> Option<&DagNode>;
+}
+
+/// Those of `hashes` that are in the set, each with its score.
+fn scored<'a, S: WorkSet>(
+    set: &'a S,
+    hashes: &'a [Hash],
+) -> impl Iterator<Item = (u64, Hash)> + 'a {
+    hashes
+        .iter()
+        .filter_map(move |h| Some((set.fork_choice_key(h)?.1, *h)))
+}
+
+/// The parents of a block in the set.
+fn parents_of<'a, S: WorkSet>(set: &'a S, hash: &Hash) -> &'a [Hash] {
+    set.node(hash)
+        .map(|node| node.parents.as_slice())
+        .unwrap_or_default()
+}
+
+/// The selected parent's fork-choice key and the merge set of a block with these
+/// parents, or the merge bound it breaks. `None` when no parent is in the set.
+///
+/// Let the selected parent be SP. The merge set is the block's past outside SP
+/// and SP's past. The bounds are those of `CanonicalDag::check_merge_bounds`;
+/// `u64::MAX` and `usize::MAX` mean no bound. Parents outside the set are ignored.
+///
+/// Cost: SP's past is walked from the highest score down, only as far as the
+/// lowest score asked about, which is at least the depth floor; the merge set
+/// walk stops once it passes the limit.
+fn merge_set_within<S: WorkSet>(
+    set: &S,
+    parents: &[Hash],
+    max_depth: u64,
+    max_merge_set: usize,
+) -> Result<Option<(ForkChoiceKey, HashSet<Hash>)>, MergeBoundError> {
+    let Some(sp_key) = parents.iter().filter_map(|p| set.fork_choice_key(p)).max() else {
+        return Ok(None);
+    };
+    let (sp_score, Reverse(sp)) = (sp_key.1, sp_key.3);
+    let floor = sp_score.saturating_sub(max_depth);
+
+    // SP and its past, found in falling score order on demand.
+    let mut sp_past: HashSet<Hash> = HashSet::new();
+    let mut seen: HashSet<Hash> = HashSet::from([sp]);
+    let mut frontier: BinaryHeap<(u64, Hash)> = BinaryHeap::from([(sp_score, sp)]);
+    let mut in_sp_past = |hash: &Hash, score: u64| {
+        // Every path from SP down to `hash` runs through higher scores only,
+        // so once all scores at least `score` are taken, the answer is known.
+        while frontier.peek().is_some_and(|(s, _)| *s >= score) {
+            let (_, next) = frontier.pop().expect("peeked");
+            sp_past.insert(next);
+            for (parent_score, parent) in scored(set, parents_of(set, &next)) {
+                if seen.insert(parent) {
+                    frontier.push((parent_score, parent));
+                }
+            }
+        }
+        sp_past.contains(hash)
+    };
+
+    let mut merge_set: HashSet<Hash> = HashSet::new();
+    let mut stack: Vec<(Option<Hash>, u64, Hash)> = scored(set, parents)
+        .map(|(score, parent)| (None, score, parent))
+        .collect();
+    while let Some((child, score, hash)) = stack.pop() {
+        if score < floor {
+            return Err(MergeBoundError::TooDeep {
+                child,
+                parent: hash,
+                max_depth,
+            });
+        }
+        if in_sp_past(&hash, score) || !merge_set.insert(hash) {
+            continue;
+        }
+        if merge_set.len() > max_merge_set {
+            return Err(MergeBoundError::TooLarge { max_merge_set });
+        }
+        stack.extend(
+            scored(set, parents_of(set, &hash)).map(|(score, parent)| (Some(hash), score, parent)),
+        );
+    }
+    Ok(Some((sp_key, merge_set)))
+}
+
+/// The work of a block with this header over the blocks of `set` (Fork 1): its
+/// selected parent's work, plus the own work of every block in its merge set,
+/// plus its own. With no parent in the set, its own work. The selected parent's
+/// work already holds its whole past, and the merge set is the rest of the
+/// block's past, so each block in the past counts once.
+///
+/// The one implementation of the work rule: `CanonicalDag::insert` and `GhostDAG`
+/// both call it.
+///
+/// Cost: one merge set walk (`merge_set_within`) with no bounds. The accept path
+/// checks the merge bounds before a block gets here, so for an accepted block the
+/// walk covers at most `MERGE_SET_LIMIT` merged blocks and the part of the
+/// selected parent's past within `MERGE_DEPTH` scores of it. A block with one
+/// parent takes one step. Rebuilding from stored blocks (`CanonicalDag::new`)
+/// runs it once per block, and every stored block passed the bounds when it was
+/// accepted.
+pub(crate) fn cumulative_work<S: WorkSet>(set: &S, node: &DagNode) -> u128 {
+    let own = node.own_work();
+    let Some((sp_key, merge_set)) = merge_set_within(set, &node.parents, u64::MAX, usize::MAX)
+        .expect("without bounds the walk cannot fail")
+    else {
+        return own;
+    };
+    let merged: u128 = merge_set
+        .iter()
+        .filter_map(|hash| set.node(hash))
+        .map(DagNode::own_work)
+        .sum();
+    sp_key.0 + merged + own
+}
 
 /// A set of blocks with their cumulative work and score.
 #[derive(Debug, Clone, Default)]
@@ -107,8 +275,7 @@ impl CanonicalDag {
             return;
         }
         let parents: Vec<Hash> = self.in_set_parents(&node).copied().collect();
-        let work = parents.iter().map(|p| self.work[p]).max().unwrap_or(0)
-            + u128::from(node.difficulty.max(1));
+        let work = cumulative_work(self, &node);
         let score = parents.iter().map(|p| self.score[p]).max().unwrap_or(0) + 1;
         for parent in &parents {
             *self.child_count.entry(*parent).or_default() += 1;
@@ -355,71 +522,15 @@ impl CanonicalDag {
     /// before that depth cannot be merged, and one block cannot make every node
     /// apply an unbounded number of blocks. Parents outside the set are ignored.
     ///
-    /// Cost: SP's past is walked from the highest score down, only as far as the
-    /// lowest score asked about, which is at least the depth floor; the merge set
-    /// walk stops once it passes the limit.
+    /// The walk is the one the work rule uses (`merge_set_within`, which gives its
+    /// cost), so the merge set checked here is the merge set whose work is counted.
     pub fn check_merge_bounds(
         &self,
         parents: &[Hash],
         max_depth: u64,
         max_merge_set: usize,
     ) -> Result<(), MergeBoundError> {
-        let Some(sp) = parents
-            .iter()
-            .copied()
-            .filter(|p| self.nodes.contains_key(p))
-            .max_by_key(|p| self.key(p))
-        else {
-            return Ok(());
-        };
-        let floor = self.score[&sp].saturating_sub(max_depth);
-
-        // SP and its past, found in falling score order on demand.
-        let mut sp_past: HashSet<Hash> = HashSet::new();
-        let mut seen: HashSet<Hash> = HashSet::from([sp]);
-        let mut frontier: BinaryHeap<(u64, Hash)> = BinaryHeap::from([(self.score[&sp], sp)]);
-        let mut in_sp_past = |hash: &Hash, score: u64| {
-            // Every path from SP down to `hash` runs through higher scores only,
-            // so once all scores at least `score` are taken, the answer is known.
-            while frontier.peek().is_some_and(|(s, _)| *s >= score) {
-                let (_, next) = frontier.pop().expect("peeked");
-                sp_past.insert(next);
-                for parent in self.in_set_parents(&self.nodes[&next]) {
-                    if seen.insert(*parent) {
-                        frontier.push((self.score[parent], *parent));
-                    }
-                }
-            }
-            sp_past.contains(hash)
-        };
-
-        let mut merge_set: HashSet<Hash> = HashSet::new();
-        let mut stack: Vec<(Option<Hash>, Hash)> = parents
-            .iter()
-            .filter(|p| self.nodes.contains_key(*p))
-            .map(|p| (None, *p))
-            .collect();
-        while let Some((child, hash)) = stack.pop() {
-            let score = self.score[&hash];
-            if score < floor {
-                return Err(MergeBoundError::TooDeep {
-                    child,
-                    parent: hash,
-                    max_depth,
-                });
-            }
-            if in_sp_past(&hash, score) || !merge_set.insert(hash) {
-                continue;
-            }
-            if merge_set.len() > max_merge_set {
-                return Err(MergeBoundError::TooLarge { max_merge_set });
-            }
-            stack.extend(
-                self.in_set_parents(&self.nodes[&hash])
-                    .map(|p| (Some(hash), *p)),
-            );
-        }
-        Ok(())
+        merge_set_within(self, parents, max_depth, max_merge_set).map(|_| ())
     }
 
     /// The candidates a new block can name as parents under the merge bounds: the
@@ -449,6 +560,16 @@ impl CanonicalDag {
             }
         }
         parents
+    }
+}
+
+impl WorkSet for CanonicalDag {
+    fn fork_choice_key(&self, hash: &Hash) -> Option<ForkChoiceKey> {
+        self.nodes.contains_key(hash).then(|| self.key(hash))
+    }
+
+    fn node(&self, hash: &Hash) -> Option<&DagNode> {
+        self.nodes.get(hash)
     }
 }
 
@@ -599,16 +720,21 @@ mod tests {
 
     const T0: u64 = 1_800_000_000;
 
-    fn block(parents: Vec<Hash>, number: u64, difficulty: u64, timestamp: u64) -> Block {
-        let mut header = BlockHeader::new(
-            parents,
-            number,
-            StreamType::StreamA,
-            difficulty,
-            1_000_000_000,
-        );
+    fn stream_block(
+        stream: StreamType,
+        parents: Vec<Hash>,
+        number: u64,
+        difficulty: u64,
+        timestamp: u64,
+    ) -> Block {
+        let mut header = BlockHeader::new(parents, number, stream, difficulty, 1_000_000_000);
         header.timestamp = timestamp;
         Block::new(header, vec![])
+    }
+
+    /// A Stream A block.
+    fn block(parents: Vec<Hash>, number: u64, difficulty: u64, timestamp: u64) -> Block {
+        stream_block(StreamType::StreamA, parents, number, difficulty, timestamp)
     }
 
     fn dag_of(blocks: &[Block]) -> CanonicalDag {
@@ -616,7 +742,10 @@ mod tests {
     }
 
     /// A random DAG in creation order: each block names one to three of the six
-    /// newest blocks as parents, like miners building on several tips.
+    /// newest blocks as parents, like miners building on several tips. About half
+    /// the blocks are Stream B. Stream A difficulties are scaled by the Stream B
+    /// weight, so the two streams' own work has the same range and either can
+    /// decide a comparison, or tie.
     fn random_dag(seed: u64, n: u64) -> Vec<Block> {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut blocks = vec![block(vec![], 0, 1, T0)];
@@ -630,9 +759,26 @@ mod tests {
                 .collect();
             let difficulty = rng.gen_range(1..=100);
             let timestamp = T0 + rng.gen_range(0..1_000);
-            blocks.push(block(parents, number, difficulty, timestamp));
+            blocks.push(if rng.gen_bool(0.5) {
+                let scaled = difficulty * STREAM_B_WORK_WEIGHT as u64;
+                block(parents, number, scaled, timestamp)
+            } else {
+                stream_block(StreamType::StreamB, parents, number, difficulty, timestamp)
+            });
         }
         blocks
+    }
+
+    /// The block and everything in its past, by following parents.
+    fn past_and_self(by_hash: &HashMap<Hash, &Block>, tip: Hash) -> HashSet<Hash> {
+        let mut past = HashSet::new();
+        let mut stack = vec![tip];
+        while let Some(h) = stack.pop() {
+            if past.insert(h) {
+                stack.extend(by_hash[&h].header.parent_hashes.iter().copied());
+            }
+        }
+        past
     }
 
     fn tips(dag: &CanonicalDag, blocks: &[Block]) -> Vec<Hash> {
@@ -789,13 +935,7 @@ mod tests {
             let dag = dag_of(&blocks);
             for tip in blocks.iter().map(|b| b.hash) {
                 let order = dag.order(&tip);
-                let mut past = HashSet::new();
-                let mut stack = vec![tip];
-                while let Some(h) = stack.pop() {
-                    if past.insert(h) {
-                        stack.extend(by_hash[&h].header.parent_hashes.iter().copied());
-                    }
-                }
+                let past = past_and_self(&by_hash, tip);
                 // Each block of the tip's past exactly once, the tip last.
                 assert_eq!(order.len(), past.len(), "seed {seed}");
                 assert_eq!(order.iter().copied().collect::<HashSet<_>>(), past);
@@ -991,26 +1131,188 @@ mod tests {
         assert_eq!(applied.as_slice(), &dag.canonical_order()[..]);
     }
 
-    /// The order ranks blocks the way GhostDAG's fork choice does (D8).
+    /// The order ranks blocks the way GhostDAG's fork choice does (D8, Fork 1): the
+    /// same work, score and best tip on random DAGs with both streams and blocks
+    /// that merge, whether GhostDAG got the blocks in creation order or another.
     #[test]
     fn work_and_best_tip_match_ghostdag() {
-        for seed in 0..10 {
-            let blocks = random_dag(seed, 30);
-            let mut ghostdag = GhostDAG::new();
-            for b in &blocks {
-                ghostdag.add_block(b).unwrap();
+        let (mut stream_b, mut merges) = (0, 0);
+        for seed in 0..20 {
+            let blocks = random_dag(seed, 60);
+            let dag = dag_of(&blocks);
+            let mut rng = StdRng::seed_from_u64(seed + 5_000);
+            let creation: Vec<&Block> = blocks.iter().collect();
+            for arrival in [creation, random_arrival(&blocks, &mut rng)] {
+                let mut ghostdag = GhostDAG::new();
+                for b in arrival {
+                    ghostdag.add_block(b).unwrap();
+                }
+                for b in &blocks {
+                    assert_eq!(
+                        ghostdag.get_blue_work(&b.hash),
+                        dag.work(&b.hash),
+                        "seed {seed}"
+                    );
+                    assert_eq!(ghostdag.get_blue_score(&b.hash), dag.score(&b.hash));
+                }
+                assert_eq!(
+                    ghostdag.get_tips().first().copied(),
+                    dag.best_tip(),
+                    "seed {seed}"
+                );
             }
+            for b in &blocks {
+                stream_b += usize::from(b.header.stream_type == StreamType::StreamB);
+                merges += usize::from(b.header.parent_hashes.len() > 1);
+            }
+        }
+        // The DAGs did hold both streams and merging blocks.
+        assert!(stream_b > 200 && merges > 200, "{stream_b} {merges}");
+    }
+
+    /// Fork 1: a block's work is the total own work of the block and its whole
+    /// past, each block counted once however many paths lead to it.
+    #[test]
+    fn work_is_the_total_work_of_the_block_and_its_past() {
+        for seed in 0..20 {
+            let blocks = random_dag(seed, 40);
+            let by_hash: HashMap<Hash, &Block> = blocks.iter().map(|b| (b.hash, b)).collect();
             let dag = dag_of(&blocks);
             for b in &blocks {
-                assert_eq!(ghostdag.get_blue_work(&b.hash), dag.work(&b.hash));
-                assert_eq!(ghostdag.get_blue_score(&b.hash), dag.score(&b.hash));
+                let total: u128 = past_and_self(&by_hash, b.hash)
+                    .iter()
+                    .map(|h| DagNode::of(by_hash[h]).1.own_work())
+                    .sum();
+                assert_eq!(dag.work(&b.hash), Some(total), "seed {seed}");
+                // More work than each parent, which the merge set sort relies on.
+                for p in &b.header.parent_hashes {
+                    assert!(dag.work(&b.hash) > dag.work(p), "seed {seed}");
+                }
             }
-            assert_eq!(
-                ghostdag.get_tips().first().copied(),
-                dag.best_tip(),
-                "seed {seed}"
-            );
         }
+    }
+
+    /// Fork 1: Stream B difficulty counts `STREAM_B_WORK_WEIGHT` times, Stream A
+    /// difficulty once.
+    #[test]
+    fn stream_b_difficulty_counts_31_000_times() {
+        assert_eq!(STREAM_B_WORK_WEIGHT, 31_000);
+        let g = block(vec![], 0, 1, T0);
+        let a = block(vec![g.hash], 1, 7, T0 + 1);
+        let b = stream_block(StreamType::StreamB, vec![g.hash], 1, 7, T0 + 1);
+        let dag = dag_of(&[g.clone(), a.clone(), b.clone()]);
+        assert_eq!(dag.work(&a.hash), Some(1 + 7));
+        assert_eq!(dag.work(&b.hash), Some(1 + 7 * 31_000));
+        assert_eq!(dag.best_tip(), Some(b.hash));
+
+        assert_eq!(own_work(StreamType::StreamA, 512), 512);
+        assert_eq!(own_work(StreamType::StreamB, 32), 32 * 31_000);
+        // A difficulty of 0 counts as 1.
+        assert_eq!(own_work(StreamType::StreamA, 0), 1);
+        assert_eq!(own_work(StreamType::StreamB, 0), 31_000);
+        assert_eq!(
+            own_work(StreamType::StreamB, u64::MAX),
+            u128::from(u64::MAX) * 31_000
+        );
+        // Stream C has no proof of work: the minimum, whatever it declares.
+        assert_eq!(own_work(StreamType::StreamC, 0), 1);
+        assert_eq!(own_work(StreamType::StreamC, u64::MAX), 1);
+    }
+
+    /// Fork 1: a merged side block's own work is counted once, also when several
+    /// paths lead to it.
+    #[test]
+    fn merged_side_block_is_counted_once() {
+        let g = block(vec![], 0, 1, T0);
+        let main = block(vec![g.hash], 1, 100_000, T0 + 1);
+        let side = stream_block(StreamType::StreamB, vec![g.hash], 1, 3, T0 + 1);
+        // Two blocks merge the side block, and one block merges those two.
+        let m1 = block(vec![main.hash, side.hash], 2, 10, T0 + 2);
+        let m2 = block(vec![main.hash, side.hash], 2, 20, T0 + 3);
+        let top = block(vec![m1.hash, m2.hash], 3, 5, T0 + 4);
+        let dag = dag_of(&[
+            g.clone(),
+            main.clone(),
+            side.clone(),
+            m1.clone(),
+            m2.clone(),
+            top.clone(),
+        ]);
+        let side_work = 3 * 31_000;
+        assert_eq!(dag.work(&main.hash), Some(1 + 100_000));
+        assert_eq!(dag.work(&side.hash), Some(1 + side_work));
+        assert_eq!(dag.selected_parent(&m1.hash), Some(main.hash));
+        assert_eq!(dag.work(&m1.hash), Some(1 + 100_000 + side_work + 10));
+        assert_eq!(dag.work(&m2.hash), Some(1 + 100_000 + side_work + 20));
+        // m2 is the selected parent; m1 is the merge set. The side block reaches
+        // `top` through both and still counts once.
+        assert_eq!(dag.selected_parent(&top.hash), Some(m2.hash));
+        assert_eq!(
+            dag.work(&top.hash),
+            Some(1 + 100_000 + side_work + 10 + 20 + 5)
+        );
+    }
+
+    /// D3c review, section 8. A Stream A block mined on a stale template names
+    /// only the tip it saw, and misses the five Stream B blocks built since.
+    ///
+    /// Old rule (heaviest parent's work plus raw difficulty, both streams on one
+    /// scale): the stale block's 512 beat the five blocks' 5 x 32, so it became
+    /// the best tip and every node undid the five blocks. New rule: it loses, and
+    /// accepting it undoes nothing.
+    #[test]
+    fn stale_stream_a_block_loses_to_newer_stream_b_blocks() {
+        let g = block(vec![], 0, 1, T0);
+        let a1 = block(vec![g.hash], 1, 512, T0 + 10);
+        let mut newer = Vec::new();
+        let mut parent = a1.hash;
+        for i in 1..=5 {
+            let b = stream_block(
+                StreamType::StreamB,
+                vec![parent],
+                1 + i,
+                32,
+                T0 + 10 + 5 * i,
+            );
+            parent = b.hash;
+            newer.push(b);
+        }
+        let tip = parent;
+        let stale = block(vec![a1.hash], 2, 512, T0 + 36);
+
+        let mut dag = CanonicalDag::default();
+        let mut applied = AppliedOrder::default();
+        for b in [&g, &a1].into_iter().chain(&newer) {
+            let (h, n) = DagNode::of(b);
+            dag.insert(h, n);
+            let transition = dag.transition(&applied, 10).unwrap();
+            follow(&mut applied, &transition);
+        }
+        assert_eq!(applied.last(), Some(tip));
+
+        // What the old rule compared: raw difficulty added since the shared parent.
+        let newer_difficulty: u64 = newer.iter().map(|b| b.header.difficulty).sum();
+        assert!(stale.header.difficulty > newer_difficulty);
+
+        let (h, n) = DagNode::of(&stale);
+        dag.insert(h, n);
+        assert_eq!(dag.work(&stale.hash), Some(1 + 512 + 512));
+        assert_eq!(dag.work(&tip), Some(1 + 512 + 5 * 32 * 31_000));
+        assert_eq!(dag.best_tip(), Some(tip));
+        // No undo is allowed, and none is needed.
+        assert!(dag.transition(&applied, 0).unwrap().is_empty());
+
+        // The next block merges the stale block after everything applied.
+        let next = stream_block(StreamType::StreamB, vec![tip, stale.hash], 7, 32, T0 + 40);
+        let (h, n) = DagNode::of(&next);
+        dag.insert(h, n);
+        let transition = dag.transition(&applied, 0).unwrap();
+        assert!(transition.undo.is_empty());
+        assert_eq!(transition.apply, vec![stale.hash, next.hash]);
+        assert_eq!(
+            dag.work(&next.hash),
+            Some(1 + 512 + 5 * 32 * 31_000 + 512 + 32 * 31_000)
+        );
     }
 
     /// D3c merge bounds: depth below the selected parent and merge set size.
