@@ -89,6 +89,8 @@ pub const STREAM_A_BLOCK_TIME: Duration = Duration::from_secs(10);
 pub const STREAM_B_BLOCK_TIME: Duration = Duration::from_secs(5);
 /// Stream C: 1s (was 100ms) to reduce lock churn and CPU on 4-core nodes
 pub const STREAM_C_BLOCK_TIME: Duration = Duration::from_secs(1);
+/// Longest Stream A mines one template before rebuilding it on the newest tips (D3c).
+pub const STREAM_A_TEMPLATE_REFRESH: Duration = Duration::from_secs(2);
 
 /// Maximum transaction pool size (DoS protection - prevents memory exhaustion)
 /// When limit is reached, oldest transactions are evicted (FIFO)
@@ -2200,15 +2202,18 @@ impl MiningManager {
             let transactions_root = pow::calculate_transactions_root(&tx_hashes);
 
             // MINE THE BLOCK - ACTUAL PROOF-OF-WORK
-            // This is the critical part: iterate nonce until we find a hash that meets difficulty
+            // Mine for at most STREAM_A_TEMPLATE_REFRESH, then rebuild the template so
+            // the block names the newest tips (D3c: stale Stream A blocks caused branch
+            // switches). A random start avoids repeating nonces if the template is unchanged.
 
             // Run mining in a blocking task (PoW is CPU-intensive)
+            let start_nonce = rand::random::<u64>();
             let mining_result = tokio::task::spawn_blocking(move || {
-                pow::mine_block(
+                pow::mine_stream_a_until(
                     &header_template,
                     &transactions_root,
-                    StreamType::StreamA,
-                    None,
+                    start_nonce,
+                    std::time::Instant::now() + STREAM_A_TEMPLATE_REFRESH,
                 )
             })
             .await;
@@ -2257,8 +2262,8 @@ impl MiningManager {
                     sleep(Duration::from_millis(100)).await;
                 }
                 Ok(None) => {
-                    error!(
-                        "Stream A: Mining failed for block #{} (difficulty too high?)",
+                    debug!(
+                        "Stream A: no solution for block #{} in this round; rebuilding the template",
                         block_number
                     );
                     // Task 50: Return transactions to Stream A's pool (ERR-005: wrap with timestamp)
@@ -2277,8 +2282,8 @@ impl MiningManager {
                             in_flight.remove(&tx.hash);
                         }
                     }
-                    // Wait a bit before retrying
-                    sleep(Duration::from_millis(100)).await;
+                    // Minimal pause; the outer loop builds a fresh template
+                    sleep(Duration::from_millis(10)).await;
                 }
                 Err(e) => {
                     error!("Stream A: Mining error: {:?}", e);

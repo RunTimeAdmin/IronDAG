@@ -385,6 +385,32 @@ pub fn mine_block(
     }
 }
 
+/// Mine a Stream A block from `start_nonce` until `deadline`. Returns `None` when the
+/// deadline passes first, so the miner rebuilds its template on the newest tips
+/// instead of finishing a block on stale ones (D3c).
+pub fn mine_stream_a_until(
+    header_template: &BlockHeader,
+    transactions_root: &Hash,
+    start_nonce: u64,
+    deadline: std::time::Instant,
+) -> Option<(u64, Hash)> {
+    let difficulty = header_template.difficulty;
+    let (mut header_bytes, nonce_offset) = pow_preimage(header_template, transactions_root);
+    let mut nonce = start_nonce;
+    for i in 0u64.. {
+        if i % 4096 == 0 && std::time::Instant::now() >= deadline {
+            return None;
+        }
+        header_bytes[nonce_offset..nonce_offset + 8].copy_from_slice(&nonce.to_le_bytes());
+        let hash = hash_blake3_from_bytes(&header_bytes);
+        if meets_difficulty(&hash, difficulty) {
+            return Some((nonce, hash));
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+    None
+}
+
 /// Optimized Blake3 hash from pre-computed byte buffer
 /// Avoids header struct overhead in tight mining loop
 #[inline]
@@ -762,6 +788,32 @@ pub fn create_mining_backend(config: MiningBackendConfig) -> Arc<dyn MiningBacke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mine_stream_a_until_stops_at_deadline() {
+        let root = Hash([0u8; 32]);
+        let mut header = BlockHeader::new(
+            vec![Hash([1u8; 32])],
+            1,
+            StreamType::StreamA,
+            1,
+            1_000_000_000,
+        );
+
+        // A deadline already passed: gives up at once, even with a hard target.
+        header.difficulty = u64::MAX;
+        let now = std::time::Instant::now();
+        assert!(mine_stream_a_until(&header, &root, 0, now).is_none());
+
+        // An easy target, starting near the top so the nonce wraps: the result
+        // verifies like any Stream A block.
+        header.difficulty = 16;
+        let deadline = now + std::time::Duration::from_secs(30);
+        let (nonce, hash) = mine_stream_a_until(&header, &root, u64::MAX - 3, deadline).unwrap();
+        header.nonce = nonce;
+        assert_eq!(hash_blake3(&header, &root), hash);
+        assert!(meets_difficulty(&hash, 16));
+    }
 
     #[test]
     fn test_difficulty_target() {
