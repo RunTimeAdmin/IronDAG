@@ -148,6 +148,10 @@ lto = "thin"
 codegen-units = 1
 opt-level = 3
 strip = "symbols"
+# Consensus arithmetic must fail loudly, never wrap: a wrapped balance, fee or
+# work sum would differ silently between nodes. Debug and test builds already
+# check; release (and release-fast, which inherits this) now does too.
+overflow-checks = true
 
 [profile.release-fast]
 inherits = "release"
