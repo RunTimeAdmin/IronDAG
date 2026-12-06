@@ -543,6 +543,29 @@ impl Database {
     ) -> crate::error::BlockchainResult<Self> {
         let path = path.as_ref();
 
+        // Create the directory ourselves so it can be locked down before sled
+        // writes any state into it. On Unix, owner-only access is the minimum
+        // for a directory that holds node state and possibly keys.
+        std::fs::create_dir_all(path).map_err(|e| {
+            crate::error::BlockchainError::Storage(format!(
+                "Failed to create data directory {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Warn, not fail: a node on a mount that ignores modes must still start.
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+                warn!(
+                    "Could not restrict {} to its owner (0700): {}",
+                    path.display(),
+                    e
+                );
+            }
+        }
+
         // Build sled config with explicit settings
         let mut sled_config = sled::Config::new()
             .path(path)
@@ -579,6 +602,19 @@ impl Database {
                     e
                 ))
             })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) =
+                std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+            {
+                warn!(
+                    "Could not restrict {} to its owner (0600): {}",
+                    lock_path.display(),
+                    e
+                );
+            }
+        }
         lock_file.try_lock_exclusive()
             .map_err(|_| crate::error::BlockchainError::Storage(format!(
                 "Database already in use by another process (lock file {}). Stop the other process or use a different data directory.",
