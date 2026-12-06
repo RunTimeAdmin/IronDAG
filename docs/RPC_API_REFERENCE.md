@@ -19,15 +19,14 @@ curl -X POST http://localhost:8546 \
   -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
 ```
 
-Public methods (no auth required):
-- `eth_blockNumber`
-- `net_version`
-- `eth_chainId`
-- `eth_syncing`
-- `irondag_getDagStats`
-- `irondag_getTps`
-- `irondag_getBlocksByStream`
-- `irondag_faucet` (test builds only)
+Public methods (no auth required). They are reads served from an index or the account map, enough for a block explorer; the per-IP rate limit still applies:
+- `eth_blockNumber`, `eth_chainId`, `eth_syncing`, `net_version`, `net_peerCount`
+- `eth_getBlockByNumber`, `eth_getBlockByHash`
+- `eth_getTransactionByHash`, `eth_getTransactionReceipt`
+- `eth_getBalance`, `eth_getTransactionCount`
+- `irondag_getDagStats`, `irondag_getTps`, `irondag_getBlocksByStream`, `irondag_getStreamCounts`
+
+Everything else, including sending transactions, the faucet and node control, needs the key.
 
 ---
 
