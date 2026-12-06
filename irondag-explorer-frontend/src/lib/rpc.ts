@@ -10,12 +10,19 @@ export const RPC_URL = isExplorerHost ? '/rpc' : 'http://localhost:8546'
 
 let _idSeq = 1
 
-async function call<T>(method: string, params: unknown[] = []): Promise<T> {
+// The caller's abort signal (React Query cancels stale requests) plus a 10 s limit.
+function deadline(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(10_000)
+  if (!signal) return timeout
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal
+}
+
+async function call<T>(method: string, params: unknown[] = [], signal?: AbortSignal): Promise<T> {
   const res = await fetch(RPC_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: _idSeq++, method, params }),
-    signal: AbortSignal.timeout(10_000),
+    signal: deadline(signal),
   })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const json = await res.json()
@@ -30,7 +37,7 @@ interface BatchEntry {
 
 // Several calls in one HTTP request (JSON-RPC 2.0 batch). The node still counts
 // each entry against its rate limit, so batching saves round trips, not budget.
-async function batch(calls: { method: string; params?: unknown[] }[]): Promise<BatchEntry[]> {
+async function batch(calls: { method: string; params?: unknown[] }[], signal?: AbortSignal): Promise<BatchEntry[]> {
   const first = _idSeq
   _idSeq += calls.length
   const res = await fetch(RPC_URL, {
@@ -39,7 +46,7 @@ async function batch(calls: { method: string; params?: unknown[] }[]): Promise<B
     body: JSON.stringify(
       calls.map((c, i) => ({ jsonrpc: '2.0', id: first + i, method: c.method, params: c.params ?? [] })),
     ),
-    signal: AbortSignal.timeout(10_000),
+    signal: deadline(signal),
   })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const json = await res.json()
@@ -54,8 +61,8 @@ function value<T>(entry: BatchEntry, fallback: T): T {
 
 // ── Chain ────────────────────────────────────────────────────────────────────
 
-export async function getBlockNumber(): Promise<number> {
-  const hex = await call<string>('eth_blockNumber')
+export async function getBlockNumber(signal?: AbortSignal): Promise<number> {
+  const hex = await call<string>('eth_blockNumber', [], signal)
   return parseInt(hex, 16)
 }
 
@@ -83,10 +90,11 @@ export async function getBlockByHash(hash: string, fullTxs = true): Promise<RpcB
   return call<RpcBlock | null>('eth_getBlockByHash', [hash, fullTxs])
 }
 
-export async function getBlocksByNumbers(numbers: number[]): Promise<RpcBlock[]> {
+export async function getBlocksByNumbers(numbers: number[], signal?: AbortSignal): Promise<RpcBlock[]> {
   if (numbers.length === 0) return []
   const entries = await batch(
     numbers.map(n => ({ method: 'eth_getBlockByNumber', params: [`0x${n.toString(16)}`, false] })),
+    signal,
   )
   return entries.map(e => value<RpcBlock | null>(e, null)).filter((b): b is RpcBlock => b !== null)
 }
@@ -105,12 +113,12 @@ export interface LiveSnapshot {
 }
 
 // Everything the home page shows that changes with each block, in one request.
-export async function getLiveSnapshot(perStream = 10): Promise<LiveSnapshot> {
+export async function getLiveSnapshot(perStream = 10, signal?: AbortSignal): Promise<LiveSnapshot> {
   const [height, a, b] = await batch([
     { method: 'eth_blockNumber' },
     { method: 'irondag_getBlocksByStream', params: ['A', perStream] },
     { method: 'irondag_getBlocksByStream', params: ['B', perStream] },
-  ])
+  ], signal)
   const heightHex = value<string | null>(height, null)
   if (heightHex === null) throw new Error(height.error?.message ?? 'No block height')
   const streamA = value<RpcBlock[]>(a, [])
@@ -118,13 +126,34 @@ export async function getLiveSnapshot(perStream = 10): Promise<LiveSnapshot> {
   return { height: parseInt(heightHex, 16), streamA, streamB, latest: [...streamA, ...streamB].sort(newestFirst) }
 }
 
-// The newest blocks of both streams, in one request.
-export async function getStreams(perStream: number): Promise<RpcBlock[]> {
-  const [a, b] = await batch([
-    { method: 'irondag_getBlocksByStream', params: ['A', perStream] },
-    { method: 'irondag_getBlocksByStream', params: ['B', perStream] },
-  ])
-  return [...value<RpcBlock[]>(a, []), ...value<RpcBlock[]>(b, [])]
+/** Blocks the node returns per stream at most (irondag_getBlocksByStream). */
+export const STREAM_LIST_MAX = 100
+
+// The newest blocks of all three streams and the tip height, in one request.
+export async function getStreams(perStream: number, signal?: AbortSignal): Promise<{ height: number; blocks: RpcBlock[] }> {
+  const n = Math.min(perStream, STREAM_LIST_MAX)
+  const [height, a, b, c] = await batch([
+    { method: 'eth_blockNumber' },
+    { method: 'irondag_getBlocksByStream', params: ['A', n] },
+    { method: 'irondag_getBlocksByStream', params: ['B', n] },
+    { method: 'irondag_getBlocksByStream', params: ['C', n] },
+  ], signal)
+  const heightHex = value<string | null>(height, null)
+  if (heightHex === null) throw new Error(height.error?.message ?? 'No block height')
+  return {
+    height: parseInt(heightHex, 16),
+    blocks: [...value<RpcBlock[]>(a, []), ...value<RpcBlock[]>(b, []), ...value<RpcBlock[]>(c, [])],
+  }
+}
+
+/** Blocks by hash in one request (at most 100: the node's batch limit). Missing ones are skipped. */
+export async function getBlocksByHashes(hashes: string[], signal?: AbortSignal): Promise<RpcBlock[]> {
+  if (hashes.length === 0) return []
+  const entries = await batch(
+    hashes.slice(0, 100).map(h => ({ method: 'eth_getBlockByHash', params: [h, false] })),
+    signal,
+  )
+  return entries.map(e => value<RpcBlock | null>(e, null)).filter((b): b is RpcBlock => b !== null)
 }
 
 export async function getBlocksByStream(stream: string, count = 20): Promise<RpcBlock[]> {
@@ -174,12 +203,12 @@ export interface NetworkStats {
 }
 
 // Slow-changing figures for the home page, in one request.
-export async function getNetworkStats(tpsWindowSecs = 10): Promise<NetworkStats> {
+export async function getNetworkStats(tpsWindowSecs = 10, signal?: AbortSignal): Promise<NetworkStats> {
   const [peers, dag, tps] = await batch([
     { method: 'net_peerCount' },
     { method: 'irondag_getDagStats' },
     { method: 'irondag_getTps', params: [tpsWindowSecs] },
-  ])
+  ], signal)
   const peersHex = value<string | null>(peers, null)
   const tpsStr = value<string | null>(tps, null)
   return {

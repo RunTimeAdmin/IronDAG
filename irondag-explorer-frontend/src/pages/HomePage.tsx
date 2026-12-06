@@ -1,145 +1,158 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { getLiveSnapshot, getNetworkStats } from '@/lib/rpc'
-import { StatCard } from '@/components/StatCard'
+import { getLiveSnapshot } from '@/lib/rpc'
+import { useNetworkStats, linkState } from '@/lib/queries'
+import { useCountUp } from '@/lib/useCountUp'
+import { useSeries } from '@/lib/useSeries'
+import { useNow } from '@/lib/useNow'
+import { blockIntervals } from '@/lib/health'
+import { hexToDecimal } from '@/lib/utils'
+import { Panel } from '@/components/ui/Panel'
+import { Stat } from '@/components/ui/Stat'
+import { Button } from '@/components/ui/Button'
+import { EmptyState, SkeletonRows } from '@/components/ui/EmptyState'
+import { StatusDot } from '@/components/StatusDot'
+import { StreamHealthCard } from '@/components/StreamHealthCard'
 import { BlockRow } from '@/components/BlockRow'
 import { TxRow } from '@/components/TxRow'
-import { hexToDecimal } from '@/lib/utils'
-import { IconBlock, IconNetwork, IconDag, IconZap } from '@/components/icons'
 import type { RpcTransaction } from '@/lib/types'
 
-// A block arrives about every 3 s (Stream A every 10 s, Stream B every 5 s).
-// One batched request per poll: the height and both stream lists (3 RPC calls).
-// Old data stays on screen while the next poll loads, so nothing flashes.
-const POLL_LIVE = 3_000
-const POLL_SLOW = 30_000  // peers, DAG stats, TPS (3 RPC calls, one request)
+// Stream A targets a block every 10 s, Stream B every 5 s. One batched request per
+// poll (height plus both stream lists); old data stays up while the next one loads.
+const POLL_LIVE = 4_000
+const LIST_ROWS = 10
 
 export function HomePage() {
   const live = useQuery({
     queryKey: ['homeLive'],
-    queryFn: () => getLiveSnapshot(10),
+    queryFn: ({ signal }) => getLiveSnapshot(LIST_ROWS, signal),
     refetchInterval: POLL_LIVE,
     placeholderData: keepPreviousData,
   })
-  const stats = useQuery({ queryKey: ['networkStats'], queryFn: () => getNetworkStats(10), refetchInterval: POLL_SLOW })
+  const stats = useNetworkStats()
+  const now = useNow()
 
   const latest = live.data?.latest
-  const dagStats = stats.data?.dag
+  const dag = stats.data?.dag
+  const height = useCountUp(live.data?.height ?? null)
+  const tpsSeries = useSeries(stats.data?.tps, stats.dataUpdatedAt)
+  const peerSeries = useSeries(stats.data?.peers, stats.dataUpdatedAt)
 
-  // Collect recent txs from recent blocks
   const recentTxs: RpcTransaction[] = []
-  if (latest) {
-    for (const b of latest) {
-      if (Array.isArray(b.transactions)) {
-        for (const tx of b.transactions) {
-          if (typeof tx === 'object' && 'hash' in tx) recentTxs.push(tx as RpcTransaction)
-          if (recentTxs.length >= 10) break
-        }
-      }
-      if (recentTxs.length >= 10) break
+  for (const b of latest ?? []) {
+    if (!Array.isArray(b.transactions)) continue
+    for (const tx of b.transactions) {
+      if (typeof tx === 'object' && 'hash' in tx) recentTxs.push(tx)
+      if (recentTxs.length >= LIST_ROWS) break
     }
+    if (recentTxs.length >= LIST_ROWS) break
   }
 
-  const health = (dagStats?.blue_blocks != null && dagStats?.red_blocks != null)
-    ? `${((dagStats.blue_blocks / (dagStats.blue_blocks + dagStats.red_blocks)) * 100).toFixed(1)}%`
-    : '—'
-  const tps = stats.data?.tps != null ? stats.data.tps.toFixed(2) : '—'
+  const samples = (latest ?? []).map(b => ({ ts: hexToDecimal(b.timestamp), txs: 0 }))
+  const intervals = blockIntervals(samples)
+  const avgInterval = intervals.length ? intervals.reduce((a, b) => a + b, 0) / intervals.length : null
+  const txPerBlock = [...(latest ?? [])].reverse().map(b => b.transactionCount ?? (Array.isArray(b.transactions) ? b.transactions.length : 0))
+
+  const blue = dag?.blue_blocks
+  const red = dag?.red_blocks
+  const health = blue != null && red != null && blue + red > 0 ? (blue / (blue + red)) * 100 : null
+  const updated = live.dataUpdatedAt ? Math.max(0, Math.round((now - live.dataUpdatedAt) / 1000)) : null
+  const link = linkState(live)
+  const listError = live.isError && !live.data
 
   return (
-    <div className="space-y-8">
-      {/* Hero */}
-      <div className="text-center space-y-2 py-4">
-        <h1 className="text-3xl font-bold">
-          Iron<span className="text-brand-orange">DAG</span> Explorer
-        </h1>
-        <p className="text-brand-muted">Post-Quantum BraidCore BlockDAG · Testnet · Chain ID 11567</p>
-      </div>
+    <div className="space-y-6">
+      <section className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl sm:text-[1.75rem] font-semibold text-white">
+            Iron<span className="text-brand-orange">DAG</span> Explorer
+          </h1>
+          <p className="mt-1 text-sm text-brand-muted max-w-xl">
+            Post-quantum BlockDAG testnet, chain ID 11567. Two proof-of-work streams build one DAG.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-brand-muted">
+          <StatusDot state={link} />
+          <span className="font-mono tnum">{updated == null ? 'Waiting for data' : `Updated ${updated}s ago`}</span>
+          <Link to="/dag" className="btn-ghost text-xs">Open the DAG view</Link>
+        </div>
+      </section>
 
-      {/* Stats */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard
-          label="Block Height"
-          value={live.data?.height.toLocaleString() ?? '—'}
-          icon={<IconBlock className="w-4 h-4" />}
+      <section aria-label="Network stats" className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <Stat
+          label="Block height"
+          value={height?.toLocaleString() ?? '—'}
+          sub="Transactions per block"
+          series={txPerBlock}
           accent
+          loading={live.isPending}
         />
-        <StatCard
-          label="Peers"
-          value={stats.data?.peers ?? '—'}
-          icon={<IconNetwork className="w-4 h-4" />}
-        />
-        <StatCard
-          label="DAG Health"
-          value={health}
-          sub={`${dagStats?.blue_blocks ?? '—'} blue / ${dagStats?.red_blocks ?? '—'} red`}
-          icon={<IconDag className="w-4 h-4" />}
-        />
-        <StatCard
+        <Stat
           label="TPS"
-          value={tps}
-          sub={`${dagStats?.total_transactions?.toLocaleString() ?? '—'} total txs`}
-          icon={<IconZap className="w-4 h-4" />}
+          value={stats.data?.tps != null ? stats.data.tps.toFixed(2) : '—'}
+          sub={dag?.total_transactions != null ? `${dag.total_transactions.toLocaleString()} txs total` : 'Last 10 s'}
+          series={tpsSeries}
+          loading={stats.isPending}
         />
+        <Stat
+          label="Block time"
+          value={avgInterval != null ? avgInterval.toFixed(1) : '—'}
+          unit="s"
+          sub="Both streams, recent blocks"
+          series={intervals}
+          loading={live.isPending}
+        />
+        <Stat
+          label="DAG health"
+          value={health != null ? health.toFixed(1) : '—'}
+          unit="% blue"
+          sub={`${stats.data?.peers ?? '—'} ${stats.data?.peers === 1 ? 'peer' : 'peers'} · ${blue ?? '—'} blue / ${red ?? '—'} red`}
+          series={peerSeries}
+          loading={stats.isPending}
+        />
+      </section>
+
+      <div className="grid sm:grid-cols-2 gap-3">
+        <StreamHealthCard stream="A" name="Blake3 PoW" target={10} blocks={live.data?.streamA} />
+        <StreamHealthCard stream="B" name="B3MemHash PoW" target={5} blocks={live.data?.streamB} />
       </div>
 
-      {/* Stream pills */}
-      <div className="grid grid-cols-2 gap-4">
-        {[
-          { label: 'Stream A · Blake3 PoW', data: live.data?.streamA, cls: 'stream-a' },
-          { label: 'Stream B · B3MemHash PoW', data: live.data?.streamB, cls: 'stream-b' },
-        ].map(({ label, data, cls }) => (
-          <div key={label} className="card space-y-2">
-            <div className="flex items-center justify-between">
-              <span className={`text-xs px-2 py-0.5 rounded font-semibold ${cls}`}>{label}</span>
-              <span className="text-xs text-brand-muted">{data?.length ?? 0} recent</span>
-            </div>
-            {data?.slice(0, 3).map(b => (
-              <div key={b.hash} className="flex items-center gap-2 text-sm row-enter">
-                <Link to={`/block/${b.hash}`} className="text-brand-orange hover:text-orange-400 font-mono">
-                  #{hexToDecimal(b.number)}
-                </Link>
-                <span className="text-brand-muted text-xs">{b.transactionCount ?? 0} txs</span>
-              </div>
-            ))}
-            {!data && <p className="text-xs text-brand-muted">Loading…</p>}
-          </div>
-        ))}
-      </div>
-
-      {/* Recent blocks + txs */}
-      <div className="grid lg:grid-cols-2 gap-6">
-        {/* Blocks */}
-        <div className="card space-y-1">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="font-semibold text-white">Latest Blocks</h2>
-            <Link to="/blocks" className="btn-ghost text-xs">View all →</Link>
-          </div>
-          {live.isPending && <Skeleton rows={8} />}
-          {latest?.slice(0, 10).map(b => <BlockRow key={b.hash} block={b} />)}
-        </div>
-
-        {/* Transactions */}
-        <div className="card space-y-1">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="font-semibold text-white">Latest Transactions</h2>
-          </div>
-          {live.isPending && <Skeleton rows={8} />}
-          {recentTxs.length === 0 && !live.isPending && (
-            <p className="text-sm text-brand-muted py-4 text-center">No transactions yet</p>
+      {/* min-w-0: a long hash must truncate, not set the column width. */}
+      <div className="grid lg:grid-cols-2 gap-4 [&>*]:min-w-0">
+        <Panel
+          title="Latest blocks"
+          meta={latest ? `${Math.min(latest.length, LIST_ROWS)} shown` : undefined}
+          actions={<Link to="/blocks" className="text-xs text-gray-300 hover:text-white">View all<span aria-hidden> →</span></Link>}
+          padded={false}
+        >
+          {live.isPending && <SkeletonRows rows={LIST_ROWS} height="h-8" />}
+          {listError && <ListError onRetry={() => void live.refetch()} />}
+          {latest && latest.length === 0 && <EmptyState title="No blocks yet" body="Blocks appear here as soon as a stream produces one." />}
+          {latest && latest.length > 0 && (
+            <ul className="px-2 py-1">{latest.slice(0, LIST_ROWS).map(b => <BlockRow key={b.hash} block={b} />)}</ul>
           )}
-          {recentTxs.map(tx => <TxRow key={tx.hash} tx={tx} />)}
-        </div>
+        </Panel>
+
+        <Panel title="Latest transactions" meta={recentTxs.length ? `from the last ${latest?.length ?? 0} blocks` : undefined} padded={false}>
+          {live.isPending && <SkeletonRows rows={LIST_ROWS} height="h-8" />}
+          {listError && <ListError onRetry={() => void live.refetch()} />}
+          {latest && recentTxs.length === 0 && (
+            <EmptyState title="No recent transactions" body="The latest blocks carry none. Send one from the faucet or Dev Tools to see it here." />
+          )}
+          {recentTxs.length > 0 && <ul className="px-2 py-1">{recentTxs.map(tx => <TxRow key={tx.hash} tx={tx} />)}</ul>}
+        </Panel>
       </div>
     </div>
   )
 }
 
-function Skeleton({ rows }: { rows: number }) {
+function ListError({ onRetry }: { onRetry: () => void }) {
   return (
-    <div className="space-y-3 animate-pulse">
-      {Array.from({ length: rows }).map((_, i) => (
-        <div key={i} className="h-10 bg-brand-border/40 rounded" />
-      ))}
-    </div>
+    <EmptyState
+      tone="error"
+      title="Could not load blocks"
+      body="The node did not answer. The page keeps retrying in the background."
+      action={<Button size="sm" onClick={onRetry}>Retry now</Button>}
+    />
   )
 }

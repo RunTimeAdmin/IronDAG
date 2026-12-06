@@ -1,8 +1,15 @@
-import { useState, type FormEvent } from 'react'
+import { forwardRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { search } from '@/lib/rpc'
+import { IconSearch } from './icons'
 
-export function SearchBar({ compact = false }: { compact?: boolean }) {
+interface Props {
+  compact?: boolean
+  /** Show the "/" shortcut hint. */
+  shortcut?: boolean
+}
+
+export const SearchBar = forwardRef<HTMLInputElement, Props>(function SearchBar({ compact = false, shortcut = false }, ref) {
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -23,34 +30,47 @@ export function SearchBar({ compact = false }: { compact?: boolean }) {
         default:        setError('Nothing found for that query.')
       }
     } catch {
-      setError('RPC error — check connection.')
+      setError('Search failed: the node did not answer.')
     } finally {
       setLoading(false)
     }
   }
 
   return (
-    <form onSubmit={handleSubmit} className="relative w-full">
+    <form onSubmit={handleSubmit} role="search" className="relative w-full">
+      <IconSearch className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-brand-muted pointer-events-none" />
       <input
-        type="text"
+        ref={ref}
+        type="search"
         value={query}
-        onChange={e => setQuery(e.target.value)}
-        placeholder="Search by block hash, tx hash, address, or block number…"
-        className={`w-full bg-brand-card border border-brand-border rounded-xl
-                    text-gray-100 placeholder-brand-muted outline-none
-                    focus:border-brand-orange transition-colors
-                    ${compact ? 'py-2 pl-4 pr-24 text-sm' : 'py-3 pl-5 pr-28'}`}
+        onChange={e => { setQuery(e.target.value); setError('') }}
+        aria-label="Search by block hash, transaction hash, address or block number"
+        aria-invalid={!!error}
+        placeholder={compact ? 'Block, tx hash, address…' : 'Search by block hash, tx hash, address or block number'}
+        className={`w-full bg-brand-dark/70 border border-brand-border rounded-lg text-gray-100
+                    placeholder:text-brand-muted outline-none focus:border-brand-orange/70
+                    focus:bg-brand-dark transition-colors pl-9
+                    ${compact ? 'h-8 pr-10 text-sm' : 'h-11 pr-24'}`}
       />
-      <button
-        type="submit"
-        disabled={loading || !query.trim()}
-        className="absolute right-2 top-1/2 -translate-y-1/2 btn-primary py-1.5 text-sm"
-      >
-        {loading ? '…' : 'Search'}
-      </button>
+      {compact ? (
+        shortcut && !query && (
+          <kbd className="absolute right-2 top-1/2 -translate-y-1/2 font-mono text-[10px] text-brand-muted border border-brand-border rounded px-1.5 py-0.5 pointer-events-none">
+            /
+          </kbd>
+        )
+      ) : (
+        <button
+          type="submit"
+          disabled={loading || !query.trim()}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 btn-primary h-8 py-0 text-sm"
+        >
+          {loading ? '…' : 'Search'}
+        </button>
+      )}
+      {loading && compact && <span className="sr-only" role="status">Searching</span>}
       {error && (
-        <p className="absolute left-0 -bottom-6 text-xs text-red-400">{error}</p>
+        <p role="alert" className="absolute left-0 top-full mt-1 text-xs text-red-300 bg-brand-dark/95 rounded px-1 z-10">{error}</p>
       )}
     </form>
   )
-}
+})

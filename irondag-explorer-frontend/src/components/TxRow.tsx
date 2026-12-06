@@ -1,5 +1,5 @@
 import type { RpcTransaction } from '@/lib/types'
-import { formatIdag, hexToDecimal, shortAddress } from '@/lib/utils'
+import { formatIdag, hexToDecimal } from '@/lib/utils'
 import { HashBadge } from './HashBadge'
 
 interface Props {
@@ -11,36 +11,23 @@ export function TxRow({ tx }: Props) {
   const blockNum = tx.blockNumber ? hexToDecimal(tx.blockNumber) : null
 
   return (
-    <div className="flex items-center gap-3 py-3 border-b border-brand-border last:border-0
-                    hover:bg-white/[0.02] transition-colors px-2 -mx-2 rounded">
-      {/* Tx hash */}
+    <li className="flex items-center gap-3 min-h-9 py-1.5 px-2 rounded-md border-b border-brand-border/60 last:border-0 hover:bg-white/[0.025] transition-colors">
       <div className="flex-1 min-w-0">
-        <HashBadge hash={tx.hash} type="tx" chars={10} />
-        {blockNum !== null && (
-          <p className="text-xs text-brand-muted mt-0.5">Block #{blockNum}</p>
+        <HashBadge hash={tx.hash} type="tx" chars={8} className="!text-xs" />
+        {blockNum !== null && <span className="ml-2 text-[11px] text-brand-muted tnum">#{blockNum}</span>}
+      </div>
+      <div className="text-xs text-gray-400 shrink-0 hidden sm:flex items-center gap-1">
+        <HashBadge hash={tx.from} type="address" chars={4} className="!text-xs !text-gray-300" />
+        <span className="text-brand-faint" aria-label="to">→</span>
+        {tx.to ? (
+          <HashBadge hash={tx.to} type="address" chars={4} className="!text-xs !text-gray-300" />
+        ) : (
+          <span className="text-emerald-300">contract</span>
         )}
       </div>
-
-      {/* From → To */}
-      <div className="text-sm text-gray-400 w-48 shrink-0 hidden sm:block">
-        <span className="text-gray-500">From </span>
-        <HashBadge hash={tx.from} type="address" chars={5} className="!text-gray-300" />
-        {tx.to && (
-          <>
-            <span className="text-gray-600 mx-1">→</span>
-            <HashBadge hash={tx.to} type="address" chars={5} className="!text-gray-300" />
-          </>
-        )}
-        {!tx.to && <span className="text-emerald-400 ml-1">[deploy]</span>}
-      </div>
-
-      {/* Value */}
-      <span className="text-sm font-mono text-right w-32 shrink-0">
+      <span className="text-xs font-mono text-right w-28 shrink-0 tnum">
         {value > 0n ? formatIdag(value, 3) : <span className="text-brand-muted">0</span>}
       </span>
-    </div>
+    </li>
   )
 }
-
-// Unused import guard
-void shortAddress
