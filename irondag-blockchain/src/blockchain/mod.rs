@@ -104,6 +104,15 @@ pub const MAX_BLOCK_GAS: u64 = 30_000_000;
 /// least this times its gas limit, so declared gas always costs something.
 pub const MIN_BASE_FEE_PER_GAS: u128 = 1_000_000_000;
 
+/// The Ed25519 multisig path was never wired to a wallet registry, so it could not
+/// accept anything. Every node refuses multisig transactions with this one error
+/// until a post-quantum multisig design lands.
+fn multisig_unsupported() -> crate::error::BlockchainError {
+    crate::error::BlockchainError::InvalidTransaction(
+        "multisig transactions are not supported; see the post-quantum multisig design".to_string(),
+    )
+}
+
 /// Whether `tx.fee` pays `base_fee` for every unit of gas it declares (consensus rule).
 pub fn covers_base_fee(tx: &Transaction, base_fee: u128) -> bool {
     base_fee
@@ -189,8 +198,6 @@ pub struct Blockchain {
     pub parallel_evm_executor:
         Option<Arc<tokio::sync::RwLock<crate::evm::parallel::ParallelEvmExecutor>>>,
 
-    // Account Abstraction: Wallet registry
-    wallet_registry: Option<Arc<tokio::sync::RwLock<crate::account_abstraction::WalletRegistry>>>,
     /// Consensus rule: when false (the default), only post-quantum signatures
     /// (ML-DSA-65 or SLH-DSA) authorize transactions. ECDSA and Ed25519 are broken
     /// by Shor's algorithm, so they are only accepted when a test or dev chain opts in.
@@ -336,7 +343,6 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
-            wallet_registry: None,
             allow_classical_signatures: false,
             oracle_registry: None,
             price_feed_manager: None,
@@ -393,7 +399,6 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
-            wallet_registry: None,
             allow_classical_signatures: false,
             oracle_registry: None,
             price_feed_manager: None,
@@ -471,7 +476,6 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
-            wallet_registry: None,
             allow_classical_signatures: false,
             oracle_registry: None,
             price_feed_manager: None,
@@ -549,7 +553,6 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             parallel_evm_executor: None,
-            wallet_registry: None,
             allow_classical_signatures: false,
             oracle_registry: None,
             price_feed_manager: None,
@@ -2972,19 +2975,7 @@ impl Blockchain {
                 })?;
         }
 
-        let current_nonce = if let Some(ref wallet_registry) = self.wallet_registry {
-            if let Ok(registry) = wallet_registry.try_read() {
-                if let Some(wallet) = registry.get_wallet(&tx.from) {
-                    wallet.get_nonce()
-                } else {
-                    self.get_nonce(tx.from)
-                }
-            } else {
-                self.get_nonce(tx.from)
-            }
-        } else {
-            self.get_nonce(tx.from)
-        };
+        let current_nonce = self.get_nonce(tx.from);
 
         if tx.nonce != current_nonce {
             if tx.nonce > current_nonce.saturating_add(MAX_NONCE_GAP) {
@@ -2997,23 +2988,6 @@ impl Blockchain {
                 "Invalid nonce: expected {}, got {}",
                 current_nonce, tx.nonce
             )));
-        }
-
-        if let Some(ref wallet_registry) = self.wallet_registry {
-            if let Ok(registry) = wallet_registry.try_read() {
-                if let Some(wallet) = registry.get_wallet(&tx.from) {
-                    if wallet.has_spending_limits() {
-                        if let Some(ref limits) = wallet.config.spending_limits {
-                            let mut limits_check = limits.clone();
-                            if let Err(e) = limits_check.check_limit(tx.value) {
-                                return Err(crate::error::BlockchainError::InvalidTransaction(
-                                    format!("Spending limit exceeded: {}", e),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         let sender_balance = self.get_balance(tx.from);
@@ -3060,228 +3034,17 @@ impl Blockchain {
             }
         }
 
-        // For multi-signature transactions, validate multi-sig instead of single signature
-        if let Some(ref multisig_sigs) = tx.multisig_signatures {
-            // This is a multi-sig transaction - validate multi-sig
-            if let Some(ref wallet_registry) = self.wallet_registry {
-                if let Ok(registry) = wallet_registry.try_read() {
-                    if let Some(wallet) = registry.get_wallet(&tx.from) {
-                        if wallet.is_multisig() {
-                            // Validate multi-sig transaction
-                            match &wallet.wallet_type {
-                                crate::account_abstraction::WalletType::MultiSig {
-                                    signers,
-                                    threshold,
-                                }
-                                | crate::account_abstraction::WalletType::Combined {
-                                    signers,
-                                    threshold,
-                                    ..
-                                } => {
-                                    // Check we have enough signatures
-                                    if multisig_sigs.len() < *threshold as usize {
-                                        return Err(
-                                            crate::error::BlockchainError::InvalidTransaction(
-                                                format!(
-                                                    "Insufficient signatures: need {}, have {}",
-                                                    threshold,
-                                                    multisig_sigs.len()
-                                                ),
-                                            ),
-                                        );
-                                    }
-
-                                    // Check all signers are in expected list
-                                    let signed_by: Vec<Address> =
-                                        multisig_sigs.iter().map(|(addr, _, _)| *addr).collect();
-                                    let signers_set: HashSet<Address> =
-                                        signers.iter().copied().map(Into::into).collect();
-                                    for signer in &signed_by {
-                                        if !signers_set.contains(signer) {
-                                            return Err(
-                                                crate::error::BlockchainError::InvalidTransaction(
-                                                    format!(
-                                                        "Unknown signer: {}",
-                                                        hex::encode(*signer)
-                                                    ),
-                                                ),
-                                            );
-                                        }
-                                    }
-
-                                    // Check for duplicate signers
-                                    use std::collections::HashSet;
-                                    let mut seen = HashSet::new();
-                                    for signer in &signed_by {
-                                        if seen.contains(signer) {
-                                            return Err(
-                                                crate::error::BlockchainError::InvalidTransaction(
-                                                    format!(
-                                                        "Duplicate signer: {}",
-                                                        hex::encode(*signer)
-                                                    ),
-                                                ),
-                                            );
-                                        }
-                                        seen.insert(*signer);
-                                    }
-
-                                    // Verify cryptographic signatures (SEC-001)
-                                    // Each signature in multisig_sigs is (address, signature_bytes, public_key_bytes)
-                                    let mut valid_signatures = 0;
-                                    for (signer_addr, sig_bytes, pub_key_bytes) in
-                                        multisig_sigs.iter()
-                                    {
-                                        // Validate signature length (Ed25519 signatures are 64 bytes)
-                                        if sig_bytes.len() != 64 {
-                                            return Err(crate::error::BlockchainError::InvalidTransaction(
-                                                format!("Invalid signature length for signer {}: expected 64, got {}",
-                                                    hex::encode(signer_addr), sig_bytes.len())
-                                            ));
-                                        }
-
-                                        // Validate public key length (Ed25519 public keys are 32 bytes)
-                                        if pub_key_bytes.len() != 32 {
-                                            return Err(crate::error::BlockchainError::InvalidTransaction(
-                                                format!("Invalid public key length for signer {}: expected 32, got {}",
-                                                    hex::encode(signer_addr), pub_key_bytes.len())
-                                            ));
-                                        }
-
-                                        // Verify the signature cryptographically
-                                        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
-                                        let pub_key_array: [u8; 32] = match pub_key_bytes
-                                            .as_slice()
-                                            .try_into()
-                                        {
-                                            Ok(b) => b,
-                                            Err(_) => return Err(
-                                                crate::error::BlockchainError::InvalidTransaction(
-                                                    format!(
-                                                        "Invalid public key format for signer {}",
-                                                        hex::encode(signer_addr)
-                                                    ),
-                                                ),
-                                            ),
-                                        };
-
-                                        let verifying_key = match VerifyingKey::from_bytes(
-                                            &pub_key_array,
-                                        ) {
-                                            Ok(key) => key,
-                                            Err(_) => return Err(
-                                                crate::error::BlockchainError::InvalidTransaction(
-                                                    format!(
-                                                        "Invalid public key for signer {}",
-                                                        hex::encode(signer_addr)
-                                                    ),
-                                                ),
-                                            ),
-                                        };
-
-                                        let sig_array: [u8; 64] = match sig_bytes
-                                            .as_slice()
-                                            .try_into()
-                                        {
-                                            Ok(b) => b,
-                                            Err(_) => return Err(
-                                                crate::error::BlockchainError::InvalidTransaction(
-                                                    format!(
-                                                        "Invalid signature format for signer {}",
-                                                        hex::encode(signer_addr)
-                                                    ),
-                                                ),
-                                            ),
-                                        };
-
-                                        let signature = match Signature::try_from(&sig_array[..]) {
-                                            Ok(s) => s,
-                                            Err(_) => return Err(
-                                                crate::error::BlockchainError::InvalidTransaction(
-                                                    format!(
-                                                        "Invalid signature for signer {}",
-                                                        hex::encode(signer_addr)
-                                                    ),
-                                                ),
-                                            ),
-                                        };
-
-                                        // Verify signature against transaction hash
-                                        match verifying_key.verify(&tx.hash, &signature) {
-                                            Ok(_) => {
-                                                // Also verify that the public key matches the signer address
-                                                // Address should be last 20 bytes of Keccak256(public_key)
-                                                use crate::types::derive_eth_address;
-                                                let derived_address =
-                                                    derive_eth_address(&pub_key_array);
-
-                                                if derived_address != *signer_addr {
-                                                    return Err(crate::error::BlockchainError::InvalidTransaction(
-                                                        format!("Public key does not match signer address for {}",
-                                                            hex::encode(signer_addr))
-                                                    ));
-                                                }
-
-                                                valid_signatures += 1;
-                                            }
-                                            Err(_) => {
-                                                return Err(crate::error::BlockchainError::InvalidTransaction(
-                                                    format!("Invalid signature for signer {}", hex::encode(signer_addr))
-                                                ));
-                                            }
-                                        }
-                                    }
-
-                                    // Ensure we have at least threshold valid signatures
-                                    if valid_signatures < *threshold as usize {
-                                        return Err(crate::error::BlockchainError::InvalidTransaction(
-                                            format!("Insufficient valid signatures: need {}, have {}",
-                                                threshold, valid_signatures)
-                                        ));
-                                    }
-                                }
-                                _ => {
-                                    return Err(crate::error::BlockchainError::InvalidTransaction(
-                                        "Multi-sig signatures provided but wallet is not multi-sig"
-                                            .to_string(),
-                                    ));
-                                }
-                            }
-                        } else {
-                            return Err(crate::error::BlockchainError::InvalidTransaction(
-                                "Multi-sig signatures provided but wallet is not multi-sig"
-                                    .to_string(),
-                            ));
-                        }
-                    } else {
-                        return Err(crate::error::BlockchainError::InvalidTransaction(
-                            "Multi-sig transaction from non-contract wallet".to_string(),
-                        ));
-                    }
-                } else {
-                    // Registry busy: never fall through to "valid" without checking signatures.
-                    return Err(crate::error::BlockchainError::InvalidTransaction(
-                        "Multi-sig wallet registry unavailable".to_string(),
-                    ));
-                }
-            } else {
-                // No registry means no way to check multi-sig signatures: reject.
-                return Err(crate::error::BlockchainError::InvalidTransaction(
-                    "Multi-sig transactions are not supported on this node".to_string(),
-                ));
-            }
-        } else {
-            // Regular transaction - verify single signature
-            if tx.gas_limit == 0
-                || !tx
-                    .verify_signature_for_consensus(_current_block, self.allow_classical_signatures)
-                    .unwrap_or(false)
-            {
-                return Err(crate::error::BlockchainError::InvalidTransaction(
-                    "Invalid transaction signature".to_string(),
-                ));
-            }
+        if tx.multisig_signatures.is_some() {
+            return Err(multisig_unsupported());
+        }
+        if tx.gas_limit == 0
+            || !tx
+                .verify_signature_for_consensus(_current_block, self.allow_classical_signatures)
+                .unwrap_or(false)
+        {
+            return Err(crate::error::BlockchainError::InvalidTransaction(
+                "Invalid transaction signature".to_string(),
+            ));
         }
 
         // Reject zero-fee transactions (prevent block space abuse)
@@ -3343,25 +3106,7 @@ impl Blockchain {
         }
 
         // Check nonce (must be exactly equal to current nonce for strict sequential ordering)
-        // For contract wallets, use wallet nonce; for EOA, use account nonce
-        let current_nonce = if let Some(ref wallet_registry) = self.wallet_registry {
-            // Check if sender is a contract wallet
-            // Note: Using try_read() for non-blocking access in sync context
-            // In production, this would be handled differently (async validation or sync registry)
-            if let Ok(registry) = wallet_registry.try_read() {
-                if let Some(wallet) = registry.get_wallet(&tx.from) {
-                    wallet.get_nonce() // Use wallet nonce
-                } else {
-                    self.get_nonce(tx.from) // Use account nonce for EOA
-                }
-            } else {
-                // If we can't acquire the lock, fall back to account nonce
-                // This is a temporary solution - in production, validation should be async
-                self.get_nonce(tx.from)
-            }
-        } else {
-            self.get_nonce(tx.from) // Fallback to account nonce if no registry
-        };
+        let current_nonce = self.get_nonce(tx.from);
 
         if tx.nonce != current_nonce {
             // Reject nonces too far in the future (nonce gap protection for mempool)
@@ -3375,26 +3120,6 @@ impl Blockchain {
                 "Invalid nonce: expected {}, got {}",
                 current_nonce, tx.nonce
             )));
-        }
-
-        // For contract wallets, check spending limits if applicable
-        if let Some(ref wallet_registry) = self.wallet_registry {
-            if let Ok(registry) = wallet_registry.try_read() {
-                if let Some(wallet) = registry.get_wallet(&tx.from) {
-                    if wallet.has_spending_limits() {
-                        // Check spending limits
-                        if let Some(ref limits) = wallet.config.spending_limits {
-                            // Clone limits to allow mutation
-                            let mut limits_check = limits.clone();
-                            if let Err(e) = limits_check.check_limit(tx.value) {
-                                return Err(crate::error::BlockchainError::InvalidTransaction(
-                                    format!("Spending limit exceeded: {}", e),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         // Check balance: For gasless transactions, sponsor pays fee; sender pays value
@@ -3660,34 +3385,7 @@ impl Blockchain {
         }
 
         // Update nonce (transaction was already validated to have correct nonce)
-        // For contract wallets, update wallet nonce; for EOA, update account nonce
-        let mut wallet_nonce_updated = false;
-        if let Some(ref wallet_registry) = self.wallet_registry {
-            if let Ok(mut registry) = wallet_registry.try_write() {
-                if registry.is_contract_wallet(&tx.from) {
-                    // Update wallet nonce
-                    if let Err(e) = registry.update_wallet_nonce(&tx.from) {
-                        return Err(crate::error::BlockchainError::InvalidTransaction(format!(
-                            "Failed to update wallet nonce: {}",
-                            e
-                        )));
-                    }
-
-                    // Update spending limits if applicable
-                    if let Some(wallet) = registry.get_wallet_mut(&tx.from) {
-                        if wallet.has_spending_limits() {
-                            if let Some(ref mut limits) = wallet.config.spending_limits {
-                                limits.record_spending(tx.value);
-                            }
-                        }
-                    }
-                    wallet_nonce_updated = true;
-                }
-            }
-        }
-        if !wallet_nonce_updated {
-            self.with_overlay(|o| o.nonces.insert(tx.from, new_nonce));
-        }
+        self.with_overlay(|o| o.nonces.insert(tx.from, new_nonce));
 
         // Receipt for native transfer (21,000 gas, no logs)
         let receipt = TxReceipt {
@@ -3758,16 +3456,11 @@ impl Blockchain {
     /// Rejects anything a block containing it would be rejected for, before it is relayed
     /// or offered to miners.
     pub fn precheck_transaction(&self, tx: &Transaction) -> crate::error::BlockchainResult<()> {
-        if tx.multisig_signatures.is_some() && self.wallet_registry.is_none() {
-            return Err(crate::error::BlockchainError::InvalidTransaction(
-                "Multi-sig transactions are not supported on this node".to_string(),
-            ));
+        if tx.multisig_signatures.is_some() {
+            return Err(multisig_unsupported());
         }
         #[cfg(feature = "privacy")]
         if tx.privacy_data.is_some() {
-            return Ok(());
-        }
-        if tx.multisig_signatures.is_some() {
             return Ok(());
         }
         // Height 1: a mempool transaction is never a genesis system transaction.

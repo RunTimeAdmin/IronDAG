@@ -483,8 +483,6 @@ pub struct RpcServer {
     reputation_manager: Option<Arc<tokio::sync::RwLock<crate::reputation::ReputationManager>>>,
     /// Wallet registry for account abstraction
     wallet_registry: Option<Arc<tokio::sync::RwLock<crate::account_abstraction::WalletRegistry>>>,
-    /// Multi-signature manager for pending transactions
-    multisig_manager: Option<Arc<tokio::sync::RwLock<crate::account_abstraction::MultiSigManager>>>,
     /// Social recovery manager for wallet recovery
     social_recovery_manager:
         Option<Arc<tokio::sync::RwLock<crate::account_abstraction::SocialRecoveryManager>>>,
@@ -613,7 +611,6 @@ impl RpcServer {
             node_registry: None,
             reputation_manager: None,
             wallet_registry: None,
-            multisig_manager: None,
             social_recovery_manager: None,
             batch_manager: None,
             parallel_evm_executor: None,
@@ -718,7 +715,6 @@ impl RpcServer {
             node_registry: None,
             reputation_manager: None,
             wallet_registry: None,
-            multisig_manager: None,
             social_recovery_manager: None,
             batch_manager: None,
             parallel_evm_executor: None,
@@ -807,7 +803,6 @@ impl RpcServer {
             node_registry: None,
             reputation_manager: None,
             wallet_registry: None,
-            multisig_manager: None,
             social_recovery_manager: None,
             batch_manager: None,
             parallel_evm_executor: None,
@@ -908,7 +903,6 @@ impl RpcServer {
             node_registry: None,
             reputation_manager: None,
             wallet_registry: None,
-            multisig_manager: None,
             social_recovery_manager: None,
             batch_manager: None,
             parallel_evm_executor: None,
@@ -1677,21 +1671,16 @@ impl RpcServer {
             "irondag_getOwnerWallets" => self.irondag_get_owner_wallets(request.params).await,
             "irondag_isContractWallet" => self.irondag_is_contract_wallet(request.params).await,
             // Multi-Signature Operations
-            "irondag_createMultisigTransaction" => {
-                self.irondag_create_multisig_transaction(request.params)
-                    .await
-            }
-            "irondag_addMultisigSignature" => {
-                self.irondag_add_multisig_signature(request.params).await
-            }
-            "irondag_getPendingMultisigTransactions" => {
-                self.irondag_get_pending_multisig_transactions(request.params)
-                    .await
-            }
-            "irondag_validateMultisigTransaction" => {
-                self.irondag_validate_multisig_transaction(request.params)
-                    .await
-            }
+            // Removed: the Ed25519 multisig path was never wired to consensus, and
+            // consensus refuses multisig transactions until a post-quantum design lands.
+            "irondag_createMultisigTransaction"
+            | "irondag_addMultisigSignature"
+            | "irondag_getPendingMultisigTransactions"
+            | "irondag_validateMultisigTransaction" => Err(JsonRpcError {
+                code: -32601,
+                message: "Multisig is not supported pending a post-quantum design".to_string(),
+                data: None,
+            }),
             // Social Recovery Operations
             "irondag_initiateRecovery" => self.irondag_initiate_recovery(request.params).await,
             "irondag_approveRecovery" => self.irondag_approve_recovery(request.params).await,
@@ -6829,14 +6818,6 @@ impl RpcServer {
         self.wallet_registry = Some(wallet_registry);
     }
 
-    /// Set multi-signature manager
-    pub fn with_multisig_manager(
-        &mut self,
-        multisig_manager: Arc<tokio::sync::RwLock<crate::account_abstraction::MultiSigManager>>,
-    ) {
-        self.multisig_manager = Some(multisig_manager);
-    }
-
     /// Set social recovery manager
     pub fn with_social_recovery_manager(
         &mut self,
@@ -7220,321 +7201,6 @@ impl RpcServer {
             "address": format!("0x{}", hex::encode(address)),
             "isContractWallet": is_wallet,
         }))
-    }
-
-    /// irondag_createMultisigTransaction - Create a new multi-signature transaction
-    async fn irondag_create_multisig_transaction(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let wallet_registry = self.wallet_registry.as_ref().ok_or_else(|| JsonRpcError {
-            code: -32603,
-            message: "Wallet registry not available".to_string(),
-            data: None,
-        })?;
-
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let obj = params.as_object().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Params must be an object".to_string(),
-            data: None,
-        })?;
-
-        let wallet_address = parse_address(
-            obj.get("walletAddress")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| JsonRpcError {
-                    code: -32602,
-                    message: "Missing 'walletAddress'".to_string(),
-                    data: None,
-                })?,
-        )?;
-
-        // Verify wallet exists and is multi-sig
-        let registry = wallet_registry.read().await;
-        let wallet = registry
-            .get_wallet(&wallet_address)
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Wallet not found".to_string(),
-                data: None,
-            })?;
-
-        if !wallet.is_multisig() {
-            return Err(JsonRpcError {
-                code: -32602,
-                message: "Wallet is not a multi-signature wallet".to_string(),
-                data: None,
-            });
-        }
-
-        // Get signers and threshold from wallet
-        let (signers, threshold) = match &wallet.wallet_type {
-            crate::account_abstraction::WalletType::MultiSig { signers, threshold } => {
-                (signers.clone(), *threshold)
-            }
-            crate::account_abstraction::WalletType::Combined {
-                signers, threshold, ..
-            } => (signers.clone(), *threshold),
-            _ => {
-                return Err(JsonRpcError {
-                    code: -32602,
-                    message: "Wallet is not a multi-signature wallet".to_string(),
-                    data: None,
-                });
-            }
-        };
-
-        // Parse transaction fields
-        let to =
-            parse_address(
-                obj.get("to")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| JsonRpcError {
-                        code: -32602,
-                        message: "Missing 'to' address".to_string(),
-                        data: None,
-                    })?,
-            )?;
-
-        let value = obj
-            .get("value")
-            .and_then(|v| v.as_str())
-            .map(|s| parse_hex_u128(s))
-            .transpose()?
-            .unwrap_or(0);
-
-        let fee = obj
-            .get("fee")
-            .and_then(|v| v.as_str())
-            .map(|s| parse_hex_u128(s))
-            .transpose()?
-            .unwrap_or(0);
-
-        let nonce = wallet.get_nonce();
-
-        // Create transaction
-        let tx = crate::blockchain::Transaction::new(wallet_address, to, value, fee, nonce);
-
-        // Clone signers for JSON response (before moving into MultiSigTransaction)
-        let signers_for_json: Vec<String> = signers
-            .iter()
-            .map(|s| format!("0x{}", hex::encode(s)))
-            .collect();
-
-        // Create multi-sig transaction
-        use crate::account_abstraction::MultiSigTransaction;
-        let multisig_tx = MultiSigTransaction::new(wallet_address, tx, signers, threshold)
-            .map_err(|e| JsonRpcError {
-                code: -32603,
-                message: format!("Failed to create multi-sig transaction: {}", e),
-                data: None,
-            })?;
-
-        Ok(json!({
-            "walletAddress": format!("0x{}", hex::encode(wallet_address)),
-            "transactionHash": format!("0x{}", hex::encode(multisig_tx.transaction.hash)),
-            "threshold": threshold,
-            "signaturesRequired": threshold,
-            "signaturesCollected": 0,
-            "expectedSigners": signers_for_json,
-            "message": "Multi-sig transaction created. Add signatures using irondag_addMultisigSignature"
-        }))
-    }
-
-    /// irondag_addMultisigSignature - Add a signature to a multi-sig transaction
-    async fn irondag_add_multisig_signature(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let multisig_manager = self.multisig_manager.as_ref().ok_or_else(|| JsonRpcError {
-            code: -32603,
-            message: "Multi-sig manager not available".to_string(),
-            data: None,
-        })?;
-
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let obj = params.as_object().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Params must be an object".to_string(),
-            data: None,
-        })?;
-
-        let wallet_address = parse_address(
-            obj.get("walletAddress")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| JsonRpcError {
-                    code: -32602,
-                    message: "Missing 'walletAddress'".to_string(),
-                    data: None,
-                })?,
-        )?;
-
-        let tx_hash = parse_hash(
-            obj.get("transactionHash")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| JsonRpcError {
-                    code: -32602,
-                    message: "Missing 'transactionHash'".to_string(),
-                    data: None,
-                })?,
-        )?;
-
-        let signer =
-            parse_address(obj.get("signer").and_then(|v| v.as_str()).ok_or_else(|| {
-                JsonRpcError {
-                    code: -32602,
-                    message: "Missing 'signer' address".to_string(),
-                    data: None,
-                }
-            })?)?;
-
-        let signature_hex = obj
-            .get("signature")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing 'signature'".to_string(),
-                data: None,
-            })?;
-
-        let signature = hex::decode(signature_hex.strip_prefix("0x").unwrap_or(signature_hex))
-            .map_err(|_| JsonRpcError {
-                code: -32602,
-                message: "Invalid signature format".to_string(),
-                data: None,
-            })?;
-
-        let public_key_hex = obj
-            .get("publicKey")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing 'publicKey'".to_string(),
-                data: None,
-            })?;
-
-        let public_key = hex::decode(public_key_hex.strip_prefix("0x").unwrap_or(public_key_hex))
-            .map_err(|_| JsonRpcError {
-            code: -32602,
-            message: "Invalid public key format".to_string(),
-            data: None,
-        })?;
-
-        // Add signature to pending transaction
-        let mut manager = multisig_manager.write().await;
-        match manager.add_signature_to_pending(
-            &wallet_address,
-            &tx_hash,
-            signer.0,
-            signature,
-            public_key,
-        ) {
-            Ok(_) => {
-                // Get updated transaction
-                let pending = manager.get_pending_transactions(&wallet_address);
-                let tx = pending
-                    .iter()
-                    .find(|t| t.transaction.hash == tx_hash)
-                    .ok_or_else(|| JsonRpcError {
-                        code: -32602,
-                        message: "Transaction not found".to_string(),
-                        data: None,
-                    })?;
-
-                Ok(json!({
-                    "walletAddress": format!("0x{}", hex::encode(wallet_address)),
-                    "transactionHash": format!("0x{}", hex::encode(tx_hash)),
-                    "signaturesCollected": tx.signature_count(),
-                    "signaturesRequired": tx.threshold,
-                    "isReady": tx.is_ready(),
-                    "signedBy": tx.signed_by().iter().map(|s| format!("0x{}", hex::encode(s))).collect::<Vec<_>>(),
-                    "pendingSigners": tx.pending_signers().iter().map(|s| format!("0x{}", hex::encode(s))).collect::<Vec<_>>(),
-                    "message": if tx.is_ready() { "Transaction ready to execute" } else { "More signatures needed" }
-                }))
-            }
-            Err(e) => Err(JsonRpcError {
-                code: -32603,
-                message: format!("Failed to add signature: {}", e),
-                data: None,
-            }),
-        }
-    }
-
-    /// irondag_getPendingMultisigTransactions - Get pending multi-sig transactions for a wallet
-    async fn irondag_get_pending_multisig_transactions(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let multisig_manager = self.multisig_manager.as_ref().ok_or_else(|| JsonRpcError {
-            code: -32603,
-            message: "Multi-sig manager not available".to_string(),
-            data: None,
-        })?;
-
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let wallet_address = parse_address(
-            params
-                .as_array()
-                .and_then(|arr| arr.get(0))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| JsonRpcError {
-                    code: -32602,
-                    message: "Missing wallet address".to_string(),
-                    data: None,
-                })?,
-        )?;
-
-        let manager = multisig_manager.read().await;
-        let pending = manager.get_pending_transactions(&wallet_address);
-
-        let transactions_json: Vec<Value> = pending.iter().map(|tx| {
-            json!({
-                "transactionHash": format!("0x{}", hex::encode(tx.transaction.hash)),
-                "to": format!("0x{}", hex::encode(tx.transaction.to)),
-                "value": format!("0x{:x}", tx.transaction.value),
-                "fee": format!("0x{:x}", tx.transaction.fee),
-                "nonce": format!("0x{:x}", tx.transaction.nonce),
-                "signaturesCollected": tx.signature_count(),
-                "signaturesRequired": tx.threshold,
-                "isReady": tx.is_ready(),
-                "signedBy": tx.signed_by().iter().map(|s| format!("0x{}", hex::encode(s))).collect::<Vec<_>>(),
-                "pendingSigners": tx.pending_signers().iter().map(|s| format!("0x{}", hex::encode(s))).collect::<Vec<_>>(),
-            })
-        }).collect();
-
-        Ok(json!({
-            "walletAddress": format!("0x{}", hex::encode(wallet_address)),
-            "pendingTransactions": transactions_json,
-            "count": transactions_json.len(),
-        }))
-    }
-
-    /// irondag_validateMultisigTransaction - Validate a multi-sig transaction
-    async fn irondag_validate_multisig_transaction(
-        &self,
-        _params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        Err(JsonRpcError {
-            code: -32601,
-            message: "irondag_validateMultisigTransaction is not available in this version (planned for V2)".to_string(),
-            data: None,
-        })
     }
 
     /// irondag_initiateRecovery - Initiate wallet recovery process
