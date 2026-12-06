@@ -1,0 +1,7 @@
+# Actions are pinned to commit SHAs; this opens a PR when a pinned tag moves.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
