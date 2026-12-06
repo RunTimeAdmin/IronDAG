@@ -9,11 +9,12 @@ Fork choice ranks blocks by "work": a block's work is its heaviest parent's work
 | | Stream A (Blake3) | Stream B (B3MemHash) |
 |---|---|---|
 | Cost per hash, measured (debug build, this PC) | 1.56 µs | 45.2 ms |
-| Cost ratio | 1 | about 29,000 |
+| Cost per hash, measured (release build, VPS, 1 core) | 0.28 to 0.32 µs | 8.7 to 9.2 ms |
+| Cost ratio (release, VPS) | 1 | about 31,000 (28,500 to 31,800) |
 | Target block time | 10 s | 5 s |
 | Reward per second | 5 IDAG | 5 IDAG |
 
-The ratio is from a debug build, which slows Blake3 far more than B3MemHash; `pow.rs` cites 8.8 ms per B3MemHash hash on the VPS. The release ratio is **uncertain** and must be measured before any constant is chosen. Whatever its exact value, it is in the thousands, so one Stream A block outweighs thousands of Stream B blocks and Stream B adds almost nothing to fork choice (**verified** from the formulas).
+The release ratio was measured on 2026-12-06 (main `b2a077b`) with `examples/pow_ratio.rs`, which times the miner's own loop (`pow::mine_block`) for each stream at a difficulty no hash meets, single-threaded. Three rounds each on packrai-vps and archipelago-standby (both AMD EPYC 9354P, one core per container) gave 28,500 to 31,800, so about 31,000 (**measured**). This is honest CPU cost on one machine type, not attacker cost; see open question 1. Whatever its exact value, it is in the tens of thousands, so one Stream A block outweighs thousands of Stream B blocks and Stream B adds almost nothing to fork choice (**verified** from the formulas).
 
 **Seen on the 3-node run across real hosts (2026-12-05, PR #36 build, 22 minutes).** packrai-vps switched branches 112 times, undoing 732 blocks but applying only 537. Single switches looked like "undo 14, apply 1" and "undo 25, apply 4"; the largest undid 43 blocks (merge sets included, not selected-chain depth). All three nodes made the same switches at the same moments, so they agree; this is churn, not divergence.
 
@@ -21,6 +22,8 @@ The ratio is from a debug build, which slows Blake3 far more than B3MemHash; `po
 - 22 minutes is about 132 Stream A blocks, against 112 switches: about one switch per Stream A block.
 - 43 undone blocks is roughly 2.4 minutes of template age, the tail of that distribution.
 - Undone blocks come back through later extensions, which are not counted as switches, so undo exceeds apply.
+
+**After step 1 (2026-12-06, main `b2a077b`, 24 minutes, same hosts).** With Stream A rebuilding its template every 2 s (PR #40), each node switched branches 30 or 31 times (112 before), undid 51 to 63 blocks in total (about 730 before) while applying 56 to 69, and the largest switch undid 4 to 12 blocks (43 before). Switches per mined Stream A block fell from about 0.53 (112 of 213) to about 0.15 (30 of 197). Undo is now below apply, so the stale-template explanation above fits (**measured**). The remaining switches are the race between blocks found at nearly the same time; Fork 1 is still needed because Stream B still barely counts.
 
 `transition()` and `merge_set()` behave as designed: undo covers everything applied after the fork, apply covers only what the new branch adds, so "undo much larger than apply" is what a winner with a stale past looks like.
 
@@ -128,7 +131,7 @@ B and E are not recommended. Revisit E only if K is shown to drift in practice.
 
 ## 7. Open questions
 
-1. K: measured how, on which hardware, by whom, and how often re-checked?
+1. K: honest CPU cost is measured (about 31,000, section 1; rerun `cargo run --release --example pow_ratio` on the target hardware). Still open: whether K should follow that or a guess at attacker cost (B3MemHash is not memory-hard, D7), and how often to re-check.
 2. Should the weight follow cost or reward share? Both streams emit 5 IDAG/s, which matches cost only if miners split spending evenly.
 3. Merge depth bound and merge set limit: decided, 200 block numbers and 100 blocks. The depth rule is stricter than `MAX_PARENT_AGE` (100,000), which is left in place but no longer binds.
 4. Pruning: with `blue_work` in the header, how does a node validate it for blocks near the retained-window edge?
