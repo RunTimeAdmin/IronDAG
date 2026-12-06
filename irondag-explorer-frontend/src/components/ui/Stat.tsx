@@ -33,8 +33,8 @@ export function Stat({ label, value, unit, sub, series, trend, accent, loading }
           {unit && <span className="ml-1.5 text-xs text-brand-muted font-sans">{unit}</span>}
         </p>
       )}
-      <div className="mt-2 flex items-end justify-between gap-3 min-h-[20px]">
-        <span className="text-xs text-brand-muted truncate">{sub}</span>
+      <div className="mt-2 flex flex-wrap items-end justify-between gap-x-3 gap-y-1 min-h-[20px]">
+        <span className="min-w-0 text-xs leading-snug text-brand-muted">{sub}</span>
         {series && series.length > 1 && <Sparkline values={series} accent={accent} />}
       </div>
     </div>

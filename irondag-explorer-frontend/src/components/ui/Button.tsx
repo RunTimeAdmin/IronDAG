@@ -25,7 +25,8 @@ export const Button = forwardRef<HTMLButtonElement, Props>(function Button(
   { variant = 'ghost', size = 'md', pressed, className = '', type = 'button', ...rest },
   ref,
 ) {
-  const on = pressed ? 'bg-brand-orange/10 text-white border-brand-orange/50' : ''
+  // Pressed is neutral: orange is kept for the one primary action and the selection.
+  const on = pressed ? 'bg-white/[0.07] text-white border-white/25' : ''
   return (
     <button
       ref={ref}

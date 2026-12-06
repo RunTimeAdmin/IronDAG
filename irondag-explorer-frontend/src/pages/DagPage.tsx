@@ -148,7 +148,7 @@ export function DagPage() {
         {overlay && <div className="absolute inset-0 z-10 grid place-items-center">{overlay}</div>}
         {node && view === 'graph' && <DagDetailPanel node={node} layout={layout} onSelect={select} />}
         {data.synthetic && (
-          <span className="absolute left-3 top-3 z-10 rounded bg-amber-400/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">synthetic data</span>
+          <span className="absolute left-3 top-8 z-10 rounded bg-amber-400/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">synthetic data</span>
         )}
       </div>
     </div>

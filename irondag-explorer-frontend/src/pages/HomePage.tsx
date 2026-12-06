@@ -106,7 +106,7 @@ export function HomePage() {
           label="DAG health"
           value={health != null ? health.toFixed(1) : '—'}
           unit="% blue"
-          sub={`${stats.data?.peers ?? '—'} peers · ${blue ?? '—'} blue / ${red ?? '—'} red`}
+          sub={`${stats.data?.peers ?? '—'} ${stats.data?.peers === 1 ? 'peer' : 'peers'} · ${blue ?? '—'} blue / ${red ?? '—'} red`}
           series={peerSeries}
           loading={stats.isPending}
         />
@@ -117,7 +117,8 @@ export function HomePage() {
         <StreamHealthCard stream="B" name="B3MemHash PoW" target={5} blocks={live.data?.streamB} />
       </div>
 
-      <div className="grid lg:grid-cols-2 gap-4">
+      {/* min-w-0: a long hash must truncate, not set the column width. */}
+      <div className="grid lg:grid-cols-2 gap-4 [&>*]:min-w-0">
         <Panel
           title="Latest blocks"
           meta={latest ? `${Math.min(latest.length, LIST_ROWS)} shown` : undefined}

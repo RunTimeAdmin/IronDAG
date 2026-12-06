@@ -84,9 +84,9 @@ export function DevToolsPage() {
             ['Symbol',       'IDAG'],
             ['RPC URL',      'https://explorer.irondag.io/rpc'],
           ].map(([k, v]) => (
-            <div key={k} className="flex gap-2">
+            <div key={k} className="flex gap-2 min-w-0">
               <span className="text-brand-muted w-32 shrink-0">{k}:</span>
-              <span className="font-mono text-white">{v}</span>
+              <span className="font-mono text-white min-w-0 break-all">{v}</span>
             </div>
           ))}
         </div>

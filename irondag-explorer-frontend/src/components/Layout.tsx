@@ -12,9 +12,9 @@ const NAV = [
 ]
 
 function navClass({ isActive }: { isActive: boolean }) {
-  return `relative h-12 inline-flex items-center px-3 text-sm transition-colors ${
+  return `relative h-12 inline-flex items-center px-2.5 lg:px-3 text-sm whitespace-nowrap transition-colors ${
     isActive
-      ? 'text-white after:absolute after:inset-x-3 after:bottom-0 after:h-[2px] after:rounded-full after:bg-brand-orange'
+      ? 'text-white after:absolute after:inset-x-2.5 lg:after:inset-x-3 after:bottom-0 after:h-[2px] after:rounded-full after:bg-brand-orange'
       : 'text-brand-muted hover:text-gray-100'
   }`
 }

@@ -39,7 +39,8 @@
            hover:border-brand-muted px-3 py-1.5 rounded-lg text-sm transition-colors;
   }
   .hash {
-    @apply font-mono text-brand-orange hover:text-[#FF8A3D]
+    /* Neutral at rest so block numbers and actions keep the accent; orange on hover. */
+    @apply font-mono text-slate-300 hover:text-brand-orange
            transition-colors cursor-pointer truncate;
   }
   .label {

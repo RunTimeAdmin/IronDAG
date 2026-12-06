@@ -101,13 +101,14 @@ export function drawScene(ctx: CanvasRenderingContext2D, scene: Scene, cache: Re
   const n0 = Math.floor(left / GEOM.COL / step) * step
   ctx.beginPath()
   ctx.font = `10px ${MONO}`
-  ctx.textBaseline = 'bottom'
+  ctx.textBaseline = 'top'
   ctx.fillStyle = 'rgba(113,134,163,0.75)'
   for (let n = n0; n * GEOM.COL <= right; n += step) {
     const x = Math.round(sx(n * GEOM.COL)) + 0.5
     ctx.moveTo(x, 0)
     ctx.lineTo(x, height)
-    ctx.fillText(`#${n}`, x + 4, height - 6)
+    // Along the top edge, clear of the legend and minimap at the bottom.
+    ctx.fillText(`#${n}`, x + 4, 6)
   }
   ctx.strokeStyle = 'rgba(148,163,184,0.06)'
   ctx.lineWidth = 1

@@ -47,7 +47,7 @@ export function DagHud(p: Props) {
           onChange={p.onPerStream}
           options={WINDOWS.map(n => ({ value: n, label: String(n) }))}
         />
-        <div className="flex items-center gap-1" role="group" aria-label="Streams shown">
+        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Streams shown">
           {STREAMS.map(s => (
             <Button
               key={s}
