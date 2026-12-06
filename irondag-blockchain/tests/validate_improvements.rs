@@ -5,6 +5,14 @@ use irondag::blockchain::{Block, BlockHeader, Transaction};
 use irondag::pow;
 use irondag::types::{Address, Hash, StreamType};
 
+/// The header with the work `chain` derives for its parents committed (Fork 1).
+fn with_work(chain: &irondag::blockchain::Blockchain, mut header: BlockHeader) -> BlockHeader {
+    header.cumulative_work = chain
+        .expected_cumulative_work(&header.parent_hashes, header.stream_type, header.difficulty)
+        .expect("parents known");
+    header
+}
+
 /// The LWMA difficulty adjustment converges to the target block time for a constant
 /// hashrate, starting from the initial difficulty. Solve times are the expected
 /// values (difficulty / hashrate), so the run is deterministic.
@@ -72,7 +80,7 @@ async fn sec_001_invalid_signature_rejected() {
     // Create a block with the invalid transaction on the real genesis block, so the
     // signature (not an unknown parent) is what gets it rejected
     let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-    let block = Block::new(header, vec![tx]);
+    let block = Block::new(with_work(&blockchain, header), vec![tx]);
 
     // Attempt to add the block - should fail due to invalid signature
     let result = blockchain.add_block(block).await;
@@ -128,7 +136,7 @@ async fn sec_003_empty_signature_returns_error() {
 
     // Create a block with the empty signature transaction on the real genesis block
     let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-    let block = Block::new(header, vec![tx]);
+    let block = Block::new(with_work(&blockchain, header), vec![tx]);
 
     // Attempt to add the block - should fail due to empty signature
     let result = blockchain.add_block(block).await;
@@ -159,7 +167,7 @@ async fn sec_003_empty_signature_returns_error() {
         4,
         1_000_000_000,
     );
-    let block2 = Block::new(header2, vec![tx2]);
+    let block2 = Block::new(with_work(&blockchain2, header2), vec![tx2]);
 
     let result2 = blockchain2.add_block(block2).await;
     assert!(

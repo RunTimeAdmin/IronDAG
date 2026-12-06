@@ -77,8 +77,16 @@ async fn test_multi_shard_workflow() {
                 .unwrap_or(Hash::zero());
 
             // Create block with transactions
-            let header =
+            let mut header =
                 BlockHeader::new(vec![parent_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
+            // Fork 1: the header commits the work of the block's past.
+            if let Some(work) = blockchain.read().await.expected_cumulative_work(
+                &[parent_hash],
+                StreamType::StreamA,
+                4,
+            ) {
+                header.cumulative_work = work;
+            }
             let block = Block::new(header, txs);
             let _ = blockchain.write().await.add_block(block).await;
         }
@@ -168,13 +176,19 @@ async fn test_shard_consensus_coordination() {
 
         // Then create and process additional blocks with proper parent hash
         for block_num in 1..4 {
-            let header = BlockHeader::new(
+            let mut header = BlockHeader::new(
                 vec![genesis_hash],
                 block_num as u64,
                 StreamType::StreamA,
                 4,
                 1_000_000_000,
             );
+            // Fork 1: the header commits the work of the block's past.
+            header.cumulative_work = blockchain
+                .read()
+                .await
+                .expected_cumulative_work(&[genesis_hash], StreamType::StreamA, 4)
+                .expect("genesis known");
             let block = Block::new(header, vec![]);
             blockchain.write().await.add_block(block).await.unwrap();
         }

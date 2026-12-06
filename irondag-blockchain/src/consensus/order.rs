@@ -331,6 +331,14 @@ impl CanonicalDag {
         self.work.get(hash).copied()
     }
 
+    /// The work a block with this header would have in this set
+    /// (`cumulative_work`), which is what its header must commit (Fork 1). It
+    /// depends only on the block's past, so blocks that arrive later do not change
+    /// it. `insert` gives the block the same work.
+    pub fn work_for(&self, node: &DagNode) -> u128 {
+        cumulative_work(self, node)
+    }
+
     /// Score (longest parent path, counting the block) of a block in this set.
     pub fn score(&self, hash: &Hash) -> Option<u64> {
         self.score.get(hash).copied()

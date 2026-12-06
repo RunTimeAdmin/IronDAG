@@ -43,6 +43,12 @@ pub enum BlockchainError {
     #[error("Branch switch refused: {0}")]
     ReorgRefused(String),
 
+    /// A block whose header commits a cumulative work other than the work of its
+    /// past under the Fork 1 rule (`Blockchain::expected_cumulative_work`). Every
+    /// node computes the same value, so the block is invalid for all of them.
+    #[error("Block commits cumulative work {declared}, consensus requires {expected}")]
+    UnexpectedCumulativeWork { declared: u128, expected: u128 },
+
     #[error("Validation error: {0}")]
     Validation(String),
 

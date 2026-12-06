@@ -22,6 +22,10 @@ fn linear_chain(dir: &std::path::Path, len: u64) -> (Blockchain, Vec<Hash>) {
             1_000_000_000,
         );
         header.timestamp = start + number;
+        // Fork 1: the header commits the work of the block's past.
+        header.cumulative_work = chain
+            .expected_cumulative_work(&header.parent_hashes, header.stream_type, header.difficulty)
+            .expect("parents known");
         let block = Block::new(header, vec![]);
         let hash = block.hash;
         futures::executor::block_on(chain.add_block(block)).unwrap();

@@ -136,14 +136,21 @@ B and E are not recommended. Revisit E only if K is shown to drift in practice.
 - Cost: the walk covers the merge set and the selected parent's past down to the lowest score it meets. For a block that passed the merge bounds that is at most `MERGE_DEPTH` scores and `MERGE_SET_LIMIT` merged blocks; a block on one parent costs one step.
 - The section 8 test is `stale_stream_a_block_loses_to_newer_stream_b_blocks` in `order.rs`. The equivalence test now runs on random DAGs with both streams, merges and two arrival orders.
 
-Left for Fork 1: commit the work in the block header and validate it (open question 4 with it), then the live 3-node rerun. Left for Fork 2: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
+**Status (Fork 1 step 2, 2026-12-06).** Landed: the work is committed in the block header and validated.
+- `BlockHeader.cumulative_work` (u128) holds the block's work under the step 1 rule. The proof-of-work hash (`pow::pow_preimage`), the signed header (`calculate_signing_hash`) and the header hash all cover it, so changing it breaks the work and the signature. Every block hash changes, genesis included, and data written before the fork does not load.
+- The miner sets the field when it builds a template, from `Blockchain::expected_cumulative_work` for the chosen parents, the stream and the difficulty.
+- Every accept path (mined locally, gossip, sync, shards) ends in `Blockchain::accept_block`. Once the parents are known and the merge bounds pass, it computes the work over `CanonicalDag` and refuses a block whose header says anything else (`BlockchainError::UnexpectedCumulativeWork`). That happens before the block enters the DAG, is executed or is stored, so a refused block never moves the best tip. Genesis is checked like any other block: its work is its own work.
+- Fork choice still reads the work computed when the block is inserted, which the check has just shown equal to the header. Reading the header field instead would remove no code.
+- GhostDAG's rebuild paths (`update_blue_set`, `rebuild_from_scratch`, and a start without a checkpoint) now score blocks parents first, the score `CanonicalDag` gives. They used to score in BFS order, so a block reached first through a short path could get a score no higher than a parent's. The merge set walk relies on scores rising from parent to child, and the rebuilt work could differ from `CanonicalDag`'s.
+
+Left for Fork 1: the live 3-node rerun. Left for Fork 2: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
 
 ## 7. Open questions
 
 1. K: honest CPU cost is measured (about 31,000, section 1; rerun `cargo run --release --example pow_ratio` on the target hardware). Still open: whether K should follow that or a guess at attacker cost (B3MemHash is not memory-hard, D7), and how often to re-check.
 2. Should the weight follow cost or reward share? Both streams emit 5 IDAG/s, which matches cost only if miners split spending evenly.
 3. Merge depth bound and merge set limit: decided, 200 block numbers and 100 blocks. The depth rule is stricter than `MAX_PARENT_AGE` (100,000), which is left in place but no longer binds.
-4. Pruning: with `blue_work` in the header, how does a node validate it for blocks near the retained-window edge?
+4. Pruning: with `blue_work` in the header, how does a node validate it for blocks near the retained-window edge? Answered for now (Fork 1 step 2): there is no edge. `CanonicalDag` never drops a block. `red_blocks_to_prune` has selected nothing since D3b-3, a restart rebuilds the set from every stored block, every accept path requires all of a block's parents, and snapshot restore is refused. The set therefore holds the whole past of every block it is asked about, and the header work is validated for every block. GhostDAG's retained window plays no part in the check (its own totals count pruned blocks as zero, so they are not compared with the header). Still open: a design that prunes blocks or syncs from a snapshot needs a rule for a block whose past is not held, for example trusting the committed work at or below a validated pruning point, as Kaspa does. No such rule exists yet, and none should be added without a decision.
 
 ## 8. How to check
 

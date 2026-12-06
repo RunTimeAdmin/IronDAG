@@ -2152,12 +2152,17 @@ impl MiningManager {
             // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here,
             // and the number is the highest parent's plus one. None means an ancestor is
             // not available locally; retry like invalid parents.
-            let (expected_difficulty, expected_number, expected_base_fee) = {
+            // Fork 1: the header commits the work these parents give at that difficulty.
+            let (expected_difficulty, expected_number, expected_base_fee, expected_work) = {
                 let chain = self.blockchain.read().await;
+                let difficulty = chain.expected_difficulty(&parent_hashes, StreamType::StreamA);
                 (
-                    chain.expected_difficulty(&parent_hashes, StreamType::StreamA),
+                    difficulty,
                     chain.expected_block_number(&parent_hashes),
                     chain.expected_base_fee(&parent_hashes, StreamType::StreamA),
+                    difficulty.and_then(|d| {
+                        chain.expected_cumulative_work(&parent_hashes, StreamType::StreamA, d)
+                    }),
                 )
             };
             if !parent_hashes.is_empty() {
@@ -2167,7 +2172,8 @@ impl MiningManager {
                     .await
                     && expected_difficulty.is_some()
                     && expected_number.is_some()
-                    && expected_base_fee.is_some();
+                    && expected_base_fee.is_some()
+                    && expected_work.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream A's pool before retrying
                     {
@@ -2188,9 +2194,12 @@ impl MiningManager {
                     continue;
                 }
             }
-            let (Some(difficulty), Some(block_number), Some(base_fee)) =
-                (expected_difficulty, expected_number, expected_base_fee)
-            else {
+            let (Some(difficulty), Some(block_number), Some(base_fee), Some(cumulative_work)) = (
+                expected_difficulty,
+                expected_number,
+                expected_base_fee,
+                expected_work,
+            ) else {
                 continue; // unreachable: checked with the parents above
             };
 
@@ -2203,6 +2212,7 @@ impl MiningManager {
                 base_fee,
             );
             header_template.hash_version = hash_version;
+            header_template.cumulative_work = cumulative_work;
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             if let Some(ref keypair) = self.dilithium_keypair {
                 // Committed before the work, so no relayer can re-sign with another key.
@@ -2591,12 +2601,17 @@ impl MiningManager {
             // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here,
             // and the number is the highest parent's plus one. None means an ancestor is
             // not available locally; retry like invalid parents.
-            let (expected_difficulty, expected_number, expected_base_fee) = {
+            // Fork 1: the header commits the work these parents give at that difficulty.
+            let (expected_difficulty, expected_number, expected_base_fee, expected_work) = {
                 let chain = self.blockchain.read().await;
+                let difficulty = chain.expected_difficulty(&parent_hashes, StreamType::StreamB);
                 (
-                    chain.expected_difficulty(&parent_hashes, StreamType::StreamB),
+                    difficulty,
                     chain.expected_block_number(&parent_hashes),
                     chain.expected_base_fee(&parent_hashes, StreamType::StreamB),
+                    difficulty.and_then(|d| {
+                        chain.expected_cumulative_work(&parent_hashes, StreamType::StreamB, d)
+                    }),
                 )
             };
             if !parent_hashes.is_empty() {
@@ -2606,7 +2621,8 @@ impl MiningManager {
                     .await
                     && expected_difficulty.is_some()
                     && expected_number.is_some()
-                    && expected_base_fee.is_some();
+                    && expected_base_fee.is_some()
+                    && expected_work.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream B's pool before retrying
                     {
@@ -2627,9 +2643,12 @@ impl MiningManager {
                     continue;
                 }
             }
-            let (Some(difficulty), Some(block_number), Some(base_fee)) =
-                (expected_difficulty, expected_number, expected_base_fee)
-            else {
+            let (Some(difficulty), Some(block_number), Some(base_fee), Some(cumulative_work)) = (
+                expected_difficulty,
+                expected_number,
+                expected_base_fee,
+                expected_work,
+            ) else {
                 continue; // unreachable: checked with the parents above
             };
 
@@ -2642,6 +2661,7 @@ impl MiningManager {
                 base_fee,
             );
             header_template.hash_version = hash_version;
+            header_template.cumulative_work = cumulative_work;
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             if let Some(ref keypair) = self.dilithium_keypair {
                 // Committed before the work, so no relayer can re-sign with another key.
@@ -3467,9 +3487,22 @@ mod block_processor_tests {
         txs
     }
 
-    /// Hand a Stream A block to the block processor the way a stream loop does.
-    fn submit(manager: &MiningManager, parent: Hash, number: u64, txs: Vec<Transaction>) -> Block {
-        let header = BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, 1_000_000_000);
+    /// Hand a Stream A block to the block processor the way a stream loop does. The
+    /// parent must be in the chain: the header commits the work that follows from it.
+    async fn submit(
+        manager: &MiningManager,
+        parent: Hash,
+        number: u64,
+        txs: Vec<Transaction>,
+    ) -> Block {
+        let mut header =
+            BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, 1_000_000_000);
+        header.cumulative_work = manager
+            .blockchain
+            .read()
+            .await
+            .expected_cumulative_work(&[parent], StreamType::StreamA, 4)
+            .expect("parent known");
         let block = Block::new(header, txs);
         manager
             .block_sender
@@ -3555,26 +3588,34 @@ mod block_processor_tests {
         let sender = PqAccount::new_dilithium3();
         let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
         let tx = signed(&sender, 0);
-        let block = |parents: Vec<Hash>, number: u64, difficulty: u64, txs: Vec<Transaction>| {
-            Block::new(
-                BlockHeader::new(
-                    parents,
-                    number,
-                    StreamType::StreamA,
-                    difficulty,
-                    1_000_000_000,
-                ),
-                txs,
-            )
+        // Each block commits the work of its past, so it is built once the chain
+        // holds its parents.
+        let block = |chain: &Blockchain,
+                     parents: Vec<Hash>,
+                     number: u64,
+                     difficulty: u64,
+                     txs: Vec<Transaction>| {
+            let mut header = BlockHeader::new(
+                parents,
+                number,
+                StreamType::StreamA,
+                difficulty,
+                1_000_000_000,
+            );
+            header.cumulative_work = chain
+                .expected_cumulative_work(&header.parent_hashes, StreamType::StreamA, difficulty)
+                .expect("parents known");
+            Block::new(header, txs)
         };
-        let a1 = block(vec![genesis], 1, 10, vec![tx.clone()]);
-        let b1 = block(vec![genesis], 1, 5, vec![]);
-        let b2 = block(vec![b1.hash], 2, 20, vec![]);
         {
             let mut chain = blockchain.write().await;
-            for b in [a1, b1, b2] {
-                chain.add_block(b).await.unwrap();
-            }
+            let a1 = block(&chain, vec![genesis], 1, 10, vec![tx.clone()]);
+            chain.add_block(a1).await.unwrap();
+            let b1 = block(&chain, vec![genesis], 1, 5, vec![]);
+            let b1_hash = b1.hash;
+            chain.add_block(b1).await.unwrap();
+            let b2 = block(&chain, vec![b1_hash], 2, 20, vec![]);
+            chain.add_block(b2).await.unwrap();
             // The heavier b-branch replaced a1: the transfer is undone.
             assert_eq!(chain.get_nonce(sender.address()), 0);
         }
@@ -3655,7 +3696,8 @@ mod block_processor_tests {
             genesis,
             1,
             vec![tx_1.clone(), doomed.clone(), tx_2.clone()],
-        );
+        )
+        .await;
         wait_until("the block is added", || async {
             blockchain.read().await.has_block_hash(&block.hash)
         })
@@ -3706,7 +3748,8 @@ mod block_processor_tests {
             genesis,
             1,
             vec![tx_1.clone(), locked.clone(), tx_2.clone()],
-        );
+        )
+        .await;
         wait_until("the valid transactions are back in the pool", || async {
             manager.stream_a_pool_size.load(Ordering::Acquire) == 2
         })
@@ -3731,7 +3774,7 @@ mod block_processor_tests {
         // Second block: what the pool holds now. It is accepted.
         let txs = take_stream_a_pool(&manager).await;
         assert_eq!(txs.len(), 2);
-        let block = submit(&manager, genesis, 1, txs);
+        let block = submit(&manager, genesis, 1, txs).await;
         wait_until("the second block is added", || async {
             blockchain.read().await.has_block_hash(&block.hash)
         })
@@ -3757,7 +3800,7 @@ mod block_processor_tests {
         manager.add_transaction(first.clone()).await.unwrap();
 
         take_stream_a_pool(&manager).await;
-        let block_1 = submit(&manager, genesis, 1, vec![second.clone(), first.clone()]);
+        let block_1 = submit(&manager, genesis, 1, vec![second.clone(), first.clone()]).await;
         wait_until("the skipped transaction is back in the pool", || async {
             manager.stream_a_pool_size.load(Ordering::Acquire) == 1
         })
@@ -3771,7 +3814,7 @@ mod block_processor_tests {
         assert!(manager.future_txs.read().await.is_empty());
 
         let txs = take_stream_a_pool(&manager).await;
-        let block_2 = submit(&manager, block_1.hash, 2, txs);
+        let block_2 = submit(&manager, block_1.hash, 2, txs).await;
         wait_until("the second block is added", || async {
             blockchain.read().await.has_block_hash(&block_2.hash)
         })
@@ -3794,7 +3837,7 @@ mod block_processor_tests {
 
         // The block says 2; its only parent is genesis, so it must be 1.
         let txs = take_stream_a_pool(&manager).await;
-        submit(&manager, genesis, 2, txs);
+        submit(&manager, genesis, 2, txs).await;
         wait_until("the transaction is back in the pool", || async {
             manager.stream_a_pool_size.load(Ordering::Acquire) == 1
         })
@@ -3809,7 +3852,7 @@ mod block_processor_tests {
 
         // It is mined in the next block.
         let txs = take_stream_a_pool(&manager).await;
-        let block = submit(&manager, genesis, 1, txs);
+        let block = submit(&manager, genesis, 1, txs).await;
         wait_until("the block is added", || async {
             blockchain.read().await.has_block_hash(&block.hash)
         })
@@ -3834,7 +3877,7 @@ mod block_processor_tests {
         );
 
         let txs = take_stream_a_pool(&manager).await;
-        let block_1 = submit(&manager, genesis, 1, txs);
+        let block_1 = submit(&manager, genesis, 1, txs).await;
         wait_until("the waiting transaction is promoted", || async {
             manager.stream_a_pool_size.load(Ordering::Acquire) == 1
         })
@@ -3847,7 +3890,7 @@ mod block_processor_tests {
         assert!(manager.future_txs.read().await.is_empty());
 
         let txs = take_stream_a_pool(&manager).await;
-        let block_2 = submit(&manager, block_1.hash, 2, txs);
+        let block_2 = submit(&manager, block_1.hash, 2, txs).await;
         wait_until("the second block is added", || async {
             blockchain.read().await.has_block_hash(&block_2.hash)
         })

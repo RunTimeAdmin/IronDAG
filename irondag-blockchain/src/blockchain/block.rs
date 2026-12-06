@@ -55,6 +55,14 @@ pub struct BlockHeader {
     /// block with another key. Zero in genesis, which is not signed.
     #[serde(default)]
     pub miner_key_hash: Hash,
+    /// The block's work under the Fork 1 rule (`consensus::order::cumulative_work`):
+    /// its selected parent's work, plus the own work of every block it merges, plus
+    /// its own. Committed so a node can rank a header without its full past. Every
+    /// node computes it from the block's past and refuses a block that declares
+    /// another value (`Blockchain::expected_cumulative_work`). Covered by the
+    /// proof-of-work hash and the signed header.
+    #[serde(default)]
+    pub cumulative_work: u128,
     /// The miner's ML-DSA-65 signature over `calculate_signing_hash`. It carries the
     /// public key, whose hash must equal `miner_key_hash`. Required in every
     /// non-genesis block.
@@ -63,6 +71,11 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
+    /// A header with the current time, nonce 0 and no signature.
+    ///
+    /// `cumulative_work` starts as the block's own work, which is all of it for a
+    /// block with no parents (genesis). A block with parents must commit the work
+    /// its parents give: `Blockchain::expected_cumulative_work`.
     pub fn new(
         parent_hashes: Vec<Hash>,
         block_number: u64,
@@ -85,11 +98,12 @@ impl BlockHeader {
             state_root: Hash::default(),
             hash_version: HASH_VERSION_BLAKE3,
             miner_key_hash: Hash::default(),
+            cumulative_work: crate::consensus::order::own_work(stream_type, difficulty),
             pq_signature: None,
         }
     }
 
-    /// Create header with nonce (for PoW mining)
+    /// Create header with nonce (for PoW mining). `cumulative_work` as in `new`.
     pub fn with_nonce(
         parent_hashes: Vec<Hash>,
         block_number: u64,
@@ -113,6 +127,7 @@ impl BlockHeader {
             state_root: Hash::default(),
             hash_version: HASH_VERSION_BLAKE3,
             miner_key_hash: Hash::default(),
+            cumulative_work: crate::consensus::order::own_work(stream_type, difficulty),
             pq_signature: None,
         }
     }
@@ -135,6 +150,7 @@ impl BlockHeader {
         hasher.update(&self.state_root);
         hasher.update(&[self.hash_version]);
         hasher.update(&self.miner_key_hash);
+        hasher.update(&self.cumulative_work.to_le_bytes());
         let result = hasher.finalize();
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&result);
@@ -163,6 +179,7 @@ impl BlockHeader {
         hasher.update(&self.coinbase.0);
         hasher.update(&self.state_root);
         hasher.update(&self.miner_key_hash);
+        hasher.update(&self.cumulative_work.to_le_bytes());
         // Note: pq_signature is intentionally excluded
         let result = hasher.finalize();
         let mut hash = [0u8; 32];

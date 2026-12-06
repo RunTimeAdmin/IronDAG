@@ -4,6 +4,14 @@ use irondag::blockchain::{Block, BlockHeader, Blockchain};
 use irondag::consensus::GhostDAG;
 use irondag::types::StreamType;
 
+/// The header with the work `chain` derives for its parents committed (Fork 1).
+fn with_work(chain: &Blockchain, mut header: BlockHeader) -> BlockHeader {
+    header.cumulative_work = chain
+        .expected_cumulative_work(&header.parent_hashes, header.stream_type, header.difficulty)
+        .expect("parents known");
+    header
+}
+
 /// Test block addition with GhostDAG consensus
 #[tokio::test]
 async fn test_blockchain_consensus_integration() {
@@ -28,7 +36,7 @@ async fn test_blockchain_consensus_integration() {
     // Create a new block
     let block1_header =
         BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-    let block1 = Block::new(block1_header, vec![]);
+    let block1 = Block::new(with_work(&blockchain, block1_header), vec![]);
     let block1_hash = block1.hash;
 
     // Add to blockchain
@@ -59,12 +67,12 @@ async fn test_parallel_blocks_consensus() {
     // Create two parallel blocks (both reference genesis)
     let block1_header =
         BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-    let block1 = Block::new(block1_header, vec![]);
+    let block1 = Block::new(with_work(&blockchain, block1_header), vec![]);
     let block1_hash = block1.hash;
 
     let block2_header =
         BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamB, 4, 1_000_000_000);
-    let block2 = Block::new(block2_header, vec![]);
+    let block2 = Block::new(with_work(&blockchain, block2_header), vec![]);
     let block2_hash = block2.hash;
 
     // Add both blocks
@@ -97,14 +105,14 @@ async fn test_blue_score_calculation() {
 
     let block1_header =
         BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-    let block1 = Block::new(block1_header, vec![]);
+    let block1 = Block::new(with_work(&blockchain, block1_header), vec![]);
     let block1_hash = block1.hash;
     blockchain.add_block(block1.clone()).await.unwrap();
     consensus.add_block(&block1).unwrap();
 
     let block2_header =
         BlockHeader::new(vec![block1_hash], 2, StreamType::StreamA, 4, 1_000_000_000);
-    let block2 = Block::new(block2_header, vec![]);
+    let block2 = Block::new(with_work(&blockchain, block2_header), vec![]);
     let block2_hash = block2.hash;
     blockchain.add_block(block2.clone()).await.unwrap();
     consensus.add_block(&block2).unwrap();

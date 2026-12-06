@@ -346,6 +346,7 @@ Returns a block by number, or `null` if it does not exist.
     "miner": "0x...",
     "difficulty": "0x0",
     "totalDifficulty": "0x0",
+    "cumulativeWork": "0x1e8f4a0",
     "gasUsed": "0x5208",
     "timestamp": "0x...",
     "transactions": ["0x..."],
@@ -358,6 +359,7 @@ IronDAG-specific fields:
 
 - `parentHashes` lists every DAG parent. `parentHash` is the first of them.
 - `streamType` is `"A"`, `"B"` or `"C"`.
+- `cumulativeWork` is the work the block header commits: the work of the block and its whole past, with Stream B difficulty weighted by 31,000. It is a hex string and can exceed 64 bits. Nodes rank tips by it.
 
 Fields to treat with care:
 

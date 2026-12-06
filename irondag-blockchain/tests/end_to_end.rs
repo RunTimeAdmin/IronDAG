@@ -11,6 +11,17 @@ use tempfile::TempDir;
 /// The minimum base fee for 21,000 gas, the lowest fee a block can take.
 const FEE: u128 = 21_000 * irondag::blockchain::MIN_BASE_FEE_PER_GAS;
 
+/// The header with the work `chain` derives for its parents committed (Fork 1).
+fn with_work(
+    chain: &Blockchain,
+    mut header: irondag::blockchain::BlockHeader,
+) -> irondag::blockchain::BlockHeader {
+    header.cumulative_work = chain
+        .expected_cumulative_work(&header.parent_hashes, header.stream_type, header.difficulty)
+        .expect("parents known");
+    header
+}
+
 /// Test complete transaction flow
 #[tokio::test]
 async fn test_complete_transaction_flow() {
@@ -56,7 +67,7 @@ async fn test_complete_transaction_flow() {
 
     let block_header =
         BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-    let block = Block::new(block_header, vec![tx.clone()]);
+    let block = Block::new(with_work(&blockchain, block_header), vec![tx.clone()]);
     let block_hash = block.hash;
 
     // 5. Add block to blockchain
@@ -102,7 +113,7 @@ async fn test_blockchain_state_consistency() {
     for i in 1..=5 {
         let block_header =
             BlockHeader::new(vec![prev_hash], i, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![]);
+        let block = Block::new(with_work(&blockchain, block_header), vec![]);
         prev_hash = block.hash;
         blockchain.add_block(block.clone()).await.unwrap();
         consensus.add_block(&block).unwrap();

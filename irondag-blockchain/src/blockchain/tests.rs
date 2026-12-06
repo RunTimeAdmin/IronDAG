@@ -25,14 +25,36 @@ mod tests {
             .sign(secret_key)
     }
 
+    /// Commit the work `chain` derives for the block's parents, stream and difficulty
+    /// (Fork 1), then rehash. A block built by hand needs it to be accepted; the miner
+    /// sets it in its template.
+    fn with_work(chain: &Blockchain, mut block: Block) -> Block {
+        block.header.cumulative_work = chain
+            .expected_cumulative_work(
+                &block.header.parent_hashes,
+                block.header.stream_type,
+                block.header.difficulty,
+            )
+            .expect("parents known");
+        block.hash = block.calculate_hash();
+        block
+    }
+
     /// Make a block acceptable to peer validation: set the consensus difficulty for its
-    /// parents, mine a nonce that meets it, then add the miner's ML-DSA-65 signature.
+    /// parents and the work that follows from it, mine a nonce that meets the
+    /// difficulty, then add the miner's ML-DSA-65 signature.
     fn seal(chain: &Blockchain, mut block: Block) -> Block {
-        let miner = crate::pqc::PqAccount::new_dilithium3();
-        block.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         block.header.difficulty = chain
             .expected_difficulty(&block.header.parent_hashes, block.header.stream_type)
             .expect("parents known");
+        mine_and_sign(with_work(chain, block))
+    }
+
+    /// Mine a nonce that meets the header's difficulty, then sign the header with a
+    /// new ML-DSA-65 key. The header's other fields are taken as they are.
+    fn mine_and_sign(mut block: Block) -> Block {
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        block.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         loop {
             block.hash = block.calculate_hash();
             if crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
@@ -92,7 +114,7 @@ mod tests {
         // Create block with transaction
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![tx]);
+        let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         assert!(futures::executor::block_on(blockchain.add_block(block)).is_ok());
         assert_eq!(blockchain.get_balance(sender), 900); // 1000 + MIN_FEE - 100 - MIN_FEE
@@ -116,7 +138,7 @@ mod tests {
         let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0);
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![tx]);
+        let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         assert!(futures::executor::block_on(blockchain.add_block(block)).is_err());
     }
@@ -143,7 +165,7 @@ mod tests {
         let tx1 = signed_transaction(&sender_secret, receiver, 100, MIN_FEE, 0);
         let block1_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block1 = Block::new(block1_header, vec![tx1]);
+        let block1 = with_work(&blockchain, Block::new(block1_header, vec![tx1]));
         futures::executor::block_on(blockchain.add_block(block1)).unwrap();
 
         // Second transaction with nonce 0: it does not apply. Since D3b-1 it is
@@ -151,7 +173,7 @@ mod tests {
         let tx2 = signed_transaction(&sender_secret, receiver, 100, MIN_FEE, 0);
         let block2_header =
             BlockHeader::new(vec![genesis_hash], 2, StreamType::StreamA, 4, 1_000_000_000);
-        let block2 = Block::new(block2_header, vec![tx2]);
+        let block2 = with_work(&blockchain, Block::new(block2_header, vec![tx2]));
         let block2_hash = block2.hash;
         futures::executor::block_on(blockchain.add_block(block2)).unwrap();
         assert!(blockchain.has_block_hash(&block2_hash));
@@ -325,7 +347,7 @@ mod tests {
             1_000_000_000,
         );
         header.timestamp = timestamp;
-        let block = Block::new(header, vec![]);
+        let block = with_work(chain, Block::new(header, vec![]));
         let hash = block.hash;
         futures::executor::block_on(chain.add_block(block)).unwrap();
         hash
@@ -518,7 +540,8 @@ mod tests {
             header.timestamp = timestamp;
             Block::new(header, vec![])
         };
-        assert!(futures::executor::block_on(blockchain.add_block(child(base + 49))).is_err());
+        let early = with_work(&blockchain, child(base + 49));
+        assert!(futures::executor::block_on(blockchain.add_block(early)).is_err());
 
         // Peer path reports the typed error.
         let early = seal(&blockchain, child(base + 49));
@@ -531,7 +554,8 @@ mod tests {
         );
         let on_time = seal(&blockchain, child(base + 50));
         assert!(blockchain.validate_block_enhanced(&on_time).is_ok());
-        assert!(futures::executor::block_on(blockchain.add_block(child(base + 50))).is_ok());
+        let on_time = with_work(&blockchain, child(base + 50));
+        assert!(futures::executor::block_on(blockchain.add_block(on_time)).is_ok());
     }
 
     #[test]
@@ -726,7 +750,10 @@ mod tests {
         let half = MAX_BLOCK_GAS / 2;
 
         // One unit over the limit (unsigned transactions would do: nothing is verified).
-        let over = block(vec![with_gas(0, half), with_gas(1, half + 1)]);
+        let over = with_work(
+            &chain,
+            block(vec![with_gas(0, half), with_gas(1, half + 1)]),
+        );
         match futures::executor::block_on(chain.add_block(over)) {
             Err(BlockchainError::InvalidBlock(msg)) => assert!(msg.contains("block limit")),
             other => panic!(
@@ -737,7 +764,7 @@ mod tests {
         assert_eq!(chain.get_balance(sender), balance);
 
         // Exactly at the limit: accepted and executed.
-        let at = block(vec![with_gas(0, half), with_gas(1, half)]);
+        let at = with_work(&chain, block(vec![with_gas(0, half), with_gas(1, half)]));
         futures::executor::block_on(chain.add_block(at)).unwrap();
         assert_eq!(chain.get_balance(sender), balance - 2 * (1 + fee(half)));
     }
@@ -763,9 +790,12 @@ mod tests {
             .to_string()
             .contains("multisig transactions are not supported"));
 
-        let block = Block::new(
-            BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE),
-            vec![tx],
+        let block = with_work(
+            &chain,
+            Block::new(
+                BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE),
+                vec![tx],
+            ),
         );
         assert!(futures::executor::block_on(chain.add_block(block)).is_err());
     }
@@ -805,15 +835,18 @@ mod tests {
         // A full block raises the next base fee by 12.5%.
         let half = MAX_BLOCK_GAS / 2;
         let half_fee = MIN_BASE_FEE_PER_GAS * u128::from(half);
-        let full = Block::new(
-            BlockHeader::new(
-                vec![genesis.hash],
-                1,
-                StreamType::StreamA,
-                4,
-                MIN_BASE_FEE_PER_GAS,
+        let full = with_work(
+            &chain,
+            Block::new(
+                BlockHeader::new(
+                    vec![genesis.hash],
+                    1,
+                    StreamType::StreamA,
+                    4,
+                    MIN_BASE_FEE_PER_GAS,
+                ),
+                vec![paying(0, half, half_fee), paying(1, half, half_fee)],
             ),
-            vec![paying(0, half, half_fee), paying(1, half, half_fee)],
         );
         futures::executor::block_on(chain.add_block(full.clone())).unwrap();
         let raised = 1_125_000_000u128;
@@ -848,14 +881,14 @@ mod tests {
         // A fee one unit short of base fee times gas limit refuses the block; exactly
         // that amount is accepted.
         let required = raised * 21_000;
-        let short = next(raised, vec![paying(2, 21_000, required - 1)]);
+        let short = with_work(&chain, next(raised, vec![paying(2, 21_000, required - 1)]));
         match futures::executor::block_on(chain.add_block(short)) {
             Err(BlockchainError::TransactionFailed { reason, .. }) => {
                 assert!(reason.to_string().contains("does not cover base fee"))
             }
             other => panic!("expected the fee rule to refuse the block, got {:?}", other),
         }
-        let exact = next(raised, vec![paying(2, 21_000, required)]);
+        let exact = with_work(&chain, next(raised, vec![paying(2, 21_000, required)]));
         futures::executor::block_on(chain.add_block(exact)).unwrap();
         assert_eq!(chain.get_nonce(sender), 3);
     }
@@ -1279,7 +1312,7 @@ mod tests {
         // Create block with transaction
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![tx]);
+        let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         // Should be accepted
         assert!(futures::executor::block_on(blockchain.add_block(block)).is_ok());
@@ -1314,7 +1347,7 @@ mod tests {
         // Create block with transaction
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![tx]);
+        let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         // Should be rejected due to chain ID mismatch
         let result = futures::executor::block_on(blockchain.add_block(block));
@@ -1355,7 +1388,7 @@ mod tests {
         // Create block with transaction
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![tx]);
+        let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         // Should be rejected due to chain ID mismatch (expected 11567, got 0)
         let result = futures::executor::block_on(blockchain.add_block(block));
@@ -1395,7 +1428,7 @@ mod tests {
         // Create block with transaction
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
-        let block = Block::new(block_header, vec![tx]);
+        let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         let result = futures::executor::block_on(blockchain.add_block(block));
         assert!(result.is_err());
@@ -1439,7 +1472,10 @@ mod tests {
             4,
             1_000_000_000,
         );
-        let block = Block::new(block_header, vec![tx.clone()]);
+        let block = with_work(
+            &blockchain_11567,
+            Block::new(block_header, vec![tx.clone()]),
+        );
         assert!(futures::executor::block_on(blockchain_11567.add_block(block)).is_ok());
 
         // Now try to replay the same transaction on a different chain (e.g., chain 1337)
@@ -1452,6 +1488,263 @@ mod tests {
 
         // The key protection is that if this tx were submitted to a chain with chain_id 1337,
         // it would be rejected because tx.chain_id (11567) != blockchain.chain_id (1337)
+    }
+
+    // ============================================================================
+    // Fork 1: cumulative work committed in the header
+    // ============================================================================
+
+    /// The header's cumulative work is covered by the proof-of-work hash, the signed
+    /// header and the header hash, on both mined streams.
+    #[test]
+    fn test_cumulative_work_is_committed() {
+        for stream in [StreamType::StreamA, StreamType::StreamB] {
+            let parent = crate::types::Hash([1u8; 32]);
+            let block = Block::new(
+                BlockHeader::new(vec![parent], 1, stream, 4, 1_000_000_000),
+                vec![],
+            );
+            // The lowest bit and one above 64 bits: all 16 bytes are hashed.
+            for bit in [0, 100] {
+                let mut changed = block.clone();
+                changed.header.cumulative_work ^= 1u128 << bit;
+                assert_ne!(changed.calculate_hash(), block.hash);
+                assert_ne!(
+                    changed.header.calculate_signing_hash(),
+                    block.header.calculate_signing_hash()
+                );
+                assert_ne!(
+                    changed.header.calculate_header_hash(),
+                    block.header.calculate_header_hash()
+                );
+            }
+        }
+    }
+
+    /// The field survives every way a block is kept or sent: the bincode form, the
+    /// block store, gossip as a full and as a compact block, and a sync response.
+    #[test]
+    fn test_cumulative_work_round_trips() {
+        use crate::network::sync::CompactBlock;
+        use crate::network::NetworkMessage;
+        use crate::storage::{BlockStore, Database};
+
+        // Above 64 bits, so a narrowed field would not come back the same.
+        let work = (7u128 << 100) + 12_345;
+        let mut header = BlockHeader::new(
+            vec![crate::types::Hash([1u8; 32])],
+            1,
+            StreamType::StreamB,
+            4,
+            1_000_000_000,
+        );
+        header.cumulative_work = work;
+        let block = Block::new(header, vec![]);
+        let same = |other: &Block| {
+            other.header.cumulative_work == work
+                && other.hash == block.hash
+                && other.calculate_hash() == block.hash
+        };
+
+        let decoded: Block = bincode::deserialize(&bincode::serialize(&block).unwrap()).unwrap();
+        assert!(same(&decoded));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(Database::open(dir.path().join("db")).unwrap());
+        let store = BlockStore::new(&db);
+        store.put(&block).unwrap();
+        assert!(same(&store.get(&block.hash).unwrap().unwrap()));
+
+        let message = NetworkMessage::Blocks {
+            blocks: vec![block.clone()],
+        };
+        let NetworkMessage::Blocks { blocks } =
+            bincode::deserialize(&bincode::serialize(&message).unwrap()).unwrap()
+        else {
+            panic!("decoded another message");
+        };
+        assert!(blocks.len() == 1 && same(&blocks[0]));
+
+        let message = NetworkMessage::NewCompactBlock {
+            compact_block: CompactBlock::from_block(&block, &Default::default()),
+        };
+        let NetworkMessage::NewCompactBlock { compact_block } =
+            bincode::deserialize(&bincode::serialize(&message).unwrap()).unwrap()
+        else {
+            panic!("decoded another message");
+        };
+        let (rebuilt, missing) = compact_block.to_block(&Default::default());
+        assert!(missing.is_empty());
+        assert!(same(&rebuilt.unwrap()));
+
+        // A GetBlocksAfter response: the block count, then the blocks, as
+        // network.rs writes it and network/sync.rs reads it.
+        let mut payload = 1u64.to_le_bytes().to_vec();
+        payload.extend_from_slice(&bincode::serialize(&vec![block.clone()]).unwrap());
+        let blocks: Vec<Block> = bincode::deserialize(&payload[8..]).unwrap();
+        assert!(blocks.len() == 1 && same(&blocks[0]));
+    }
+
+    /// A block must commit the work its past gives. The same block declaring another
+    /// value, mined and signed again so that nothing else is wrong with it, is
+    /// refused on the peer path and on the local path, and changes nothing: not the
+    /// best tip, not the applied order, not the stored blocks.
+    #[test]
+    fn test_block_with_wrong_cumulative_work_is_refused() {
+        use crate::consensus::order::{own_work, STREAM_B_WORK_WEIGHT};
+        use crate::error::BlockchainError;
+        use futures::executor::block_on;
+
+        let mut chain = Blockchain::new();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let g = local_block(&mut chain, vec![], 0, StreamType::StreamA, now - 100);
+        let a1 = local_block(&mut chain, vec![g], 1, StreamType::StreamA, now - 50);
+        let b1 = local_block(&mut chain, vec![g], 1, StreamType::StreamB, now - 49);
+        // Genesis and a1 at Stream A's initial difficulty, b1 at Stream B's.
+        let past_work = 2 * u128::from(crate::pow::INITIAL_DIFFICULTY_A)
+            + u128::from(crate::pow::INITIAL_DIFFICULTY_B) * STREAM_B_WORK_WEIGHT;
+
+        for stream in [StreamType::StreamA, StreamType::StreamB] {
+            // A block of this stream that merges both tips.
+            let right = seal(
+                &chain,
+                Block::new(
+                    BlockHeader::new(vec![a1, b1], 2, stream, 0, 1_000_000_000),
+                    vec![],
+                ),
+            );
+            let expected = right.header.cumulative_work;
+            assert_eq!(
+                expected,
+                past_work + own_work(stream, right.header.difficulty)
+            );
+
+            let state = |chain: &Blockchain| {
+                (
+                    chain.dag.best_tip(),
+                    chain.dag.len(),
+                    chain.sync_tip(),
+                    chain.applied_blocks().to_vec(),
+                    chain.get_blocks().len(),
+                )
+            };
+            let before = state(&chain);
+            // One more, one less, nothing, and more than any honest chain has.
+            for declared in [expected + 1, expected - 1, 0, u128::MAX] {
+                let mut wrong = right.clone();
+                wrong.header.cumulative_work = declared;
+                let wrong = mine_and_sign(wrong);
+                assert_ne!(wrong.hash, right.hash);
+                // Its proof of work, signature and other header rules all hold.
+                assert_eq!(chain.validate_block_enhanced(&wrong), Ok(()));
+
+                for local in [false, true] {
+                    let result = if local {
+                        block_on(chain.add_block(wrong.clone()))
+                    } else {
+                        block_on(chain.add_block_for_sync(wrong.clone())).map(|_| ())
+                    };
+                    match result {
+                        Err(BlockchainError::UnexpectedCumulativeWork {
+                            declared: d,
+                            expected: e,
+                        }) => assert_eq!((d, e), (declared, expected)),
+                        other => panic!(
+                            "expected the work check to refuse the block, got {:?}",
+                            other
+                        ),
+                    }
+                    assert!(!chain.has_block_hash(&wrong.hash));
+                    assert!(!chain.dag.contains(&wrong.hash));
+                    assert_eq!(state(&chain), before);
+                }
+            }
+
+            // The block with the right work is accepted, on the peer path for
+            // Stream A and the local path for Stream B.
+            if stream == StreamType::StreamA {
+                assert!(block_on(chain.add_block_for_sync(right.clone())).unwrap());
+            } else {
+                block_on(chain.add_block(right.clone())).unwrap();
+            }
+            assert_eq!(chain.dag.work(&right.hash), Some(expected));
+            assert_eq!(chain.sync_tip(), Some((right.hash, expected)));
+        }
+    }
+
+    /// Genesis commits its own work, which is all the work it has.
+    #[test]
+    fn test_genesis_with_wrong_cumulative_work_is_refused() {
+        use crate::error::BlockchainError;
+        let mut chain = Blockchain::new();
+        let mut header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
+        assert_eq!(header.cumulative_work, 4);
+        header.cumulative_work = 5;
+        let err = futures::executor::block_on(chain.add_block(Block::new(header.clone(), vec![])))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BlockchainError::UnexpectedCumulativeWork {
+                    declared: 5,
+                    expected: 4
+                }
+            ),
+            "{:?}",
+            err
+        );
+        assert!(chain.get_blocks().is_empty());
+
+        header.cumulative_work = 4;
+        futures::executor::block_on(chain.add_block(Block::new(header, vec![]))).unwrap();
+        assert_eq!(chain.get_blocks().len(), 1);
+    }
+
+    /// A block the miner builds from its template commits the work the node derives
+    /// for it once it is in the DAG. Both streams mine here and merge each other's
+    /// blocks.
+    #[tokio::test]
+    async fn test_mined_blocks_commit_the_work_the_node_computes() {
+        let mut chain = Blockchain::new();
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        chain.add_block(genesis).await.unwrap();
+        chain.set_ready();
+        let chain = std::sync::Arc::new(tokio::sync::RwLock::new(chain));
+        let mut manager = crate::mining::MiningManager::new(chain.clone(), Address([9u8; 20]));
+        manager.set_dilithium_keypair(crate::pqc::PqAccount::new_dilithium3());
+        manager.start_mining().await;
+
+        // Wait for a mined block of each stream, at most two minutes.
+        let mut waited_ms = 0;
+        loop {
+            let blocks = chain.read().await.get_blocks();
+            let mined = |stream| {
+                blocks
+                    .iter()
+                    .any(|b| !b.header.parent_hashes.is_empty() && b.header.stream_type == stream)
+            };
+            if mined(StreamType::StreamA) && mined(StreamType::StreamB) {
+                break;
+            }
+            assert!(waited_ms < 120_000, "no mined block of each stream");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            waited_ms += 50;
+        }
+        manager.stop_mining().await;
+
+        let chain = chain.read().await;
+        for block in chain.get_blocks() {
+            assert_eq!(
+                chain.dag.work(&block.hash),
+                Some(block.header.cumulative_work),
+                "block {} of stream {:?}",
+                block.header.block_number,
+                block.header.stream_type
+            );
+        }
     }
 
     /// D3a: a block's state changes are all-or-nothing, each committed block has an
@@ -1485,11 +1778,35 @@ mod tests {
             )
         }
 
+        thread_local! {
+            /// The blocks the helpers below have built in the running test. These
+            /// tests build blocks before any chain holds their parents, and a block
+            /// commits the work of its past (Fork 1), so the helpers keep the past.
+            static BUILT: std::cell::RefCell<crate::consensus::order::CanonicalDag> =
+                Default::default();
+        }
+
+        /// Commit the block's work from the blocks built so far and remember the
+        /// block. A block on a parent that is not among them (a sealed block) is left
+        /// as it is: `seal` commits its work from the chain.
+        fn built(mut block: Block) -> Block {
+            BUILT.with(|dag| {
+                let mut dag = dag.borrow_mut();
+                let (_, node) = crate::consensus::order::DagNode::of(&block);
+                if node.parents.iter().all(|p| dag.contains(p)) {
+                    block.header.cumulative_work = dag.work_for(&node);
+                    block.hash = block.calculate_hash();
+                    dag.insert(block.hash, node);
+                }
+            });
+            block
+        }
+
         fn genesis_block() -> Block {
-            Block::new(
+            built(Block::new(
                 BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE),
                 vec![],
-            )
+            ))
         }
 
         /// A chain with the EVM on and `genesis` added, on sled when `dir` is given.
@@ -1521,7 +1838,7 @@ mod tests {
         fn block_on_parents(parents: Vec<Hash>, number: u64, txs: Vec<Transaction>) -> Block {
             let mut header = BlockHeader::new(parents, number, StreamType::StreamA, 4, BASE_FEE);
             header.coinbase = COINBASE;
-            Block::new(header, txs)
+            built(Block::new(header, txs))
         }
 
         fn transfer(secret: &[u8; 32], to: Address, value: u128, nonce: u64) -> Transaction {
@@ -1872,7 +2189,7 @@ mod tests {
             let mut header =
                 BlockHeader::new(parents, number, StreamType::StreamA, difficulty, BASE_FEE);
             header.coinbase = COINBASE;
-            Block::new(header, txs)
+            built(Block::new(header, txs))
         }
 
         /// D3b-3: state follows the best tip. A heavier branch arriving later undoes
