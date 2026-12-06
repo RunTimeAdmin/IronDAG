@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
-import { getBlocksByStream } from '@/lib/rpc'
+import { getStreams } from '@/lib/rpc'
 import { hexToDecimal, streamLabel } from '@/lib/utils'
 import type { RpcBlock } from '@/lib/types'
 
@@ -26,15 +26,19 @@ interface Node {
   y: number
 }
 
-function layout(blocks: RpcBlock[]) {
+// x is measured from `anchor` (a fixed block number), not from the oldest block shown,
+// so a block keeps its place when newer blocks arrive; the page slides the whole
+// graph left instead.
+function layout(blocks: RpcBlock[], anchor?: number) {
   const unique = new Map<string, RpcBlock>()
   for (const b of blocks) unique.set(b.hash, b)
   const list = [...unique.values()]
-  if (list.length === 0) return { nodes: [] as Node[], width: 0, height: 0, bandY: 0 }
+  if (list.length === 0) return { nodes: [] as Node[], width: 0, height: 0, bandY: 0, minN: 0 }
 
   const numbers = list.map(b => hexToDecimal(b.number))
   const minN = Math.min(...numbers)
   const maxN = Math.max(...numbers)
+  const origin = anchor ?? minN
 
   // How many blocks each stream has at each number, to size the bands.
   const slots = new Map<string, number>()
@@ -60,7 +64,7 @@ function layout(blocks: RpcBlock[]) {
     parents: b.parentHashes ?? [],
     miner: b.miner ?? '',
     timestamp: hexToDecimal(b.timestamp),
-    x: LEFT + (n - minN) * COL,
+    x: LEFT + (n - origin) * COL,
     y: (stream === 'A' ? TOP : bandY) + slot * ROW,
   }))
   const depthB = Math.max(1, ...placed.filter(p => p.stream !== 'A').map(p => p.slot + 1))
@@ -69,6 +73,7 @@ function layout(blocks: RpcBlock[]) {
     width: LEFT * 2 + (maxN - minN) * COL,
     height: bandY + depthB * ROW + TOP,
     bandY,
+    minN,
   }
 }
 
@@ -78,19 +83,26 @@ export function DagPage() {
   const scrollRef = useRef<HTMLDivElement>(null)
   const scrolledOnce = useRef(false)
 
+  // Fixed origin for this view: the oldest block number of the first real load.
+  const anchor = useRef<{ perStream: number; n: number } | null>(null)
+
   const q = useQuery({
     queryKey: ['dag', perStream],
-    queryFn: async () => {
-      const [a, b] = await Promise.all([
-        getBlocksByStream('A', perStream),
-        getBlocksByStream('B', perStream),
-      ])
-      return [...a, ...b]
-    },
-    refetchInterval: 10_000,
+    queryFn: () => getStreams(perStream),
+    refetchInterval: 4_000,
+    placeholderData: keepPreviousData,
   })
 
-  const { nodes, width, height, bandY } = useMemo(() => layout(q.data ?? []), [q.data])
+  const { nodes, width, height, bandY, shift } = useMemo(() => {
+    const blocks = q.data ?? []
+    const first = layout(blocks)
+    if (q.isPlaceholderData || blocks.length === 0) return { ...first, shift: 0 }
+    if (!anchor.current || anchor.current.perStream !== perStream) {
+      anchor.current = { perStream, n: first.minN }
+    }
+    const placed = layout(blocks, anchor.current.n)
+    return { ...placed, shift: (placed.minN - anchor.current.n) * COL }
+  }, [q.data, q.isPlaceholderData, perStream])
   const byHash = useMemo(() => new Map(nodes.map(n => [n.hash, n])), [nodes])
 
   // Competing blocks: more than one block of the same stream at one number.
@@ -142,9 +154,10 @@ export function DagPage() {
         {q.isLoading && <p className="p-5 text-brand-muted">Loading blocks…</p>}
         {q.isError && <p className="p-5 text-red-400">Could not reach the node: {String(q.error)}</p>}
         {nodes.length > 0 && (
-          <svg width={width} height={height} role="img" aria-label="Block DAG">
+          <svg key={perStream} width={width} height={height} role="img" aria-label="Block DAG">
             <text x={8} y={TOP - 18} fill="#9ca3af" fontSize={12}>Stream A</text>
             <text x={8} y={bandY - 18} fill="#9ca3af" fontSize={12}>Stream B</text>
+            <g className="dag-slide" style={{ transform: `translateX(${-shift}px)` }}>
             {nodes.flatMap(child =>
               child.parents
                 .map(h => byHash.get(h))
@@ -152,6 +165,7 @@ export function DagPage() {
                 .map(p => (
                   <line
                     key={`${p.hash}-${child.hash}`}
+                    className="fade-enter"
                     x1={p.x} y1={p.y} x2={child.x} y2={child.y}
                     stroke={COLORS[child.stream] ?? '#9ca3af'}
                     strokeOpacity={0.45}
@@ -160,13 +174,14 @@ export function DagPage() {
                 )),
             )}
             {nodes.map(n => (
-              <g key={n.hash} onClick={() => navigate(`/block/${n.hash}`)} style={{ cursor: 'pointer' }}>
+              <g key={n.hash} className="fade-enter" onClick={() => navigate(`/block/${n.hash}`)} style={{ cursor: 'pointer' }}>
                 <circle cx={n.x} cy={n.y} r={R} fill={COLORS[n.stream] ?? '#9ca3af'} stroke="#0b1020" strokeWidth={2} />
                 <title>
                   {`#${n.number} · Stream ${n.stream}\n${n.hash}\nparents: ${n.parents.length}\nminer: ${n.miner}\n${new Date(n.timestamp * 1000).toLocaleString()}`}
                 </title>
               </g>
             ))}
+            </g>
           </svg>
         )}
       </div>

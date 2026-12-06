@@ -1,6 +1,6 @@
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { getBlockNumber, getPeerCount, getDagStats, getTps, getRecentBlocks, getBlocksByStream } from '@/lib/rpc'
+import { getLiveSnapshot, getNetworkStats } from '@/lib/rpc'
 import { StatCard } from '@/components/StatCard'
 import { BlockRow } from '@/components/BlockRow'
 import { TxRow } from '@/components/TxRow'
@@ -8,28 +8,28 @@ import { hexToDecimal } from '@/lib/utils'
 import { IconBlock, IconNetwork, IconDag, IconZap } from '@/components/icons'
 import type { RpcTransaction } from '@/lib/types'
 
-// Block height polls fast (1 cheap call). Everything else only refetches when
-// the height changes — avoids hammering the RPC with 20+ calls per cycle.
-const POLL_HEIGHT  = 8_000   // how often to check for new blocks
-const REFETCH_SLOW = 30_000  // slow-changing data (peers, DAG stats, TPS)
+// A block arrives about every 3 s (Stream A every 10 s, Stream B every 5 s).
+// One batched request per poll: the height and both stream lists (3 RPC calls).
+// Old data stays on screen while the next poll loads, so nothing flashes.
+const POLL_LIVE = 3_000
+const POLL_SLOW = 30_000  // peers, DAG stats, TPS (3 RPC calls, one request)
 
 export function HomePage() {
-  const blockNum = useQuery({ queryKey: ['blockNumber'], queryFn: getBlockNumber, refetchInterval: POLL_HEIGHT })
-  const tip = blockNum.data ?? 0
+  const live = useQuery({
+    queryKey: ['homeLive'],
+    queryFn: () => getLiveSnapshot(10),
+    refetchInterval: POLL_LIVE,
+    placeholderData: keepPreviousData,
+  })
+  const stats = useQuery({ queryKey: ['networkStats'], queryFn: () => getNetworkStats(10), refetchInterval: POLL_SLOW })
 
-  const peers    = useQuery({ queryKey: ['peerCount'],   queryFn: getPeerCount,   refetchInterval: REFETCH_SLOW })
-  const dag      = useQuery({ queryKey: ['dagStats'],    queryFn: getDagStats,    refetchInterval: REFETCH_SLOW })
-  const tpsQuery = useQuery({ queryKey: ['tps'],         queryFn: () => getTps(10), refetchInterval: REFETCH_SLOW })
-
-  // Include tip in queryKey so these re-run automatically when a new block arrives
-  const blocks   = useQuery({ queryKey: ['recentBlocks', tip], queryFn: () => getRecentBlocks(20), enabled: tip > 0 })
-  const streamA  = useQuery({ queryKey: ['streamA', tip],      queryFn: () => getBlocksByStream('A', 5), enabled: tip > 0 })
-  const streamB  = useQuery({ queryKey: ['streamB', tip],      queryFn: () => getBlocksByStream('B', 5), enabled: tip > 0 })
+  const latest = live.data?.latest
+  const dagStats = stats.data?.dag
 
   // Collect recent txs from recent blocks
   const recentTxs: RpcTransaction[] = []
-  if (blocks.data) {
-    for (const b of blocks.data) {
+  if (latest) {
+    for (const b of latest) {
       if (Array.isArray(b.transactions)) {
         for (const tx of b.transactions) {
           if (typeof tx === 'object' && 'hash' in tx) recentTxs.push(tx as RpcTransaction)
@@ -40,10 +40,10 @@ export function HomePage() {
     }
   }
 
-  const health = (dag.data?.blue_blocks != null && dag.data?.red_blocks != null)
-    ? `${((dag.data.blue_blocks / (dag.data.blue_blocks + dag.data.red_blocks)) * 100).toFixed(1)}%`
+  const health = (dagStats?.blue_blocks != null && dagStats?.red_blocks != null)
+    ? `${((dagStats.blue_blocks / (dagStats.blue_blocks + dagStats.red_blocks)) * 100).toFixed(1)}%`
     : '—'
-  const tps = tpsQuery.data != null ? tpsQuery.data.toFixed(2) : '—'
+  const tps = stats.data?.tps != null ? stats.data.tps.toFixed(2) : '—'
 
   return (
     <div className="space-y-8">
@@ -59,25 +59,25 @@ export function HomePage() {
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
           label="Block Height"
-          value={blockNum.data?.toLocaleString() ?? '—'}
+          value={live.data?.height.toLocaleString() ?? '—'}
           icon={<IconBlock className="w-4 h-4" />}
           accent
         />
         <StatCard
           label="Peers"
-          value={peers.data ?? '—'}
+          value={stats.data?.peers ?? '—'}
           icon={<IconNetwork className="w-4 h-4" />}
         />
         <StatCard
           label="DAG Health"
           value={health}
-          sub={`${dag.data?.blue_blocks ?? '—'} blue / ${dag.data?.red_blocks ?? '—'} red`}
+          sub={`${dagStats?.blue_blocks ?? '—'} blue / ${dagStats?.red_blocks ?? '—'} red`}
           icon={<IconDag className="w-4 h-4" />}
         />
         <StatCard
           label="TPS"
           value={tps}
-          sub={`${dag.data?.total_transactions?.toLocaleString() ?? '—'} total txs`}
+          sub={`${dagStats?.total_transactions?.toLocaleString() ?? '—'} total txs`}
           icon={<IconZap className="w-4 h-4" />}
         />
       </div>
@@ -85,8 +85,8 @@ export function HomePage() {
       {/* Stream pills */}
       <div className="grid grid-cols-2 gap-4">
         {[
-          { label: 'Stream A · Blake3 PoW', data: streamA.data, cls: 'stream-a' },
-          { label: 'Stream B · B3MemHash PoW', data: streamB.data, cls: 'stream-b' },
+          { label: 'Stream A · Blake3 PoW', data: live.data?.streamA, cls: 'stream-a' },
+          { label: 'Stream B · B3MemHash PoW', data: live.data?.streamB, cls: 'stream-b' },
         ].map(({ label, data, cls }) => (
           <div key={label} className="card space-y-2">
             <div className="flex items-center justify-between">
@@ -94,7 +94,7 @@ export function HomePage() {
               <span className="text-xs text-brand-muted">{data?.length ?? 0} recent</span>
             </div>
             {data?.slice(0, 3).map(b => (
-              <div key={b.hash} className="flex items-center gap-2 text-sm">
+              <div key={b.hash} className="flex items-center gap-2 text-sm row-enter">
                 <Link to={`/block/${b.hash}`} className="text-brand-orange hover:text-orange-400 font-mono">
                   #{hexToDecimal(b.number)}
                 </Link>
@@ -114,8 +114,8 @@ export function HomePage() {
             <h2 className="font-semibold text-white">Latest Blocks</h2>
             <Link to="/blocks" className="btn-ghost text-xs">View all →</Link>
           </div>
-          {blocks.isPending && <Skeleton rows={8} />}
-          {blocks.data?.slice(0, 10).map(b => <BlockRow key={b.hash} block={b} />)}
+          {live.isPending && <Skeleton rows={8} />}
+          {latest?.slice(0, 10).map(b => <BlockRow key={b.hash} block={b} />)}
         </div>
 
         {/* Transactions */}
@@ -123,8 +123,8 @@ export function HomePage() {
           <div className="flex items-center justify-between mb-3">
             <h2 className="font-semibold text-white">Latest Transactions</h2>
           </div>
-          {blocks.isPending && <Skeleton rows={8} />}
-          {recentTxs.length === 0 && !blocks.isPending && (
+          {live.isPending && <Skeleton rows={8} />}
+          {recentTxs.length === 0 && !live.isPending && (
             <p className="text-sm text-brand-muted py-4 text-center">No transactions yet</p>
           )}
           {recentTxs.map(tx => <TxRow key={tx.hash} tx={tx} />)}
