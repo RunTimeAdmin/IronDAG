@@ -2733,10 +2733,11 @@ impl RpcServer {
 
         let blockchain = self.acquire_blockchain_read().await?;
 
-        // Use with_blocks() closure to avoid cloning entire chain
+        // Use with_blocks() closure to avoid cloning entire chain. Public method: sort
+        // references and clone only the `count` blocks returned.
         let filtered: Vec<crate::blockchain::Block> = blockchain.with_blocks(|blocks| {
             // Filter blocks by stream type and collect matching ones
-            let mut matching: Vec<crate::blockchain::Block> = blocks
+            let mut matching: Vec<&crate::blockchain::Block> = blocks
                 .iter()
                 .filter(|b| {
                     let st = match b.header.stream_type {
@@ -2746,13 +2747,12 @@ impl RpcServer {
                     };
                     st == stream_filter
                 })
-                .cloned()
                 .collect();
 
             // Sort by block number descending (most recent first) and truncate
             matching.sort_by_key(|b| std::cmp::Reverse(b.header.block_number));
             matching.truncate(count);
-            matching
+            matching.into_iter().cloned().collect()
         });
         drop(blockchain);
 

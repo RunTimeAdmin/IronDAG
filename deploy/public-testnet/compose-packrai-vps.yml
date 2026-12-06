@@ -1,0 +1,28 @@
+name: irondag-testnet
+
+# IronDAG public testnet node (packrai-vps), always on. Image irondag-node:testnet1, main 6c96ae3 plus the explorer/public branch.
+# Capped at 1 CPU with low CPU weight so the host's other services keep priority.
+# P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
+
+services:
+  node:
+    image: irondag-node:testnet1
+    container_name: irondag-testnet-node
+    restart: unless-stopped
+    cpus: 1.0
+    cpu_shares: 256
+    mem_limit: 2g
+    environment:
+      IRONDAG_API_KEY: ${IRONDAG_API_KEY:?set in .env}
+    ports:
+      - "30480:30480/udp"
+      - "127.0.0.1:28546:8546"
+    volumes: ["data:/app/data"]
+    command: ["--port", "30480", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0", "--data-dir", "data",
+              "--miner-address", "1111111111111111111111111111111111111111", "--advertise", "76.13.101.31:30480", "--peer", "72.62.41.138:30480"]
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
+
+volumes:
+  data:
