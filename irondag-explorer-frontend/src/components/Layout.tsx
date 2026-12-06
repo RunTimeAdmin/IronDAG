@@ -62,7 +62,9 @@ export function Layout() {
 
       {/* Footer */}
       <footer className="border-t border-brand-border text-center py-5 text-xs text-brand-muted">
-        IronDAG Testnet · Chain ID 11567 · Post-Quantum L1
+        IronDAG Testnet · Chain ID 11567 · Post-Quantum L1 ·{' '}
+        <a href="https://irondag.io/privacy.html" className="hover:text-white">Privacy</a> ·{' '}
+        <a href="https://irondag.io/contact.html" className="hover:text-white">Contact</a>
       </footer>
     </div>
   )

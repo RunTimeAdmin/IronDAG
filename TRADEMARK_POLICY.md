@@ -80,8 +80,7 @@ If you're building an open source project related to IronDAG:
 ### Commercial Projects:
 
 For commercial use, contact us for licensing:
-- **Email**: dev@irondag.io
-- **Subject**: "Trademark License Request"
+- **GitHub**: [open an issue](https://github.com/RunTimeAdmin/IronDAG/issues/new) titled "Trademark License Request"
 
 ## Enforcement
 
@@ -94,8 +93,7 @@ We will take action against:
 ## Questions?
 
 Contact us:
-- **Email**: dev@irondag.io
-- **Subject**: "Trademark Question"
+- **GitHub**: [open an issue](https://github.com/RunTimeAdmin/IronDAG/issues/new) titled "Trademark Question"
 
 ## Updates
 
