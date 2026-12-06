@@ -24,8 +24,8 @@ async fn test_rpc_auth_no_key_rejected() {
     let blockchain = Arc::new(RwLock::new(Blockchain::new()));
     let rpc_server = RpcServer::with_auth(blockchain, "secret-key".to_string());
 
-    // net_peerCount is not in public_methods, so it requires auth
-    let req = make_request("net_peerCount", Some(json!([])));
+    // irondag_getNodeStatus is not a public method, so it requires auth
+    let req = make_request("irondag_getNodeStatus", Some(json!([])));
     let response = rpc_server.handle_request(req, None, None).await;
 
     assert!(
@@ -41,8 +41,8 @@ async fn test_rpc_auth_wrong_key_rejected() {
     let blockchain = Arc::new(RwLock::new(Blockchain::new()));
     let rpc_server = RpcServer::with_auth(blockchain, "correct-key".to_string());
 
-    // net_peerCount requires auth
-    let req = make_request("net_peerCount", Some(json!([])));
+    // irondag_getNodeStatus requires auth
+    let req = make_request("irondag_getNodeStatus", Some(json!([])));
     let response = rpc_server
         .handle_request(req, Some("wrong-key"), None)
         .await;
@@ -59,8 +59,8 @@ async fn test_rpc_auth_correct_key_accepted() {
     let api_key = "my-secret-key-123";
     let rpc_server = RpcServer::with_auth(blockchain, api_key.to_string());
 
-    // net_peerCount requires auth
-    let req = make_request("net_peerCount", Some(json!([])));
+    // irondag_getNodeStatus requires auth
+    let req = make_request("irondag_getNodeStatus", Some(json!([])));
     let response = rpc_server.handle_request(req, Some(api_key), None).await;
 
     assert!(
