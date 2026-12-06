@@ -94,7 +94,7 @@ export function HomePage() {
             </div>
             <div className="mt-5 flex flex-wrap gap-2">
               <Link to="/dag" className="btn-primary text-sm">Open the DAG view</Link>
-              <Link to="/faucet" className="btn-ghost text-sm">Get test IDAG</Link>
+              <a href="https://github.com/RunTimeAdmin/IronDAG" className="btn-ghost text-sm">Source on GitHub</a>
             </div>
           </div>
         </div>
@@ -175,8 +175,7 @@ export function HomePage() {
           {latest && recentTxs.length === 0 && (
             <EmptyState
               title="No recent transactions"
-              body={`None in the last ${latest.length} blocks. Send test IDAG from the faucet and it shows up here within a block or two.`}
-              action={<Link to="/faucet" className="btn-ghost text-xs">Open the faucet</Link>}
+              body={`None in the last ${latest.length} blocks. There is no public faucet yet, so blocks carry only their mining rewards.`}
             />
           )}
           {recentTxs.length > 0 && <ul className="px-2 py-1">{recentTxs.map(tx => <TxRow key={tx.hash} tx={tx} />)}</ul>}
