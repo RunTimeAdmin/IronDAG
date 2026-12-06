@@ -1104,9 +1104,27 @@ impl Blockchain {
         transition: crate::consensus::order::Transition,
     ) -> crate::error::BlockchainResult<()> {
         if !transition.undo.is_empty() {
+            // D3c: which tip wins a switch, at what difficulty, and how old its
+            // template is (seconds from its timestamp to now; None if not in memory).
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let tip = |hash: Option<crate::types::Hash>| {
+                let data = self.blocks_read();
+                let header = &data.blocks[*data.block_by_hash.get(&hash?)?].header;
+                Some((
+                    header.stream_type,
+                    header.difficulty,
+                    now - header.timestamp as i64,
+                ))
+            };
+            let (old_tip, new_tip) = (tip(self.applied.last()), tip(self.dag.best_tip()));
             warn!(
                 undo = transition.undo.len(),
                 apply = transition.apply.len(),
+                old_tip = ?old_tip,
+                new_tip = ?new_tip,
                 "The best tip moved to another branch: undoing blocks after the fork"
             );
         }

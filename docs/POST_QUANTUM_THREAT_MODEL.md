@@ -167,7 +167,7 @@ D3b-5b, sync from every peer (done):
 
 D3b-5c, number-based sync removed (done):
 - The `GetHeight` and `GetBlocks` sync requests, the server's number-sorted batch builder, the gossip `RequestBlocks` (sent on connect and after every `Blocks` reply) and its handler are gone, with the unused headers-first, TCP sync client and dedicated sync server code. Sync is locator-only and needs protocol version 2. A new outbound peer, and a `Blocks` reply that left blocks without their parents, ask the sync task to sync from that peer.
-- D3c: real k-cluster blue-set selection.
+- D3c: fork-choice work across the two streams, merge bounds, and real k-cluster blue-set selection; see `docs/D3C_FORK_CHOICE_REVIEW.md`. Known hole, pinned by `test_old_private_branch_is_merged_with_full_rewards`: a block can merge an old private branch with no depth or size limit, and every merged block pays a full reward.
 - Verkle mode compiles and runs through the overlay, but was not designed or tested for.
 
 **D4. Sponsored fees.** The sponsor signs (with a PQ key) a sponsorship field inside the transaction covering chain ID, sender, fee cap and expiry. Consensus checks it statelessly, with no node-local registry.
@@ -199,7 +199,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 ## 4. Did we do a good job?
 
-- **Tests.** Library suite: 479 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
+- **Tests.** Library suite: 481 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
   - forged PQ sender rejected; owner accepted with both algorithms,
   - classical signatures rejected by the consensus rule,
   - SLH-DSA sizes and context separation, and algorithm relabeling rejected,

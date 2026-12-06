@@ -588,6 +588,63 @@ mod tests {
         }
     }
 
+    /// Emission hole (docs/D3C_FORK_CHOICE_REVIEW.md, section 2). Pins today's
+    /// behaviour; a merge depth bound must make this merge fail. A private branch
+    /// forked from genesis is merged long after the honest chain moved on, by one
+    /// block that also names the honest tip. Peers accept it with no depth limit,
+    /// and every private block pays its full reward.
+    #[test]
+    fn test_old_private_branch_is_merged_with_full_rewards() {
+        use crate::types::Hash;
+        fn peer_block(
+            chain: &mut Blockchain,
+            parents: Vec<Hash>,
+            number: u64,
+            timestamp: u64,
+            coinbase: Address,
+        ) -> Hash {
+            let mut header =
+                BlockHeader::new(parents, number, StreamType::StreamA, 0, 1_000_000_000);
+            header.timestamp = timestamp;
+            header.coinbase = coinbase;
+            let block = seal(chain, Block::new(header, vec![]));
+            let hash = block.hash;
+            futures::executor::block_on(chain.add_block_for_sync(block)).unwrap();
+            hash
+        }
+
+        let honest = Address([1u8; 20]);
+        let attacker = Address([2u8; 20]);
+        let t0 = chrono::Utc::now().timestamp() as u64 - 10_000;
+        let mut chain = Blockchain::new();
+        let genesis = local_block(&mut chain, vec![], 0, StreamType::StreamA, t0);
+
+        // Honest chain: 20 blocks at the 10 s target.
+        let mut honest_tip = genesis;
+        for n in 1..=20 {
+            honest_tip = peer_block(&mut chain, vec![honest_tip], n, t0 + 10 * n, honest);
+        }
+        // Private branch from genesis: 10 blocks a minute apart, so its difficulty
+        // stays at the floor. It has less work, so it does not become the best tip.
+        let mut private_tip = genesis;
+        for n in 1..=10 {
+            private_tip = peer_block(&mut chain, vec![private_tip], n, t0 + 60 * n, attacker);
+        }
+        assert_eq!(chain.get_balance(attacker), 0);
+
+        // One block merges the whole private branch, 20 blocks deep.
+        peer_block(
+            &mut chain,
+            vec![honest_tip, private_tip],
+            21,
+            t0 + 1_000,
+            attacker,
+        );
+        let reward = |n| crate::mining::get_block_reward(n, StreamType::StreamA);
+        let expected: u128 = (1..=10).map(reward).sum::<u128>() + reward(21);
+        assert_eq!(chain.get_balance(attacker), expected);
+    }
+
     #[test]
     fn test_coinbase_and_base_fee_are_committed() {
         let mut blockchain = Blockchain::new();

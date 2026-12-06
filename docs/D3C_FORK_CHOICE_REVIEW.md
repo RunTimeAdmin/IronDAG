@@ -1,0 +1,139 @@
+# D3c design review: fork-choice work across two streams
+
+Status: proposal for review, 2026-12-05. No code changed yet. Revised after an independent read; claims are marked **verified** (checked in code), **reasoned** (follows from code, not run) or **uncertain**.
+
+## 1. Problem
+
+Fork choice ranks blocks by "work": a block's work is its heaviest parent's work plus its own difficulty. Both streams add raw difficulty on the same scale, and difficulty counts hashes (`target = MAX / difficulty`, `pow::difficulty_to_target`). The two streams' hashes do not cost the same:
+
+| | Stream A (Blake3) | Stream B (B3MemHash) |
+|---|---|---|
+| Cost per hash, measured (debug build, this PC) | 1.56 µs | 45.2 ms |
+| Cost ratio | 1 | about 29,000 |
+| Target block time | 10 s | 5 s |
+| Reward per second | 5 IDAG | 5 IDAG |
+
+The ratio is from a debug build, which slows Blake3 far more than B3MemHash; `pow.rs` cites 8.8 ms per B3MemHash hash on the VPS. The release ratio is **uncertain** and must be measured before any constant is chosen. Whatever its exact value, it is in the thousands, so one Stream A block outweighs thousands of Stream B blocks and Stream B adds almost nothing to fork choice (**verified** from the formulas).
+
+**Seen on the 3-node run across real hosts (2026-12-05, PR #36 build, 22 minutes).** packrai-vps switched branches 112 times, undoing 732 blocks but applying only 537. Single switches looked like "undo 14, apply 1" and "undo 25, apply 4"; the largest undid 43 blocks (merge sets included, not selected-chain depth). All three nodes made the same switches at the same moments, so they agree; this is churn, not divergence.
+
+**Main cause: a miner bug, not fork choice alone (verified mechanism, reasoned fit).** Stream A mines one template until it finds a solution: `mining.rs` calls `pow::mine_block` with no nonce limit, so it never picks up new tips. Stream B gives up after 400 nonces and rebuilds its template (`CpuBackend::mine`, `pow.rs`). With three nodes each node's expected Stream A solve time is about 30 s, and because mining is memoryless every Stream A block's parents are on average about 30 s stale. Under path work that block still beats the newer Stream B blocks it never saw. The numbers fit:
+- 22 minutes is about 132 Stream A blocks, against 112 switches: about one switch per Stream A block.
+- 43 undone blocks is roughly 2.4 minutes of template age, the tail of that distribution.
+- Undone blocks come back through later extensions, which are not counted as switches, so undo exceeds apply.
+
+`transition()` and `merge_set()` behave as designed: undo covers everything applied after the fork, apply covers only what the new branch adds, so "undo much larger than apply" is what a winner with a stale past looks like.
+
+**Possible second cause (reasoned, not measured).** `expected_difficulty` walks each block's whole past, merged blocks included, so two competing Stream A blocks with different pasts get slightly different difficulties. A few percent of Stream A difficulty equals thousands of Stream B blocks, so under path work that difference can decide between them regardless of staleness.
+
+**Why it matters.**
+- Stream B, half the emission, barely counts toward fork choice. Security rests on Stream A alone, while Stream B rewards keep being undone and re-applied.
+- A switch that would undo more than `MAX_REORG_UNDO` (200, `blockchain/mod.rs`) is refused, and the block is removed (`accept_block` calls `remove_tip`), so every later block built on it fails as an unknown parent. A node that refuses a switch the others take is split from them for good (**verified**). Three nodes on short links reached 43; more miners or higher latency could reach 200.
+- GhostDAG's own ordering, used for finality and pruning, sorts blue blocks by work (`sort_ordering`), so work churn moves it too.
+
+## 2. Emission hole (separate from fork choice, affects every option)
+
+**Merge and reward verified by test** (`test_old_private_branch_is_merged_with_full_rewards`: a branch forked from genesis is merged 20 blocks later and each of its blocks pays a full reward). The cost advantage is reasoned, not run. Every merged block pays its full reward when executed (`credit_coinbase`). A block needs only one parent within `MAX_PARENT_AGE` (100,000 blocks) of its own number, and `merge_set` has no size limit. An attacker can fork privately from far back, space timestamps 30 s apart so Stream B difficulty falls to its floor (`INITIAL_DIFFICULTY_B = 32`), mine many floor-difficulty blocks, then merge them all with one block that also has a recent parent. Each of those blocks earns a full Stream B reward at a fraction of honest cost, and the huge merge set is also a denial of service on every node that executes it.
+
+None of options A to F below closes this. It needs a merge depth bound (a block may not merge blocks older than a fixed age relative to its selected chain), a merge set size limit, and, once a k-cluster rule exists, no reward for red blocks. It should become a test now, before any fork.
+
+## 3. How it works today
+
+- `GhostDAG` (`consensus/mod.rs`): `block_work` is the header difficulty; `blue_work` is the heaviest blue parent's `blue_work` plus `block_work`; `fork_choice_cmp` ranks by `blue_work`, then blue score, timestamp, hash. A block is blue if it has a blue parent, so in practice every block is blue: there is no k-cluster rule.
+- `CanonicalDag` (`consensus/order.rs`), which drives execution (D3b): the same path work. The applied order is the best tip's selected chain, each chain block after its merge set (sorted by work). `transition` undoes everything applied after the fork on the selected chain.
+- Miners take the top k GhostDAG tips as parents (`get_tips`, k = 4 by default); lower-ranked tips are not referenced.
+- GhostDAG also has its own work paths, kept equal to CanonicalDag's by an equivalence test, and prunes by work rank.
+
+## 4. Goals and constraints
+
+1. Both streams count toward fork choice in proportion to what an attacker pays to produce them.
+2. A block that ignores recent blocks loses to one that includes them, so stale blocks stop causing deep switches.
+3. Work stays a measure of real hashing: a private branch cannot gain weight by mining many cheap blocks.
+4. Every node computes the same result from the block's past alone (consensus rule; the testnet relaunch allows a hard fork).
+5. Incremental cost per new block stays small, and bounded.
+
+## 5. Options
+
+### 0. Fix the Stream A miner (no fork)
+
+Rebuild the Stream A template when the tips change, as Stream B already does on a nonce budget. Not a consensus change.
+
+- If the miner bug is the main cause, switches should fall from about one per Stream A block to near zero, with no change to fork choice.
+- Does not meet goal 1: Stream B still barely counts, and an attacker can still mine stale Stream A blocks on purpose. It separates the miner bug from the consensus problem so the later steps can be judged on real numbers.
+
+### A. Fixed stream weight
+
+`block_work = difficulty × w(stream)`, with `w(A) = 1` and `w(B) = K`, K a consensus constant near the cost ratio.
+
+- Small change (`block_work`, and the work in `CanonicalDag::insert`). Meets goal 1 on the hardware K was measured on, and goal 3 within each stream.
+- Does not meet goal 2 by itself: path work still lets a stale heavy block win.
+- K bakes in a hardware assumption about the attacker, not the honest miner. B3MemHash is not memory-hard (D7), so GPU or ASIC miners could make Stream B far cheaper than K says. Blake3 ASICs exist (Alephium); whether they fit this preimage is **uncertain**. A wrong K brings back single-stream security, in either direction.
+- K also changes execution order, because `merge_set` sorts by work.
+
+### B. Normalize each block by its stream's expected difficulty
+
+`block_work = difficulty / expected_difficulty(stream, past)`, so every block is worth about 1.
+
+**Rejected.** Work becomes a block count. An attacker on a private branch lowers both streams' difficulty and outweighs the honest chain with many cheap blocks. Breaks goal 3.
+
+### C. Work over the whole past (blue work)
+
+`blue_work(X) = blue_work(selected parent) + work of the blues in X's merge set + work(X)`, as GhostDAG defines it. Until there is a k-cluster rule every block is blue, so this is the total work in X's past.
+
+- Meets goal 2: a block that misses recent blocks lacks their work and ranks lower.
+- The merge set is already computed for execution (`CanonicalDag::merge_set`), but it becomes consensus-critical for fork choice, so it needs the size limit from section 2.
+- Does not meet goal 1 by itself: a stale Stream A block missing a few Stream B blocks still wins.
+- With every block blue, an attacker's parallel blocks count in full once merged. A k-cluster rule bounds that (Option D).
+- GhostDAG and CanonicalDag would each need the new rule, and their work paths differ in detail. Safer to have one implementation: GhostDAG reads work and tips from CanonicalDag.
+- Committing `blue_work` in the header and validating it (as Kaspa does) makes it checkable without the full past and answers the pruning question below.
+
+### D. k-cluster blue set (the original D3c item)
+
+Mark a block red if adding it would give a blue block more than k blues in its anticone, count only blue work, and pay no reward for red blocks.
+
+- Bounds how much a withholding attacker's parallel structure can add, and with no red rewards closes the emission hole's reward side.
+- The largest change: anticone bookkeeping per block, a re-derivation of the ordering and its tests.
+- k must come from the measured anticone distribution. With today's stale Stream A templates honest anticones are around 10 blocks, so a single-digit k would turn honest blocks red. Fix the miner first, then measure.
+- k counts blocks while weight counts work, so cheap Stream B blocks could fill the k budget ahead of heavy Stream A blocks (**uncertain**).
+- Does not touch the scale problem (goal 1).
+
+### E. Dynamic stream ratio from a long window
+
+Like A, but K is the ratio of the two streams' average difficulty over a long window of the block's past.
+
+- Adapts as hardware changes, unlike A.
+- This is B with a long window: by construction each stream gets half the weight, which favours an attacker on whichever stream is cheaper for them. The window is also in the attacker's control on a private branch. Not recommended.
+
+### F. Leave as is
+
+Nodes agree; churn and single-stream security remain, the 200-block limit can turn churn into a permanent split under more load, and the emission hole stays open.
+
+### Prior art
+
+- Kaspa: blue work committed in the header, merge set size limit, merge depth bound, no reward for red blocks.
+- Myriadcoin: multi-algorithm work as a geometric mean across algorithms, so an attacker needs a majority on each (details **uncertain**).
+- Verge: timestamp attacks against per-algorithm difficulty adjustment. Worth a test case here, since each stream has its own LWMA.
+
+## 6. Recommendation
+
+Three steps, each its own PR with tests and a live 3-node rerun:
+
+1. **No fork: measure, then fix the miner (option 0).** Log, for each switch, the stream, difficulty and age (now minus timestamp) of the old and new tip. Make Stream A rebuild its template at least every 2 s (`STREAM_A_TEMPLATE_REFRESH`), so its parents are never more than about 2 s plus propagation behind. Rerun. Add the emission attack from section 2 as a test now: it pins today's behaviour and must be inverted by step 2.
+2. **Fork 1: C + A + merge bounds.** Whole-past work with `blue_work` committed in the header and validated; one implementation shared by GhostDAG and CanonicalDag; a merge set size limit and a merge depth bound (about one hour); a fixed Stream B weight K from a release-build measurement on the VPS, written up as an assumption about attacker cost with a re-check trigger (D7 work, or GPU or ASIC miners appearing).
+3. **Fork 2: D.** k-cluster blue set, no reward for red blocks, k from the measured anticone distribution after step 1.
+
+B and E are not recommended. Revisit E only if K is shown to drift in practice.
+
+## 7. Open questions
+
+1. K: measured how, on which hardware, by whom, and how often re-checked?
+2. Should the weight follow cost or reward share? Both streams emit 5 IDAG/s, which matches cost only if miners split spending evenly.
+3. Merge depth bound and merge set limit: what values, and how do they interact with `MAX_PARENT_AGE` (100,000)?
+4. Pruning: with `blue_work` in the header, how does a node validate it for blocks near the retained-window edge?
+
+## 8. How to check
+
+- Step 1 metrics: switches per Stream A block, total undo against total apply, a template-age histogram, maximum merge set size, an anticone size histogram, and a counter for GhostDAG and CanonicalDag disagreeing on the best tip. Compare with the 2026-12-05 run (112 switches, 732 undone, 537 applied, largest 43).
+- Unit test in `order.rs`: a Stream A block on stale tips against a newer branch with several Stream B blocks. Today the stale block wins; after step 2 it loses and the switch undoes nothing.
+- Emission test: a private floor-difficulty branch merged by one block; after step 2 the merge is refused.
+- Equivalence: GhostDAG and CanonicalDag agree on work and best tip for random DAGs (extend the existing test).
