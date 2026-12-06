@@ -2,12 +2,14 @@ import { useState } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { getBlockNumber, getBlocksByNumbers } from '@/lib/rpc'
 import { BlockRow } from '@/components/BlockRow'
+import { useShareHead } from '@/lib/queries'
 
 const PAGE_SIZE = 25
 
 export function BlocksPage() {
   const [page, setPage] = useState(0)
   const tipQ = useQuery({ queryKey: ['blockNumber'], queryFn: ({ signal }) => getBlockNumber(signal), refetchInterval: 8_000 })
+  useShareHead(tipQ.data, tipQ.dataUpdatedAt)
   const tip = tipQ.data ?? 0
 
   const startBlock = Math.max(0, tip - page * PAGE_SIZE)

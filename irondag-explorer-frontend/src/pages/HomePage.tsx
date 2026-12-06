@@ -2,7 +2,7 @@ import { lazy, Suspense } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { getLiveSnapshot } from '@/lib/rpc'
-import { useNetworkStats, linkState } from '@/lib/queries'
+import { useNetworkStats, useShareHead, linkState } from '@/lib/queries'
 import { useCountUp } from '@/lib/useCountUp'
 import { useSeries } from '@/lib/useSeries'
 import { useNow } from '@/lib/useNow'
@@ -35,6 +35,7 @@ export function HomePage() {
     refetchInterval: POLL_LIVE,
     placeholderData: keepPreviousData,
   })
+  useShareHead(live.data?.height, live.dataUpdatedAt)
   const stats = useNetworkStats()
   const now = useNow()
 

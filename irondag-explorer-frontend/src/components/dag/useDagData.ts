@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { getBlocksByHashes, getStreams, STREAM_LIST_MAX } from '@/lib/rpc'
+import { useShareHead } from '@/lib/queries'
 import { mergeWindow, missingParents, normalize } from './data'
 import { syntheticDag } from './synthetic'
 import type { DagBlock } from './types'
@@ -50,6 +51,7 @@ export function useDagData(perStream: number): DagData {
     placeholderData: keepPreviousData,
     enabled: !synthetic,
   })
+  useShareHead(q.data?.height, q.dataUpdatedAt)
 
   function merge(incoming: DagBlock[], size: number) {
     setWin(prev => {
