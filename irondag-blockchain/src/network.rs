@@ -141,6 +141,41 @@ fn subnet_prefix_16(addr: &SocketAddr) -> Option<[u8; 2]> {
     }
 }
 
+/// Whether `ip` can be reached across the internet: not loopback, private, link-local,
+/// carrier-grade NAT (100.64.0.0/10), unspecified, broadcast or documentation space.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64))
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_public_ip(IpAddr::V4(v4)),
+            None => {
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local())
+            }
+        },
+    }
+}
+
+/// Whether peer exchange may pass `addr` to, or take it from, the peer at `via`.
+/// Public addresses always. A private or loopback address only between peers that
+/// are themselves private: a node behind NAT advertises an address (such as its
+/// Docker address) that peers across the internet cannot reach, and dialling it
+/// only times out. Local networks, all on private addresses, keep peer exchange.
+fn peer_exchange_allows(addr: &SocketAddr, via: &SocketAddr) -> bool {
+    is_public_ip(addr.ip()) || !is_public_ip(via.ip())
+}
+
 /// Log peer diversity statistics
 /// Called periodically or on peer count changes to monitor subnet diversity
 fn log_peer_diversity(peer_count: usize, subnet_counts: &HashMap<[u8; 2], usize>) {
@@ -5201,6 +5236,12 @@ async fn process_message(
                         }
                         true
                     })
+                    // Only addresses the requester could reach
+                    .filter(|(_, adv_addr)| {
+                        adv_addr
+                            .parse::<SocketAddr>()
+                            .is_ok_and(|a| peer_exchange_allows(&a, &from_addr))
+                    })
                     .map(|(conn_addr, adv_addr)| (*conn_addr, adv_addr.clone()))
                     .collect();
 
@@ -5289,6 +5330,7 @@ async fn process_message(
                 .filter_map(|s| s.parse::<SocketAddr>().ok())
                 .filter(|&a| a != listen_addr) // Filter listen_addr
                 .filter(|a| a.to_string() != self_advertise) // Filter self-advertise address
+                .filter(|a| peer_exchange_allows(a, &from_addr)) // No private addresses from public peers
                 .collect();
 
             // Get current subnet counts for diversity checking
@@ -6168,6 +6210,46 @@ mod tests {
         assert_eq!(ConnectionType::Inbound, ConnectionType::Inbound);
         assert_eq!(ConnectionType::Outbound, ConnectionType::Outbound);
         assert_ne!(ConnectionType::Inbound, ConnectionType::Outbound);
+    }
+
+    /// Peer exchange passes a private address only between private peers. On the
+    /// 2026-12-05 run across real hosts, a node behind NAT advertised its Docker
+    /// address 172.17.0.2, peers shared it, and a public node kept dialling it.
+    #[test]
+    fn test_peer_exchange_keeps_private_addresses_local() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let public_peer = a("72.62.41.138:30480");
+        let docker = a("172.17.0.2:30480");
+
+        // Private and loopback addresses are not shared with or taken from public peers.
+        for private in [
+            "172.17.0.2:30480",
+            "10.1.2.3:8080",
+            "192.168.1.5:8080",
+            "127.0.0.1:8080",
+            "100.64.0.9:8080",
+            "169.254.1.1:8080",
+            "0.0.0.0:8080",
+            "[::1]:8080",
+            "[fd00::5]:8080",
+            "[fe80::1]:8080",
+            "[::ffff:10.0.0.1]:8080",
+        ] {
+            assert!(
+                !peer_exchange_allows(&a(private), &public_peer),
+                "{private}"
+            );
+        }
+        // Between private peers (a local Docker network or localhost test) they are.
+        assert!(peer_exchange_allows(&docker, &a("172.17.0.3:51000")));
+        assert!(peer_exchange_allows(
+            &a("127.0.0.1:8081"),
+            &a("127.0.0.1:8080")
+        ));
+        // Public addresses go everywhere.
+        assert!(peer_exchange_allows(&a("76.13.101.31:30480"), &public_peer));
+        assert!(peer_exchange_allows(&a("76.13.101.31:30480"), &docker));
+        assert!(peer_exchange_allows(&a("[2001:db9::1]:8080"), &public_peer));
     }
 
     // Tests for peer exchange subnet diversity (Task #220)

@@ -199,7 +199,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 ## 4. Did we do a good job?
 
-- **Tests.** Library suite: 478 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
+- **Tests.** Library suite: 479 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
   - forged PQ sender rejected; owner accepted with both algorithms,
   - classical signatures rejected by the consensus rule,
   - SLH-DSA sizes and context separation, and algorithm relabeling rejected,
