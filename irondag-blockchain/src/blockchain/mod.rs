@@ -83,6 +83,12 @@ const MAX_TX_VALUE: u128 = u128::MAX / 2;
 /// Maximum gas limit per transaction (30M gas)
 const MAX_GAS_LIMIT: u64 = 30_000_000;
 
+/// Most gas all transactions of one block may declare together (SEC-01). Declared
+/// gas bounds executed gas, so this bounds the work of validating a block, and it is
+/// checked before any transaction runs. Equal to the per-transaction cap, so every
+/// valid transaction fits in an empty block.
+pub const MAX_BLOCK_GAS: u64 = 30_000_000;
+
 /// Most applied blocks a switch to another branch may undo. A block whose
 /// acceptance would need more is refused (D3b-3).
 pub const MAX_REORG_UNDO: usize = 200;
@@ -2563,6 +2569,17 @@ impl Blockchain {
         let allow_classical = self.allow_classical_signatures;
         let number = block.header.block_number;
         let timestamp = block.header.timestamp;
+        // SEC-01: bound the block's work before verifying or running anything.
+        let declared_gas = block
+            .transactions
+            .iter()
+            .fold(0u64, |sum, tx| sum.saturating_add(tx.gas_limit));
+        if declared_gas > MAX_BLOCK_GAS {
+            return Err(crate::error::BlockchainError::InvalidBlock(format!(
+                "transactions declare {} gas, more than the block limit of {}",
+                declared_gas, MAX_BLOCK_GAS
+            )));
+        }
         // Signature checks run on the rayon pool.
         block
             .transactions

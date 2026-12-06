@@ -95,6 +95,8 @@ Ranked by worst outcome.
 **D2. On-chain coinbase. Done.**
 - Every node, while executing a block, pays `get_block_reward(height, stream)` plus the coinbase share of fees to the header's `coinbase` address (`Blockchain::credit_coinbase`). The miner's local `set_balance` credit is gone, so balances no longer differ between the node that mined a block and its peers.
 - Fees come only from `tx.fee`, which the sender actually paid: the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). The old tip was computed from `max_*` fields and minted coins nobody paid.
+- Block gas limit (SEC-01, done): the transactions of one block may declare at most `MAX_BLOCK_GAS` (30M) together, checked before any transaction is verified or run (`check_block_transactions`), so a miner can no longer make every node execute unbounded work. Miners leave transactions that do not fit in their pool for a later block. The EVM's `GASLIMIT` now returns the block limit instead of the transaction's.
+- Open: `base_fee_per_gas` is committed in the header but no consensus rule checks it, so the miner chooses it, and nothing requires `tx.fee` to cover base fee times gas limit. Declared gas is therefore bounded but not priced. A fee floor needs a consensus base-fee rule first.
 - Changed from the original plan (pay the address of `miner_pq_pubkey`): nodes regenerate their ML-DSA block-signing key on every start, and neither the proof-of-work hash nor the signed header covered that key, so a relayer could swap it. The header now carries an explicit `coinbase`, set from `--miner-address` and covered by both the proof-of-work hash and the signed header, together with `base_fee_per_gas`, which sets the fee split. Rewards can go to a cold wallet address while the node key only signs blocks.
 - Since closed: the header now commits to `miner_key_hash`, the Keccak-256 of the miner's ML-DSA-65 public key, in both the proof-of-work hash and the signed header, so a relayer can no longer re-sign a block with another key. The header no longer carries its own copy of the 1,952-byte key; the signature already holds it.
 
@@ -199,7 +201,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 ## 4. Did we do a good job?
 
-- **Tests.** Library suite: 481 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
+- **Tests.** Library suite: 483 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
   - forged PQ sender rejected; owner accepted with both algorithms,
   - classical signatures rejected by the consensus rule,
   - SLH-DSA sizes and context separation, and algorithm relabeling rejected,

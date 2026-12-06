@@ -645,6 +645,55 @@ mod tests {
         assert_eq!(chain.get_balance(attacker), expected);
     }
 
+    /// SEC-01: the transactions of one block may declare at most MAX_BLOCK_GAS in
+    /// total. A block over it is refused before any transaction is verified or run.
+    #[test]
+    fn test_block_gas_limit() {
+        use crate::blockchain::MAX_BLOCK_GAS;
+        use crate::error::BlockchainError;
+        const BASE_FEE: u128 = 1_000_000_000;
+        let secret = [1u8; 32];
+        let sender = Transaction::derive_address_from_public_key(
+            &SigningKey::from_bytes(&secret).verifying_key().to_bytes(),
+        );
+        let with_gas = |nonce: u64, gas: u64| {
+            let mut tx = Transaction::new(sender, [2u8; 20], 1, 1_000, nonce).with_chain_id(11567);
+            tx.gas_limit = gas;
+            tx.hash = tx.calculate_hash();
+            tx.sign(&secret)
+        };
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE),
+            vec![],
+        );
+        let mut chain = classical_test_chain();
+        futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+        chain.set_balance(sender, 1_000_000).unwrap();
+        let block = |txs| {
+            Block::new(
+                BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE),
+                txs,
+            )
+        };
+        let half = MAX_BLOCK_GAS / 2;
+
+        // One unit over the limit (unsigned transactions would do: nothing is verified).
+        let over = block(vec![with_gas(0, half), with_gas(1, half + 1)]);
+        match futures::executor::block_on(chain.add_block(over)) {
+            Err(BlockchainError::InvalidBlock(msg)) => assert!(msg.contains("block limit")),
+            other => panic!(
+                "expected the block gas limit to refuse the block, got {:?}",
+                other
+            ),
+        }
+        assert_eq!(chain.get_balance(sender), 1_000_000);
+
+        // Exactly at the limit: accepted and executed.
+        let at = block(vec![with_gas(0, half), with_gas(1, half)]);
+        futures::executor::block_on(chain.add_block(at)).unwrap();
+        assert_eq!(chain.get_balance(sender), 1_000_000 - 2 * (1 + 1_000));
+    }
+
     #[test]
     fn test_coinbase_and_base_fee_are_committed() {
         let mut blockchain = Blockchain::new();
