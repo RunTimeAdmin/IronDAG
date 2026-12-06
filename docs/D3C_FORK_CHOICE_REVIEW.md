@@ -151,12 +151,57 @@ B and E are not recommended. Revisit E only if K is shown to drift in practice.
 
 Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 1"). Left for Fork 2: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
 
+**Fork 2 design (2026-12-06, not started).** Option D, with these parts decided:
+
+- **Red blocks are applied and mint nothing.**
+  - A red block keeps its place in the order and its transactions execute as they do today.
+  - `credit_coinbase` pays it no subsidy, and its coinbase share of fees is burned with the rest.
+  - A block's colour is fixed by the chain block that merges it. A reorg that makes a red block blue undoes and reapplies it through `transition` as usual, now with its subsidy.
+  - This differs from Kaspa on one point: Kaspa pays red blocks' subsidy and fees to the merging block. Here that would give mergers a reason to collect red blocks, which is the emission path this fork closes.
+  - Rejected: blue-only state, which skips red blocks' transactions entirely. It drops users' transactions unless they are put back in the mempool, and it changes execution far more.
+- **Classification is GHOSTDAG's full k-cluster check.** A merge-set candidate is blue only if two conditions hold:
+  1. at most k blue blocks are in its anticone;
+  2. adding it gives no blue block in that anticone more than k blues in its own anticone.
+- **How classification runs:**
+  - Candidates are taken in a fixed topological order: score, then hash.
+  - Merge-set blocks already found blue in the same pass count toward later candidates' anticones.
+  - Each block stores its selected parent, its merge-set blues and reds, and the blue anticone sizes, as Kaspa does. Nothing stores a full blue set per block.
+  - One implementation serves both `CanonicalDag` and `GhostDAG`, as `cumulative_work` does now.
+- **Work counts blue blocks only.** A block's work is its selected parent's work, plus the own work of its merge-set blues, plus its own. The header commits it in `cumulative_work`, and every accept path checks it as Fork 1 does. The fork-choice key keeps its form.
+- **Header version:**
+  - A new `consensus_version` header field is covered by the header hash, the signed header and the PoW preimage.
+  - A missing field reads as 1; any value but the current one is refused.
+  - It is needed because Fork 2 leaves genesis work unchanged, so without a new hashed field Fork 1 data and peers would share the new genesis.
+  - It is separate from `hash_version`, which selects the PoW algorithm by governance. The P2P handshake should also carry it, so mismatched peers fail early.
+- **Checkpoint:** the GhostDAG checkpoint (`consensus/storage.rs`) gets a version. A restart rebuilds the classification parents first and refuses a result that differs from the checkpoint.
+- **k is measured, not guessed:**
+  - Shadow mode first: classify with k unlimited, so consensus is unchanged, and record a histogram of anticone sizes.
+  - Run 3 nodes for at least 24 hours, then choose k from the 99.9th percentile plus a margin, and record it here with re-check triggers (D7, GPU or ASIC miners, more nodes).
+  - Then set k and the version, and restart from genesis.
+- **Cost:** the classification walk must stay bounded per block. It is not yet shown that the merge-depth floor bounds the anticone check, since a blue block a little below the floor can still sit in a candidate's anticone (open question 5). Until that is proven, use a reachability index or refuse the block. A walk cap that silently skips blocks would change the rule.
+- **Tests to add:**
+  - k parallel blocks stay blue;
+  - k + 1 make exactly one red;
+  - the second-condition case: a candidate that passes the first check but would push an existing blue past k;
+  - a red block's transactions apply and mint nothing;
+  - a revived block is paid once;
+  - no stray `merge_set` path changes a block's colour;
+  - an old-version block and old data are refused;
+  - GhostDAG and CanonicalDag agree on random DAGs with red blocks;
+  - a checkpoint rebuild on a non-linear DAG.
+
+An external design review of Fork 2 (Manus AI, 2026-12-06) was checked against this code before these decisions. Its overall plan matches the above. Its classification code missed condition 2, and its final version did not count merge-set blues against each other, so k + 1 parallel blocks all stayed blue. Do not start from that code.
+
 ## 7. Open questions
 
 1. K: honest CPU cost is measured (about 31,000, section 1; rerun `cargo run --release --example pow_ratio` on the target hardware). Still open: whether K should follow that or a guess at attacker cost (B3MemHash is not memory-hard, D7), and how often to re-check.
 2. Should the weight follow cost or reward share? Both streams emit 5 IDAG/s, which matches cost only if miners split spending evenly.
 3. Merge depth bound and merge set limit: decided, 200 block numbers and 100 blocks. The depth rule is stricter than `MAX_PARENT_AGE` (100,000), which is left in place but no longer binds.
 4. Pruning: with `blue_work` in the header, how does a node validate it for blocks near the retained-window edge? Answered for now (Fork 1 step 2): there is no edge. `CanonicalDag` never drops a block. `red_blocks_to_prune` has selected nothing since D3b-3, a restart rebuilds the set from every stored block, every accept path requires all of a block's parents, and snapshot restore is refused. The set therefore holds the whole past of every block it is asked about, and the header work is validated for every block. GhostDAG's retained window plays no part in the check (its own totals count pruned blocks as zero, so they are not compared with the header). Still open: a design that prunes blocks or syncs from a snapshot needs a rule for a block whose past is not held, for example trusting the committed work at or below a validated pruning point, as Kaspa does. No such rule exists yet, and none should be added without a decision.
+5. Fork 2 cost bound: can the anticone check stop at `score(SP) - MERGE_DEPTH`?
+   - The merge bounds limit the blocks the new block's walk reaches, but not older blue blocks in its selected parent's past.
+   - Example: a block merged by a chain block just below SP only had to be within `MERGE_DEPTH` of that chain block's selected parent, so it can sit just under the floor and still be in a candidate's anticone.
+   - Either prove a floor that is enough, or keep a reachability index as Kaspa does.
 
 ## 8. How to check
 
