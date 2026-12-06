@@ -3,53 +3,63 @@
 @tailwind utilities;
 
 @layer base {
+  html { color-scheme: dark; }
   body {
     @apply bg-brand-dark text-gray-100 antialiased;
+    /* A fine engineering grid, barely there, fading out below the fold. */
+    background-image:
+      radial-gradient(ellipse 80% 50% at 50% -10%, rgba(255, 107, 0, 0.06), transparent 60%),
+      linear-gradient(rgba(148, 163, 184, 0.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 163, 184, 0.035) 1px, transparent 1px);
+    background-size: 100% 100%, 32px 32px, 32px 32px;
+    background-attachment: fixed;
   }
-  ::-webkit-scrollbar { @apply w-1.5; }
-  ::-webkit-scrollbar-track { @apply bg-brand-dark; }
+  :focus-visible {
+    outline: 2px solid #FF6B00;
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  ::selection { background: rgba(255, 107, 0, 0.35); }
+  ::-webkit-scrollbar { @apply w-1.5 h-1.5; }
+  ::-webkit-scrollbar-track { @apply bg-transparent; }
   ::-webkit-scrollbar-thumb { @apply bg-brand-border rounded-full; }
 }
 
 @layer components {
   .card {
-    @apply bg-brand-card border border-brand-border rounded-xl p-5;
+    @apply bg-brand-card/90 border border-brand-border rounded-xl p-5 shadow-panel;
   }
   .btn-primary {
-    @apply bg-brand-orange hover:bg-orange-500 text-white font-semibold
+    @apply bg-brand-orange hover:bg-[#FF7D1F] text-white font-semibold
            px-4 py-2 rounded-lg transition-colors disabled:opacity-50
            disabled:cursor-not-allowed;
   }
   .btn-ghost {
-    @apply text-gray-400 hover:text-white border border-brand-border
-           hover:border-gray-500 px-3 py-1.5 rounded-lg text-sm transition-colors;
+    @apply text-gray-300 hover:text-white border border-brand-border
+           hover:border-brand-muted px-3 py-1.5 rounded-lg text-sm transition-colors;
   }
   .hash {
-    @apply font-mono text-brand-orange hover:text-orange-400
+    /* Neutral at rest so block numbers and actions keep the accent; orange on hover. */
+    @apply font-mono text-slate-300 hover:text-brand-orange
            transition-colors cursor-pointer truncate;
   }
   .label {
-    @apply text-xs text-brand-muted uppercase tracking-wider font-medium;
+    @apply font-mono text-[11px] text-brand-muted uppercase tracking-[0.12em];
   }
-  .stream-a { @apply bg-blue-900/40 text-blue-300 border border-blue-700/50; }
-  .stream-b { @apply bg-purple-900/40 text-purple-300 border border-purple-700/50; }
-  .stream-c { @apply bg-emerald-900/40 text-emerald-300 border border-emerald-700/50; }
+  .tnum { font-variant-numeric: tabular-nums; }
+  .stream-a { @apply bg-stream-a/10 text-stream-a border border-stream-a/30; }
+  .stream-b { @apply bg-stream-b/10 text-stream-b border border-stream-b/30; }
+  .stream-c { @apply bg-stream-c/10 text-stream-c border border-stream-c/30; }
+  .skeleton { @apply bg-brand-border/40 rounded animate-pulse; }
 }
 
-/* New rows and DAG blocks fade in instead of popping. */
-@keyframes row-in {
-  from { opacity: 0; transform: translateY(-4px); }
-  to   { opacity: 1; transform: none; }
-}
-@keyframes fade-in {
-  from { opacity: 0; }
-  to   { opacity: 1; }
-}
-.row-enter { animation: row-in 350ms ease-out both; }
-.fade-enter { animation: fade-in 450ms ease-out both; }
-.dag-slide { transition: transform 600ms cubic-bezier(0.22, 1, 0.36, 1); }
+/* New rows fade in instead of popping. */
+.row-enter { @apply animate-row-in; }
 
 @media (prefers-reduced-motion: reduce) {
-  .row-enter, .fade-enter { animation: none; }
-  .dag-slide { transition: none; }
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
 }

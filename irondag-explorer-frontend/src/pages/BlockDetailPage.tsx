@@ -76,7 +76,7 @@ export function BlockDetailPage() {
           <h2 className="font-semibold text-white mb-3">
             Transactions <span className="text-brand-muted font-normal">({txs.length})</span>
           </h2>
-          {txs.map(tx => <TxRow key={tx.hash} tx={tx} />)}
+          <ul>{txs.map(tx => <TxRow key={tx.hash} tx={tx} />)}</ul>
         </div>
       )}
     </div>
