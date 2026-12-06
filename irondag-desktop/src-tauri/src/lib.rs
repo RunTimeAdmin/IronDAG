@@ -1805,19 +1805,23 @@ struct Transaction {
 }
 
 impl Transaction {
-    /// Same field order and encoding as the node's `Transaction::calculate_hash`
-    /// (no EIP-1559 fields, time locks or sponsor are set by this wallet).
+    /// Same encoding (v2) as the node's `Transaction::hash_input` and `calculate_hash`.
+    /// This wallet sets no EIP-1559 fields, time locks or sponsor, so the flag byte is 0.
     fn calculate_hash(&self) -> [u8; 32] {
         use sha3::{Digest, Keccak256};
         let mut hasher = Keccak256::new();
+        hasher.update(b"IronDAG-tx");
+        hasher.update([2u8]);
+        hasher.update(self.chain_id.to_le_bytes());
         hasher.update(self.from);
         hasher.update(self.to);
         hasher.update(self.value.to_le_bytes());
         hasher.update(self.fee.to_le_bytes());
         hasher.update(self.nonce.to_le_bytes());
-        hasher.update(&self.data);
         hasher.update(self.gas_limit.to_le_bytes());
-        hasher.update(self.chain_id.to_le_bytes());
+        hasher.update((self.data.len() as u32).to_le_bytes());
+        hasher.update(&self.data);
+        hasher.update([0u8]);
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&hasher.finalize());
         hash

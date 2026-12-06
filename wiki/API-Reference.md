@@ -580,6 +580,17 @@ Submits a transaction signed with ML-DSA-65 or SLH-DSA-SHA2-192s. Keys are gener
 
 `Dilithium3` means ML-DSA-65 and `SphincsPlus` means SLH-DSA-SHA2-192s; the names are kept for wire compatibility.
 
+**Transaction hash (v2):** `hash` is Keccak-256 of the bytes below, and the signature signs it. Integers are little-endian at the width shown. The flag byte sets bit 0 to 4 for each optional field present, and those fields follow in that order; a plain transfer has flag byte 0.
+
+```
+"IronDAG-tx" || 0x02 || chain_id u64 || from || to || value u128 || fee u128
+  || nonce u64 || gas_limit u64 || data_len u32 || data || flags u8
+  || [max_fee_per_gas u128] || [max_priority_fee_per_gas u128]
+  || [execute_at_block u64] || [execute_at_timestamp u64] || [sponsor 20 bytes]
+```
+
+Test vectors: `irondag-blockchain/src/blockchain/testdata/tx_hash_v2_vectors.json`.
+
 **Amount limit:** the node parses JSON numbers as at most a u64, so `value` and `fee` can each be at most 18446744073709551615 base units (about 18.4 IDAG) per transaction.
 
 **Request:**
