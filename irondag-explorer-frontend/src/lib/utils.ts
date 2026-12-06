@@ -22,8 +22,9 @@ export function shortAddress(addr: string): string {
   return `${addr.slice(0, 6)}…${addr.slice(-4)}`
 }
 
-export function timeAgo(unixSecs: number): string {
-  const diff = Math.floor(Date.now() / 1000) - unixSecs
+export function timeAgo(unixSecs: number, nowMs = Date.now()): string {
+  // A block stamped slightly ahead of this clock reads as "0s ago", not negative.
+  const diff = Math.max(0, Math.floor(nowMs / 1000) - unixSecs)
   if (diff < 60) return `${diff}s ago`
   if (diff < 600) return `${Math.floor(diff / 60)}m ${diff % 60}s ago`
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`

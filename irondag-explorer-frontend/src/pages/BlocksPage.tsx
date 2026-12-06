@@ -1,8 +1,7 @@
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { getBlockNumber, getBlockByNumber } from '@/lib/rpc'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { getBlockNumber, getBlocksByNumbers } from '@/lib/rpc'
 import { BlockRow } from '@/components/BlockRow'
-import type { RpcBlock } from '@/lib/types'
 
 const PAGE_SIZE = 25
 
@@ -16,16 +15,14 @@ export function BlocksPage() {
 
   const blocksQ = useQuery({
     queryKey: ['blockPage', tip, page],
-    queryFn: async () => {
+    queryFn: () => {
       const nums: number[] = []
       for (let n = startBlock; n >= endBlock; n--) nums.push(n)
-      const results = await Promise.allSettled(nums.map(n => getBlockByNumber(n, false)))
-      return results
-        .filter((r): r is PromiseFulfilledResult<RpcBlock> =>
-          r.status === 'fulfilled' && r.value !== null)
-        .map(r => r.value)
+      return getBlocksByNumbers(nums)
     },
     enabled: tip > 0,
+    // Keep the current rows on screen while the next set loads.
+    placeholderData: keepPreviousData,
   })
 
   const totalPages = Math.ceil((tip + 1) / PAGE_SIZE)
