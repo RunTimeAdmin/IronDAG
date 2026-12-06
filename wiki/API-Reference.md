@@ -923,7 +923,7 @@ curl -X POST http://localhost:8546 \
 curl -X POST http://localhost:8546 \
   -H "Content-Type: application/json" \
   -H "X-API-Key: YOUR_API_KEY" \
-  -d '{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B","latest"],"id":1}'
+  -d '{"jsonrpc":"2.0","method":"irondag_getNodeStatus","params":[],"id":1}'
 ```
 
 ---

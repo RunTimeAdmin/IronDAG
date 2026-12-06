@@ -100,15 +100,24 @@ fn is_state_changing_method(method: &str) -> bool {
     )
 }
 
-/// Check if a method is public (doesn't require authentication)
+/// Check if a method is public (doesn't require authentication).
+/// Only reads served from an index or the account map belong here (no chain scans), so a
+/// block explorer can use them without a key; the per-IP rate limit still applies.
 #[inline]
 fn is_public_method(method: &str) -> bool {
     matches!(
         method,
         "eth_blockNumber"
             | "net_version"
+            | "net_peerCount"
             | "eth_chainId"
             | "eth_syncing"
+            | "eth_getBlockByNumber"
+            | "eth_getBlockByHash"
+            | "eth_getTransactionByHash"
+            | "eth_getTransactionReceipt"
+            | "eth_getBalance"
+            | "eth_getTransactionCount"
             | "irondag_getDagStats"
             | "irondag_getTps"
             | "irondag_getBlocksByStream"
@@ -10337,6 +10346,32 @@ mod tests {
         assert!(is_public_method("net_version"));
         assert!(is_public_method("eth_chainId"));
         assert!(is_public_method("irondag_getDagStats"));
+    }
+
+    #[test]
+    fn test_explorer_reads_are_public() {
+        for m in [
+            "eth_getBlockByNumber",
+            "eth_getBlockByHash",
+            "eth_getTransactionByHash",
+            "eth_getTransactionReceipt",
+            "eth_getBalance",
+            "eth_getTransactionCount",
+            "net_peerCount",
+        ] {
+            assert!(is_public_method(m), "{} should be public", m);
+            assert!(!is_state_changing_method(m), "{} must be read-only", m);
+        }
+        // Writes, node control and the faucet still need the key.
+        for m in [
+            "eth_sendTransaction",
+            "irondag_sendRawTransaction",
+            "irondag_faucet",
+            "irondag_startMining",
+            "irondag_getNodeStatus",
+        ] {
+            assert!(!is_public_method(m), "{} must need the key", m);
+        }
     }
 
     #[test]
