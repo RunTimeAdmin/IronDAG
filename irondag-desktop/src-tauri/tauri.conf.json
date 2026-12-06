@@ -40,13 +40,5 @@
         "installMode": "currentUser"
       }
     }
-  },
-  "plugins": {
-    "updater": {
-      "endpoints": [
-        "https://github.com/RunTimeAdmin/IronDAG/releases/latest/download/latest.json"
-      ],
-      "pubkey": ""
-    }
   }
 }

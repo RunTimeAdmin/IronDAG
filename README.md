@@ -222,7 +222,7 @@ The public testnet is retired and a relaunch with post-quantum-only signatures i
 | Privacy Layer | ⚠️ Feature-flagged; Groth16 on BN254 is not quantum resistant |
 | ZK Proving (Stream C) | ❌ Removed: no proof of work, Stream C blocks are refused on every path |
 | Block Explorer | ⏸️ No public explorer while the testnet is retired |
-| Desktop Wallet | ✅ v0.2.0: ML-DSA-65 or SLH-DSA signing, encrypted keystore (format v2), auto-updater |
+| Desktop Wallet | ✅ v0.2.0: ML-DSA-65 or SLH-DSA signing, encrypted keystore (format v2) |
 | External Security Audit | Pending |
 
 > **Note:** This is alpha software. Not production-ready. Open security items are tracked in [docs/POST_QUANTUM_THREAT_MODEL.md](docs/POST_QUANTUM_THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
