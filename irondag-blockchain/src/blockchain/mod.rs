@@ -89,6 +89,17 @@ const MAX_GAS_LIMIT: u64 = 30_000_000;
 /// valid transaction fits in an empty block.
 pub const MAX_BLOCK_GAS: u64 = 30_000_000;
 
+/// Lowest base fee per gas a block may declare (1 gwei). Every transaction pays at
+/// least this times its gas limit, so declared gas always costs something.
+pub const MIN_BASE_FEE_PER_GAS: u128 = 1_000_000_000;
+
+/// Whether `tx.fee` pays `base_fee` for every unit of gas it declares (consensus rule).
+pub fn covers_base_fee(tx: &Transaction, base_fee: u128) -> bool {
+    base_fee
+        .checked_mul(u128::from(tx.gas_limit))
+        .is_some_and(|required| tx.fee >= required)
+}
+
 /// Most applied blocks a switch to another branch may undo. A block whose
 /// acceptance would need more is refused (D3b-3).
 pub const MAX_REORG_UNDO: usize = 200;
@@ -2299,6 +2310,25 @@ impl Blockchain {
         // 7. Proof of work on the (now verified) block hash
         self.validate_proof_of_work(block)?;
 
+        // 7b. Base fee fixed by the ancestry, like the difficulty
+        if block.header.block_number > 0 {
+            match self.expected_base_fee(&block.header.parent_hashes, block.header.stream_type) {
+                Some(expected) if expected != block.header.base_fee_per_gas => {
+                    return Err(BlockValidationError::UnexpectedBaseFee {
+                        declared: block.header.base_fee_per_gas,
+                        expected,
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    return Err(BlockValidationError::UnknownParent(
+                        "ancestry not available locally; base fee rule cannot be checked"
+                            .to_string(),
+                    ))
+                }
+            }
+        }
+
         // 8. Miner's post-quantum signature over the header (mandatory)
         self.validate_pq_signature(block)?;
 
@@ -2340,6 +2370,56 @@ impl Blockchain {
         window.sort_unstable_by_key(|a| (a.0, a.1));
         let window: Vec<(u64, u64)> = window.into_iter().map(|(ts, _, d)| (ts, d)).collect();
         Some(crate::pow::lwma_next_difficulty(stream_type, &window))
+    }
+
+    /// Base fee per gas a new block of `stream_type` with these parents must declare.
+    ///
+    /// Consensus rule: EIP-1559 over the newest block of the same stream in the past,
+    /// found by the walk `expected_difficulty` uses. The base fee rises by up to 12.5%
+    /// when that block declared more than half of `MAX_BLOCK_GAS`, falls when it
+    /// declared less, and never goes below `MIN_BASE_FEE_PER_GAS`, which also applies
+    /// when the past holds no block of the stream. Declared gas, not executed gas, so
+    /// the rule is known before execution. Returns `None` when an ancestor is missing.
+    pub fn expected_base_fee(
+        &self,
+        parent_hashes: &[crate::types::Hash],
+        stream_type: crate::types::StreamType,
+    ) -> Option<u128> {
+        const MAX_VISITS: usize = 8 * (crate::pow::DAA_WINDOW + 1);
+
+        let mut previous = None;
+        self.walk_past_newest_first(parent_hashes, MAX_VISITS, |b| {
+            if b.stream_type == stream_type && !b.is_genesis {
+                previous = Some(b.hash);
+                return false;
+            }
+            true
+        })?;
+        let Some(previous) = previous else {
+            return Some(MIN_BASE_FEE_PER_GAS);
+        };
+
+        let summarize = |b: &Block| {
+            let declared_gas = b
+                .transactions
+                .iter()
+                .fold(0u64, |sum, tx| sum.saturating_add(tx.gas_limit));
+            (b.header.base_fee_per_gas, declared_gas)
+        };
+        let (base_fee, declared_gas) = {
+            let data = self.blocks_read();
+            match data.block_by_hash.get(&previous) {
+                Some(&idx) => summarize(&data.blocks[idx]),
+                None => {
+                    let db = self.database.as_ref()?;
+                    summarize(&crate::storage::BlockStore::new(db).get(&previous).ok()??)
+                }
+            }
+        };
+        Some(
+            crate::mining::calculate_base_fee(base_fee, declared_gas, MAX_BLOCK_GAS)
+                .max(MIN_BASE_FEE_PER_GAS),
+        )
     }
 
     /// Number for a new block with these parents: the highest parent number plus one.
@@ -2569,6 +2649,7 @@ impl Blockchain {
         let allow_classical = self.allow_classical_signatures;
         let number = block.header.block_number;
         let timestamp = block.header.timestamp;
+        let base_fee = block.header.base_fee_per_gas;
         // SEC-01: bound the block's work before verifying or running anything.
         let declared_gas = block
             .transactions
@@ -2605,6 +2686,12 @@ impl Blockchain {
                     Err(crate::error::BlockchainError::InvalidTransaction(format!(
                         "Time-locked transaction not ready: execute_at_block={:?}, execute_at_timestamp={:?}, block={}, timestamp={}",
                         tx.execute_at_block, tx.execute_at_timestamp, number, timestamp
+                    )))
+                } else if number > 0 && !covers_base_fee(tx, base_fee) {
+                    // SEC-01: declared gas is paid for at the block's base fee.
+                    Err(crate::error::BlockchainError::InvalidTransaction(format!(
+                        "fee {} does not cover base fee {} times gas limit {}",
+                        tx.fee, base_fee, tx.gas_limit
                     )))
                 } else {
                     Self::verify_tx_stateless(tx, chain_id, evm_enabled, number, allow_classical)
@@ -3891,20 +3978,6 @@ impl Blockchain {
         let block = blocks_data.blocks[block_idx].clone();
         let tx = block.transactions[tx_idx].clone();
         Some((block, tx, tx_idx))
-    }
-
-    /// Get the latest block for a specific stream type — O(N) but only called on fee changes.
-    pub fn get_latest_block_for_stream(
-        &self,
-        stream_type: crate::types::StreamType,
-    ) -> Option<Block> {
-        let blocks_data = self.blocks_read();
-        blocks_data
-            .blocks
-            .iter()
-            .filter(|b| b.header.stream_type == stream_type)
-            .max_by_key(|b| b.header.block_number)
-            .cloned()
     }
 
     /// Get blocks from a specific index onwards (clones only the tail, not full chain)

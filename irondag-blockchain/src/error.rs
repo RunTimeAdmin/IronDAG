@@ -126,6 +126,9 @@ pub enum BlockValidationError {
     #[error("Block declares difficulty {declared}, consensus requires {expected}")]
     UnexpectedDifficulty { declared: u64, expected: u64 },
 
+    #[error("Block declares base fee {declared}, consensus requires {expected}")]
+    UnexpectedBaseFee { declared: u128, expected: u128 },
+
     #[error("Blocks for this stream are not accepted from peers")]
     UnsupportedStream,
 

@@ -7,6 +7,9 @@ use irondag::types::{Address, Hash};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+/// The minimum base fee for 21,000 gas, the lowest fee a block can take.
+const FEE: u128 = 21_000 * irondag::blockchain::MIN_BASE_FEE_PER_GAS;
+
 /// Test mining and block addition
 #[tokio::test]
 async fn test_mining_blockchain_integration() {
@@ -18,11 +21,11 @@ async fn test_mining_blockchain_integration() {
     let sender = sender_key.address();
     {
         let mut bc = blockchain.write().await;
-        bc.set_balance(sender, 10000).unwrap();
+        bc.set_balance(sender, 10000 + FEE).unwrap();
     }
 
     // Create a transaction
-    let mut tx = Transaction::new(sender, Address([2u8; 20]), 1000, 10, 0);
+    let mut tx = Transaction::new(sender, Address([2u8; 20]), 1000, FEE, 0);
     // EIP-1559: Set max_fee_per_gas >= base_fee (1 gwei)
     tx.max_fee_per_gas = Some(1_000_000_000);
     tx.max_priority_fee_per_gas = Some(1_000_000_000);
@@ -66,14 +69,14 @@ async fn test_transaction_inclusion() {
         let sender = sender_key.address();
         {
             let mut bc = blockchain.write().await;
-            bc.set_balance(sender, 100000).unwrap(); // Enough for the transaction
+            bc.set_balance(sender, 100000 + FEE).unwrap(); // Enough for the transaction
         }
 
         let mut tx = Transaction::new(
             sender,
             Address([2u8; 20]),
             100 * (i as u128 + 1),
-            10,
+            FEE,
             0, // Each sender's first transaction has nonce 0
         );
         // EIP-1559: Set max_fee_per_gas >= base_fee (1 gwei)
