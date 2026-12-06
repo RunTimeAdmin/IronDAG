@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::io::{BufRead, BufReader};
 use std::thread;
 use tauri::State;
@@ -1134,16 +1134,9 @@ fn export_private_key(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     password: String,
 ) -> Result<String, String> {
-    let (_, mut derived_key, mut plaintext) = read_and_decrypt_keystore(&password)?;
-    derived_key.zeroize();
     let ks = keystore.lock().map_err(|e| e.to_string())?;
     let key = ks.secret_key.as_ref().ok_or("No key loaded")?;
-    // The password must belong to the keystore of the key being exported.
-    let matches = plaintext.as_slice() == key.seed();
-    plaintext.zeroize();
-    if !matches {
-        return Err("The loaded key is not the one saved in the keystore".to_string());
-    }
+    verify_key_password(&get_keystore_path()?, &password, key)?;
     Ok(format!("{}:0x{}", key.scheme().name(), hex::encode(key.seed())))
 }
 
@@ -1162,8 +1155,31 @@ fn has_keystore() -> Result<bool, String> {
 fn read_and_decrypt_keystore(
     password: &str,
 ) -> Result<(EncryptedKeystore, [u8; 32], Vec<u8>), String> {
-    let keystore_path = get_keystore_path()?;
-    let json = fs::read_to_string(&keystore_path)
+    read_and_decrypt_keystore_at(&get_keystore_path()?, password)
+}
+
+/// Check that `password` opens the keystore at `path` and that the keystore holds `key`.
+/// Signing and key export call this, so a script in the webview cannot use an unlocked
+/// wallet without the password.
+fn verify_key_password(path: &Path, password: &str, key: &WalletKey) -> Result<(), String> {
+    if !path.exists() {
+        return Err("Save this key to a password-protected keystore first".to_string());
+    }
+    let (_, mut derived_key, mut plaintext) = read_and_decrypt_keystore_at(path, password)?;
+    derived_key.zeroize();
+    let matches = plaintext.as_slice() == key.seed();
+    plaintext.zeroize();
+    if !matches {
+        return Err("The loaded key is not the one saved in the keystore".to_string());
+    }
+    Ok(())
+}
+
+fn read_and_decrypt_keystore_at(
+    keystore_path: &Path,
+    password: &str,
+) -> Result<(EncryptedKeystore, [u8; 32], Vec<u8>), String> {
+    let json = fs::read_to_string(keystore_path)
         .map_err(|e| format!("Failed to read keystore: {}", e))?;
     let encrypted: EncryptedKeystore = serde_json::from_str(&json)
         .map_err(|e| format!("Failed to parse keystore: {}", e))?;
@@ -1883,6 +1899,7 @@ async fn send_transaction(
     to_address: String,
     value_hex: String,
     fee_hex: String,
+    mut password: String,
 ) -> Result<String, String> {
     // Validate to address
     validate_address(&to_address)?;
@@ -1907,6 +1924,16 @@ async fn send_transaction(
         let ks = keystore.lock().map_err(|e| e.to_string())?;
         ks.get_key().ok_or("No key loaded")?
     };
+
+    // Every send needs the keystore password (Argon2id is slow, so off the async thread)
+    let keystore_path = get_keystore_path()?;
+    let key = tauri::async_runtime::spawn_blocking(move || {
+        let checked = verify_key_password(&keystore_path, &password, &key);
+        password.zeroize();
+        checked.map(|_| key)
+    })
+    .await
+    .map_err(|e| format!("Password check failed: {}", e))??;
     let from = key.address();
 
     // Current nonce and chain ID from the node
@@ -2316,5 +2343,48 @@ mod node_compat_tests {
         }
         #[cfg(windows)]
         assert!(resolve_data_dir(&root, r"C:\Windows").is_err());
+    }
+}
+
+#[cfg(test)]
+mod keystore_password_tests {
+    use super::*;
+
+    /// Write a keystore holding `key` under `password`, as create_keystore does.
+    fn write_keystore(path: &Path, key: &WalletKey, password: &str) {
+        let salt = [7u8; 16];
+        let derived_key = derive_key_from_password(password, &salt).unwrap();
+        let (ciphertext, nonce) = encrypt_data(&derived_key, key.seed()).unwrap();
+        let encrypted = EncryptedKeystore {
+            version: KEYSTORE_VERSION,
+            scheme: Some(key.scheme()),
+            salt: hex::encode(salt),
+            nonce: hex::encode(nonce),
+            ciphertext: hex::encode(ciphertext),
+        };
+        fs::write(path, serde_json::to_string(&encrypted).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sending_needs_the_keystore_password_of_the_loaded_key() {
+        let dir = std::env::temp_dir().join(format!("irondag-reauth-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keystore.enc");
+        let saved = WalletKey::from_seed(Scheme::MlDsa65, &[1u8; 32]);
+        let other = WalletKey::from_seed(Scheme::MlDsa65, &[2u8; 32]);
+
+        // No keystore yet: a created or imported key cannot send until it is saved.
+        let err = verify_key_password(&path, "pw", &saved).unwrap_err();
+        assert!(err.contains("keystore first"), "{}", err);
+
+        write_keystore(&path, &saved, "correct horse");
+        assert!(verify_key_password(&path, "correct horse", &saved).is_ok());
+        assert!(verify_key_password(&path, "wrong", &saved).is_err());
+        assert!(verify_key_password(&path, "", &saved).is_err());
+        // The right password for a different key does not authorize this one.
+        let err = verify_key_password(&path, "correct horse", &other).unwrap_err();
+        assert!(err.contains("not the one saved"), "{}", err);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

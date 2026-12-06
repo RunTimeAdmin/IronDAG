@@ -24,6 +24,10 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
   const [executeAtTimestamp, setExecuteAtTimestamp] = useState<string>("");
   const [isGasless, setIsGasless] = useState<boolean>(false);
   const [sponsorAddress, setSponsorAddress] = useState<string>("");
+  const [password, setPassword] = useState<string>("");
+
+  // Only a plain send is signed by this wallet, so only it needs the keystore password.
+  const signsLocally = !isGasless && !(isTimeLocked && (executeAtBlock || executeAtTimestamp));
 
   const isValidAddress = (addr: string): boolean => {
     return /^(0x)?[0-9a-fA-F]{40}$/.test(addr);
@@ -71,6 +75,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
           toAddress: sendTo,
           valueHex: `0x${valueBigInt.toString(16)}`,
           feeHex: `0x${feeBigInt.toString(16)}`,
+          password,
         });
         setTxHash(hash);
         addToast?.("Transaction sent successfully", "success");
@@ -78,6 +83,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
     } catch (e: any) {
       setError(e?.toString?.() ?? "Failed to send transaction");
     } finally {
+      setPassword("");
       setLoading(false);
     }
   };
@@ -108,7 +114,8 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
     isValidAddress(sendTo) &&
     isValidAmount(sendValue) &&
     (isGasless || (sendFee && isValidAmount(sendFee))) &&
-    (!isGasless || isValidAddress(sponsorAddress));
+    (!isGasless || isValidAddress(sponsorAddress)) &&
+    (!signsLocally || password);
 
   return (
     <section
@@ -394,6 +401,33 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
               </div>
             )}
           </div>
+
+          {signsLocally && (
+            <div style={{ marginBottom: "1.25rem" }}>
+              <label style={{ display: "block", marginBottom: "0.5rem", color: "#94a3b8", fontWeight: "500" }}>
+                Keystore Password
+              </label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoComplete="current-password"
+                aria-label="Keystore password"
+                style={{
+                  width: "100%",
+                  padding: "0.75rem",
+                  borderRadius: 8,
+                  border: "1px solid rgba(99, 102, 241, 0.3)",
+                  background: "rgba(2, 6, 23, 0.6)",
+                  color: "#e5e7eb",
+                  fontSize: "0.95rem",
+                }}
+              />
+              <p style={{ color: "#64748b", fontSize: "0.85rem", marginTop: "0.25rem" }}>
+                Needed for every send. A new or imported key must be saved to a keystore first.
+              </p>
+            </div>
+          )}
 
           <button
             onClick={sendTx}
