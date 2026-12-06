@@ -25,6 +25,12 @@ The release ratio was measured on 2026-12-06 (main `b2a077b`) with `examples/pow
 
 **After step 1 (2026-12-06, main `b2a077b`, 24 minutes, same hosts).** With Stream A rebuilding its template every 2 s (PR #40), each node switched branches 30 or 31 times (112 before), undid 51 to 63 blocks in total (about 730 before) while applying 56 to 69, and the largest switch undid 4 to 12 blocks (43 before). Switches per mined Stream A block fell from about 0.53 (112 of 213) to about 0.15 (30 of 197). Undo is now below apply, so the stale-template explanation above fits (**measured**). The remaining switches are the race between blocks found at nearly the same time; Fork 1 is still needed because Stream B still barely counts.
 
+**After Fork 1 (2026-12-06, main `dfbcc5c`, 24 minutes, same hosts).** The two public testnet nodes plus a third node on a desktop at half a CPU, from 20:23:45 to 20:47:45 UTC. Unlike the earlier runs, the third node joined a chain already at height 724 instead of all three starting at genesis.
+- Each node switched branches 36 to 39 times, undid 59 to 70 blocks in total and applied 75 to 90. The largest switch undid 3 blocks (4 to 12 after step 1), except one undo of 8 on the joining node: it mined 8 blocks on genesis before its first sync and dropped them for the heavier chain 17 s after starting (**measured**).
+- Stream B now decides some switches: 1 or 2 per node went from a Stream A tip to a Stream B tip, against none in the step 1 run (**measured**).
+- Switches per mined Stream A block rose from about 0.15 to about 0.23 (37 of 158, the joining node's 8 genesis blocks left out). With Stream B counting, blocks of both streams found at nearly the same time now compete, so more short switches are expected; the setup difference above also limits the comparison (**measured**, cause **reasoned**).
+- No errors or panics on any node. Reading the tip before and after the balances, every tip seen on more than one node showed the same balances (34 readings, 6 tips). The minute-by-minute watch flagged 6 snapshots as mismatched, each by exactly one 25 IDAG reward on the node read last, which is a block landing between the tip read and the balance reads (**measured**).
+
 `transition()` and `merge_set()` behave as designed: undo covers everything applied after the fork, apply covers only what the new branch adds, so "undo much larger than apply" is what a winner with a stale past looks like.
 
 **Possible second cause (reasoned, not measured).** `expected_difficulty` walks each block's whole past, merged blocks included, so two competing Stream A blocks with different pasts get slightly different difficulties. A few percent of Stream A difficulty equals thousands of Stream B blocks, so under path work that difference can decide between them regardless of staleness.
@@ -143,7 +149,7 @@ B and E are not recommended. Revisit E only if K is shown to drift in practice.
 - Fork choice still reads the work computed when the block is inserted, which the check has just shown equal to the header. Reading the header field instead would remove no code.
 - GhostDAG's rebuild paths (`update_blue_set`, `rebuild_from_scratch`, and a start without a checkpoint) now score blocks parents first, the score `CanonicalDag` gives. They used to score in BFS order, so a block reached first through a short path could get a score no higher than a parent's. The merge set walk relies on scores rising from parent to child, and the rebuilt work could differ from `CanonicalDag`'s.
 
-Left for Fork 1: the live 3-node rerun. Left for Fork 2: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
+Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 1"). Left for Fork 2: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
 
 ## 7. Open questions
 
