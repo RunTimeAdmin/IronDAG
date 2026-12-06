@@ -43,7 +43,9 @@ export interface RpcBlock {
   transactions: RpcTransaction[] | HexString[]
   // IronDAG extensions
   stream?: StreamType
-  streamType?: StreamType
+  streamType?: StreamType | 'A' | 'B' | 'C'
+  parentHashes?: HexString[]
+  transactionCount?: number
 }
 
 // ── DAG stats ─────────────────────────────────────────────────────────────────
@@ -56,19 +58,6 @@ export interface DagStats {
   tps?: number
   avg_block_time?: number
   total_transactions?: number
-}
-
-// ── Stream blocks (idag_getBlocksByStream) ───────────────────────────────────
-
-export interface StreamBlock {
-  hash: HexString
-  number: number
-  stream: StreamType
-  timestamp: number
-  difficulty: number
-  tx_count?: number
-  transactions?: RpcTransaction[]
-  miner?: Address
 }
 
 // ── Faucet ───────────────────────────────────────────────────────────────────
