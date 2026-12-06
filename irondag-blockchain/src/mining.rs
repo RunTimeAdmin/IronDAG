@@ -216,7 +216,7 @@ const FUTURE_TX_TTL_SECS: u64 = 300;
 /// * `stream_name` - Name of the stream for logging (e.g., "Stream A")
 ///
 /// # Returns
-/// A Vec of transactions that fit within the block size limit
+/// The longest prefix of `transactions` that fits within the block size limit
 fn trim_block_transactions(
     header_template: &crate::blockchain::BlockHeader,
     transactions: &[Transaction],
@@ -1124,25 +1124,48 @@ impl MiningManager {
                 stream_type,
                 rest.len()
             );
-            let pools = StreamPools {
-                a: (self.stream_a_pool.clone(), self.stream_a_pool_size.clone()),
-                b: (self.stream_b_pool.clone(), self.stream_b_pool_size.clone()),
-                c: (self.stream_c_pool.clone(), self.stream_c_pool_size.clone()),
-            };
-            return_to_pool(
-                rest.iter(),
-                stream_type,
-                &self.shard_manager,
-                &pools,
-                &self.pool_tx_hashes,
-            )
-            .await;
-            let mut in_flight = self.in_flight_txs.write().await;
-            for tx in &rest {
-                in_flight.remove(&tx.hash);
-            }
+            self.requeue(&rest, stream_type).await;
         }
         fit
+    }
+
+    /// Trim the candidates to the block size limit, and put the ones cut back where
+    /// the stream draws from, to wait for a later block.
+    async fn trim_to_block_size(
+        &self,
+        header_template: &BlockHeader,
+        txs: Vec<Transaction>,
+        stream_type: StreamType,
+        stream_name: &str,
+    ) -> Vec<Transaction> {
+        let kept = trim_block_transactions(header_template, &txs, stream_name);
+        self.requeue(&txs[kept.len()..], stream_type).await;
+        kept
+    }
+
+    /// Put transactions the stream drew but will not mine now back where it draws
+    /// from, and clear them from the in-flight set.
+    async fn requeue(&self, txs: &[Transaction], stream_type: StreamType) {
+        if txs.is_empty() {
+            return;
+        }
+        let pools = StreamPools {
+            a: (self.stream_a_pool.clone(), self.stream_a_pool_size.clone()),
+            b: (self.stream_b_pool.clone(), self.stream_b_pool_size.clone()),
+            c: (self.stream_c_pool.clone(), self.stream_c_pool_size.clone()),
+        };
+        return_to_pool(
+            txs.iter(),
+            stream_type,
+            &self.shard_manager,
+            &pools,
+            &self.pool_tx_hashes,
+        )
+        .await;
+        let mut in_flight = self.in_flight_txs.write().await;
+        for tx in txs {
+            in_flight.remove(&tx.hash);
+        }
     }
 
     /// ARC-008: Find and evict the lowest-fee transaction from a pool if new_tx_fee is higher
@@ -2207,7 +2230,9 @@ impl MiningManager {
             txs = self
                 .take_for_template(txs, StreamType::StreamA, base_fee)
                 .await;
-            txs = trim_block_transactions(&header_template_clone, &txs, "Stream A");
+            txs = self
+                .trim_to_block_size(&header_template_clone, txs, StreamType::StreamA, "Stream A")
+                .await;
             // Calculate hashes and root for trimmed transactions
             let tx_hashes: Vec<Hash> = txs.iter().map(|tx| tx.hash).collect();
             let transactions_root = pow::calculate_transactions_root(&tx_hashes);
@@ -2632,7 +2657,9 @@ impl MiningManager {
             txs = self
                 .take_for_template(txs, StreamType::StreamB, base_fee)
                 .await;
-            txs = trim_block_transactions(&header_template_clone, &txs, "Stream B");
+            txs = self
+                .trim_to_block_size(&header_template_clone, txs, StreamType::StreamB, "Stream B")
+                .await;
             // Calculate hashes and root for trimmed transactions
             let tx_hashes: Vec<Hash> = txs.iter().map(|tx| tx.hash).collect();
             let transactions_root = pow::calculate_transactions_root(&tx_hashes);
@@ -3454,6 +3481,47 @@ mod block_processor_tests {
             })
             .unwrap();
         block
+    }
+
+    /// Transactions cut to fit the block size limit go back to the stream's pool
+    /// and leave the in-flight set, instead of being lost.
+    #[tokio::test]
+    async fn test_trimmed_transactions_return_to_the_pool() {
+        let (blockchain, genesis) = funded_chain(&[]).await;
+        let manager = single_stream_manager(&blockchain);
+        // 40 transactions of about 120 KB each: about 4.8 MB, over the 4 MB limit.
+        let txs: Vec<Transaction> = (0..40)
+            .map(|nonce| {
+                Transaction::with_data(
+                    Address([1u8; 20]),
+                    RECEIVER,
+                    0,
+                    FEE,
+                    nonce,
+                    vec![7u8; 120 * 1024],
+                    21_000,
+                )
+            })
+            .collect();
+        manager
+            .in_flight_txs
+            .write()
+            .await
+            .extend(txs.iter().map(|tx| tx.hash));
+        let header = BlockHeader::new(vec![genesis], 1, StreamType::StreamA, 4, 1_000_000_000);
+
+        let kept = manager
+            .trim_to_block_size(&header, txs.clone(), StreamType::StreamA, "Stream A")
+            .await;
+
+        assert!(!kept.is_empty() && kept.len() < txs.len());
+        let hashes = |txs: &[Transaction]| txs.iter().map(|tx| tx.hash).collect::<Vec<_>>();
+        assert_eq!(hashes(&kept), hashes(&txs[..kept.len()]));
+        let cut: HashSet<Hash> = txs[kept.len()..].iter().map(|tx| tx.hash).collect();
+        assert_eq!(stream_a_pool_hashes(&manager).await, cut);
+        let in_flight = manager.in_flight_txs.read().await;
+        assert!(cut.iter().all(|h| !in_flight.contains(h)));
+        assert!(kept.iter().all(|tx| in_flight.contains(&tx.hash)));
     }
 
     async fn stream_a_pool_hashes(manager: &MiningManager) -> HashSet<Hash> {
