@@ -157,10 +157,12 @@ impl GhostDAG {
 
         // RECOVERY: If ordering is too short for finalization, rebuild from stored blocks.
         // This handles cases where checkpoint loading fails or returns empty/short ordering.
+        let mut rebuilt = false;
         if ghostdag.ordering.len() <= finality_depth {
             match ghostdag.rebuild_ordering_from_storage() {
                 Ok(count) if count > 0 => {
                     info!("[GhostDAG] Rebuilt ordering from {} stored blocks", count);
+                    rebuilt = true;
                 }
                 Ok(_) => {
                     // No blocks in storage, nothing to rebuild
@@ -171,7 +173,8 @@ impl GhostDAG {
             }
         }
 
-        if let Err(e) = ghostdag.recompute_blue_work() {
+        // A rebuilt blue set has no scores yet; a loaded checkpoint keeps its own.
+        if let Err(e) = ghostdag.recompute_blue_work(rebuilt) {
             warn!("[GhostDAG] Failed to rebuild cumulative work: {}", e);
         }
 
@@ -210,7 +213,13 @@ impl GhostDAG {
     /// Blocks older than the retained window count as zero work; comparing two
     /// tips stays exact while the blocks only one of them has in its past are
     /// still retained.
-    fn recompute_blue_work(&mut self) -> crate::error::BlockchainResult<()> {
+    ///
+    /// With `rescore`, blue scores are rebuilt in the same parents-first pass: a
+    /// block's score is its highest retained blue parent's plus one, or 1 with
+    /// none. Every path that rebuilds the blue set asks for it, so a child's score
+    /// always exceeds each parent's, which the work rule's walk
+    /// (`order::merge_set_within`) relies on.
+    fn recompute_blue_work(&mut self, rescore: bool) -> crate::error::BlockchainResult<()> {
         let mut blocks: HashMap<Hash, Block> = HashMap::new();
         for hash in &self.blue_set {
             if let Some(block) = self.storage.get_block(hash)? {
@@ -248,6 +257,18 @@ impl GhostDAG {
         self.blue_work.clear();
         while let Some(h) = queue.pop_front() {
             let block = &blocks[&h];
+            if rescore {
+                // Its retained blue parents came first and hold their new scores.
+                let score = block
+                    .header
+                    .parent_hashes
+                    .iter()
+                    .filter(|p| blocks.contains_key(*p))
+                    .filter_map(|p| self.blue_score.get(p).copied())
+                    .max()
+                    .map_or(1, |s| s + 1);
+                self.blue_score.insert(h, score);
+            }
             let work = self.cumulative_work(block);
             self.blue_work.insert(h, work);
             self.nodes.insert(h, DagNode::of(block).1);
@@ -404,11 +425,12 @@ impl GhostDAG {
 
         // Initialize genesis blocks
         for genesis_hash in &genesis_blocks {
-            self.blue_score.insert(*genesis_hash, 1);
             self.blue_set.insert(*genesis_hash);
         }
 
-        // BFS traversal to calculate blue scores
+        // BFS traversal to find the blue set. It reaches a block through the first
+        // of its parents it visits, before the others may be known, so scores are
+        // assigned afterwards, parents first (`recompute_blue_work`).
         let mut queue = VecDeque::from(genesis_blocks);
         let mut visited = HashSet::new();
 
@@ -428,29 +450,20 @@ impl GhostDAG {
                 visited.insert(child_hash);
                 queue.push_back(child_hash);
 
-                // Calculate blue score for child
-                // Blue score = max(blue scores of blue parents) + 1
+                // A block with a blue parent is blue
                 // Get block from storage (hot cache or disk)
                 let block = match self.storage.get_block(&child_hash)? {
                     Some(block) => block,
                     None => continue, // Block not found, skip
                 };
 
-                let parent_scores: Vec<u64> = block
+                let has_blue_parent = block
                     .header
                     .parent_hashes
                     .iter()
-                    .filter(|parent_hash| {
-                        // Check if parent is in blue set
-                        self.blue_set.contains(*parent_hash)
-                    })
-                    .filter_map(|parent_hash| self.blue_score.get(parent_hash).copied())
-                    .collect();
+                    .any(|parent_hash| self.blue_set.contains(parent_hash));
 
-                if !parent_scores.is_empty() {
-                    let max_parent_score = parent_scores.iter().max().copied().unwrap_or(0);
-                    let child_blue_score = max_parent_score + 1;
-                    self.blue_score.insert(child_hash, child_blue_score);
+                if has_blue_parent {
                     self.blue_set.insert(child_hash);
                 } else {
                     // No blue parents - mark as red
@@ -459,10 +472,10 @@ impl GhostDAG {
             }
         }
 
-        // Cumulative work in parents-first order, then order blue blocks by
-        // fork choice (most cumulative work first)
+        // Blue scores and cumulative work in parents-first order, then order blue
+        // blocks by fork choice (most cumulative work first)
         self.ordering = self.blue_set.iter().copied().collect();
-        self.recompute_blue_work()
+        self.recompute_blue_work(true)
     }
 
     /// Rebuild the entire blue set from scratch.
@@ -482,10 +495,10 @@ impl GhostDAG {
     /// This is a recovery method for when checkpoint loading fails or returns
     /// an ordering that's too short for finalization (len <= finality_depth).
     /// It loads all blocks from storage, sorts them by block number, and
-    /// rebuilds the ordering, blue_set, blue_score, and timestamp cache.
-    ///
-    /// For a healthy linear chain, all blocks are considered "blue".
-    /// Blue score = position in the chain (genesis = 1, block N = N+1).
+    /// rebuilds the ordering, blue_set, and header cache. All stored blocks are
+    /// considered "blue". Blue scores are left empty: the caller assigns them
+    /// parents first (`recompute_blue_work`), because in a DAG a block's position
+    /// by number is not its highest parent's score plus one.
     fn rebuild_ordering_from_storage(&mut self) -> crate::error::BlockchainResult<usize> {
         // Get all blocks from storage (hot cache + disk)
         let blocks = self.storage.get_all_blocks()?;
@@ -505,14 +518,11 @@ impl GhostDAG {
         self.nodes.clear();
         self.ordering.clear();
 
-        // Rebuild ordering, blue_set, blue_score from sorted blocks
-        // For a linear chain, all blocks are blue. Blue score = position + 1.
-        for (position, block) in sorted_blocks.iter().enumerate() {
+        // Rebuild ordering and blue_set from sorted blocks: all blocks are blue.
+        for block in &sorted_blocks {
             let hash = block.hash;
-            let blue_score = (position + 1) as u64; // Genesis = 1, block 1 = 2, etc.
 
             self.blue_set.insert(hash);
-            self.blue_score.insert(hash, blue_score);
             self.nodes.insert(hash, DagNode::of(block).1);
             self.ordering.push(hash);
 
@@ -522,7 +532,7 @@ impl GhostDAG {
             }
         }
 
-        // Ordering is built with oldest block at index 0 (ascending by blue score).
+        // Ordering is built with oldest block at index 0 (ascending by block number).
         // But GhostDAG ordering expects: highest blue score first (descending).
         // Reverse to match expected ordering: tip first, genesis last.
         self.ordering.reverse();
@@ -571,13 +581,21 @@ impl GhostDAG {
                     } else {
                         // Already rebuilt this session. Parent arrived out-of-order during burst
                         // sync — insert it directly rather than triggering another O(n²) BFS.
-                        let next_score = self.blue_score.values().max().copied().unwrap_or(0) + 1;
+                        // Its score follows its own blue parents, like every other
+                        // block's, so it stays below the scores of its children.
                         for p in parents.iter() {
                             if let Some(parent_block) = hot_blocks.get(p) {
                                 if !self.blue_set.contains(p) {
+                                    let score = parent_block
+                                        .header
+                                        .parent_hashes
+                                        .iter()
+                                        .filter_map(|g| self.blue_score.get(g).copied())
+                                        .max()
+                                        .map_or(1, |s| s + 1);
                                     let work = self.cumulative_work(parent_block);
                                     self.blue_set.insert(*p);
-                                    self.blue_score.entry(*p).or_insert(next_score);
+                                    self.blue_score.entry(*p).or_insert(score);
                                     self.blue_work.entry(*p).or_insert(work);
                                 }
                             }

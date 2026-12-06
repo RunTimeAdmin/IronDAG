@@ -80,9 +80,11 @@ pub const STREAM_TYPE_SYNC: u8 = 0x02;
 pub const STREAM_TYPE_AUTH: u8 = 0x04;
 
 /// ALPN of the P2P protocol. Version 2 added node authentication; version 3 uses
-/// the hybrid TLS key exchange and drops the separate ML-KEM stream. Older nodes
-/// fail the TLS handshake instead of timing out.
-const ALPN: &[u8] = b"irondag/3";
+/// the hybrid TLS key exchange and drops the separate ML-KEM stream. Version 4 is
+/// Fork 1: block headers commit cumulative work and fork choice counts the whole
+/// past, so a version 3 node would follow a different chain. Older nodes fail the
+/// TLS handshake instead of timing out.
+const ALPN: &[u8] = b"irondag/4";
 /// TLS exporter label of the secret each node signs to prove its identity.
 const AUTH_EXPORTER_LABEL: &[u8] = b"EXPORTER-irondag-p2p-auth-v1";
 /// Role bytes in the signed transcript, so one side's proof cannot be reflected back.

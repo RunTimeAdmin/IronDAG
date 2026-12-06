@@ -27,8 +27,10 @@ use tracing::{debug, info, warn};
 const DB_VERSION_KEY: &[u8] = b"__db_version__";
 /// Key used to mark migration in progress
 const MIGRATION_IN_PROGRESS_KEY: &[u8] = b"__migration_in_progress__";
-/// Current database schema version
-const CURRENT_DB_VERSION: u32 = 1;
+/// Current database schema version. Version 2 is Fork 1: block headers commit
+/// cumulative work, so data written by an older node holds a different chain and
+/// cannot be converted. Older data dirs are refused and must be wiped.
+const CURRENT_DB_VERSION: u32 = 2;
 
 /// SEC: Maximum decompressed data size (64 MB) to prevent decompression bombs
 const MAX_DECOMPRESS_SIZE: usize = 64 * 1024 * 1024;
@@ -455,9 +457,15 @@ fn check_and_migrate(db: &sled::Db) -> crate::error::BlockchainResult<()> {
             })?;
             u32::from_le_bytes(arr)
         }
+        None if db.is_empty() => {
+            // Fresh database: nothing to migrate, start at the current version.
+            db.insert(DB_VERSION_KEY, &CURRENT_DB_VERSION.to_le_bytes())?;
+            db.flush()?;
+            info!("New database stamped version {}", CURRENT_DB_VERSION);
+            return Ok(());
+        }
         None => {
-            // No version key = fresh database or pre-versioning database
-            // Treat as version 0 (needs migration to v1)
+            // Data with no version key = pre-versioning database (version 0)
             0
         }
     };
@@ -477,14 +485,20 @@ fn check_and_migrate(db: &sled::Db) -> crate::error::BlockchainResult<()> {
     // Apply migrations sequentially
     let mut version = current_version;
     while version < CURRENT_DB_VERSION {
+        if version == 1 {
+            return Err(crate::error::BlockchainError::MigrationFailed {
+                from: 1,
+                to: 2,
+                reason: "this data directory holds a chain from before Fork 1                          (headers now commit cumulative work) and cannot be converted;                          stop the node, delete the data directory and resync from genesis"
+                    .to_string(),
+            });
+        }
         // Mark migration as in progress
         db.insert(MIGRATION_IN_PROGRESS_KEY, &version.to_le_bytes())?;
         db.flush()?;
 
         match version {
             0 => migrate_v0_to_v1(db)?,
-            // Future migrations:
-            // 1 => migrate_v1_to_v2(db)?,
             _ => {
                 return Err(crate::error::BlockchainError::MigrationFailed {
                     from: version,
@@ -2380,25 +2394,25 @@ mod tests {
     // ============================================================================
 
     #[test]
-    fn test_migration_fresh_database_gets_stamped_v1() {
+    fn test_migration_fresh_database_gets_stamped_current() {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("fresh_db_test");
 
-        // Open fresh database - should be migrated to v1
+        // Open fresh database - should be stamped with the current version
         let db = Database::open(&db_path).unwrap();
 
         // Verify version was stamped
         let version_bytes = db.get_raw(DB_VERSION_KEY).unwrap().unwrap();
         let version = u32::from_le_bytes(version_bytes.as_slice().try_into().unwrap());
-        assert_eq!(version, 1);
+        assert_eq!(version, CURRENT_DB_VERSION);
     }
 
     #[test]
-    fn test_migration_v1_database_skips_migration() {
+    fn test_migration_pre_fork1_v1_database_refused() {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("v1_db_test");
 
-        // Create database and manually set version to 1
+        // A data dir written before Fork 1 carries version 1
         {
             let db = sled::Config::new()
                 .path(&db_path)
@@ -2406,16 +2420,40 @@ mod tests {
                 .open()
                 .unwrap();
             db.insert(DB_VERSION_KEY, &1u32.to_le_bytes()).unwrap();
+            db.insert(b"block:old", b"pre-fork data").unwrap();
             db.flush().unwrap();
         }
 
-        // Open with Database - should detect v1 and skip migration
-        let db = Database::open(&db_path).unwrap();
+        match Database::open(&db_path) {
+            Err(crate::error::BlockchainError::MigrationFailed { from, to, reason }) => {
+                assert_eq!((from, to), (1, 2));
+                assert!(reason.contains("delete the data directory"), "{reason}");
+            }
+            Ok(_) => panic!("a pre-Fork 1 data dir must be refused"),
+            Err(e) => panic!("expected MigrationFailed, got {e:?}"),
+        }
+    }
 
-        // Verify version is still 1
-        let version_bytes = db.get_raw(DB_VERSION_KEY).unwrap().unwrap();
-        let version = u32::from_le_bytes(version_bytes.as_slice().try_into().unwrap());
-        assert_eq!(version, 1);
+    #[test]
+    fn test_migration_unversioned_data_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("v0_db_test");
+
+        // Data with no version key comes from before versioning, so also pre-Fork 1
+        {
+            let db = sled::Config::new()
+                .path(&db_path)
+                .flush_every_ms(None)
+                .open()
+                .unwrap();
+            db.insert(b"block:old", b"pre-versioning data").unwrap();
+            db.flush().unwrap();
+        }
+
+        assert!(matches!(
+            Database::open(&db_path),
+            Err(crate::error::BlockchainError::MigrationFailed { from: 1, to: 2, .. })
+        ));
     }
 
     #[test]
@@ -2483,10 +2521,10 @@ mod tests {
         // Open fresh database - should migrate to v1
         let db1 = Database::open(&db_path).unwrap();
 
-        // Verify version is 1
+        // Verify version is current
         let version_bytes = db1.get_raw(DB_VERSION_KEY).unwrap().unwrap();
         let version = u32::from_le_bytes(version_bytes.as_slice().try_into().unwrap());
-        assert_eq!(version, 1);
+        assert_eq!(version, CURRENT_DB_VERSION);
 
         // Drop first connection
         drop(db1);
@@ -2494,10 +2532,10 @@ mod tests {
         // Re-open same database - should skip migration since already v1
         let db2 = Database::open(&db_path).unwrap();
 
-        // Verify version is still 1
+        // Verify version is still current
         let version_bytes = db2.get_raw(DB_VERSION_KEY).unwrap().unwrap();
         let version = u32::from_le_bytes(version_bytes.as_slice().try_into().unwrap());
-        assert_eq!(version, 1);
+        assert_eq!(version, CURRENT_DB_VERSION);
     }
 
     // =========================================================================
@@ -2605,7 +2643,7 @@ mod tests {
             let db = Database::open(&db_path).unwrap();
             let version_bytes = db.get_raw(DB_VERSION_KEY).unwrap().unwrap();
             let version = u32::from_le_bytes(version_bytes.as_slice().try_into().unwrap());
-            assert_eq!(version, 1);
+            assert_eq!(version, CURRENT_DB_VERSION);
         }
 
         // Second open - existing database
@@ -2613,17 +2651,20 @@ mod tests {
             let db = Database::open(&db_path).unwrap();
             let version_bytes = db.get_raw(DB_VERSION_KEY).unwrap().unwrap();
             let version = u32::from_le_bytes(version_bytes.as_slice().try_into().unwrap());
-            assert_eq!(version, 1, "Version should persist across restarts");
+            assert_eq!(
+                version, CURRENT_DB_VERSION,
+                "Version should persist across restarts"
+            );
         }
 
-        // Third open - still should be version 1
+        // Third open - still the current version
         {
             let db = Database::open(&db_path).unwrap();
             let version_bytes = db.get_raw(DB_VERSION_KEY).unwrap().unwrap();
             let version = u32::from_le_bytes(version_bytes.as_slice().try_into().unwrap());
             assert_eq!(
-                version, 1,
-                "Version should still be 1 after multiple restarts"
+                version, CURRENT_DB_VERSION,
+                "Version should not change after multiple restarts"
             );
         }
     }

@@ -998,8 +998,10 @@ impl Blockchain {
     /// Accept a validated block (design items D3a, D3b). The local path and the sync
     /// path both end here, so every node runs the same steps for the same block.
     ///
-    /// The checks that depend on the block alone run first
-    /// (`check_block_transactions`). The block then joins the canonical order's DAG
+    /// The merge bounds come first, then the work the header commits, which must
+    /// equal the work of the block's past (Fork 1), then the checks that depend on
+    /// the block alone (`check_block_transactions`). A block that fails any of them
+    /// never reaches fork choice. The block then joins the canonical order's DAG
     /// and GhostDAG and is stored. State then moves to the best tip's order
     /// (`follow_transition`): usually that applies this block and any blocks it
     /// merges; a block on a losing branch is only stored, until a later block
@@ -1014,9 +1016,19 @@ impl Blockchain {
             .map_err(|e| {
                 crate::error::BlockchainError::InvalidBlock(format!("merge bounds: {}", e))
             })?;
+        // Fork 1: the header commits the block's work. The DAG holds the block's
+        // whole past (every parent is known and no block is ever dropped), so the
+        // work is recomputed and compared before the block joins the DAG.
+        let (hash, node) = crate::consensus::order::DagNode::of(&block);
+        let expected = self.dag.work_for(&node);
+        if block.header.cumulative_work != expected {
+            return Err(crate::error::BlockchainError::UnexpectedCumulativeWork {
+                declared: block.header.cumulative_work,
+                expected,
+            });
+        }
         self.check_block_transactions(&block)?;
 
-        let (hash, node) = crate::consensus::order::DagNode::of(&block);
         self.dag.insert(hash, node);
         let transition = if self.needs_resync {
             self.dag.resync(&self.applied)
@@ -2446,6 +2458,32 @@ impl Blockchain {
     pub fn mergeable_parents(&self, candidates: &[crate::types::Hash]) -> Vec<crate::types::Hash> {
         self.dag
             .mergeable_parents(candidates, MERGE_DEPTH, MERGE_SET_LIMIT)
+    }
+
+    /// Cumulative work a new block of `stream_type` and `difficulty` with these
+    /// parents must commit in its header.
+    ///
+    /// Consensus rule (Fork 1, `consensus::order::cumulative_work`): the selected
+    /// parent's work, plus the own work of every block the new block merges, plus
+    /// its own. It depends only on the ancestry of the parents, so blocks that
+    /// arrive after a miner built its template do not change it. Returns `None`
+    /// when a parent is not known to this node.
+    pub fn expected_cumulative_work(
+        &self,
+        parent_hashes: &[crate::types::Hash],
+        stream_type: crate::types::StreamType,
+        difficulty: u64,
+    ) -> Option<u128> {
+        if !parent_hashes.iter().all(|p| self.dag.contains(p)) {
+            return None;
+        }
+        Some(self.dag.work_for(&crate::consensus::order::DagNode {
+            parents: parent_hashes.to_vec(),
+            stream: stream_type,
+            difficulty,
+            // The work rule does not read the new block's own timestamp.
+            timestamp: 0,
+        }))
     }
 
     /// Number for a new block with these parents: the highest parent number plus one.

@@ -5567,18 +5567,29 @@ impl RpcServer {
                 }
             };
 
+        // Fork 1: the header commits the work its parents give. With an unknown
+        // parent there is none, and add_block refuses the block below.
+        let cumulative_work = blockchain_read.expected_cumulative_work(
+            &parent_hashes,
+            crate::types::StreamType::StreamA,
+            4,
+        );
+
         // Release read lock before write lock
         drop(blockchain_read);
 
         // Create block header
         // EIP-1559: Use initial base fee for RPC-generated blocks
-        let header = crate::blockchain::BlockHeader::new(
+        let mut header = crate::blockchain::BlockHeader::new(
             parent_hashes.clone(),
             block_number,
             crate::types::StreamType::StreamA, // Default to StreamA
             4,                                 // Default difficulty
             crate::mining::BASE_FEE_INITIAL,   // Initial base fee for EIP-1559
         );
+        if let Some(work) = cumulative_work {
+            header.cumulative_work = work;
+        }
 
         // Create block
         let block = crate::blockchain::Block::new(header, transactions);
@@ -9898,6 +9909,8 @@ fn block_to_json_with_shard(block: Option<Block>, shard_id: Option<usize>) -> Va
                 "miner": miner_value,
                 "difficulty": "0x0",
                 "totalDifficulty": "0x0",
+                // The work the header commits (Fork 1): the block and its whole past
+                "cumulativeWork": format!("0x{:x}", b.header.cumulative_work),
                 "extraData": "0x",
                 "size": format!("0x{:x}", block_size),
                 "gasLimit": "0x1fffffffffffff",
@@ -10916,5 +10929,14 @@ mod tests {
             expected_number += 1;
         }
         assert!(out_of_order, "Out-of-order blocks should be detected");
+    }
+
+    #[test]
+    fn test_block_json_carries_cumulative_work() {
+        let mut block = create_test_block(1, vec![Hash([0u8; 32])]);
+        // Above 64 bits: the JSON value is a hex string, not a number.
+        block.header.cumulative_work = (1u128 << 64) + 0xab;
+        let json = block_to_json(Some(block));
+        assert_eq!(json["cumulativeWork"], "0x100000000000000ab");
     }
 }
