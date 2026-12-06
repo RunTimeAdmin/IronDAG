@@ -14,7 +14,8 @@ pub mod fairness;
 pub mod ordering;
 
 use crate::blockchain::{
-    Block, BlockHeader, Blockchain, Transaction, MAX_BLOCK_GAS, MAX_BLOCK_SIZE,
+    covers_base_fee, Block, BlockHeader, Blockchain, Transaction, MAX_BLOCK_GAS, MAX_BLOCK_SIZE,
+    MIN_BASE_FEE_PER_GAS,
 };
 use crate::consensus::GhostDAG;
 use crate::pow;
@@ -154,16 +155,16 @@ pub fn calculate_base_fee(
         // Increase base fee
         let gas_used_delta = parent_gas_used - parent_gas_target;
         let base_fee_delta = std::cmp::max(
-            parent_base_fee * gas_used_delta as u128
+            parent_base_fee.saturating_mul(gas_used_delta as u128)
                 / parent_gas_target as u128
                 / BASE_FEE_MAX_CHANGE_DENOMINATOR,
             1,
         );
-        parent_base_fee + base_fee_delta
+        parent_base_fee.saturating_add(base_fee_delta)
     } else {
         // Decrease base fee
         let gas_used_delta = parent_gas_target - parent_gas_used;
-        let base_fee_delta = parent_base_fee * gas_used_delta as u128
+        let base_fee_delta = parent_base_fee.saturating_mul(gas_used_delta as u128)
             / parent_gas_target as u128
             / BASE_FEE_MAX_CHANGE_DENOMINATOR;
         parent_base_fee.saturating_sub(base_fee_delta)
@@ -188,29 +189,6 @@ pub fn calculate_total_fee(tx: &Transaction, base_fee: u128) -> u128 {
     } else {
         // Legacy: fee is already calculated
         tx.fee
-    }
-}
-
-/// Check if a transaction can afford the current base fee.
-///
-/// # Arguments
-/// * `tx` - The transaction to validate
-/// * `base_fee` - The current base fee per gas
-///
-/// # Returns
-/// `true` if the transaction can pay the base fee, `false` otherwise
-pub fn can_afford_base_fee(tx: &Transaction, base_fee: u128) -> bool {
-    if let Some(max_fee) = tx.max_fee_per_gas {
-        // EIP-1559: max_fee_per_gas must be >= base_fee
-        max_fee >= base_fee
-    } else {
-        // Legacy: gas_price (fee / gas_limit) must be >= base_fee
-        let gas_price = if tx.gas_limit > 0 {
-            tx.fee / tx.gas_limit as u128
-        } else {
-            0
-        };
-        gas_price >= base_fee
     }
 }
 
@@ -372,18 +350,27 @@ impl StreamPools {
     }
 }
 
-/// Split candidates, in order, into those that fit the block gas limit and the rest
-/// (SEC-01). One that does not fit is passed over, so smaller ones behind it still can.
-fn split_by_block_gas(txs: Vec<Transaction>) -> (Vec<Transaction>, Vec<Transaction>) {
+/// Split candidates, in order, into those a block with this base fee can take and
+/// the rest (SEC-01): a transaction must pay the base fee for its declared gas, and
+/// together they may declare at most `MAX_BLOCK_GAS`. One that does not fit is passed
+/// over, so smaller ones behind it still can.
+fn split_for_template(
+    txs: Vec<Transaction>,
+    base_fee: u128,
+) -> (Vec<Transaction>, Vec<Transaction>) {
     let mut gas = 0u64;
-    txs.into_iter()
-        .partition(|tx| match gas.checked_add(tx.gas_limit) {
+    txs.into_iter().partition(|tx| {
+        if !covers_base_fee(tx, base_fee) {
+            return false;
+        }
+        match gas.checked_add(tx.gas_limit) {
             Some(next) if next <= MAX_BLOCK_GAS => {
                 gas = next;
                 true
             }
             _ => false,
-        })
+        }
+    })
 }
 
 /// Give the transactions of a block that was not added back to where the stream
@@ -1121,27 +1108,19 @@ impl MiningManager {
         blockchain.get_nonce(sender)
     }
 
-    /// EIP-1559: Get the current base fee for a given stream.
-    ///
-    /// This calculates the base fee based on the parent block's gas usage.
-    /// For genesis or when no parent exists, returns BASE_FEE_INITIAL.
-    ///
-    /// # Arguments
-    /// * `stream_type` - The stream type (A, B, or C)
-    ///
-    /// # Returns
-    /// The current base fee per gas for the stream
-    /// Keep only the candidates that fit the block gas limit and put the rest back
-    /// where the stream draws from, no longer marked in flight.
-    async fn take_within_block_gas(
+    /// Keep the candidates a block with this base fee can take: those whose fee pays
+    /// the base fee for their declared gas, in order, up to the block gas limit (SEC-01).
+    /// The rest go back where the stream draws from, to wait for a later block.
+    async fn take_for_template(
         &self,
         txs: Vec<Transaction>,
         stream_type: StreamType,
+        base_fee: u128,
     ) -> Vec<Transaction> {
-        let (fit, rest) = split_by_block_gas(txs);
+        let (fit, rest) = split_for_template(txs, base_fee);
         if !rest.is_empty() {
             debug!(
-                "{:?}: {} transactions wait for a later block (block gas limit)",
+                "{:?}: {} transactions wait for a later block (block gas limit or base fee)",
                 stream_type,
                 rest.len()
             );
@@ -1164,32 +1143,6 @@ impl MiningManager {
             }
         }
         fit
-    }
-
-    async fn get_current_base_fee(&self, stream_type: StreamType) -> u128 {
-        let blockchain = self.blockchain.read().await;
-        let gas_limit = match stream_type {
-            StreamType::StreamA => STREAM_A_GAS_LIMIT,
-            StreamType::StreamB => STREAM_B_GAS_LIMIT,
-            StreamType::StreamC => STREAM_C_GAS_LIMIT,
-        };
-
-        match blockchain.get_latest_block_for_stream(stream_type) {
-            Some(block) => {
-                let parent_base_fee = block.header.base_fee_per_gas;
-                // Calculate gas used as sum of gas_limit for all transactions
-                // In a real implementation, we'd track actual gas used
-                // For now, estimate based on transaction count
-                let parent_gas_used: u64 = block.transactions.iter().map(|tx| tx.gas_limit).sum();
-
-                // Calculate new base fee based on parent block
-                calculate_base_fee(parent_base_fee, parent_gas_used, gas_limit)
-            }
-            None => {
-                // No parent block (genesis), use initial base fee
-                BASE_FEE_INITIAL
-            }
-        }
     }
 
     /// ARC-008: Find and evict the lowest-fee transaction from a pool if new_tx_fee is higher
@@ -1543,17 +1496,14 @@ impl MiningManager {
             context.record_arrival(tx.hash, timestamp);
         }
 
-        // EIP-1559: Validate transaction can afford base fee
-        // Use Stream A's base fee as the default for mempool validation
-        // (transactions are distributed across streams after acceptance)
-        let base_fee = self.get_current_base_fee(StreamType::StreamA).await;
-        if !can_afford_base_fee(&tx, base_fee) {
+        // A block can only take a transaction whose fee covers its base fee times
+        // its gas limit, and no base fee is below the floor, so refuse anything that
+        // could never be mined.
+        if !covers_base_fee(&tx, MIN_BASE_FEE_PER_GAS) {
             self.pool_tx_hashes.write().await.remove(&tx_hash);
             return Err(crate::error::BlockchainError::Validation(format!(
-                "transaction max fee per gas ({}) below base fee ({})",
-                tx.max_fee_per_gas
-                    .unwrap_or_else(|| tx.fee / tx.gas_limit.max(1) as u128),
-                base_fee
+                "fee {} below minimum base fee {} times gas limit {}",
+                tx.fee, MIN_BASE_FEE_PER_GAS, tx.gas_limit
             )));
         }
 
@@ -2172,11 +2122,12 @@ impl MiningManager {
             // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here,
             // and the number is the highest parent's plus one. None means an ancestor is
             // not available locally; retry like invalid parents.
-            let (expected_difficulty, expected_number) = {
+            let (expected_difficulty, expected_number, expected_base_fee) = {
                 let chain = self.blockchain.read().await;
                 (
                     chain.expected_difficulty(&parent_hashes, StreamType::StreamA),
                     chain.expected_block_number(&parent_hashes),
+                    chain.expected_base_fee(&parent_hashes, StreamType::StreamA),
                 )
             };
             if !parent_hashes.is_empty() {
@@ -2185,7 +2136,8 @@ impl MiningManager {
                     .are_parents_valid(&self.blockchain, &parent_hashes)
                     .await
                     && expected_difficulty.is_some()
-                    && expected_number.is_some();
+                    && expected_number.is_some()
+                    && expected_base_fee.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream A's pool before retrying
                     {
@@ -2206,13 +2158,11 @@ impl MiningManager {
                     continue;
                 }
             }
-            let (Some(difficulty), Some(block_number)) = (expected_difficulty, expected_number)
+            let (Some(difficulty), Some(block_number), Some(base_fee)) =
+                (expected_difficulty, expected_number, expected_base_fee)
             else {
                 continue; // unreachable: checked with the parents above
             };
-
-            // EIP-1559: Get current base fee for this stream
-            let base_fee = self.get_current_base_fee(StreamType::StreamA).await;
 
             let hash_version = self.blockchain.read().await.active_hash_version().await;
             let mut header_template = BlockHeader::new(
@@ -2247,7 +2197,9 @@ impl MiningManager {
 
             // Pre-PoW block size validation - prevent wasted mining on oversized blocks
             // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
-            txs = self.take_within_block_gas(txs, StreamType::StreamA).await;
+            txs = self
+                .take_for_template(txs, StreamType::StreamA, base_fee)
+                .await;
             txs = trim_block_transactions(&header_template_clone, &txs, "Stream A");
             // Calculate hashes and root for trimmed transactions
             let tx_hashes: Vec<Hash> = txs.iter().map(|tx| tx.hash).collect();
@@ -2600,11 +2552,12 @@ impl MiningManager {
             // D1: the difficulty is fixed by the parents' ancestry (LWMA), not chosen here,
             // and the number is the highest parent's plus one. None means an ancestor is
             // not available locally; retry like invalid parents.
-            let (expected_difficulty, expected_number) = {
+            let (expected_difficulty, expected_number, expected_base_fee) = {
                 let chain = self.blockchain.read().await;
                 (
                     chain.expected_difficulty(&parent_hashes, StreamType::StreamB),
                     chain.expected_block_number(&parent_hashes),
+                    chain.expected_base_fee(&parent_hashes, StreamType::StreamB),
                 )
             };
             if !parent_hashes.is_empty() {
@@ -2613,7 +2566,8 @@ impl MiningManager {
                     .are_parents_valid(&self.blockchain, &parent_hashes)
                     .await
                     && expected_difficulty.is_some()
-                    && expected_number.is_some();
+                    && expected_number.is_some()
+                    && expected_base_fee.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream B's pool before retrying
                     {
@@ -2634,13 +2588,11 @@ impl MiningManager {
                     continue;
                 }
             }
-            let (Some(difficulty), Some(block_number)) = (expected_difficulty, expected_number)
+            let (Some(difficulty), Some(block_number), Some(base_fee)) =
+                (expected_difficulty, expected_number, expected_base_fee)
             else {
                 continue; // unreachable: checked with the parents above
             };
-
-            // EIP-1559: Get current base fee for this stream
-            let base_fee = self.get_current_base_fee(StreamType::StreamB).await;
 
             let hash_version = self.blockchain.read().await.active_hash_version().await;
             let mut header_template = BlockHeader::new(
@@ -2663,7 +2615,9 @@ impl MiningManager {
 
             // Pre-PoW block size validation - prevent wasted mining on oversized blocks
             // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
-            txs = self.take_within_block_gas(txs, StreamType::StreamB).await;
+            txs = self
+                .take_for_template(txs, StreamType::StreamB, base_fee)
+                .await;
             txs = trim_block_transactions(&header_template_clone, &txs, "Stream B");
             // Calculate hashes and root for trimmed transactions
             let tx_hashes: Vec<Hash> = txs.iter().map(|tx| tx.hash).collect();
@@ -3413,6 +3367,10 @@ mod block_processor_tests {
     use crate::pqc::PqAccount;
 
     const RECEIVER: Address = Address([2u8; 20]);
+    /// The minimum base fee for 21,000 gas, the lowest fee a block can take.
+    const FEE: u128 = 21_000 * MIN_BASE_FEE_PER_GAS;
+    /// Enough for a few transactions of 1,000 plus `FEE`.
+    const FUNDS: u128 = 10 * FEE;
 
     /// A chain with genesis added, and the accounts funded with the given balances.
     async fn funded_chain(balances: &[(&PqAccount, u128)]) -> (Arc<RwLock<Blockchain>>, Hash) {
@@ -3438,7 +3396,7 @@ mod block_processor_tests {
 
     /// A transfer of 1,000 to RECEIVER that the pool admits.
     fn signed(account: &PqAccount, nonce: u64) -> Transaction {
-        let mut tx = Transaction::new(account.address(), RECEIVER, 1_000, 10, nonce);
+        let mut tx = Transaction::new(account.address(), RECEIVER, 1_000, FEE, nonce);
         tx.max_fee_per_gas = Some(1_000_000_000);
         tx.max_priority_fee_per_gas = Some(1_000_000_000);
         tx.with_chain_id(11567).sign_pq(account).unwrap()
@@ -3513,7 +3471,7 @@ mod block_processor_tests {
     #[tokio::test]
     async fn test_undone_transaction_returns_to_the_pool() {
         let sender = PqAccount::new_dilithium3();
-        let (blockchain, genesis) = funded_chain(&[(&sender, 10_000)]).await;
+        let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
         let tx = signed(&sender, 0);
         let block = |parents: Vec<Hash>, number: u64, difficulty: u64, txs: Vec<Transaction>| {
             Block::new(
@@ -3565,7 +3523,7 @@ mod block_processor_tests {
     #[tokio::test]
     async fn test_transactions_go_only_to_mining_streams() {
         let accounts: Vec<PqAccount> = (0..6).map(|_| PqAccount::new_dilithium3()).collect();
-        let funded: Vec<(&PqAccount, u128)> = accounts.iter().map(|a| (a, 10_000)).collect();
+        let funded: Vec<(&PqAccount, u128)> = accounts.iter().map(|a| (a, FUNDS)).collect();
         let (blockchain, _) = funded_chain(&funded).await;
         let manager = MiningManager::new(blockchain.clone(), Address([9u8; 20]));
         let sizes = |m: &MiningManager| {
@@ -3602,7 +3560,7 @@ mod block_processor_tests {
         // The pool checks signature and nonce, not balance: the transaction of the
         // account holding 5 gets in, and cannot pay when the block executes.
         let (blockchain, genesis) =
-            funded_chain(&[(&good_1, 10_000), (&good_2, 10_000), (&broke, 5)]).await;
+            funded_chain(&[(&good_1, FUNDS), (&good_2, FUNDS), (&broke, 5)]).await;
         let (tx_1, tx_2, doomed) = (signed(&good_1, 0), signed(&good_2, 0), signed(&broke, 0));
 
         let manager = single_stream_manager(&blockchain);
@@ -3645,14 +3603,10 @@ mod block_processor_tests {
             PqAccount::new_dilithium3(),
             PqAccount::new_dilithium3(),
         );
-        let (blockchain, genesis) = funded_chain(&[
-            (&good_1, 10_000),
-            (&good_2, 10_000),
-            (&locked_sender, 10_000),
-        ])
-        .await;
+        let (blockchain, genesis) =
+            funded_chain(&[(&good_1, FUNDS), (&good_2, FUNDS), (&locked_sender, FUNDS)]).await;
         let (tx_1, tx_2) = (signed(&good_1, 0), signed(&good_2, 0));
-        let mut locked = Transaction::new(locked_sender.address(), RECEIVER, 1_000, 10, 0)
+        let mut locked = Transaction::new(locked_sender.address(), RECEIVER, 1_000, FEE, 0)
             .with_execute_at_block(100);
         locked.max_fee_per_gas = Some(1_000_000_000);
         locked.max_priority_fee_per_gas = Some(1_000_000_000);
@@ -3715,7 +3669,7 @@ mod block_processor_tests {
     #[tokio::test]
     async fn test_skipped_future_nonce_transaction_is_mined_later() {
         let sender = PqAccount::new_dilithium3();
-        let (blockchain, genesis) = funded_chain(&[(&sender, 10_000)]).await;
+        let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
         let (first, second) = (signed(&sender, 0), signed(&sender, 1));
         let manager = single_stream_manager(&blockchain);
         manager.add_transaction(first.clone()).await.unwrap();
@@ -3751,7 +3705,7 @@ mod block_processor_tests {
     #[tokio::test]
     async fn test_discarded_block_returns_transactions_to_stream_pool() {
         let sender = PqAccount::new_dilithium3();
-        let (blockchain, genesis) = funded_chain(&[(&sender, 10_000)]).await;
+        let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
         let tx = signed(&sender, 0);
         let manager = single_stream_manager(&blockchain);
         manager.add_transaction(tx.clone()).await.unwrap();
@@ -3786,7 +3740,7 @@ mod block_processor_tests {
     #[tokio::test]
     async fn test_promoted_future_transaction_is_mined() {
         let sender = PqAccount::new_dilithium3();
-        let (blockchain, genesis) = funded_chain(&[(&sender, 10_000)]).await;
+        let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
         let (first, second) = (signed(&sender, 0), signed(&sender, 1));
         let manager = single_stream_manager(&blockchain);
         manager.add_transaction(first.clone()).await.unwrap();
@@ -3828,22 +3782,34 @@ mod block_gas_tests {
 
     #[test]
     fn test_template_keeps_within_block_gas() {
+        let base_fee = MIN_BASE_FEE_PER_GAS;
         let with_gas = |nonce: u64, gas: u64| {
-            let mut tx = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), 0, 0, nonce);
+            let fee = base_fee * u128::from(gas);
+            let mut tx = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), 0, fee, nonce);
             tx.gas_limit = gas;
             tx
         };
         let gas = |txs: &[Transaction]| txs.iter().map(|tx| tx.gas_limit).collect::<Vec<_>>();
 
         // 15M does not fit after 20M, but the 10M behind it does; then nothing fits.
-        let (fit, rest) = split_by_block_gas(vec![
-            with_gas(0, 20_000_000),
-            with_gas(1, 15_000_000),
-            with_gas(2, 10_000_000),
-            with_gas(3, 21_000),
-        ]);
+        let (fit, rest) = split_for_template(
+            vec![
+                with_gas(0, 20_000_000),
+                with_gas(1, 15_000_000),
+                with_gas(2, 10_000_000),
+                with_gas(3, 21_000),
+            ],
+            base_fee,
+        );
         assert_eq!(gas(&fit), vec![20_000_000, 10_000_000]);
         assert_eq!(gas(&rest), vec![15_000_000, 21_000]);
         assert!(fit.iter().map(|tx| tx.gas_limit).sum::<u64>() <= MAX_BLOCK_GAS);
+
+        // A fee one unit short of base fee times gas limit is passed over, even with room.
+        let mut short = with_gas(4, 21_000);
+        short.fee -= 1;
+        let (fit, rest) = split_for_template(vec![short, with_gas(5, 21_000)], base_fee);
+        assert_eq!(fit.iter().map(|tx| tx.nonce).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(rest.iter().map(|tx| tx.nonce).collect::<Vec<_>>(), vec![4]);
     }
 }

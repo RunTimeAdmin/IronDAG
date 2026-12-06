@@ -7,6 +7,9 @@ mod tests {
     use crate::types::{Address, StreamType};
     use ed25519_dalek::SigningKey;
 
+    /// Lowest fee a 21,000-gas transaction can pay: the minimum base fee for its gas.
+    const MIN_FEE: u128 = 21_000 * crate::blockchain::MIN_BASE_FEE_PER_GAS;
+
     fn signed_transaction<T: Into<Address>>(
         secret_key: &[u8; 32],
         to: T,
@@ -81,10 +84,10 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // Create transaction
-        let tx = signed_transaction(&sender_secret, receiver, 100, 10, 0);
+        let tx = signed_transaction(&sender_secret, receiver, 100, MIN_FEE, 0);
 
         // Create block with transaction
         let block_header =
@@ -92,7 +95,7 @@ mod tests {
         let block = Block::new(block_header, vec![tx]);
 
         assert!(futures::executor::block_on(blockchain.add_block(block)).is_ok());
-        assert_eq!(blockchain.get_balance(sender), 890); // 1000 - 100 - 10
+        assert_eq!(blockchain.get_balance(sender), 900); // 1000 + MIN_FEE - 100 - MIN_FEE
         assert_eq!(blockchain.get_balance(receiver), 100);
         assert_eq!(blockchain.get_nonce(sender), 1);
     }
@@ -110,7 +113,7 @@ mod tests {
         let receiver = [2u8; 20];
         blockchain.set_balance(sender, 50).unwrap(); // Not enough for value + fee
 
-        let tx = Transaction::new(sender, receiver, 100, 10, 0);
+        let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0);
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = Block::new(block_header, vec![tx]);
@@ -134,10 +137,10 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // First transaction with nonce 0
-        let tx1 = signed_transaction(&sender_secret, receiver, 100, 10, 0);
+        let tx1 = signed_transaction(&sender_secret, receiver, 100, MIN_FEE, 0);
         let block1_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block1 = Block::new(block1_header, vec![tx1]);
@@ -145,7 +148,7 @@ mod tests {
 
         // Second transaction with nonce 0: it does not apply. Since D3b-1 it is
         // skipped and the block is kept.
-        let tx2 = signed_transaction(&sender_secret, receiver, 100, 10, 0);
+        let tx2 = signed_transaction(&sender_secret, receiver, 100, MIN_FEE, 0);
         let block2_header =
             BlockHeader::new(vec![genesis_hash], 2, StreamType::StreamA, 4, 1_000_000_000);
         let block2 = Block::new(block2_header, vec![tx2]);
@@ -154,7 +157,7 @@ mod tests {
         assert!(blockchain.has_block_hash(&block2_hash));
         assert_eq!(blockchain.get_nonce(sender), 1);
         assert_eq!(blockchain.get_balance(Address(receiver)), 100);
-        assert_eq!(blockchain.get_balance(sender), 1000 - 100 - 10);
+        assert_eq!(blockchain.get_balance(sender), 1000 - 100);
     }
 
     #[test]
@@ -291,10 +294,10 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // Create a valid block with transaction
-        let tx = signed_transaction(&sender_secret, receiver, 100, 10, 0);
+        let tx = signed_transaction(&sender_secret, receiver, 100, MIN_FEE, 0);
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = seal(&blockchain, Block::new(block_header, vec![tx]));
@@ -649,15 +652,16 @@ mod tests {
     /// total. A block over it is refused before any transaction is verified or run.
     #[test]
     fn test_block_gas_limit() {
-        use crate::blockchain::MAX_BLOCK_GAS;
+        use crate::blockchain::{MAX_BLOCK_GAS, MIN_BASE_FEE_PER_GAS as BASE_FEE};
         use crate::error::BlockchainError;
-        const BASE_FEE: u128 = 1_000_000_000;
         let secret = [1u8; 32];
         let sender = Transaction::derive_address_from_public_key(
             &SigningKey::from_bytes(&secret).verifying_key().to_bytes(),
         );
+        let fee = |gas: u64| BASE_FEE * u128::from(gas);
         let with_gas = |nonce: u64, gas: u64| {
-            let mut tx = Transaction::new(sender, [2u8; 20], 1, 1_000, nonce).with_chain_id(11567);
+            let mut tx =
+                Transaction::new(sender, [2u8; 20], 1, fee(gas), nonce).with_chain_id(11567);
             tx.gas_limit = gas;
             tx.hash = tx.calculate_hash();
             tx.sign(&secret)
@@ -668,7 +672,8 @@ mod tests {
         );
         let mut chain = classical_test_chain();
         futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
-        chain.set_balance(sender, 1_000_000).unwrap();
+        let balance = 100_000_000_000_000_000u128;
+        chain.set_balance(sender, balance).unwrap();
         let block = |txs| {
             Block::new(
                 BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE),
@@ -686,12 +691,102 @@ mod tests {
                 other
             ),
         }
-        assert_eq!(chain.get_balance(sender), 1_000_000);
+        assert_eq!(chain.get_balance(sender), balance);
 
         // Exactly at the limit: accepted and executed.
         let at = block(vec![with_gas(0, half), with_gas(1, half)]);
         futures::executor::block_on(chain.add_block(at)).unwrap();
-        assert_eq!(chain.get_balance(sender), 1_000_000 - 2 * (1 + 1_000));
+        assert_eq!(chain.get_balance(sender), balance - 2 * (1 + fee(half)));
+    }
+
+    /// The base fee is fixed by the block's past (EIP-1559 over the newest block of its
+    /// stream, floor 1 gwei), and every transaction pays it for its declared gas.
+    #[test]
+    fn test_base_fee_rule() {
+        use crate::blockchain::{MAX_BLOCK_GAS, MIN_BASE_FEE_PER_GAS};
+        use crate::error::{BlockValidationError, BlockchainError};
+        let secret = [1u8; 32];
+        let sender = Transaction::derive_address_from_public_key(
+            &SigningKey::from_bytes(&secret).verifying_key().to_bytes(),
+        );
+        let paying = |nonce: u64, gas: u64, fee: u128| {
+            let mut tx = Transaction::new(sender, [2u8; 20], 1, fee, nonce).with_chain_id(11567);
+            tx.gas_limit = gas;
+            tx.hash = tx.calculate_hash();
+            tx.sign(&secret)
+        };
+        let mut chain = classical_test_chain();
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, MIN_BASE_FEE_PER_GAS),
+            vec![],
+        );
+        futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+        chain
+            .set_balance(sender, 100_000_000_000_000_000u128)
+            .unwrap();
+
+        // No block of the stream in the past yet: the floor.
+        assert_eq!(
+            chain.expected_base_fee(&[genesis.hash], StreamType::StreamA),
+            Some(MIN_BASE_FEE_PER_GAS)
+        );
+
+        // A full block raises the next base fee by 12.5%.
+        let half = MAX_BLOCK_GAS / 2;
+        let half_fee = MIN_BASE_FEE_PER_GAS * u128::from(half);
+        let full = Block::new(
+            BlockHeader::new(
+                vec![genesis.hash],
+                1,
+                StreamType::StreamA,
+                4,
+                MIN_BASE_FEE_PER_GAS,
+            ),
+            vec![paying(0, half, half_fee), paying(1, half, half_fee)],
+        );
+        futures::executor::block_on(chain.add_block(full.clone())).unwrap();
+        let raised = 1_125_000_000u128;
+        assert_eq!(
+            chain.expected_base_fee(&[full.hash], StreamType::StreamA),
+            Some(raised)
+        );
+        // Another stream's base fee does not follow this one.
+        assert_eq!(
+            chain.expected_base_fee(&[full.hash], StreamType::StreamB),
+            Some(MIN_BASE_FEE_PER_GAS)
+        );
+
+        // A peer block declaring anything else is refused.
+        let next = |base_fee: u128, txs: Vec<Transaction>| {
+            Block::new(
+                BlockHeader::new(vec![full.hash], 2, StreamType::StreamA, 4, base_fee),
+                txs,
+            )
+        };
+        assert_eq!(
+            chain.validate_block_enhanced(&seal(&chain, next(MIN_BASE_FEE_PER_GAS, vec![]))),
+            Err(BlockValidationError::UnexpectedBaseFee {
+                declared: MIN_BASE_FEE_PER_GAS,
+                expected: raised
+            })
+        );
+        assert!(chain
+            .validate_block_enhanced(&seal(&chain, next(raised, vec![])))
+            .is_ok());
+
+        // A fee one unit short of base fee times gas limit refuses the block; exactly
+        // that amount is accepted.
+        let required = raised * 21_000;
+        let short = next(raised, vec![paying(2, 21_000, required - 1)]);
+        match futures::executor::block_on(chain.add_block(short)) {
+            Err(BlockchainError::TransactionFailed { reason, .. }) => {
+                assert!(reason.to_string().contains("does not cover base fee"))
+            }
+            other => panic!("expected the fee rule to refuse the block, got {:?}", other),
+        }
+        let exact = next(raised, vec![paying(2, 21_000, required)]);
+        futures::executor::block_on(chain.add_block(exact)).unwrap();
+        assert_eq!(chain.get_nonce(sender), 3);
     }
 
     #[test]
@@ -887,10 +982,10 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // Create a transaction
-        let tx = signed_transaction(&sender_secret, receiver, 100, 10, 0);
+        let tx = signed_transaction(&sender_secret, receiver, 100, MIN_FEE, 0);
 
         // Create block with duplicate transaction
         let block_header =
@@ -1064,10 +1159,10 @@ mod tests {
                 .verifying_key()
                 .to_bytes(),
         );
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // Create and add a block
-        let tx = signed_transaction(&sender_secret, [2u8; 20], 100, 10, 0);
+        let tx = signed_transaction(&sender_secret, [2u8; 20], 100, MIN_FEE, 0);
         let block_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = seal(&blockchain, Block::new(block_header, vec![tx]));
@@ -1103,10 +1198,10 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // Create transaction with correct chain ID (11567)
-        let tx = Transaction::new(sender, receiver, 100, 10, 0)
+        let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0)
             .with_chain_id(11567) // Correct chain ID
             .sign(&sender_secret);
 
@@ -1138,10 +1233,10 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // Create transaction with wrong chain ID (1 = Ethereum mainnet)
-        let tx = Transaction::new(sender, receiver, 100, 10, 0)
+        let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0)
             .with_chain_id(1) // Wrong chain ID
             .sign(&sender_secret);
 
@@ -1179,10 +1274,10 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // Create transaction with chain ID 0 (invalid)
-        let tx = Transaction::new(sender, receiver, 100, 10, 0)
+        let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0)
             .with_chain_id(0) // Invalid chain ID
             .sign(&sender_secret);
 
@@ -1220,11 +1315,11 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain.set_balance(sender, 1000).unwrap();
+        blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
         // Create transaction without chain ID (legacy pre-EIP-155): it would replay
         // across IronDAG networks, so it is rejected
-        let tx = Transaction::new(sender, receiver, 100, 10, 0).sign(&sender_secret);
+        let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0).sign(&sender_secret);
 
         // Create block with transaction
         let block_header =
@@ -1256,10 +1351,12 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain_11567.set_balance(sender, 1000).unwrap();
+        blockchain_11567
+            .set_balance(sender, 1000 + MIN_FEE)
+            .unwrap();
 
         // Create transaction signed for chain 11567
-        let tx = Transaction::new(sender, receiver, 100, 10, 0)
+        let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0)
             .with_chain_id(11567)
             .sign(&sender_secret);
 
@@ -1301,8 +1398,9 @@ mod tests {
         use std::sync::Arc;
 
         const BASE_FEE: u128 = 1_000_000_000;
-        /// Base-fee part plus a tip, so every transaction pays the coinbase and burns.
-        const FEE: u128 = BASE_FEE * 21_000 + 100_000;
+        /// Base fee for the 200,000 gas a contract transaction declares, plus a tip, so
+        /// every transaction pays the coinbase and burns.
+        const FEE: u128 = BASE_FEE * 200_000 + 100_000;
         const ALICE: [u8; 32] = [1u8; 32];
         const BOB: [u8; 32] = [2u8; 32];
         const CAROL: [u8; 32] = [3u8; 32];
@@ -2296,10 +2394,15 @@ mod tests {
             for chain in [&miner_node, &peer_node] {
                 assert_eq!(chain.get_balance(alice), 100 * FEE - 100 - 3 * FEE);
                 assert_eq!(chain.get_balance(RECEIVER), 100);
-                // The two contract transactions have a gas limit of 200,000, so their
-                // whole fee is below the base-fee part and is burned.
-                assert_eq!(chain.get_balance(COINBASE), reward + share);
-                assert_eq!(chain.get_total_fees_burned(), burned + 2 * FEE);
+                // The two contract transactions declare 200,000 gas, so a larger part
+                // of their fee is the base fee, which is burned.
+                let (contract_share, contract_burned) =
+                    crate::mining::split_transaction_fee(FEE, BASE_FEE, 200_000);
+                assert_eq!(
+                    chain.get_balance(COINBASE),
+                    reward + share + 2 * contract_share
+                );
+                assert_eq!(chain.get_total_fees_burned(), burned + 2 * contract_burned);
                 assert_eq!(slot_0(chain, counter), Some(word(1)));
                 // The governance action ran on both paths.
                 assert_eq!(block_on(chain.active_hash_version()), 2);

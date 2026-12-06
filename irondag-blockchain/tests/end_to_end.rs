@@ -8,6 +8,9 @@ use irondag::storage::{BlockStore, Database, StateStore};
 use irondag::types::Address;
 use tempfile::TempDir;
 
+/// The minimum base fee for 21,000 gas, the lowest fee a block can take.
+const FEE: u128 = 21_000 * irondag::blockchain::MIN_BASE_FEE_PER_GAS;
+
 /// Test complete transaction flow
 #[tokio::test]
 async fn test_complete_transaction_flow() {
@@ -31,10 +34,10 @@ async fn test_complete_transaction_flow() {
             .verifying_key()
             .to_bytes(),
     );
-    blockchain.set_balance(sender, 10000).unwrap();
+    blockchain.set_balance(sender, 10000 + FEE).unwrap();
 
     // 2. Create transaction
-    let tx = Transaction::new(sender, Address([2u8; 20]), 1000, 10, 0)
+    let tx = Transaction::new(sender, Address([2u8; 20]), 1000, FEE, 0)
         .with_chain_id(11567)
         .sign(&sender_secret);
 
