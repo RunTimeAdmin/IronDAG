@@ -2114,6 +2114,13 @@ impl MiningManager {
                     .select_parents(&self.blockchain, StreamType::StreamA)
                     .await
             };
+            // D3c: leave out tips the merge bounds would refuse, so no tip, honest
+            // or planted, can make this block invalid.
+            let parent_hashes = self
+                .blockchain
+                .read()
+                .await
+                .mergeable_parents(&parent_hashes);
             if parent_hashes.is_empty() {
                 // No parents available yet (GhostDAG not ready or chain empty)
                 sleep(Duration::from_millis(200)).await;
@@ -2544,6 +2551,13 @@ impl MiningManager {
                     .select_parents(&self.blockchain, StreamType::StreamB)
                     .await
             };
+            // D3c: leave out tips the merge bounds would refuse, so no tip, honest
+            // or planted, can make this block invalid.
+            let parent_hashes = self
+                .blockchain
+                .read()
+                .await
+                .mergeable_parents(&parent_hashes);
             if parent_hashes.is_empty() {
                 // No parents available yet (GhostDAG not ready or chain empty)
                 sleep(Duration::from_millis(200)).await;

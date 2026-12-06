@@ -169,7 +169,8 @@ D3b-5b, sync from every peer (done):
 
 D3b-5c, number-based sync removed (done):
 - The `GetHeight` and `GetBlocks` sync requests, the server's number-sorted batch builder, the gossip `RequestBlocks` (sent on connect and after every `Blocks` reply) and its handler are gone, with the unused headers-first, TCP sync client and dedicated sync server code. Sync is locator-only and needs protocol version 2. A new outbound peer, and a `Blocks` reply that left blocks without their parents, ask the sync task to sync from that peer.
-- D3c: fork-choice work across the two streams, merge bounds, and real k-cluster blue-set selection; see `docs/D3C_FORK_CHOICE_REVIEW.md`. Known hole, pinned by `test_old_private_branch_is_merged_with_full_rewards`: a block can merge an old private branch with no depth or size limit, and every merged block pays a full reward.
+- D3c: fork-choice work across the two streams and real k-cluster blue-set selection; see `docs/D3C_FORK_CHOICE_REVIEW.md`.
+- Merge bounds (D3c, done): a block's parents, and the parents of every block in its merge set, must be at most `MERGE_DEPTH` (200 block numbers, about 10 minutes) below its selected parent, and the merge set may hold at most `MERGE_SET_LIMIT` (100) blocks (`CanonicalDag::check_merge_bounds`, on the local and peer paths). An old private branch can no longer be merged (`test_old_private_branch_cannot_be_merged`), and one block can make a node apply at most 100 others. Miners leave out tips that would break the rule (`mergeable_parents`), so a planted tip cannot make honest blocks invalid. Still open: every merged block within the depth pays a full reward until a k-cluster rule pays nothing for red blocks; a private branch inside the 10-minute window can lower its difficulty only a little, since the LWMA window is 61 blocks. A node cut off for more than about 10 minutes has its blocks from that time refused.
 - Verkle mode compiles and runs through the overlay, but was not designed or tested for.
 
 **D4. Sponsored fees.** The sponsor signs (with a PQ key) a sponsorship field inside the transaction covering chain ID, sender, fee cap and expiry. Consensus checks it statelessly, with no node-local registry.
@@ -201,7 +202,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 ## 4. Did we do a good job?
 
-- **Tests.** Library suite: 484 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
+- **Tests.** Library suite: 485 tests, 2 ignored. Two storage migration tests can fail on Windows with a file-lock error under load and pass when run alone. New tests cover:
   - forged PQ sender rejected; owner accepted with both algorithms,
   - classical signatures rejected by the consensus rule,
   - SLH-DSA sizes and context separation, and algorithm relabeling rejected,

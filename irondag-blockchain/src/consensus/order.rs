@@ -26,7 +26,7 @@
 use crate::blockchain::Block;
 use crate::types::Hash;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 /// The parts of a block header the order depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,6 +344,112 @@ impl CanonicalDag {
             .map(|tip| self.order(&tip))
             .unwrap_or_default()
     }
+
+    /// Check the merge bounds (D3c) for a new block with these parents, before it
+    /// is inserted.
+    ///
+    /// Let the selected parent be SP. The merge set is the block's past outside SP
+    /// and SP's past. The block's parents, and the parents of every block in its
+    /// merge set, must have a score at least `score(SP) - max_depth`, and the merge
+    /// set may hold at most `max_merge_set` blocks. So a branch that forked off
+    /// before that depth cannot be merged, and one block cannot make every node
+    /// apply an unbounded number of blocks. Parents outside the set are ignored.
+    ///
+    /// Cost: SP's past is walked from the highest score down, only as far as the
+    /// lowest score asked about, which is at least the depth floor; the merge set
+    /// walk stops once it passes the limit.
+    pub fn check_merge_bounds(
+        &self,
+        parents: &[Hash],
+        max_depth: u64,
+        max_merge_set: usize,
+    ) -> Result<(), MergeBoundError> {
+        let Some(sp) = parents
+            .iter()
+            .copied()
+            .filter(|p| self.nodes.contains_key(p))
+            .max_by_key(|p| self.key(p))
+        else {
+            return Ok(());
+        };
+        let floor = self.score[&sp].saturating_sub(max_depth);
+
+        // SP and its past, found in falling score order on demand.
+        let mut sp_past: HashSet<Hash> = HashSet::new();
+        let mut seen: HashSet<Hash> = HashSet::from([sp]);
+        let mut frontier: BinaryHeap<(u64, Hash)> = BinaryHeap::from([(self.score[&sp], sp)]);
+        let mut in_sp_past = |hash: &Hash, score: u64| {
+            // Every path from SP down to `hash` runs through higher scores only,
+            // so once all scores at least `score` are taken, the answer is known.
+            while frontier.peek().is_some_and(|(s, _)| *s >= score) {
+                let (_, next) = frontier.pop().expect("peeked");
+                sp_past.insert(next);
+                for parent in self.in_set_parents(&self.nodes[&next]) {
+                    if seen.insert(*parent) {
+                        frontier.push((self.score[parent], *parent));
+                    }
+                }
+            }
+            sp_past.contains(hash)
+        };
+
+        let mut merge_set: HashSet<Hash> = HashSet::new();
+        let mut stack: Vec<(Option<Hash>, Hash)> = parents
+            .iter()
+            .filter(|p| self.nodes.contains_key(*p))
+            .map(|p| (None, *p))
+            .collect();
+        while let Some((child, hash)) = stack.pop() {
+            let score = self.score[&hash];
+            if score < floor {
+                return Err(MergeBoundError::TooDeep {
+                    child,
+                    parent: hash,
+                    max_depth,
+                });
+            }
+            if in_sp_past(&hash, score) || !merge_set.insert(hash) {
+                continue;
+            }
+            if merge_set.len() > max_merge_set {
+                return Err(MergeBoundError::TooLarge { max_merge_set });
+            }
+            stack.extend(
+                self.in_set_parents(&self.nodes[&hash])
+                    .map(|p| (Some(hash), *p)),
+            );
+        }
+        Ok(())
+    }
+
+    /// The candidates a new block can name as parents under the merge bounds: the
+    /// one ranked first by fork choice, then each other in rank order if the bounds
+    /// still hold with it. Candidates outside the set are left out.
+    pub fn mergeable_parents(
+        &self,
+        candidates: &[Hash],
+        max_depth: u64,
+        max_merge_set: usize,
+    ) -> Vec<Hash> {
+        let mut ranked: Vec<Hash> = candidates
+            .iter()
+            .copied()
+            .filter(|c| self.nodes.contains_key(c))
+            .collect();
+        ranked.sort_by_key(|c| Reverse(self.key(c)));
+        ranked.dedup();
+        let mut parents: Vec<Hash> = Vec::new();
+        for candidate in ranked {
+            parents.push(candidate);
+            if self
+                .check_merge_bounds(&parents, max_depth, max_merge_set)
+                .is_err()
+            {
+                parents.pop();
+            }
+        }
+        parents
+    }
 }
 
 /// The blocks whose state is applied, in the order they were applied.
@@ -434,6 +540,48 @@ impl std::fmt::Display for TransitionError {
             ),
             TransitionError::Unrelated => {
                 write!(f, "the best tip shares no block with the applied order")
+            }
+        }
+    }
+}
+
+/// Why a block breaks the merge bounds (D3c).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeBoundError {
+    /// `parent`, a parent of the block (`child` is `None`) or of a block in its
+    /// merge set (`child`), is more than `max_depth` below the selected parent.
+    TooDeep {
+        child: Option<Hash>,
+        parent: Hash,
+        max_depth: u64,
+    },
+    /// The merge set holds more than `max_merge_set` blocks.
+    TooLarge { max_merge_set: usize },
+}
+
+impl std::fmt::Display for MergeBoundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MergeBoundError::TooDeep {
+                child: None,
+                parent,
+                max_depth,
+            } => write!(
+                f,
+                "parent {} is more than {} below the selected parent",
+                parent, max_depth
+            ),
+            MergeBoundError::TooDeep {
+                child: Some(child),
+                parent,
+                max_depth,
+            } => write!(
+                f,
+                "merged block {} has parent {}, more than {} below the selected parent",
+                child, parent, max_depth
+            ),
+            MergeBoundError::TooLarge { max_merge_set } => {
+                write!(f, "merge set holds more than {} blocks", max_merge_set)
             }
         }
     }
@@ -863,5 +1011,74 @@ mod tests {
                 "seed {seed}"
             );
         }
+    }
+
+    /// D3c merge bounds: depth below the selected parent and merge set size.
+    #[test]
+    fn test_merge_bounds() {
+        let mut blocks = vec![block(vec![], 0, 10, T0)];
+        // Main chain c1..c30: c_i has score i + 1.
+        for n in 1..=30 {
+            let parent = blocks.last().unwrap().hash;
+            blocks.push(block(vec![parent], n, 10, T0 + 10 * n));
+        }
+        let c = |n: usize| blocks[n].hash;
+        let (c3, c5, c20, c25, c30) = (c(3), c(5), c(20), c(25), c(30));
+        let side = |parent: Hash, len: u64, t: u64| {
+            let mut chain = Vec::new();
+            let mut parent = parent;
+            for i in 0..len {
+                let b = block(vec![parent], 0, 1, t + i);
+                parent = b.hash;
+                chain.push(b);
+            }
+            chain
+        };
+        let old_branch = side(c5, 2, T0 + 5_000); // scores 7 and 8
+        let new_branch = side(c20, 12, T0 + 6_000); // scores 22 to 33
+        let old_parent = block(vec![c25, c3], 0, 1, T0 + 7_000); // merges nothing old
+        let (s2, t2, t12, u1) = (
+            old_branch[1].hash,
+            new_branch[1].hash,
+            new_branch[11].hash,
+            old_parent.hash,
+        );
+        blocks.extend(old_branch);
+        blocks.extend(new_branch);
+        blocks.push(old_parent);
+        let dag = dag_of(&blocks);
+
+        // Depth 20 below c30 (score 31): the floor is score 11.
+        assert_eq!(dag.check_merge_bounds(&[c30, t2], 20, 10), Ok(()));
+        assert_eq!(
+            dag.check_merge_bounds(&[c30, s2], 20, 10),
+            Err(MergeBoundError::TooDeep {
+                child: None,
+                parent: s2,
+                max_depth: 20
+            })
+        );
+        // u1 is recent, but one of its parents is old, even though that parent is
+        // in the selected parent's past.
+        assert_eq!(
+            dag.check_merge_bounds(&[c30, u1], 20, 10),
+            Err(MergeBoundError::TooDeep {
+                child: Some(u1),
+                parent: c3,
+                max_depth: 20
+            })
+        );
+        // Twelve blocks to merge: refused at a limit of 10, accepted at 12.
+        assert_eq!(
+            dag.check_merge_bounds(&[c30, t12], 20, 10),
+            Err(MergeBoundError::TooLarge { max_merge_set: 10 })
+        );
+        assert_eq!(dag.check_merge_bounds(&[c30, t12], 20, 12), Ok(()));
+        // An old parent already in the selected parent's past is still too deep.
+        assert!(dag.check_merge_bounds(&[c30, c5], 20, 10).is_err());
+
+        // The miner keeps the best candidate and only those the bounds allow.
+        let parents = dag.mergeable_parents(&[s2, u1, t2, c30, c30], 20, 10);
+        assert_eq!(parents, vec![c30, t2]);
     }
 }

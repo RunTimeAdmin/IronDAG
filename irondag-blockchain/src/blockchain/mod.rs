@@ -57,6 +57,17 @@ struct PastBlock {
 /// sync catchup) remain valid parents until they fall out of the DAG naturally.
 pub const MAX_PARENT_AGE: u64 = 100_000;
 
+/// Merge depth (D3c): a block's parents, and the parents of every block it merges,
+/// must be at most this many block numbers below its selected parent. About 10
+/// minutes at the 10 s and 5 s stream targets (roughly 0.3 numbers per second).
+/// A branch forked off earlier than that can no longer be merged, which bounds how
+/// far an attacker can pull difficulty down on a private branch before merging it.
+pub const MERGE_DEPTH: u64 = 200;
+
+/// Most blocks one block may merge (D3c), so accepting one block never makes a
+/// node apply more than this many others.
+pub const MERGE_SET_LIMIT: usize = 100;
+
 use crate::consensus::GhostDAG;
 use crate::error::BlockValidationError;
 use crate::storage::{make_key, Database};
@@ -995,6 +1006,11 @@ impl Blockchain {
     /// stored, a block is accepted even if following the transition fails part way;
     /// the next block then repairs state against the whole order (`needs_resync`).
     async fn accept_block(&mut self, block: Block) -> crate::error::BlockchainResult<()> {
+        self.dag
+            .check_merge_bounds(&block.header.parent_hashes, MERGE_DEPTH, MERGE_SET_LIMIT)
+            .map_err(|e| {
+                crate::error::BlockchainError::InvalidBlock(format!("merge bounds: {}", e))
+            })?;
         self.check_block_transactions(&block)?;
 
         let (hash, node) = crate::consensus::order::DagNode::of(&block);
@@ -2420,6 +2436,13 @@ impl Blockchain {
             crate::mining::calculate_base_fee(base_fee, declared_gas, MAX_BLOCK_GAS)
                 .max(MIN_BASE_FEE_PER_GAS),
         )
+    }
+
+    /// The candidates a new block can name as parents without breaking the merge
+    /// bounds (`MERGE_DEPTH`, `MERGE_SET_LIMIT`): the best by fork choice first.
+    pub fn mergeable_parents(&self, candidates: &[crate::types::Hash]) -> Vec<crate::types::Hash> {
+        self.dag
+            .mergeable_parents(candidates, MERGE_DEPTH, MERGE_SET_LIMIT)
     }
 
     /// Number for a new block with these parents: the highest parent number plus one.

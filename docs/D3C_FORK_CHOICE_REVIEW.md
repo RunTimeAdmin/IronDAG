@@ -37,6 +37,8 @@ The ratio is from a debug build, which slows Blake3 far more than B3MemHash; `po
 
 None of options A to F below closes this. It needs a merge depth bound (a block may not merge blocks older than a fixed age relative to its selected chain), a merge set size limit, and, once a k-cluster rule exists, no reward for red blocks. It should become a test now, before any fork.
 
+**Status (merge bounds done, ahead of Fork 1).** `CanonicalDag::check_merge_bounds` refuses a block whose parents, or the parents of any block in its merge set, are more than `MERGE_DEPTH` (200 block numbers, about 10 minutes) below its selected parent, or whose merge set holds more than `MERGE_SET_LIMIT` (100) blocks. 10 minutes rather than an hour: within 10 minutes a private branch barely lowers its difficulty, while an hour would allow about 120 floor-difficulty Stream B blocks. The test is now `test_old_private_branch_cannot_be_merged`. The reward side stays open until red blocks pay nothing (Fork 2).
+
 ## 3. How it works today
 
 - `GhostDAG` (`consensus/mod.rs`): `block_work` is the header difficulty; `blue_work` is the heaviest blue parent's `blue_work` plus `block_work`; `fork_choice_cmp` ranks by `blue_work`, then blue score, timestamp, hash. A block is blue if it has a blue parent, so in practice every block is blue: there is no k-cluster rule.
@@ -119,7 +121,7 @@ Nodes agree; churn and single-stream security remain, the 200-block limit can tu
 Three steps, each its own PR with tests and a live 3-node rerun:
 
 1. **No fork: measure, then fix the miner (option 0).** Log, for each switch, the stream, difficulty and age (now minus timestamp) of the old and new tip. Make Stream A rebuild its template at least every 2 s (`STREAM_A_TEMPLATE_REFRESH`), so its parents are never more than about 2 s plus propagation behind. Rerun. Add the emission attack from section 2 as a test now: it pins today's behaviour and must be inverted by step 2.
-2. **Fork 1: C + A + merge bounds.** Whole-past work with `blue_work` committed in the header and validated; one implementation shared by GhostDAG and CanonicalDag; a merge set size limit and a merge depth bound (about one hour); a fixed Stream B weight K from a release-build measurement on the VPS, written up as an assumption about attacker cost with a re-check trigger (D7 work, or GPU or ASIC miners appearing).
+2. **Fork 1: C + A + merge bounds.** Whole-past work with `blue_work` committed in the header and validated; one implementation shared by GhostDAG and CanonicalDag; a merge set size limit and a merge depth bound (done ahead of the fork: 100 blocks, 200 numbers or about 10 minutes); a fixed Stream B weight K from a release-build measurement on the VPS, written up as an assumption about attacker cost with a re-check trigger (D7 work, or GPU or ASIC miners appearing).
 3. **Fork 2: D.** k-cluster blue set, no reward for red blocks, k from the measured anticone distribution after step 1.
 
 B and E are not recommended. Revisit E only if K is shown to drift in practice.
@@ -128,7 +130,7 @@ B and E are not recommended. Revisit E only if K is shown to drift in practice.
 
 1. K: measured how, on which hardware, by whom, and how often re-checked?
 2. Should the weight follow cost or reward share? Both streams emit 5 IDAG/s, which matches cost only if miners split spending evenly.
-3. Merge depth bound and merge set limit: what values, and how do they interact with `MAX_PARENT_AGE` (100,000)?
+3. Merge depth bound and merge set limit: decided, 200 block numbers and 100 blocks. The depth rule is stricter than `MAX_PARENT_AGE` (100,000), which is left in place but no longer binds.
 4. Pruning: with `blue_work` in the header, how does a node validate it for blocks near the retained-window edge?
 
 ## 8. How to check
