@@ -100,7 +100,7 @@ fn equal_work_ties_break_the_same_way_everywhere() {
 }
 
 #[test]
-fn merged_block_takes_its_heaviest_parent() {
+fn merging_block_counts_its_whole_past() {
     let (genesis, heavy, light) = heavy_vs_long();
     let mut dag = GhostDAG::new();
     dag.add_block(&genesis).unwrap();
@@ -108,9 +108,37 @@ fn merged_block_takes_its_heaviest_parent() {
     for b in &light {
         dag.add_block(b).unwrap();
     }
-    // A block referencing both branches builds on the heaviest one.
+    // A block referencing both branches counts both (Fork 1): the heavy block it
+    // selects as parent, the five light blocks it merges, and itself.
     let merge = block(vec![light.last().unwrap().hash, heavy.hash], 6, 10, T0 + 20);
     dag.add_block(&merge).unwrap();
-    assert_eq!(dag.get_blue_work(&merge.hash), Some(1 + 1_000 + 10));
+    assert_eq!(
+        dag.get_blue_work(&merge.hash),
+        Some(1 + 1_000 + 5 * 10 + 10)
+    );
     assert_eq!(dag.get_tips()[0], merge.hash);
+}
+
+/// Fork 1: Stream B difficulty counts 31,000 times. A Stream A block that does not
+/// name the newer Stream B blocks ranks below them, though its raw difficulty is
+/// higher than theirs together.
+#[test]
+fn stale_stream_a_block_ranks_below_newer_stream_b_blocks() {
+    let genesis = block(vec![], 0, 1, T0);
+    let mut dag = GhostDAG::new();
+    dag.add_block(&genesis).unwrap();
+    let mut tip = genesis.hash;
+    for n in 1..=5 {
+        let mut header = BlockHeader::new(vec![tip], n, StreamType::StreamB, 32, BASE_FEE);
+        header.timestamp = T0 + 5 * n;
+        let b = Block::new(header, vec![]);
+        dag.add_block(&b).unwrap();
+        tip = b.hash;
+    }
+    let stale = block(vec![genesis.hash], 1, 512, T0 + 30);
+    dag.add_block(&stale).unwrap();
+
+    assert_eq!(dag.get_blue_work(&stale.hash), Some(1 + 512));
+    assert_eq!(dag.get_blue_work(&tip), Some(1 + 5 * 32 * 31_000));
+    assert_eq!(dag.get_tips(), vec![tip, stale.hash]);
 }

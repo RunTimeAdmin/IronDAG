@@ -129,6 +129,15 @@ Three steps, each its own PR with tests and a live 3-node rerun:
 
 B and E are not recommended. Revisit E only if K is shown to drift in practice.
 
+**Status (Fork 1 step 1, 2026-12-06).** Landed: whole-past work with a fixed Stream B weight (options C and A).
+- A block's own work is its difficulty times its stream's weight (`consensus::order::own_work`): 1 for Stream A, `STREAM_B_WORK_WEIGHT` = 31,000 for Stream B. Stream C has no proof of work and every accept path refuses it; if one were ever ranked it would count as 1, whatever difficulty it declares.
+- A block's work is its selected parent's work, plus the own work of every block in its merge set, plus its own (`consensus::order::cumulative_work`). With every block blue that is the total work of the block and its whole past, each block counted once.
+- One implementation: `CanonicalDag` and `GhostDAG` both call `cumulative_work`, and `check_merge_bounds` uses the same merge set walk. GhostDAG keeps its own blue set, window and pruning; it now caches the header fields the rule reads.
+- Cost: the walk covers the merge set and the selected parent's past down to the lowest score it meets. For a block that passed the merge bounds that is at most `MERGE_DEPTH` scores and `MERGE_SET_LIMIT` merged blocks; a block on one parent costs one step.
+- The section 8 test is `stale_stream_a_block_loses_to_newer_stream_b_blocks` in `order.rs`. The equivalence test now runs on random DAGs with both streams, merges and two arrival orders.
+
+Left for Fork 1: commit the work in the block header and validate it (open question 4 with it), then the live 3-node rerun. Left for Fork 2: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
+
 ## 7. Open questions
 
 1. K: honest CPU cost is measured (about 31,000, section 1; rerun `cargo run --release --example pow_ratio` on the target hardware). Still open: whether K should follow that or a guess at attacker cost (B3MemHash is not memory-hard, D7), and how often to re-check.

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Consensus hard fork (Fork 1, step 1): fork choice counts a block's whole past, and Stream B work is weighted.** A block's own work is its difficulty times its stream's weight: 1 for Stream A and 31,000 for Stream B (`STREAM_B_WORK_WEIGHT`, the measured CPU cost of one B3MemHash hash in Blake3 hashes). A block's work is its selected parent's work, plus the own work of every block it merges, plus its own. A block mined on stale tips no longer beats newer blocks it never saw, and Stream B blocks count toward fork choice. `CanonicalDag` and `GhostDAG` share one implementation (`consensus::order::cumulative_work`). Nodes on the old rule choose different tips, so the testnet restarts from genesis. Not in this step: work committed in the block header, and the k-cluster blue set (Fork 2). See `docs/D3C_FORK_CHOICE_REVIEW.md`, section 6.
+
 ## [0.3.x-testnet] - 2026-04-10
 
 ### Testnet LIVE Status
