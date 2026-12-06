@@ -7,7 +7,7 @@ const PAGE_SIZE = 25
 
 export function BlocksPage() {
   const [page, setPage] = useState(0)
-  const tipQ = useQuery({ queryKey: ['blockNumber'], queryFn: getBlockNumber, refetchInterval: 8_000 })
+  const tipQ = useQuery({ queryKey: ['blockNumber'], queryFn: ({ signal }) => getBlockNumber(signal), refetchInterval: 8_000 })
   const tip = tipQ.data ?? 0
 
   const startBlock = Math.max(0, tip - page * PAGE_SIZE)
@@ -58,13 +58,13 @@ export function BlocksPage() {
       </div>
 
       <div className="card">
-        <div className="flex items-center gap-3 pb-3 mb-1 border-b border-brand-border
-                        text-xs text-brand-muted">
-          <span className="w-10">Stream</span>
+        <div className="flex items-center gap-3 px-2 pb-3 mb-1 border-b border-brand-border
+                        text-xs text-brand-muted" aria-hidden>
+          <span className="w-5">Str</span>
           <span className="w-16">Height</span>
           <span className="flex-1">Hash</span>
-          <span className="w-20 text-right">Txs</span>
-          <span className="w-20 text-right">Age</span>
+          <span className="w-12 text-right">Txs</span>
+          <span className="w-16 text-right">Age</span>
         </div>
         {blocksQ.isPending && (
           <div className="space-y-3 animate-pulse pt-2">
@@ -73,7 +73,7 @@ export function BlocksPage() {
             ))}
           </div>
         )}
-        {blocksQ.data?.map(b => <BlockRow key={b.hash} block={b} />)}
+        {blocksQ.data && <ul>{blocksQ.data.map(b => <BlockRow key={b.hash} block={b} />)}</ul>}
       </div>
     </div>
   )
