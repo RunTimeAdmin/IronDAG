@@ -11,6 +11,13 @@ use tracing::{debug, error};
 /// specific block height — never change it ad-hoc per-node.
 pub const HASH_VERSION_BLAKE3: u8 = 0x01; // Blake3 (Stream A/C) + B3MemHash (Stream B)
 
+/// Domain tag that starts every transaction hash input, so it cannot collide with a
+/// block, message or other hash (SEC-05).
+pub const TX_HASH_DOMAIN: &[u8; 10] = b"IronDAG-tx";
+/// Version of the transaction hash encoding. No height gate: the relaunched chain uses
+/// v2 from genesis.
+pub const TX_HASH_VERSION: u8 = 0x02;
+
 fn default_hash_version() -> u8 {
     HASH_VERSION_BLAKE3
 }
@@ -807,56 +814,67 @@ impl Transaction {
         true
     }
 
-    /// Calculate transaction hash
+    /// The bytes the transaction hash commits to: encoding v2 (SEC-05).
     ///
-    /// IMPORTANT: This method ALWAYS recomputes the hash deterministically from transaction fields.
-    /// It never returns a stored hash value. This is critical for security (SEC-007).
+    /// A domain tag and version byte, then every field at a fixed width, `data` with its
+    /// length in front, and a flag byte that says which optional fields follow. Every
+    /// field boundary comes from the encoding alone, so two different transactions never
+    /// share an input. All integers are little-endian. A missing chain ID encodes as 0,
+    /// which consensus refuses anyway. Signatures, `multisig_signatures` and privacy data
+    /// are not included: the signature signs this hash.
     ///
-    /// For ECDSA transactions (EIP-155), the hash includes: from, to, value, fee, nonce, data,
-    /// gas_limit, and chain_id (if present). Signatures are EXCLUDED from the hash calculation
-    /// (following EIP-155 conventions where the signature signs the hash).
-    ///
-    /// EIP-1559: Also includes max_fee_per_gas and max_priority_fee_per_gas if present.
-    pub fn calculate_hash(&self) -> Hash {
-        let mut hasher = Keccak256::new();
-        hasher.update(&self.from);
-        hasher.update(&self.to);
-        hasher.update(&self.value.to_le_bytes());
-        hasher.update(&self.fee.to_le_bytes());
-        hasher.update(&self.nonce.to_le_bytes());
-        hasher.update(&self.data);
-        hasher.update(&self.gas_limit.to_le_bytes());
-
-        // Include EIP-1559 fields if present
-        if let Some(max_fee) = self.max_fee_per_gas {
-            hasher.update(&max_fee.to_le_bytes());
+    /// ```text
+    /// "IronDAG-tx" || 0x02 || chain_id u64 || from || to || value u128 || fee u128
+    ///   || nonce u64 || gas_limit u64 || data_len u32 || data || flags u8
+    ///   || [max_fee_per_gas u128]          flag bit 0
+    ///   || [max_priority_fee_per_gas u128] flag bit 1
+    ///   || [execute_at_block u64]          flag bit 2
+    ///   || [execute_at_timestamp u64]      flag bit 3
+    ///   || [sponsor 20 bytes]              flag bit 4
+    /// ```
+    pub fn hash_input(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(112 + self.data.len() + 76);
+        out.extend_from_slice(TX_HASH_DOMAIN);
+        out.push(TX_HASH_VERSION);
+        out.extend_from_slice(&self.chain_id.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&self.from.0);
+        out.extend_from_slice(&self.to.0);
+        out.extend_from_slice(&self.value.to_le_bytes());
+        out.extend_from_slice(&self.fee.to_le_bytes());
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        out.extend_from_slice(&self.gas_limit.to_le_bytes());
+        // Data is capped at 128 KiB long before it could overflow a u32.
+        out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.data);
+        let flags = u8::from(self.max_fee_per_gas.is_some())
+            | u8::from(self.max_priority_fee_per_gas.is_some()) << 1
+            | u8::from(self.execute_at_block.is_some()) << 2
+            | u8::from(self.execute_at_timestamp.is_some()) << 3
+            | u8::from(self.sponsor.is_some()) << 4;
+        out.push(flags);
+        if let Some(v) = self.max_fee_per_gas {
+            out.extend_from_slice(&v.to_le_bytes());
         }
-        if let Some(priority_fee) = self.max_priority_fee_per_gas {
-            hasher.update(&priority_fee.to_le_bytes());
+        if let Some(v) = self.max_priority_fee_per_gas {
+            out.extend_from_slice(&v.to_le_bytes());
         }
-
-        // Include chain_id for EIP-155 replay protection (applies to both ECDSA and native)
-        if let Some(chain_id) = self.chain_id {
-            hasher.update(&chain_id.to_le_bytes());
+        if let Some(v) = self.execute_at_block {
+            out.extend_from_slice(&v.to_le_bytes());
         }
-
-        // Include time-lock fields in hash
-        if let Some(block) = self.execute_at_block {
-            hasher.update(&block.to_le_bytes());
+        if let Some(v) = self.execute_at_timestamp {
+            out.extend_from_slice(&v.to_le_bytes());
         }
-        if let Some(timestamp) = self.execute_at_timestamp {
-            hasher.update(&timestamp.to_le_bytes());
-        }
-        // Include sponsor in hash
         if let Some(sponsor) = self.sponsor {
-            hasher.update(&sponsor);
+            out.extend_from_slice(&sponsor.0);
         }
-        // Note: signature, public_key, ecdsa_signature, pq_signature, and multisig_signatures
-        // are NOT included in hash (signature signs this hash)
-        let result = hasher.finalize();
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&result);
-        Hash(hash)
+        out
+    }
+
+    /// Transaction hash: Keccak-256 of [`Self::hash_input`].
+    ///
+    /// Always recomputed from the fields, never a stored value (SEC-007).
+    pub fn calculate_hash(&self) -> Hash {
+        Hash(Keccak256::digest(self.hash_input()).into())
     }
 
     /// Derive address from public key (Ethereum-style: Keccak256(public_key)[12:32])
@@ -868,6 +886,60 @@ impl Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Encoding v2 against vectors made by an independent reference (Python, from the
+    /// SEC-05 spec): each input must match byte for byte, and each hash must match.
+    #[test]
+    fn test_tx_hash_v2_vectors() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/tx_hash_v2_vectors.json")).unwrap();
+        let addr = |v: &serde_json::Value| -> Address {
+            let b: [u8; 20] = hex::decode(v.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            Address(b)
+        };
+        let int = |v: &serde_json::Value| v.as_u64().unwrap();
+        let vectors = fixture["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 10);
+        for v in vectors {
+            let t = &v["tx"];
+            let mut tx = Transaction::new(
+                addr(&t["from"]),
+                addr(&t["to"]),
+                u128::from(int(&t["value"])),
+                u128::from(int(&t["fee"])),
+                int(&t["nonce"]),
+            );
+            tx.chain_id = Some(int(&t["chain_id"]));
+            tx.gas_limit = int(&t["gas_limit"]);
+            tx.data = match t.get("data") {
+                Some(d) => hex::decode(d.as_str().unwrap()).unwrap(),
+                None => vec![int(&t["data_fill"]) as u8; int(&t["data_len"]) as usize],
+            };
+            tx.max_fee_per_gas = t.get("max_fee_per_gas").map(|v| u128::from(int(v)));
+            tx.max_priority_fee_per_gas = t
+                .get("max_priority_fee_per_gas")
+                .map(|v| u128::from(int(v)));
+            tx.execute_at_block = t.get("execute_at_block").map(int);
+            tx.execute_at_timestamp = t.get("execute_at_timestamp").map(int);
+            tx.sponsor = t.get("sponsor").map(addr);
+
+            let name = v["name"].as_str().unwrap();
+            let input = tx.hash_input();
+            assert_eq!(input.len() as u64, int(&v["input_len"]), "{}", name);
+            if let Some(expected) = v.get("hash_input") {
+                assert_eq!(hex::encode(&input), expected.as_str().unwrap(), "{}", name);
+            }
+            assert_eq!(
+                hex::encode(tx.calculate_hash().0),
+                v["hash"].as_str().unwrap(),
+                "{}",
+                name
+            );
+        }
+    }
 
     #[test]
     fn test_ecdsa_signature_recovery() {
