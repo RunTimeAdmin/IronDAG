@@ -591,13 +591,13 @@ mod tests {
         }
     }
 
-    /// Emission hole (docs/D3C_FORK_CHOICE_REVIEW.md, section 2). Pins today's
-    /// behaviour; a merge depth bound must make this merge fail. A private branch
-    /// forked from genesis is merged long after the honest chain moved on, by one
-    /// block that also names the honest tip. Peers accept it with no depth limit,
-    /// and every private block pays its full reward.
+    /// Emission hole (docs/D3C_FORK_CHOICE_REVIEW.md, section 2), closed by the
+    /// merge depth bound (D3c). A private branch forked from genesis cannot be merged
+    /// once the honest chain is more than `MERGE_DEPTH` ahead, so it pays nothing. A
+    /// branch forked within the depth still merges, and its blocks pay their rewards.
     #[test]
-    fn test_old_private_branch_is_merged_with_full_rewards() {
+    fn test_old_private_branch_cannot_be_merged() {
+        use crate::blockchain::MERGE_DEPTH;
         use crate::types::Hash;
         fn peer_block(
             chain: &mut Blockchain,
@@ -605,47 +605,90 @@ mod tests {
             number: u64,
             timestamp: u64,
             coinbase: Address,
-        ) -> Hash {
+        ) -> crate::error::BlockchainResult<Hash> {
             let mut header =
                 BlockHeader::new(parents, number, StreamType::StreamA, 0, 1_000_000_000);
             header.timestamp = timestamp;
             header.coinbase = coinbase;
             let block = seal(chain, Block::new(header, vec![]));
             let hash = block.hash;
-            futures::executor::block_on(chain.add_block_for_sync(block)).unwrap();
-            hash
+            futures::executor::block_on(chain.add_block_for_sync(block)).map(|_| hash)
         }
 
         let honest = Address([1u8; 20]);
         let attacker = Address([2u8; 20]);
+        let late = Address([3u8; 20]);
         let t0 = chrono::Utc::now().timestamp() as u64 - 10_000;
         let mut chain = Blockchain::new();
         let genesis = local_block(&mut chain, vec![], 0, StreamType::StreamA, t0);
 
-        // Honest chain: 20 blocks at the 10 s target.
-        let mut honest_tip = genesis;
-        for n in 1..=20 {
-            honest_tip = peer_block(&mut chain, vec![honest_tip], n, t0 + 10 * n, honest);
+        // Honest chain: MERGE_DEPTH + 20 blocks at the 10 s target (local, unsealed).
+        let mut honest_chain = vec![genesis];
+        for n in 1..=MERGE_DEPTH + 20 {
+            let parent = *honest_chain.last().unwrap();
+            honest_chain.push(local_block(
+                &mut chain,
+                vec![parent],
+                n,
+                StreamType::StreamA,
+                t0 + 10 * n,
+            ));
         }
+        let honest_tip = *honest_chain.last().unwrap();
         // Private branch from genesis: 10 blocks a minute apart, so its difficulty
         // stays at the floor. It has less work, so it does not become the best tip.
         let mut private_tip = genesis;
         for n in 1..=10 {
-            private_tip = peer_block(&mut chain, vec![private_tip], n, t0 + 60 * n, attacker);
+            private_tip =
+                peer_block(&mut chain, vec![private_tip], n, t0 + 60 * n, attacker).unwrap();
+        }
+
+        // One block naming the honest tip and the private tip is refused.
+        let merge_number = MERGE_DEPTH + 21;
+        let merge_time = t0 + 10 * merge_number;
+        match peer_block(
+            &mut chain,
+            vec![honest_tip, private_tip],
+            merge_number,
+            merge_time,
+            attacker,
+        ) {
+            Err(crate::error::BlockchainError::InvalidBlock(msg)) => {
+                assert!(msg.contains("merge bounds"), "{}", msg)
+            }
+            other => panic!(
+                "expected the merge bounds to refuse the block, got {:?}",
+                other
+            ),
         }
         assert_eq!(chain.get_balance(attacker), 0);
 
-        // One block merges the whole private branch, 20 blocks deep.
+        // A branch forked 20 blocks back, within the depth, still merges and pays.
+        let fork = MERGE_DEPTH as usize;
+        let mut late_tip = honest_chain[fork];
+        for i in 1..=3 {
+            let n = MERGE_DEPTH + i;
+            late_tip = peer_block(
+                &mut chain,
+                vec![late_tip],
+                n,
+                t0 + 10 * MERGE_DEPTH + 60 * i,
+                late,
+            )
+            .unwrap();
+        }
+        assert_eq!(chain.get_balance(late), 0);
         peer_block(
             &mut chain,
-            vec![honest_tip, private_tip],
-            21,
-            t0 + 1_000,
-            attacker,
-        );
+            vec![honest_tip, late_tip],
+            merge_number,
+            merge_time,
+            honest,
+        )
+        .unwrap();
         let reward = |n| crate::mining::get_block_reward(n, StreamType::StreamA);
-        let expected: u128 = (1..=10).map(reward).sum::<u128>() + reward(21);
-        assert_eq!(chain.get_balance(attacker), expected);
+        let expected: u128 = (MERGE_DEPTH + 1..=MERGE_DEPTH + 3).map(reward).sum();
+        assert_eq!(chain.get_balance(late), expected);
     }
 
     /// SEC-01: the transactions of one block may declare at most MAX_BLOCK_GAS in
