@@ -1,4 +1,4 @@
-import type { RpcBlock, RpcTransaction, DagStats, StreamBlock, FaucetResult } from './types'
+import type { RpcBlock, RpcTransaction, DagStats, FaucetResult } from './types'
 
 // Resolve RPC endpoint: nginx proxies /rpc on the production host
 const isExplorerHost =
@@ -66,9 +66,9 @@ export async function getRecentBlocks(count = 20): Promise<RpcBlock[]> {
     .map(r => r.value)
 }
 
-export async function getBlocksByStream(stream: string, count = 20): Promise<StreamBlock[]> {
+export async function getBlocksByStream(stream: string, count = 20): Promise<RpcBlock[]> {
   try {
-    return await call<StreamBlock[]>('irondag_getBlocksByStream', [stream, count])
+    return await call<RpcBlock[]>('irondag_getBlocksByStream', [stream, count])
   } catch {
     return []
   }

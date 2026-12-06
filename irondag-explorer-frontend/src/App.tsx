@@ -7,6 +7,7 @@ import { TxDetailPage } from '@/pages/TxDetailPage'
 import { AddressPage } from '@/pages/AddressPage'
 import { FaucetPage } from '@/pages/FaucetPage'
 import { DevToolsPage } from '@/pages/DevToolsPage'
+import { DagPage } from '@/pages/DagPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
 
 export function App() {
@@ -15,6 +16,7 @@ export function App() {
       <Route element={<Layout />}>
         <Route index element={<HomePage />} />
         <Route path="blocks" element={<BlocksPage />} />
+        <Route path="dag" element={<DagPage />} />
         <Route path="block/:id" element={<BlockDetailPage />} />
         <Route path="tx/:hash" element={<TxDetailPage />} />
         <Route path="address/:address" element={<AddressPage />} />

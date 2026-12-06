@@ -4,7 +4,7 @@ import { SearchBar } from './SearchBar'
 const NAV = [
   { to: '/',             label: 'Home' },
   { to: '/blocks',       label: 'Blocks' },
-  { to: '/faucet',       label: 'Faucet' },
+  { to: '/dag',          label: 'DAG' },
   { to: '/dev',          label: 'Dev Tools' },
 ]
 

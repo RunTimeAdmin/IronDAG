@@ -4,6 +4,7 @@ import { getBlockNumber, getPeerCount, getDagStats, getTps, getRecentBlocks, get
 import { StatCard } from '@/components/StatCard'
 import { BlockRow } from '@/components/BlockRow'
 import { TxRow } from '@/components/TxRow'
+import { hexToDecimal } from '@/lib/utils'
 import { IconBlock, IconNetwork, IconDag, IconZap } from '@/components/icons'
 import type { RpcTransaction } from '@/lib/types'
 
@@ -95,9 +96,9 @@ export function HomePage() {
             {data?.slice(0, 3).map(b => (
               <div key={b.hash} className="flex items-center gap-2 text-sm">
                 <Link to={`/block/${b.hash}`} className="text-brand-orange hover:text-orange-400 font-mono">
-                  #{b.number}
+                  #{hexToDecimal(b.number)}
                 </Link>
-                <span className="text-brand-muted text-xs">{b.tx_count ?? 0} txs</span>
+                <span className="text-brand-muted text-xs">{b.transactionCount ?? 0} txs</span>
               </div>
             ))}
             {!data && <p className="text-xs text-brand-muted">Loading…</p>}
