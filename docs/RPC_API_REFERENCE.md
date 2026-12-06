@@ -642,41 +642,7 @@ Checks if address is a contract wallet.
 
 ### Multi-Signature Methods
 
-#### irondag_createMultisigTransaction
-Creates a multi-sig transaction.
-
-**Parameters**:
-- `wallet`: String
-- `to`: String
-- `value`: String
-- `data`: String (optional)
-
-**Returns**: `Object` - Transaction ID
-
-#### irondag_addMultisigSignature
-Adds signature to multi-sig transaction.
-
-**Parameters**:
-- `txId`: String
-- `signature`: String
-
-**Returns**: `Object` - Success status
-
-#### irondag_getPendingMultisigTransactions
-Returns pending multi-sig transactions.
-
-**Parameters**:
-- `wallet`: String
-
-**Returns**: `Array` - Pending transactions
-
-#### irondag_validateMultisigTransaction
-Validates multi-sig transaction.
-
-**Parameters**:
-- `txId`: String
-
-**Returns**: `Object` - Validation result
+Removed. `irondag_createMultisigTransaction`, `irondag_addMultisigSignature`, `irondag_getPendingMultisigTransactions` and `irondag_validateMultisigTransaction` return error -32601. Consensus refuses every transaction that carries multisig signatures until a post-quantum multisig design lands.
 
 ### Social Recovery Methods
 

@@ -699,6 +699,34 @@ mod tests {
         assert_eq!(chain.get_balance(sender), balance - 2 * (1 + fee(half)));
     }
 
+    /// Multisig has no working path, so a signed transaction that carries multisig
+    /// signatures is refused at the mempool and in blocks.
+    #[test]
+    fn test_multisig_transactions_are_refused() {
+        use crate::blockchain::MIN_BASE_FEE_PER_GAS as BASE_FEE;
+        let secret = [1u8; 32];
+        let tx = signed_transaction(&secret, [2u8; 20], 1, MIN_FEE, 0)
+            .with_multisig_signatures(vec![([3u8; 20].into(), vec![0; 64], vec![0; 32])]);
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE),
+            vec![],
+        );
+        let mut chain = classical_test_chain();
+        futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+        chain.set_balance(tx.from, 1_000_000 * MIN_FEE).unwrap();
+
+        let err = chain.precheck_transaction(&tx).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("multisig transactions are not supported"));
+
+        let block = Block::new(
+            BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE),
+            vec![tx],
+        );
+        assert!(futures::executor::block_on(chain.add_block(block)).is_err());
+    }
+
     /// The base fee is fixed by the block's past (EIP-1559 over the newest block of its
     /// stream, floor 1 gwei), and every transaction pays it for its declared gas.
     #[test]
