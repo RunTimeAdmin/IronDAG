@@ -3228,6 +3228,19 @@ impl NetworkManager {
     }
 }
 
+/// A peer's read buffer starts at this size.
+const READ_BUF_INITIAL: usize = 8 * 1024;
+/// A buffer grown past this by a large message is released before the next read,
+/// so one 10 MB message does not pin 10 MB for the life of the connection.
+const READ_BUF_KEEP: usize = 256 * 1024;
+
+/// Drop a buffer that a large message grew past `READ_BUF_KEEP`.
+fn release_large_buffer(buffer: &mut Vec<u8>) {
+    if buffer.len() > READ_BUF_KEEP {
+        *buffer = vec![0u8; READ_BUF_INITIAL];
+    }
+}
+
 /// Handle a peer connection over QUIC
 async fn handle_peer(
     send_stream: Arc<Mutex<quinn::SendStream>>,
@@ -3236,7 +3249,8 @@ async fn handle_peer(
     ctx: Arc<NetworkContext>,
 ) {
     // Handler logging disabled to reduce console noise
-    let mut buffer = vec![0u8; 1024 * 1024]; // 1MB buffer
+    // Starts small and grows to the largest message read; see `release_large_buffer`.
+    let mut buffer = vec![0u8; READ_BUF_INITIAL];
 
     // The send_stream is already stored in gossip_streams by the caller
     // Connection stored - logging disabled to reduce console noise
@@ -3256,6 +3270,7 @@ async fn handle_peer(
     const MAX_OVERSIZED_CONSECUTIVE: u8 = 5;
 
     while *ctx.is_running.read().await {
+        release_large_buffer(&mut buffer);
         let timeout = std::time::Duration::from_millis(backoff_ms);
         let len_result = {
             let mut stream = recv_stream.lock().await;
@@ -3453,7 +3468,7 @@ async fn handle_peer(
 
                 // Process message based on frame byte
                 let message_bytes = match frame_byte {
-                    MSG_FRAME_PLAINTEXT => buffer[..payload_len].to_vec(),
+                    MSG_FRAME_PLAINTEXT => &buffer[..payload_len],
                     unknown => {
                         warn!("Unknown message frame byte 0x{:02x} from {}", unknown, addr);
                         continue; // Skip unknown frame types for forward compatibility
@@ -3462,7 +3477,7 @@ async fn handle_peer(
 
                 // Try to deserialize as authenticated message first
                 if let Ok(authenticated) =
-                    bincode::deserialize::<AuthenticatedMessage>(&message_bytes)
+                    bincode::deserialize::<AuthenticatedMessage>(message_bytes)
                 {
                     // Look up pinned key for this peer (TOFU)
                     let pinned_key: Option<[u8; 32]> = ctx
@@ -4579,6 +4594,19 @@ async fn process_message(
             }
         }
         NetworkMessage::NewCompactBlock { compact_block } => {
+            // No block holds more transactions than this; checked before the block
+            // is marked seen, so a padded copy cannot shadow the real one.
+            let tx_count = compact_block.short_ids.len() + compact_block.prefilled_txs.len();
+            if tx_count > sync::MAX_BLOCK_TXS {
+                warn!(
+                    "Ignoring compact block from {} with {} transactions (max {})",
+                    from_addr,
+                    tx_count,
+                    sync::MAX_BLOCK_TXS
+                );
+                return Ok(());
+            }
+
             // Calculate the block hash from the header
             let block_hash = compact_block.header.calculate_header_hash();
 
@@ -5501,6 +5529,17 @@ async fn process_message(
             short_ids,
             nonce,
         } => {
+            // A request can only be for transactions of one block.
+            if short_ids.len() > sync::MAX_BLOCK_TXS {
+                warn!(
+                    "Ignoring request from {} for {} missing transactions (max {})",
+                    from_addr,
+                    short_ids.len(),
+                    sync::MAX_BLOCK_TXS
+                );
+                return Ok(());
+            }
+
             // Peer is requesting missing transactions for compact block reconstruction
             debug!(
                 "[MISSING_TX] Peer {} requests {} transactions for block 0x{}",
@@ -5702,6 +5741,25 @@ async fn relay_block_to_peers(
             Ok(false) => {}
             Err(e) => warn!("[RELAY] Failed to send block to {}: {}", peer_addr, e),
         }
+    }
+}
+
+#[cfg(test)]
+mod read_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_grown_by_a_large_message_is_released() {
+        let mut buffer = vec![0u8; READ_BUF_INITIAL];
+        buffer.resize(MAX_MESSAGE_SIZE, 0);
+        release_large_buffer(&mut buffer);
+        assert_eq!(buffer.len(), READ_BUF_INITIAL);
+        assert!(buffer.capacity() < READ_BUF_KEEP);
+
+        // Up to the keep size it stays, so ordinary traffic does not reallocate.
+        buffer.resize(READ_BUF_KEEP, 0);
+        release_large_buffer(&mut buffer);
+        assert_eq!(buffer.len(), READ_BUF_KEEP);
     }
 }
 

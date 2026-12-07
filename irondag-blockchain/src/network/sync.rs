@@ -133,6 +133,10 @@ impl CompactBlock {
     }
 }
 
+/// Most transactions a valid block holds. Compact blocks and missing-transaction
+/// requests claiming more are refused.
+pub const MAX_BLOCK_TXS: usize = crate::blockchain::MAX_TRANSACTIONS_PER_BLOCK;
+
 /// Find transactions matching the given short IDs from mempool and recent blocks
 /// Returns a map of short_id -> transaction for all found transactions
 pub fn find_transactions_by_short_ids(
@@ -140,13 +144,18 @@ pub fn find_transactions_by_short_ids(
     short_ids: &[[u8; 6]],
     nonce: u64,
 ) -> HashMap<[u8; 6], crate::blockchain::Transaction> {
-    let mut result = HashMap::new();
+    // A set makes each lookup O(1); scanning the peer's list for every mempool
+    // transaction was O(mempool x request).
+    let wanted: HashSet<[u8; 6]> = short_ids.iter().copied().collect();
+    let mut result = HashMap::with_capacity(wanted.len());
 
-    // Build short ID -> tx map from mempool
     for (hash, tx) in mempool.iter() {
         let short_id = generate_short_id(hash, nonce);
-        if short_ids.contains(&short_id) {
+        if wanted.contains(&short_id) {
             result.insert(short_id, tx.clone());
+            if result.len() == wanted.len() {
+                break;
+            }
         }
     }
 
@@ -823,4 +832,31 @@ fn verify_block_pow(block: &crate::blockchain::Block) -> bool {
     // that difficulty is the consensus value is checked when the block is validated
     // against its ancestry.
     crate::pow::meets_difficulty(&block.hash, block.header.difficulty)
+}
+
+#[cfg(test)]
+mod short_id_lookup_tests {
+    use super::*;
+    use crate::blockchain::Transaction;
+    use crate::types::Address;
+
+    #[test]
+    fn finds_requested_transactions_and_skips_unknown_ids() {
+        let nonce = 42;
+        let txs: Vec<Transaction> = (0..5u8)
+            .map(|i| Transaction::new(Address([i; 20]), Address([0xee; 20]), 1, 1, 0))
+            .collect();
+        let mempool: HashMap<Hash, Transaction> =
+            txs.iter().map(|tx| (tx.hash, tx.clone())).collect();
+        let id = |tx: &Transaction| generate_short_id(&tx.hash, nonce);
+
+        // Two known IDs (one asked twice) and one nobody has.
+        let wanted = [id(&txs[1]), id(&txs[3]), id(&txs[1]), [0xab; 6]];
+        let found = find_transactions_by_short_ids(&mempool, &wanted, nonce);
+
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[&id(&txs[1])].hash, txs[1].hash);
+        assert_eq!(found[&id(&txs[3])].hash, txs[3].hash);
+        assert!(find_transactions_by_short_ids(&mempool, &[], nonce).is_empty());
+    }
 }
