@@ -79,9 +79,9 @@ The protocol is designed so cryptographic algorithms can be upgraded across the 
 
 ### Classical Security Layer
 
-- **ECDSA secp256k1** (EIP-155): All Ethereum-compatible transaction signing. Chain ID 11567 enforced for replay protection.
+- **ECDSA secp256k1**: not accepted for transactions; consensus takes only ML-DSA-65 or SLH-DSA-SHA2-192s signatures. Chain ID 11567 is enforced for replay protection.
 - **TLS 1.3 (rustls on `aws-lc-rs`)**: P2P transport encryption with the hybrid X25519MLKEM768 key exchange, ALPN `irondag/5`.
-- **BLAKE3**: Block and Merkle hashing; B3MemHash (memory-hard BLAKE3 variant) for Stream B PoW.
+- **BLAKE3**: Block and Merkle hashing; B3MemHash (a BLAKE3 variant over a 256 KB buffer, not memory-hard, see D7) for Stream B PoW.
 
 ### Scope for Bug Reports
 

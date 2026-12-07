@@ -126,11 +126,12 @@ pub fn hash_blake3(header: &BlockHeader, transactions_root: &Hash) -> Hash {
     hash_blake3_from_bytes(&pow_preimage(header, transactions_root).0)
 }
 
-/// Blake3-based memory-hard hash function for Stream B mining.
+/// Blake3-based hash function for Stream B mining (B3MemHash).
 ///
-/// B3MemHash ("Blake3 Memory-Hard Hash") provides ASIC resistance through
-/// memory-hardness properties using a 256KB memory buffer and multiple mixing passes.
-/// See ADR-003 for the design rationale.
+/// Fills a 256 KB buffer with chained Blake3 hashes of the header, mixes it in further
+/// passes, then hashes the buffer. It is not memory-hard and gives no ASIC resistance:
+/// the reads are sequential, so it can be computed in constant memory (threat model
+/// D7). See ADR-003 for the original design.
 pub fn hash_b3memhash(header: &BlockHeader, transactions_root: &Hash) -> Hash {
     // Use thread-local pre-allocated buffer for massive performance gain
     // Avoids 1MB allocation per hash (was the biggest bottleneck)
@@ -586,7 +587,8 @@ pub fn lwma_next_difficulty(stream_type: StreamType, window: &[(u64, u64)]) -> u
 
 /// Calculate transactions root using binary Merkle tree
 ///
-/// Uses Keccak256 for hashing. For odd-length levels, duplicates the last element.
+/// Uses Keccak256. Interior nodes are prefixed 0x01, an odd node is carried up
+/// unchanged, and the root is Keccak256(0x02 || leaf count || top node).
 pub fn calculate_transactions_root(transaction_hashes: &[Hash]) -> Hash {
     if transaction_hashes.is_empty() {
         // Empty transactions root = hash of empty array

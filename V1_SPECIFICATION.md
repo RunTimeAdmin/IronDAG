@@ -18,7 +18,7 @@ This document defines the complete specification for IronDAG Blockchain v1.0, in
 
 ### **Included Features**
 - ✅ Core blockchain (validation, transactions, state)
-- ✅ GhostDAG consensus
+- ✅ GhostDAG-style DAG ordering (k-cluster colouring planned for Fork 2)
 - ✅ BraidCore mining (2 streams: A and B)
 - ✅ Storage persistence
 - ✅ P2P networking
