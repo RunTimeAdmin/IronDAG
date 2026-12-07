@@ -729,10 +729,12 @@ impl SyncClient {
         if let Some(ref mm) = mining_manager {
             mm.pause_for_sync();
         }
-        // Use scopeguard to ensure mining is always resumed, even on error
-        let _guard = scopeguard::guard(mining_manager, |mm| {
+        // Use scopeguard to ensure mining is always resumed, even on error. The
+        // session counts as failed (mining stays held for the retry) unless it ends
+        // normally below; an error, timeout or cancellation leaves it failed.
+        let mut guard = scopeguard::guard((mining_manager, true), |(mm, failed)| {
             if let Some(mm) = mm {
-                mm.resume_after_sync();
+                mm.resume_after_sync(failed);
             }
         });
 
@@ -769,6 +771,9 @@ impl SyncClient {
                             error = %e,
                             "Sync stopped: block refused"
                         );
+                        // Not a failure to retry: a peer sending bad blocks must
+                        // not be able to keep this node from mining.
+                        guard.1 = false;
                         return Ok(added);
                     }
                 }
@@ -778,6 +783,7 @@ impl SyncClient {
             }
         }
 
+        guard.1 = false;
         info!(peer = %peer_desc, added, "Sync finished");
         Ok(added)
     }

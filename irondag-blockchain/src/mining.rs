@@ -474,6 +474,71 @@ impl Default for ParentHashCoordinator {
     }
 }
 
+/// How long mining stays paused after a sync session that found a peer ahead and
+/// then failed, so the node does not mine its own branch before the retry.
+pub const SYNC_RETRY_HOLD: Duration = Duration::from_secs(30);
+
+/// How long a node with configured peers waits before mining, to connect and
+/// find out whether it is behind. Short, so a dead peer barely delays mining.
+pub const STARTUP_SYNC_HOLD: Duration = Duration::from_secs(10);
+
+/// SYNC-001: when mining pauses for sync. Mining is paused while any sync session
+/// is open and until a hold runs out. Sessions are counted, so one session ending
+/// does not resume mining while another still runs. A failed session sets a hold
+/// (`SYNC_RETRY_HOLD`); so does startup when there are peers (`STARTUP_SYNC_HOLD`).
+#[derive(Debug, Default)]
+pub struct SyncPause {
+    sessions: AtomicUsize,
+    hold_until_ms: AtomicU64,
+}
+
+impl SyncPause {
+    /// A sync session starts.
+    pub fn begin(&self) {
+        self.sessions.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A sync session ends. A failed one holds mining for `SYNC_RETRY_HOLD`.
+    pub fn end(&self, failed: bool, now_ms: u64) {
+        // Decrement, never below zero: an extra `end` must not wrap to a pause
+        // that never lifts.
+        let mut open = self.sessions.load(Ordering::Acquire);
+        while open > 0 {
+            match self.sessions.compare_exchange_weak(
+                open,
+                open - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => open = current,
+            }
+        }
+        if failed {
+            self.hold_until(now_ms + SYNC_RETRY_HOLD.as_millis() as u64);
+        }
+    }
+
+    /// Keep mining paused until at least `until_ms`. A hold is never shortened.
+    pub fn hold_until(&self, until_ms: u64) {
+        self.hold_until_ms.fetch_max(until_ms, Ordering::AcqRel);
+    }
+
+    /// Whether mining is paused at `now_ms`.
+    pub fn is_paused(&self, now_ms: u64) -> bool {
+        self.sessions.load(Ordering::Acquire) > 0
+            || now_ms < self.hold_until_ms.load(Ordering::Acquire)
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 /// Mining manager for BraidCore architecture
 pub struct MiningManager {
     blockchain: Arc<RwLock<Blockchain>>,
@@ -524,9 +589,9 @@ pub struct MiningManager {
     zk_proving_key: Option<Arc<ark_groth16::ProvingKey<ark_bn254::Bn254>>>,
     // BPR-004: Shutdown token for graceful shutdown
     shutdown_token: Arc<AtomicBool>,
-    /// SYNC-001: Syncing flag to pause mining during IBD (Initial Block Download)
-    /// When true, mining loops skip block production to prevent DAG tip contamination
-    syncing: Arc<AtomicBool>,
+    /// SYNC-001: when mining pauses for sync (`SyncPause`). While paused, mining
+    /// loops skip block production to prevent DAG tip contamination
+    syncing: Arc<SyncPause>,
     /// SEC-015: Transactions currently being assembled into blocks across all streams.
     /// Prevents the same transaction from being included in multiple stream blocks.
     in_flight_txs: Arc<RwLock<HashSet<Hash>>>, // tx hashes currently in block assembly
@@ -678,7 +743,7 @@ impl MiningManager {
             // BPR-004: Initialize shutdown token
             shutdown_token: Arc::new(AtomicBool::new(false)),
             // SYNC-001: Initialize syncing flag (not syncing by default)
-            syncing: Arc::new(AtomicBool::new(false)),
+            syncing: Arc::new(SyncPause::default()),
             // SEC-015: Initialize in-flight transaction set
             in_flight_txs,
             // QUA-003: Initialize pool membership set
@@ -833,7 +898,7 @@ impl MiningManager {
             // BPR-004: Initialize shutdown token
             shutdown_token: Arc::new(AtomicBool::new(false)),
             // SYNC-001: Initialize syncing flag (not syncing by default)
-            syncing: Arc::new(AtomicBool::new(false)),
+            syncing: Arc::new(SyncPause::default()),
             // SEC-015: Initialize in-flight transaction set
             in_flight_txs,
             // QUA-003: Initialize pool membership set
@@ -977,7 +1042,7 @@ impl MiningManager {
             // BPR-004: Initialize shutdown token
             shutdown_token: Arc::new(AtomicBool::new(false)),
             // SYNC-001: Initialize syncing flag (not syncing by default)
-            syncing: Arc::new(AtomicBool::new(false)),
+            syncing: Arc::new(SyncPause::default()),
             // SEC-015: Initialize in-flight transaction set
             in_flight_txs,
             // QUA-003: Initialize pool membership set
@@ -1884,20 +1949,35 @@ impl MiningManager {
     /// diverge from the peer's chain, which would cause all synced blocks
     /// to become orphans.
     pub fn pause_for_sync(&self) {
-        self.syncing.store(true, Ordering::Release);
+        self.syncing.begin();
         info!("Mining paused during initial block download");
     }
 
-    /// SYNC-001: Resume mining after sync completes
-    /// Called when IBD finishes to allow mining to continue.
-    pub fn resume_after_sync(&self) {
-        self.syncing.store(false, Ordering::Release);
-        info!("Mining resumed after sync complete");
+    /// SYNC-001: End a sync session started with `pause_for_sync`. Mining resumes
+    /// once no session is open, unless `failed`: a session that found the peer
+    /// ahead and stopped short of its tip holds mining for `SYNC_RETRY_HOLD`.
+    pub fn resume_after_sync(&self, failed: bool) {
+        let now = unix_now_ms();
+        self.syncing.end(failed, now);
+        if failed {
+            info!(
+                "Sync stopped short: mining stays paused for {}s",
+                SYNC_RETRY_HOLD.as_secs()
+            );
+        } else if !self.syncing.is_paused(now) {
+            info!("Mining resumed after sync complete");
+        }
     }
 
-    /// SYNC-001: Check if node is currently syncing
+    /// SYNC-001: Keep mining paused for at least `duration` from now.
+    pub fn hold_mining_for(&self, duration: Duration) {
+        self.syncing
+            .hold_until(unix_now_ms() + duration.as_millis() as u64);
+    }
+
+    /// SYNC-001: Whether mining is paused for sync
     pub fn is_syncing(&self) -> bool {
-        self.syncing.load(Ordering::Acquire)
+        self.syncing.is_paused(unix_now_ms())
     }
 
     /// Check if mining is active
@@ -1926,7 +2006,7 @@ impl MiningManager {
             }
 
             // SYNC-001: Check if we're syncing - skip mining to prevent DAG tip contamination
-            if self.syncing.load(Ordering::Acquire) {
+            if self.is_syncing() {
                 debug!("Stream A: Skipping mining round - sync in progress");
                 sleep(Duration::from_millis(100)).await;
                 continue;
@@ -2370,7 +2450,7 @@ impl MiningManager {
             }
 
             // SYNC-001: Check if we're syncing - skip mining to prevent DAG tip contamination
-            if self.syncing.load(Ordering::Acquire) {
+            if self.is_syncing() {
                 debug!("Stream B: Skipping mining round - sync in progress");
                 sleep(Duration::from_millis(100)).await;
                 continue;
@@ -3936,5 +4016,57 @@ mod block_gas_tests {
         let (fit, rest) = split_for_template(vec![short, with_gas(5, 21_000)], base_fee);
         assert_eq!(fit.iter().map(|tx| tx.nonce).collect::<Vec<_>>(), vec![5]);
         assert_eq!(rest.iter().map(|tx| tx.nonce).collect::<Vec<_>>(), vec![4]);
+    }
+}
+
+#[cfg(test)]
+mod sync_pause_tests {
+    use super::*;
+
+    const RETRY_MS: u64 = SYNC_RETRY_HOLD.as_millis() as u64;
+
+    /// One session ending does not resume mining while another is open
+    /// (testnet, 2026-12-07: a node mined its own branch between syncs).
+    #[test]
+    fn overlapping_sessions_keep_mining_paused_until_the_last_ends() {
+        let pause = SyncPause::default();
+        assert!(!pause.is_paused(1_000));
+        pause.begin();
+        pause.begin();
+        pause.end(false, 1_000);
+        assert!(pause.is_paused(1_000));
+        pause.end(false, 1_000);
+        assert!(!pause.is_paused(1_000));
+        // An extra end does not underflow into a permanent pause.
+        pause.end(false, 1_000);
+        pause.begin();
+        assert!(pause.is_paused(1_000));
+        pause.end(false, 1_000);
+        assert!(!pause.is_paused(1_000));
+    }
+
+    /// A failed session holds mining until the retry; a finished one does not.
+    #[test]
+    fn a_failed_session_holds_mining_for_the_retry() {
+        let pause = SyncPause::default();
+        pause.begin();
+        pause.end(true, 1_000);
+        assert!(pause.is_paused(1_000));
+        assert!(pause.is_paused(1_000 + RETRY_MS - 1));
+        assert!(!pause.is_paused(1_000 + RETRY_MS));
+
+        pause.begin();
+        pause.end(false, 1_000 + RETRY_MS);
+        assert!(!pause.is_paused(1_000 + RETRY_MS));
+    }
+
+    /// A shorter hold set later does not cut an existing one short.
+    #[test]
+    fn a_hold_is_never_shortened() {
+        let pause = SyncPause::default();
+        pause.hold_until(50_000);
+        pause.hold_until(10_000);
+        assert!(pause.is_paused(49_999));
+        assert!(!pause.is_paused(50_000));
     }
 }
