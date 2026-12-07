@@ -1666,6 +1666,8 @@ impl NetworkManager {
         // Shutdown signal for graceful shutdown
         let mut shutdown_rx = self.shutdown_rx.clone();
 
+        // Settles which connection to keep when a peer is connected twice.
+        let own_id = self.node_id();
         // Inbound connections arrive here only after the peer proved its node identity.
         let mut authenticated =
             crate::quic_transport::spawn_acceptor(endpoint.clone(), self.identity.clone());
@@ -1701,30 +1703,45 @@ impl NetworkManager {
                                     }
                                 }
 
-                                // Prevent duplicate connections: if we already have this peer
-                                // (e.g., as an outbound connection), skip the inbound.
-                                // This avoids the collision where both nodes have --peer pointing
-                                // at each other and establish simultaneous connections.
-                                // A live connection counts, not membership of `peers`:
-                                // saved peers are in `peers` from startup, before any
-                                // connection, and were refused here after a restart.
+                                // One connection per peer. When both nodes dial each other at
+                                // once, both keep the same one, and a peer that restarted
+                                // replaces its stale connection (`keep_new_connection`).
+                                // Recorded now, so a connection that authenticates at the
+                                // same moment sees this one.
+                                let replacing = match register_connection(
+                                    &quic_connections,
+                                    &connection_types,
+                                    addr,
+                                    &connection,
+                                    false,
+                                    &own_id,
+                                    &peer_node_id,
+                                )
+                                .await
                                 {
-                                    let live = quic_connections
-                                        .lock()
-                                        .await
-                                        .get(&addr)
-                                        .is_some_and(|c| c.close_reason().is_none());
-                                    if live {
-                                        debug!("Skipping inbound from {} — already connected", addr);
+                                    Registration::New => false,
+                                    Registration::Replaced(old) => {
+                                        if let Some(old) = old {
+                                            debug!("Inbound from {} replaces the open connection", addr);
+                                            old.close(DUPLICATE_CONNECTION_CLOSE.into(), b"duplicate connection");
+                                        }
+                                        true
+                                    }
+                                    Registration::Refused => {
+                                        debug!("Keeping the open connection to {}; closing the inbound one", addr);
+                                        connection.close(DUPLICATE_CONNECTION_CLOSE.into(), b"duplicate connection");
                                         continue;
                                     }
-                                }
+                                };
 
-                                // Check subnet diversity limit (eclipse attack prevention)
-                                if let Some(prefix) = subnet_prefix_16(&addr) {
+                                // Check subnet diversity limit (eclipse attack prevention).
+                                // A replacement keeps the counted peer's place.
+                                if let Some(prefix) = subnet_prefix_16(&addr).filter(|_| !replacing) {
                                     let mut subnet_counts = subnet_peer_counts.write().await;
                                     let current_count = subnet_counts.get(&prefix).copied().unwrap_or(0);
                                     if current_count >= MAX_PEERS_PER_SUBNET_16 {
+                                        drop(subnet_counts);
+                                        unregister_connection(&quic_connections, &connection_types, addr, &connection).await;
                                         warn!("Rejecting connection from {}: /16 subnet {}.{}.0.0/16 already has {} peers (max {})",
                                               addr, prefix[0], prefix[1], current_count, MAX_PEERS_PER_SUBNET_16);
                                         continue;
@@ -1737,7 +1754,7 @@ impl NetworkManager {
 
                                 // Check inbound slot limit (eclipse attack prevention)
                                 // Localhost connections are exempt for testing
-                                if let Some(max) = max_peers {
+                                if let Some(max) = max_peers.filter(|_| !replacing) {
                                     let max_inbound = inbound_slots(max as usize);
                                     let conn_types = connection_types.read().await;
                                     let inbound_count = conn_types.values().filter(|&&t| t == ConnectionType::Inbound).count();
@@ -1750,6 +1767,7 @@ impl NetworkManager {
                                     };
 
                                     if !is_localhost && inbound_count >= max_inbound {
+                                        unregister_connection(&quic_connections, &connection_types, addr, &connection).await;
                                         warn!("Rejecting inbound connection from {}: inbound slots full ({}/{})",
                                               addr, inbound_count, max_inbound);
                                         // Decrement subnet counter since we incremented it above
@@ -1767,18 +1785,18 @@ impl NetworkManager {
                                 }
 
                                 // Check if we need to evict a peer to make room
-                                if let Some(max) = max_peers {
+                                if let Some(max) = max_peers.filter(|_| !replacing) {
                                     let current = peers.read().await.len();
                                     if current >= max as usize {
                                         evict_lowest_peer(&peers, &gossip_streams, &peer_scores, &peer_count_atomic, &connection_types, &subnet_peer_counts).await;
                                     }
                                 }
 
-                                peers.write().await.insert(addr);
+                                // Count the peer once, however many times it connected.
+                                if peers.write().await.insert(addr) {
+                                    peer_count_atomic.fetch_add(1, Ordering::Relaxed);
+                                }
                                 peer_scores.write().await.insert(addr, PeerScore::default());
-                                peer_count_atomic.fetch_add(1, Ordering::Relaxed);
-                                // Track connection type as Inbound
-                                connection_types.write().await.insert(addr, ConnectionType::Inbound);
                                 // Persist peer for reconnection on restart
                                 persist_peer(&blockchain, &addr).await;
 
@@ -1791,9 +1809,6 @@ impl NetworkManager {
 
                                 info!("Peer {} authenticated as node {}", addr, hex::encode(peer_node_id));
                                 peer_identities.write().await.insert(addr, peer_node_id);
-
-                                // Store the QUIC connection
-                                quic_connections.lock().await.insert(addr, connection.clone());
 
                                 // Spawn the connection stream handler immediately
                                 // This handler accepts ALL streams (gossip, sync) in a single loop
@@ -2235,18 +2250,56 @@ impl NetworkManager {
             }
         };
 
-        self.peers.write().await.insert(addr);
+        // One connection per peer (`register_connection`). The peer may have dialled
+        // this node while this dial was authenticating.
+        let registration = register_connection(
+            &self.peer_quic_connections,
+            &self.connection_types,
+            addr,
+            &connection,
+            true,
+            &self.node_id(),
+            &peer_node_id,
+        )
+        .await;
+        if !matches!(registration, Registration::New) {
+            // The peer already holds its subnet place; this dial counted it again.
+            if let Some(prefix) = subnet_prefix_16(&addr) {
+                let mut subnet_counts = self.subnet_peer_counts.write().await;
+                if let Some(count) = subnet_counts.get_mut(&prefix) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        subnet_counts.remove(&prefix);
+                    }
+                }
+            }
+        }
+        match registration {
+            Registration::New => {}
+            Registration::Replaced(old) => {
+                if let Some(old) = old {
+                    debug!("Connection to {} replaces the open one", addr);
+                    old.close(DUPLICATE_CONNECTION_CLOSE.into(), b"duplicate connection");
+                }
+            }
+            Registration::Refused => {
+                debug!(
+                    "Keeping the open connection to {}; closing the one just dialled",
+                    addr
+                );
+                connection.close(DUPLICATE_CONNECTION_CLOSE.into(), b"duplicate connection");
+                return Ok(());
+            }
+        }
+
+        // Count the peer once, however many times it connected.
+        if self.peers.write().await.insert(addr) {
+            self.peer_count_atomic.fetch_add(1, Ordering::Relaxed);
+        }
         self.peer_scores
             .write()
             .await
             .insert(addr, PeerScore::default());
-        // Track connection type as Outbound
-        self.connection_types
-            .write()
-            .await
-            .insert(addr, ConnectionType::Outbound);
-        // Increment atomic peer counter for outbound connections
-        self.peer_count_atomic.fetch_add(1, Ordering::Relaxed);
         // Invalidate fanout cache since peer list changed
         *self.cached_fanout_peers.write().await = None;
         debug!("QUIC connection established to {}", addr);
@@ -2270,21 +2323,25 @@ impl NetworkManager {
             log_peer_diversity(peer_count, &subnet_counts);
         }
 
-        // Store the QUIC connection
-        self.peer_quic_connections
-            .lock()
-            .await
-            .insert(addr, connection.clone());
-
         // Open a bidirectional gossip stream
         let (mut send_stream, recv_stream) = match connection.open_bi().await {
             Ok(streams) => streams,
             Err(e) => {
+                if connection_replaced(&self.peer_quic_connections, addr, &connection).await {
+                    debug!("Connection to {} was replaced by the peer's own dial", addr);
+                    return Ok(());
+                }
                 warn!("Failed to open gossip stream to {}: {}", addr, e);
                 // Clean up peer state
                 let was_present = self.peers.write().await.remove(&addr);
                 self.peer_scores.write().await.remove(&addr);
-                self.peer_quic_connections.lock().await.remove(&addr);
+                unregister_connection(
+                    &self.peer_quic_connections,
+                    &self.connection_types,
+                    addr,
+                    &connection,
+                )
+                .await;
                 // Remove from persisted peers
                 remove_persisted_peer(&self.blockchain, &addr).await;
                 // Invalidate fanout cache since peer list changed
@@ -2313,11 +2370,21 @@ impl NetworkManager {
 
         // Write stream type byte for gossip
         if let Err(e) = send_stream.write_all(&[STREAM_TYPE_GOSSIP]).await {
+            if connection_replaced(&self.peer_quic_connections, addr, &connection).await {
+                debug!("Connection to {} was replaced by the peer's own dial", addr);
+                return Ok(());
+            }
             warn!("Failed to write stream type byte to {}: {}", addr, e);
             // Clean up peer state
             let was_present = self.peers.write().await.remove(&addr);
             self.peer_scores.write().await.remove(&addr);
-            self.peer_quic_connections.lock().await.remove(&addr);
+            unregister_connection(
+                &self.peer_quic_connections,
+                &self.connection_types,
+                addr,
+                &connection,
+            )
+            .await;
             // Remove from persisted peers
             remove_persisted_peer(&self.blockchain, &addr).await;
             // Invalidate fanout cache since peer list changed
@@ -2380,27 +2447,28 @@ impl NetworkManager {
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
         // Protocol v2: Send with frame byte (0x00 = plaintext)
         let total_len = 1 + data.len();
-        send_stream.write_u32(total_len as u32).await.map_err(|e| {
-            crate::error::BlockchainError::Network(format!(
-                "Failed to send handshake length to {}: {}",
-                addr, e
-            ))
-        })?;
-        send_stream
-            .write_u8(MSG_FRAME_PLAINTEXT)
-            .await
-            .map_err(|e| {
-                crate::error::BlockchainError::Network(format!(
-                    "Failed to send handshake frame byte to {}: {}",
-                    addr, e
-                ))
-            })?;
-        send_stream.write_all(&data).await.map_err(|e| {
-            crate::error::BlockchainError::Network(format!(
-                "Failed to send handshake to {}: {}",
-                addr, e
-            ))
-        })?;
+        let sent = async {
+            send_stream
+                .write_u32(total_len as u32)
+                .await
+                .map_err(|e| format!("Failed to send handshake length to {}: {}", addr, e))?;
+            send_stream
+                .write_u8(MSG_FRAME_PLAINTEXT)
+                .await
+                .map_err(|e| format!("Failed to send handshake frame byte to {}: {}", addr, e))?;
+            send_stream
+                .write_all(&data)
+                .await
+                .map_err(|e| format!("Failed to send handshake to {}: {}", addr, e))
+        }
+        .await;
+        if let Err(msg) = sent {
+            if connection_replaced(&self.peer_quic_connections, addr, &connection).await {
+                debug!("Connection to {} was replaced by the peer's own dial", addr);
+                return Ok(());
+            }
+            return Err(crate::error::BlockchainError::Network(msg));
+        }
 
         debug!("Sent handshake to {}", addr);
 
@@ -2439,6 +2507,7 @@ impl NetworkManager {
         let ctx = self.ctx.clone();
 
         // Spawn incoming stream handler for all stream types (gossip, sync)
+        let conn_id = connection.stable_id();
         let connection_clone = connection.clone();
         let ctx_for_streams = ctx.clone();
         let addr_for_streams = addr;
@@ -2447,7 +2516,7 @@ impl NetworkManager {
         });
 
         tokio::spawn(async move {
-            handle_peer(stored_send, stored_recv, addr, ctx).await;
+            handle_peer(stored_send, stored_recv, addr, ctx, conn_id).await;
         });
 
         // The node's sync task checks the new peer's tip and syncs if it is ahead
@@ -2771,6 +2840,16 @@ impl NetworkManager {
     /// Returns the number of connected peers (non-blocking).
     pub fn peer_count(&self) -> usize {
         self.peer_count_atomic.load(Ordering::Relaxed)
+    }
+
+    /// Open QUIC connections to peers: one per connected peer.
+    pub async fn open_connection_count(&self) -> usize {
+        self.peer_quic_connections
+            .lock()
+            .await
+            .values()
+            .filter(|c| c.close_reason().is_none())
+            .count()
     }
 
     /// Returns the number of currently banned peers (blocking, non-async).
@@ -3250,6 +3329,8 @@ async fn handle_peer(
     recv_stream: quinn::RecvStream,
     addr: SocketAddr,
     ctx: Arc<NetworkContext>,
+    // `stable_id` of the connection these streams belong to.
+    conn_id: usize,
 ) {
     // Handler logging disabled to reduce console noise
     // Starts small and grows to the largest message read; see `release_large_buffer`.
@@ -3300,6 +3381,7 @@ async fn handle_peer(
                     &ctx.peer_exchange_lists,
                     &ctx.cached_fanout_peers,
                     addr,
+                    conn_id,
                 )
                 .await;
                 break;
@@ -3338,6 +3420,7 @@ async fn handle_peer(
                     &ctx.peer_exchange_lists,
                     &ctx.cached_fanout_peers,
                     addr,
+                    conn_id,
                 )
                 .await;
                 break;
@@ -3375,6 +3458,7 @@ async fn handle_peer(
                     &ctx.peer_exchange_lists,
                     &ctx.cached_fanout_peers,
                     addr,
+                    conn_id,
                 )
                 .await;
                 break;
@@ -3521,6 +3605,7 @@ async fn handle_peer(
                                         &ctx.peer_exchange_lists,
                                         &ctx.cached_fanout_peers,
                                         addr,
+                                        conn_id,
                                     )
                                     .await;
                                     warn!("Disconnected banned peer {}", addr);
@@ -3649,6 +3734,7 @@ async fn handle_peer(
                                     &ctx.peer_exchange_lists,
                                     &ctx.cached_fanout_peers,
                                     addr,
+                                    conn_id,
                                 )
                                 .await;
                                 warn!("Disconnected banned peer {}", addr);
@@ -3674,6 +3760,7 @@ async fn handle_peer(
                     &ctx.peer_exchange_lists,
                     &ctx.cached_fanout_peers,
                     addr,
+                    conn_id,
                 )
                 .await;
                 break;
@@ -3731,6 +3818,7 @@ async fn handle_connection_streams(
     ctx: Arc<NetworkContext>,
 ) {
     use std::sync::atomic::Ordering;
+    let conn_id = connection.stable_id();
 
     debug!("Starting connection stream handler for {}", peer_addr);
 
@@ -3786,6 +3874,7 @@ async fn handle_connection_streams(
                                                 gossip_recv,
                                                 peer_addr,
                                                 ctx_clone,
+                                                conn_id,
                                             )
                                             .await;
                                         });
@@ -3807,6 +3896,7 @@ async fn handle_connection_streams(
                                             &ctx.peer_exchange_lists,
                                             &ctx.cached_fanout_peers,
                                             peer_addr,
+                                            conn_id,
                                         )
                                         .await;
                                         return;
@@ -4031,6 +4121,116 @@ async fn process_gossip_handshake(
     Ok((gossip_stream, recv_stream))
 }
 
+/// Close code for a connection dropped because another connection to the same
+/// peer is kept.
+const DUPLICATE_CONNECTION_CLOSE: u32 = 2;
+
+/// Of two live connections to one peer, whether to keep the new one. Both nodes
+/// must keep the same connection, or each closes the one the other kept and both
+/// are lost.
+///
+/// - The same node dialled both: keep the new one. The peer restarted or redialled,
+///   and the old connection is stale; it may not have timed out yet.
+/// - Each node dialled one (both dialled at once): keep the one dialled by the
+///   lower node ID. Each side sees the same two IDs, so each keeps the same one.
+fn keep_new_connection(
+    own: &crate::quic_transport::NodeId,
+    peer: &crate::quic_transport::NodeId,
+    new_outbound: bool,
+    existing_outbound: bool,
+) -> bool {
+    if new_outbound == existing_outbound {
+        return true;
+    }
+    if new_outbound {
+        own < peer
+    } else {
+        peer < own
+    }
+}
+
+/// What `register_connection` did with a new connection.
+enum Registration {
+    /// No connection to the peer was recorded: this one is.
+    New,
+    /// It took the place of a recorded connection, which is returned if it was still
+    /// open (the caller closes it). The peer is already counted.
+    Replaced(Option<quinn::Connection>),
+    /// An open connection to the peer is kept instead (the caller closes this one).
+    Refused,
+}
+
+/// Record an authenticated connection to `addr` and its direction, keeping one
+/// connection per peer (`keep_new_connection`). The check and the writes happen
+/// under the connection map's lock, so two connections that finish authenticating
+/// at the same moment cannot both be kept, and the direction read for the
+/// recorded connection is never stale.
+async fn register_connection(
+    quic_connections: &Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
+    connection_types: &Arc<RwLock<HashMap<SocketAddr, ConnectionType>>>,
+    addr: SocketAddr,
+    connection: &quinn::Connection,
+    outbound: bool,
+    own: &crate::quic_transport::NodeId,
+    peer: &crate::quic_transport::NodeId,
+) -> Registration {
+    let mut connections = quic_connections.lock().await;
+    let registration = match connections.get(&addr) {
+        None => Registration::New,
+        Some(existing) if existing.stable_id() == connection.stable_id() => Registration::New,
+        Some(existing) if existing.close_reason().is_some() => Registration::Replaced(None),
+        Some(existing) => {
+            let existing_outbound =
+                connection_types.read().await.get(&addr) == Some(&ConnectionType::Outbound);
+            if keep_new_connection(own, peer, outbound, existing_outbound) {
+                Registration::Replaced(Some(existing.clone()))
+            } else {
+                return Registration::Refused;
+            }
+        }
+    };
+    connections.insert(addr, connection.clone());
+    let direction = if outbound {
+        ConnectionType::Outbound
+    } else {
+        ConnectionType::Inbound
+    };
+    connection_types.write().await.insert(addr, direction);
+    registration
+}
+
+/// Undo `register_connection` for a connection refused afterwards, if it is still
+/// the one recorded.
+async fn unregister_connection(
+    quic_connections: &Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
+    connection_types: &Arc<RwLock<HashMap<SocketAddr, ConnectionType>>>,
+    addr: SocketAddr,
+    connection: &quinn::Connection,
+) {
+    let mut connections = quic_connections.lock().await;
+    if connections
+        .get(&addr)
+        .is_some_and(|c| c.stable_id() == connection.stable_id())
+    {
+        connections.remove(&addr);
+        connection_types.write().await.remove(&addr);
+    }
+}
+
+/// Whether another connection to `addr` has taken this one's place. Its peer
+/// state then belongs to that connection and must be left alone.
+async fn connection_replaced(
+    quic_connections: &Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
+    addr: SocketAddr,
+    connection: &quinn::Connection,
+) -> bool {
+    quic_connections
+        .lock()
+        .await
+        .get(&addr)
+        .is_some_and(|c| c.stable_id() != connection.stable_id())
+}
+
 /// Cleanup peer state on error
 /// Returns true if the peer was present and cleaned up, false otherwise
 async fn cleanup_peer_state_on_error(
@@ -4047,8 +4247,24 @@ async fn cleanup_peer_state_on_error(
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
     cached_fanout_peers: &Arc<RwLock<Option<(Instant, Vec<SocketAddr>)>>>,
     peer_addr: SocketAddr,
+    conn_id: usize,
 ) -> bool {
     use std::sync::atomic::Ordering;
+
+    // A connection that another one to the same peer replaced (`register_connection`)
+    // must not clear the state that now belongs to its replacement.
+    if quic_connections
+        .lock()
+        .await
+        .get(&peer_addr)
+        .is_some_and(|c| c.stable_id() != conn_id)
+    {
+        debug!(
+            "Not clearing {}: its state belongs to a newer connection",
+            peer_addr
+        );
+        return false;
+    }
 
     let was_present = peers.write().await.remove(&peer_addr);
     peer_scores.write().await.remove(&peer_addr);
@@ -5792,6 +6008,35 @@ mod read_buffer_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two nodes that dial each other at once see the same two connections from
+    /// opposite ends. Whichever order each side records them in, both must keep the
+    /// same one, or each closes the one the other kept.
+    #[test]
+    fn both_ends_keep_the_same_connection() {
+        let (low, high) = (crate::types::Hash([1; 32]), crate::types::Hash([2; 32]));
+        // The connection dialled by `low` is outbound on `low` and inbound on `high`.
+        // Each call: (own, peer, new is outbound, existing is outbound), and whether
+        // the connection kept is the one `low` dialled.
+        let views = [
+            // On low: its dial arrives second, or the peer's does.
+            (low, high, true, false, true),
+            (low, high, false, true, false),
+            // On high: low's dial (inbound) arrives second, or its own does.
+            (high, low, false, true, true),
+            (high, low, true, false, false),
+        ];
+        for (own, peer, new_outbound, existing_outbound, new_is_lows) in views {
+            let keep_new = keep_new_connection(&own, &peer, new_outbound, existing_outbound);
+            let kept_is_lows = if keep_new { new_is_lows } else { !new_is_lows };
+            assert!(kept_is_lows, "own {own:?}, new outbound {new_outbound}");
+        }
+        // The same node dialled both: the peer reconnected, so the new one is kept.
+        for outbound in [true, false] {
+            assert!(keep_new_connection(&low, &high, outbound, outbound));
+            assert!(keep_new_connection(&high, &low, outbound, outbound));
+        }
+    }
 
     /// A peer that stops reading cannot hold gossip up (testnet stall, 2026-12-07):
     /// the map stays free while the write waits, the write gives up after its
