@@ -780,28 +780,6 @@ impl Blockchain {
                     .store(total_tx_count, Ordering::Release);
 
                 info!("Loaded {} blocks from storage", blocks_data.blocks.len());
-
-                // SAFETY NET: Re-persist all loaded blocks to fill any gaps in sled storage.
-                // This ensures that even if blocks were previously in memory but not persisted
-                // (due to a bug or crash), they will be persisted now.
-                // This is redundant but safe - BlockStore::put() is idempotent.
-                let mut persisted_count = 0;
-                for block in &blocks_data.blocks {
-                    if let Err(e) = block_store.put(block) {
-                        warn!(
-                            "Failed to re-persist block #{} during startup: {}",
-                            block.header.block_number, e
-                        );
-                    } else {
-                        persisted_count += 1;
-                    }
-                }
-                if persisted_count > 0 {
-                    info!(
-                        "Safety net: re-persisted {} blocks to sled storage",
-                        persisted_count
-                    );
-                }
             } else {
                 info!("No blocks found in storage (starting fresh)");
             }
@@ -1045,12 +1023,22 @@ impl Blockchain {
             }
         };
 
-        // PERF (PER-003): Pass &Block reference instead of cloning
-        if let Some(Err(e)) = self.with_ghostdag_write(|g| g.add_block(&block)) {
-            self.dag.remove_tip(&hash);
-            return Err(e);
-        }
-        self.store_block(block)?;
+        // PERF (PER-003): Pass &Block reference instead of cloning.
+        // GhostDAG's storage writes the block to sled when it shares our
+        // database; then store_block need not write it a second time.
+        let database = self.database.clone();
+        let stored = match self.with_ghostdag_write(|g| {
+            g.add_block(&block)
+                .map(|()| database.as_ref().is_some_and(|db| g.stores_blocks_in(db)))
+        }) {
+            Some(Err(e)) => {
+                self.dag.remove_tip(&hash);
+                return Err(e);
+            }
+            Some(Ok(stored)) => stored,
+            None => false,
+        };
+        self.store_block(block, stored)?;
 
         // The block is valid and stored from here on, so it is accepted even if
         // state cannot reach the best tip now. Each block undone or applied is
@@ -1122,9 +1110,14 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Persist a block and add it to the in-memory chain, without executing it.
-    fn store_block(&mut self, block: Block) -> crate::error::BlockchainResult<()> {
-        if let Some(db) = &self.database {
+    /// Persist a block (unless `already_stored`) and add it to the in-memory
+    /// chain, without executing it.
+    fn store_block(
+        &mut self,
+        block: Block,
+        already_stored: bool,
+    ) -> crate::error::BlockchainResult<()> {
+        if let (Some(db), false) = (&self.database, already_stored) {
             crate::storage::BlockStore::new(db).put(&block)?;
         }
         let block_number = block.header.block_number;
@@ -2279,18 +2272,16 @@ impl Blockchain {
             });
         }
 
-        // Check serialized block size
-        match bincode::serialize(block) {
-            Ok(serialized) => {
-                if serialized.len() > MAX_BLOCK_SIZE {
+        // Check serialized block size (measured without building the bytes)
+        match bincode::serialized_size(block) {
+            Ok(size) => {
+                if size > MAX_BLOCK_SIZE as u64 {
                     warn!(
                         "Block #{} rejected: size {} bytes exceeds max {} bytes",
-                        block.header.block_number,
-                        serialized.len(),
-                        MAX_BLOCK_SIZE
+                        block.header.block_number, size, MAX_BLOCK_SIZE
                     );
                     return Err(BlockValidationError::BlockSizeExceeded {
-                        size: serialized.len(),
+                        size: usize::try_from(size).unwrap_or(usize::MAX),
                         max: MAX_BLOCK_SIZE,
                     });
                 }
@@ -3766,8 +3757,8 @@ impl Blockchain {
         if let Some(db) = &self.database {
             use crate::storage::BlockStore;
             let block_store = BlockStore::new(db);
-            match block_store.get_all_blocks() {
-                Ok(blocks) => return !blocks.is_empty(),
+            match block_store.has_any_block() {
+                Ok(found) => return found,
                 Err(e) => {
                     error!("Failed to check blocks in storage: {}", e);
                     return false;
@@ -3797,14 +3788,11 @@ impl Blockchain {
         0
     }
 
-    /// Get transaction count (synchronous, uses block_in_place)
+    /// Number of transactions applied on the current chain (the same count
+    /// `get_dag_stats` reports). Transactions in blocks that were not applied,
+    /// and copies of a transaction in parallel blocks, are not counted.
     pub fn transaction_count(&self) -> usize {
-        let blocks_data = self.blocks_read();
-        blocks_data
-            .blocks
-            .iter()
-            .map(|b| b.transactions.len())
-            .sum()
+        self.cached_total_tx_count.load(Ordering::Relaxed) as usize
     }
 
     /// Set balance for an address (uses DashMap for lock-free writes)
