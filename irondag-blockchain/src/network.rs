@@ -1585,19 +1585,6 @@ impl NetworkManager {
             }
             drop(scores);
             drop(peers_set);
-
-            // Queue for reconnection
-            info!(
-                "Queueing {} persisted peers for reconnection",
-                persisted_peers.len()
-            );
-            if let Some(tx) = &self.peer_connect_tx {
-                for peer_addr in persisted_peers {
-                    if let Err(e) = tx.send(peer_addr).await {
-                        warn!("Failed to queue persisted peer {}: {}", peer_addr, e);
-                    }
-                }
-            }
         }
 
         // Create QUIC endpoint with TLS 1.3
@@ -1615,6 +1602,21 @@ impl NetworkManager {
 
         // Store endpoint in the struct
         *self.quic_endpoint.write().await = Some(endpoint.clone());
+
+        // Queue persisted peers for reconnection now that dialling can work
+        if !persisted_peers.is_empty() {
+            info!(
+                "Queueing {} persisted peers for reconnection",
+                persisted_peers.len()
+            );
+            if let Some(tx) = &self.peer_connect_tx {
+                for peer_addr in persisted_peers {
+                    if let Err(e) = tx.send(peer_addr).await {
+                        warn!("Failed to queue persisted peer {}: {}", peer_addr, e);
+                    }
+                }
+            }
+        }
 
         info!(
             "QUIC endpoint listening on {}",
@@ -1703,8 +1705,16 @@ impl NetworkManager {
                                 // (e.g., as an outbound connection), skip the inbound.
                                 // This avoids the collision where both nodes have --peer pointing
                                 // at each other and establish simultaneous connections.
+                                // A live connection counts, not membership of `peers`:
+                                // saved peers are in `peers` from startup, before any
+                                // connection, and were refused here after a restart.
                                 {
-                                    if peers.read().await.contains(&addr) {
+                                    let live = quic_connections
+                                        .lock()
+                                        .await
+                                        .get(&addr)
+                                        .is_some_and(|c| c.close_reason().is_none());
+                                    if live {
                                         debug!("Skipping inbound from {} — already connected", addr);
                                         continue;
                                     }
@@ -1981,7 +1991,6 @@ impl NetworkManager {
                     }
 
                     // Send authenticated ping to each peer with their unique nonce
-                    let gossip_streams = peer_gossip_streams.lock().await;
                     for &peer_addr in &connected {
                         let nonce = match peer_nonces.get(&peer_addr) {
                             Some(&n) => n,
@@ -1999,13 +2008,13 @@ impl NetworkManager {
                             Err(_) => continue,
                         };
                         if let Ok(data) = bincode::serialize(&authenticated) {
-                            if let Some(stream_arc) = gossip_streams.get(&peer_addr) {
-                                let mut stream = stream_arc.lock().await;
-                                let total_len = 1 + data.len();
-                                let _ = stream.write_u32(total_len as u32).await;
-                                let _ = stream.write_u8(MSG_FRAME_PLAINTEXT).await;
-                                let _ = stream.write_all(&data).await;
-                            }
+                            let _ = write_gossip(
+                                &peer_gossip_streams,
+                                peer_addr,
+                                MSG_FRAME_PLAINTEXT,
+                                &data,
+                            )
+                            .await;
                         }
                     }
                     debug!(
@@ -2041,20 +2050,16 @@ impl NetworkManager {
                     };
 
                     if let Ok(data) = bincode::serialize(&authenticated) {
-                        let gossip_streams = peer_gossip_streams.lock().await;
-                        if let Some(stream_arc) = gossip_streams.get(&peer_addr) {
-                            let mut stream = stream_arc.lock().await;
-                            let total_len = 1 + data.len();
-                            if stream.write_u32(total_len as u32).await.is_ok()
-                                && stream.write_u8(MSG_FRAME_PLAINTEXT).await.is_ok()
-                                && stream.write_all(&data).await.is_ok()
-                            {
-                                debug!(
-                                    "Periodic peer exchange: sent RequestPeers to {}",
-                                    peer_addr
-                                );
-                                recent_request_peers.write().await.insert(peer_addr);
-                            }
+                        if let Ok(true) = write_gossip(
+                            &peer_gossip_streams,
+                            peer_addr,
+                            MSG_FRAME_PLAINTEXT,
+                            &data,
+                        )
+                        .await
+                        {
+                            debug!("Periodic peer exchange: sent RequestPeers to {}", peer_addr);
+                            recent_request_peers.write().await.insert(peer_addr);
                         }
                     }
                 }
@@ -2556,35 +2561,20 @@ impl NetworkManager {
             }
 
             for &peer_addr in &selected_peers {
-                // Try to use stored QUIC gossip stream
-                let gossip_streams = self.peer_gossip_streams.lock().await;
-
-                if let Some(stream_arc) = gossip_streams.get(&peer_addr) {
-                    let mut stream = stream_arc.lock().await;
-
-                    // Send via stored stream
-                    let total_len = 1 + data.len();
-                    match stream.write_u32(total_len as u32).await {
-                        Ok(_) => match stream.write_u8(MSG_FRAME_PLAINTEXT).await {
-                            Ok(_) => match stream.write_all(&data).await {
-                                Ok(_) => {
-                                    self.record_send_success(peer_addr).await;
-                                    continue;
-                                }
-                                Err(e) => {
-                                    self.record_send_failure(peer_addr).await;
-                                    warn!("Failed to send block data to {}: {}", peer_addr, e);
-                                }
-                            },
-                            Err(e) => {
-                                self.record_send_failure(peer_addr).await;
-                                warn!("Failed to send frame byte to {}: {}", peer_addr, e);
-                            }
-                        },
-                        Err(e) => {
-                            self.record_send_failure(peer_addr).await;
-                            warn!("Failed to send block length to {}: {}", peer_addr, e);
-                        }
+                // Send via the stored QUIC gossip stream
+                match write_gossip(
+                    &self.peer_gossip_streams,
+                    peer_addr,
+                    MSG_FRAME_PLAINTEXT,
+                    &data,
+                )
+                .await
+                {
+                    Ok(true) => self.record_send_success(peer_addr).await,
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.record_send_failure(peer_addr).await;
+                        warn!("Failed to send block to {}: {}", peer_addr, e);
                     }
                 }
             }
@@ -2612,39 +2602,19 @@ impl NetworkManager {
             }
 
             for &peer_addr in &selected_peers {
-                let gossip_streams = self.peer_gossip_streams.lock().await;
-
-                if let Some(stream_arc) = gossip_streams.get(&peer_addr) {
-                    let mut stream = stream_arc.lock().await;
-
-                    let total_len = 1 + data.len();
-                    match stream.write_u32(total_len as u32).await {
-                        Ok(_) => match stream.write_u8(MSG_FRAME_PLAINTEXT).await {
-                            Ok(_) => match stream.write_all(&data).await {
-                                Ok(_) => {
-                                    self.record_send_success(peer_addr).await;
-                                    continue;
-                                }
-                                Err(e) => {
-                                    self.record_send_failure(peer_addr).await;
-                                    warn!(
-                                        "Failed to send compact block data to {}: {}",
-                                        peer_addr, e
-                                    );
-                                }
-                            },
-                            Err(e) => {
-                                self.record_send_failure(peer_addr).await;
-                                warn!("Failed to send frame byte to {}: {}", peer_addr, e);
-                            }
-                        },
-                        Err(e) => {
-                            self.record_send_failure(peer_addr).await;
-                            warn!(
-                                "Failed to send compact block length to {}: {}",
-                                peer_addr, e
-                            );
-                        }
+                match write_gossip(
+                    &self.peer_gossip_streams,
+                    peer_addr,
+                    MSG_FRAME_PLAINTEXT,
+                    &data,
+                )
+                .await
+                {
+                    Ok(true) => self.record_send_success(peer_addr).await,
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.record_send_failure(peer_addr).await;
+                        warn!("Failed to send compact block to {}: {}", peer_addr, e);
                     }
                 }
             }
@@ -2887,29 +2857,19 @@ impl NetworkManager {
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
-        let gossip_streams = self.peer_gossip_streams.lock().await;
-        if let Some(stream_arc) = gossip_streams.get(&peer_addr) {
-            let mut stream = stream_arc.lock().await;
-            let total_len = 1 + data.len();
-            stream.write_u32(total_len as u32).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!(
-                    "Failed to write ping length to {}: {}",
-                    peer_addr, e
-                ))
-            })?;
-            stream.write_u8(MSG_FRAME_PLAINTEXT).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!(
-                    "Failed to write ping frame byte to {}: {}",
-                    peer_addr, e
-                ))
-            })?;
-            stream.write_all(&data).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!(
-                    "Failed to write ping data to {}: {}",
-                    peer_addr, e
-                ))
-            })?;
-        }
+        write_gossip(
+            &self.peer_gossip_streams,
+            peer_addr,
+            MSG_FRAME_PLAINTEXT,
+            &data,
+        )
+        .await
+        .map_err(|e| {
+            crate::error::BlockchainError::Network(format!(
+                "Failed to write ping to {}: {}",
+                peer_addr, e
+            ))
+        })?;
 
         Ok(())
     }
@@ -3091,34 +3051,23 @@ impl NetworkManager {
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
-        let gossip_streams = self.peer_gossip_streams.lock().await;
-        if let Some(stream_arc) = gossip_streams.get(&peer_addr) {
-            let mut stream = stream_arc.lock().await;
-            let total_len = 1 + data.len();
-            stream.write_u32(total_len as u32).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!(
-                    "Failed to write length to {}: {}",
-                    peer_addr, e
-                ))
-            })?;
-            stream.write_u8(MSG_FRAME_PLAINTEXT).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!(
-                    "Failed to write frame byte to {}: {}",
-                    peer_addr, e
-                ))
-            })?;
-            stream.write_all(&data).await.map_err(|e| {
-                crate::error::BlockchainError::Network(format!(
-                    "Failed to write data to {}: {}",
-                    peer_addr, e
-                ))
-            })?;
-            Ok(())
-        } else {
-            Err(crate::error::BlockchainError::Network(format!(
+        match write_gossip(
+            &self.peer_gossip_streams,
+            peer_addr,
+            MSG_FRAME_PLAINTEXT,
+            &data,
+        )
+        .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(crate::error::BlockchainError::Network(format!(
                 "No QUIC stream to peer {}",
                 peer_addr
-            )))
+            ))),
+            Err(e) => Err(crate::error::BlockchainError::Network(format!(
+                "Failed to write to {}: {}",
+                peer_addr, e
+            ))),
         }
     }
 
@@ -3208,17 +3157,21 @@ impl NetworkManager {
             return self.broadcast_block(block, is_own_block).await;
         }
 
-        // Send to selected peers (lock acquired once before loop)
-        let gossip_streams = self.peer_gossip_streams.lock().await;
+        // Send to selected peers
         for &peer_addr in &selected_peers {
-            if let Some(stream_arc) = gossip_streams.get(&peer_addr) {
-                let mut stream = stream_arc.lock().await;
-
-                if let Err(e) = write_framed(&mut stream, &data).await {
+            match write_gossip(
+                &self.peer_gossip_streams,
+                peer_addr,
+                MSG_FRAME_PLAINTEXT,
+                &data,
+            )
+            .await
+            {
+                Ok(true) => self.record_send_success(peer_addr).await,
+                Ok(false) => {}
+                Err(e) => {
                     self.record_send_failure(peer_addr).await;
                     warn!("Failed to send compact block to {}: {}", peer_addr, e);
-                } else {
-                    self.record_send_success(peer_addr).await;
                 }
             }
         }
@@ -3258,35 +3211,16 @@ impl NetworkManager {
         let (frame_byte, payload) = (MSG_FRAME_PLAINTEXT, data);
 
         // Try to use existing QUIC gossip stream
-        let gossip_streams = self.peer_gossip_streams.lock().await;
-        if let Some(stream_arc) = gossip_streams.get(addr) {
-            let mut stream = stream_arc.lock().await;
-            // Send via stored stream: length (4 bytes) + frame byte (1 byte) + payload
-            let total_len = 1 + payload.len();
-            match stream.write_u32(total_len as u32).await {
-                Ok(_) => match stream.write_u8(frame_byte).await {
-                    Ok(_) => match stream.write_all(&payload).await {
-                        Ok(_) => {
-                            self.record_send_success(*addr).await;
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            self.record_send_failure(*addr).await;
-                            warn!("Failed to send data via QUIC stream to {}: {}", addr, e);
-                        }
-                    },
-                    Err(e) => {
-                        self.record_send_failure(*addr).await;
-                        warn!(
-                            "Failed to send frame byte via QUIC stream to {}: {}",
-                            addr, e
-                        );
-                    }
-                },
-                Err(e) => {
-                    self.record_send_failure(*addr).await;
-                    warn!("Failed to send length via QUIC stream to {}: {}", addr, e);
-                }
+        // Send via stored stream: length (4 bytes) + frame byte (1 byte) + payload
+        match write_gossip(&self.peer_gossip_streams, *addr, frame_byte, &payload).await {
+            Ok(true) => {
+                self.record_send_success(*addr).await;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                self.record_send_failure(*addr).await;
+                warn!("Failed to send via QUIC stream to {}: {}", addr, e);
             }
         }
         warn!("No stored QUIC stream for peer {}, skipping send", addr);
@@ -4126,6 +4060,65 @@ async fn cleanup_peer_state_on_error(
 
 /// Write framed data to a send stream (length-prefixed with frame byte)
 async fn write_framed(send_stream: &mut quinn::SendStream, data: &[u8]) -> Result<(), String> {
+    write_frame(send_stream, MSG_FRAME_PLAINTEXT, data).await
+}
+
+/// Longest one gossip write may wait, mostly on the peer's flow control.
+const GOSSIP_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Write one frame to a peer's gossip stream. Returns `Ok(false)` when there is
+/// no stream for the peer.
+///
+/// The map is locked only to look the stream up, never during the write: a peer
+/// that stops reading must not hold up gossip to every other peer, nor the miner
+/// that broadcasts through here. A write that takes longer than
+/// `GOSSIP_WRITE_TIMEOUT` is abandoned and the stream dropped, since a frame cut
+/// off part way leaves it unreadable. Sync still reaches that peer.
+async fn write_gossip(
+    streams: &Mutex<HashMap<SocketAddr, GossipStream>>,
+    addr: SocketAddr,
+    frame_byte: u8,
+    data: &[u8],
+) -> Result<bool, String> {
+    write_gossip_within(streams, addr, frame_byte, data, GOSSIP_WRITE_TIMEOUT).await
+}
+
+/// `write_gossip` with the timeout given.
+async fn write_gossip_within(
+    streams: &Mutex<HashMap<SocketAddr, GossipStream>>,
+    addr: SocketAddr,
+    frame_byte: u8,
+    data: &[u8],
+    timeout: std::time::Duration,
+) -> Result<bool, String> {
+    let Some(stream) = streams.lock().await.get(&addr).cloned() else {
+        return Ok(false);
+    };
+    let write = async {
+        let mut send_stream = stream.lock().await;
+        write_frame(&mut send_stream, frame_byte, data).await
+    };
+    match tokio::time::timeout(timeout, write).await {
+        Ok(result) => result.map(|()| true),
+        Err(_) => {
+            let mut map = streams.lock().await;
+            if map.get(&addr).is_some_and(|s| Arc::ptr_eq(s, &stream)) {
+                map.remove(&addr);
+            }
+            Err(format!(
+                "write timed out after {:?}; gossip stream dropped",
+                timeout
+            ))
+        }
+    }
+}
+
+/// Write one length-prefixed frame with the given frame byte.
+async fn write_frame(
+    send_stream: &mut quinn::SendStream,
+    frame_byte: u8,
+    data: &[u8],
+) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let total_len = 1 + data.len();
     send_stream
@@ -4133,7 +4126,7 @@ async fn write_framed(send_stream: &mut quinn::SendStream, data: &[u8]) -> Resul
         .await
         .map_err(|e| format!("Failed to write length: {}", e))?;
     send_stream
-        .write_u8(MSG_FRAME_PLAINTEXT)
+        .write_u8(frame_byte)
         .await
         .map_err(|e| format!("Failed to write frame byte: {}", e))?;
     send_stream
@@ -4471,6 +4464,9 @@ async fn process_message(
             }
 
             if is_orphan {
+                // Not while holding the chain: the reply below waits on the
+                // peer's flow control, and a stalled peer would stall this node.
+                drop(bc);
                 let missing_parents = orphan_pool.add_orphan(block.clone()).await;
                 if !missing_parents.is_empty() {
                     let request = NetworkMessage::RequestMissingParents {
@@ -4639,6 +4635,8 @@ async fn process_message(
                     }
 
                     if is_orphan {
+                        // Not while holding the chain (see the full-block case).
+                        drop(bc);
                         let missing_parents = orphan_pool.add_orphan(block.clone()).await;
                         if !missing_parents.is_empty() {
                             let request = NetworkMessage::RequestMissingParents {
@@ -5695,36 +5693,14 @@ async fn relay_block_to_peers(
     };
 
     // Send to selected peers using stored connections
-    let gossip_streams_map = gossip_streams.lock().await;
     for &peer_addr in &selected_peers {
-        if let Some(stream_arc) = gossip_streams_map.get(&peer_addr) {
-            let mut send_stream = stream_arc.lock().await;
-
-            let total_len = 1 + data.len();
-            match send_stream.write_u32(total_len as u32).await {
-                Ok(_) => match send_stream.write_u8(MSG_FRAME_PLAINTEXT).await {
-                    Ok(_) => match send_stream.write_all(&data).await {
-                        Ok(_) => {
-                            debug!(
-                                "[RELAY] Block #{} relayed to {}",
-                                block.header.block_number, peer_addr
-                            );
-                        }
-                        Err(e) => {
-                            warn!("[RELAY] Failed to send block data to {}: {}", peer_addr, e);
-                        }
-                    },
-                    Err(e) => {
-                        warn!("[RELAY] Failed to send frame byte to {}: {}", peer_addr, e);
-                    }
-                },
-                Err(e) => {
-                    warn!(
-                        "[RELAY] Failed to send block length to {}: {}",
-                        peer_addr, e
-                    );
-                }
-            }
+        match write_gossip(gossip_streams, peer_addr, MSG_FRAME_PLAINTEXT, &data).await {
+            Ok(true) => debug!(
+                "[RELAY] Block #{} relayed to {}",
+                block.header.block_number, peer_addr
+            ),
+            Ok(false) => {}
+            Err(e) => warn!("[RELAY] Failed to send block to {}: {}", peer_addr, e),
         }
     }
 }
@@ -5732,6 +5708,67 @@ async fn relay_block_to_peers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer that stops reading cannot hold gossip up (testnet stall, 2026-12-07):
+    /// the map stays free while the write waits, the write gives up after its
+    /// timeout, and that peer's stream is dropped. A peer with no stream is `Ok(false)`.
+    #[tokio::test]
+    async fn test_gossip_to_a_peer_that_stops_reading_gives_up() {
+        use rand::rngs::OsRng;
+        crate::quic_transport::init_crypto_provider();
+        let key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let dialer = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let listener = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let peer = listener.local_addr().unwrap();
+        let connecting = dialer
+            .connect_with(
+                crate::quic_transport::get_or_init_client_config(),
+                peer,
+                "irondag",
+            )
+            .unwrap();
+        let accepting = async { listener.accept().await.unwrap().await };
+        let (dialed, _accepted) = tokio::join!(connecting, accepting);
+        // The listener never accepts or reads the stream, so its window fills.
+        let send = dialed.unwrap().open_uni().await.unwrap();
+
+        let streams: Arc<Mutex<HashMap<SocketAddr, GossipStream>>> = Arc::new(Mutex::new(
+            HashMap::from([(peer, Arc::new(Mutex::new(send)))]),
+        ));
+        let big = vec![0u8; 16 * 1024 * 1024];
+        let write = tokio::spawn({
+            let streams = streams.clone();
+            async move {
+                write_gossip_within(
+                    &streams,
+                    peer,
+                    MSG_FRAME_PLAINTEXT,
+                    &big,
+                    std::time::Duration::from_millis(500),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            streams.try_lock().is_ok(),
+            "the map must not be locked during a write"
+        );
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), write)
+            .await
+            .expect("the write must give up")
+            .unwrap();
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(!streams.lock().await.contains_key(&peer));
+
+        let unknown: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(
+            write_gossip(&streams, unknown, MSG_FRAME_PLAINTEXT, b"x").await,
+            Ok(false)
+        );
+    }
 
     /// The node keeps its ML-DSA identity across restarts, and a damaged key file
     /// stops it instead of silently giving it a new identity (D5-1).

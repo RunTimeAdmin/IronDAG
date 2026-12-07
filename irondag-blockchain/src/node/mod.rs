@@ -1043,7 +1043,9 @@ impl Node {
         // Broadcast blocks when mined (disabled for minimal/testing nodes)
         if self.config.enable_mining {
             tokio::spawn(async move {
-                let mut last_block_count = 0;
+                // Blocks added from now on. Starting at 0 sent a peer that was
+                // connected at startup the whole stored chain as gossip.
+                let mut last_block_count = blockchain_broadcast.read().await.get_block_count();
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
                 loop {
                     interval.tick().await;

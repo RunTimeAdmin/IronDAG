@@ -60,7 +60,7 @@ static QUIC_CLIENT_CONFIG: OnceLock<quinn::ClientConfig> = OnceLock::new();
 /// Get or initialize the cached QUIC client config.
 /// The config is safe to cache because it doesn't depend on per-connection state -
 /// all identity verification happens at the application layer.
-fn get_or_init_client_config() -> quinn::ClientConfig {
+pub(crate) fn get_or_init_client_config() -> quinn::ClientConfig {
     QUIC_CLIENT_CONFIG
         .get_or_init(|| {
             ClientConfig::new(Arc::new(
