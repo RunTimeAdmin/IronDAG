@@ -1363,14 +1363,17 @@ impl NetworkManager {
         }
 
         // Create QUIC endpoint with TLS 1.3
-        let endpoint =
-            crate::quic_transport::create_endpoint(self.listen_addr, self.quic_idle_timeout_secs)
-                .map_err(|e| {
-                crate::error::BlockchainError::Network(format!(
-                    "Failed to create QUIC endpoint on {}: {}",
-                    self.listen_addr, e
-                ))
-            })?;
+        let endpoint = crate::quic_transport::create_endpoint_with_reset_key(
+            self.listen_addr,
+            self.quic_idle_timeout_secs,
+            crate::quic_transport::stateless_reset_key(self.identity.secret_key()),
+        )
+        .map_err(|e| {
+            crate::error::BlockchainError::Network(format!(
+                "Failed to create QUIC endpoint on {}: {}",
+                self.listen_addr, e
+            ))
+        })?;
 
         // Store endpoint in the struct
         *self.quic_endpoint.write().await = Some(endpoint.clone());
@@ -1494,9 +1497,10 @@ impl NetworkManager {
                                         }
                                         true
                                     }
-                                    Registration::Refused => {
+                                    Registration::Refused(kept) => {
                                         debug!("Keeping the open connection to {}; closing the inbound one", addr);
                                         connection.close(DUPLICATE_CONNECTION_CLOSE.into(), b"duplicate connection");
+                                        probe_kept_connection(kept, addr, peer_connect_tx.clone());
                                         continue;
                                     }
                                 };
@@ -2031,12 +2035,13 @@ impl NetworkManager {
                     old.close(DUPLICATE_CONNECTION_CLOSE.into(), b"duplicate connection");
                 }
             }
-            Registration::Refused => {
+            Registration::Refused(kept) => {
                 debug!(
                     "Keeping the open connection to {}; closing the one just dialled",
                     addr
                 );
                 connection.close(DUPLICATE_CONNECTION_CLOSE.into(), b"duplicate connection");
+                probe_kept_connection(kept, addr, self.peer_connect_tx.clone());
                 return Ok(());
             }
         }
@@ -3787,8 +3792,41 @@ enum Registration {
     /// It took the place of a recorded connection, which is returned if it was still
     /// open (the caller closes it). The peer is already counted.
     Replaced(Option<quinn::Connection>),
-    /// An open connection to the peer is kept instead (the caller closes this one).
-    Refused,
+    /// An open connection to the peer, returned, is kept instead (the caller closes
+    /// this one).
+    Refused(quinn::Connection),
+}
+
+/// How long a refused connection's peer gets to show that the kept connection is
+/// stale (`probe_kept_connection`).
+const STALE_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A peer that restarts dials again while this node still holds the connection to
+/// its old process, which looks open until the idle timeout. When
+/// `keep_new_connection` keeps that old connection, send a datagram on it. The
+/// peer's new process answers a connection it does not know with a stateless reset
+/// (its reset key survives restarts, `quic_transport::stateless_reset_key`), so a
+/// stale connection closes within a round trip, and the peer, whose own dial was
+/// just refused, is redialled. On a live connection the datagram is ignored.
+fn probe_kept_connection(
+    kept: quinn::Connection,
+    addr: SocketAddr,
+    redial: Option<mpsc::Sender<SocketAddr>>,
+) {
+    if kept.send_datagram(vec![0u8; 64].into()).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        if tokio::time::timeout(STALE_PROBE_WAIT, kept.closed())
+            .await
+            .is_ok()
+        {
+            info!("Kept connection to {} was stale; redialling the peer", addr);
+            if let Some(tx) = redial {
+                let _ = tx.send(addr).await;
+            }
+        }
+    });
 }
 
 /// Record an authenticated connection to `addr` and its direction, keeping one
@@ -3816,7 +3854,7 @@ async fn register_connection(
             if keep_new_connection(own, peer, outbound, existing_outbound) {
                 Registration::Replaced(Some(existing.clone()))
             } else {
-                return Registration::Refused;
+                return Registration::Refused(existing.clone());
             }
         }
     };

@@ -79,6 +79,8 @@ rustls = { version = "0.23", features = ["std", "aws_lc_rs"] }
 tokio-rustls = "0.26"
 # QUIC transport for P2P
 quinn = { version = "0.11", features = ["rustls"] }
+# HashedConnectionIdGenerator::from_key, which quinn does not re-export (stateless resets across restarts)
+quinn-proto = { version = "0.11", default-features = false }
 rcgen = "0.13"
 # Socket options for SO_REUSEADDR support
 socket2 = "0.5"
