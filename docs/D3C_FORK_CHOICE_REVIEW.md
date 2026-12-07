@@ -175,13 +175,13 @@ Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 
   - It is separate from `hash_version`, which selects the PoW algorithm by governance. The P2P handshake should also carry it, so mismatched peers fail early.
 - **Checkpoint:** the GhostDAG checkpoint (`consensus/storage.rs`) gets a version. A restart rebuilds the classification parents first and refuses a result that differs from the checkpoint.
 - **k is measured, not guessed:**
-  - Shadow mode first: classify with k unlimited, so consensus is unchanged, and record a histogram of anticone sizes.
+  - Shadow mode first: classify with k unlimited, so consensus is unchanged, and record a histogram of anticone sizes. This runs offline, so the node is unchanged: `cargo run --release --example ghostdag_shadow -- <data_dir>` replays a stopped node's stored DAG through `consensus::kcluster`, prints the k each merged block needed (p50 to p99.9 and a histogram by stream), and counts the red blocks in the best tip's past for a list of k values.
   - Run 3 nodes for at least 24 hours, then choose k from the 99.9th percentile plus a margin, and record it here with re-check triggers (D7, GPU or ASIC miners, more nodes).
   - Then set k and the version, and restart from genesis.
 - **Cost:** the classification walk must stay bounded per block. It is not yet shown that the merge-depth floor bounds the anticone check, since a blue block a little below the floor can still sit in a candidate's anticone (open question 5). Until that is proven, use a reachability index or refuse the block. A walk cap that silently skips blocks would change the rule.
 - **Tests to add:**
-  - k parallel blocks stay blue;
-  - k + 1 make exactly one red;
+  - k + 1 parallel blocks stay blue, since each has only k in its anticone;
+  - k + 2 make exactly one red;
   - the second-condition case: a candidate that passes the first check but would push an existing blue past k;
   - a red block's transactions apply and mint nothing;
   - a revived block is paid once;
@@ -190,7 +190,7 @@ Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 
   - GhostDAG and CanonicalDag agree on random DAGs with red blocks;
   - a checkpoint rebuild on a non-linear DAG.
 
-An external design review of Fork 2 (Manus AI, 2026-12-06) was checked against this code before these decisions. Its overall plan matches the above. Its classification code missed condition 2, and its final version did not count merge-set blues against each other, so k + 1 parallel blocks all stayed blue. Do not start from that code.
+An external design review of Fork 2 (Manus AI, 2026-12-06) was checked against this code before these decisions. Its overall plan matches the above. Its classification code missed condition 2, and its final version did not count merge-set blues against each other, so any number of parallel blocks stayed blue. Do not start from that code.
 
 ## 7. Open questions
 
