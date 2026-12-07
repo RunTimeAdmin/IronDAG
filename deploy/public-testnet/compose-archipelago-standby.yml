@@ -1,12 +1,12 @@
 name: irondag-testnet
 
-# IronDAG public testnet node (archipelago-standby), always on. Image irondag-node:testnet1, main 6c96ae3 plus the explorer/public branch.
+# IronDAG public testnet node (archipelago-standby), always on. Image irondag-node:testnet3, main 1ec069f (gossip stall fix).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 
 services:
   node:
-    image: irondag-node:testnet1
+    image: irondag-node:testnet3
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0
