@@ -3,7 +3,10 @@ Business Source License 1.1
 Parameters
 
 Licensor:             IronDAG Project, formerly Mondoshawan Project (David Cooper)
-Licensed Work:        IronDAG Blockchain (formerly Mondoshawan Blockchain) v0.3.x
+Licensed Work:        IronDAG Blockchain (formerly Mondoshawan Blockchain),
+                      every version in this repository. The irondag-desktop
+                      folder is not part of the Licensed Work: it is under
+                      the MIT License in irondag-desktop/LICENSE.
                       The Licensed Work is (c) 2024-2026 IronDAG Project
 Additional Use Grant: None
 Change Date:          April 1, 2030
