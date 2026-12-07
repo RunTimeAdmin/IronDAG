@@ -530,7 +530,6 @@ Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768
 | `reputation` | `src/reputation.rs` | Address reputation |
 | `light_client` | `src/light_client.rs` | Light client verification against Verkle state roots |
 | `quic_transport` | `src/quic_transport.rs` | QUIC endpoint and TLS certificates |
-| `noise` | `src/noise.rs` | Empty; Noise was replaced by QUIC |
 | `recurring` | `src/recurring/` | Recurring payment registry (RPC only; not executed by blocks) |
 | `stop_loss` | `src/stop_loss/` | Stop-loss orders |
 

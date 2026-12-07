@@ -6,8 +6,6 @@
 pub mod kcluster;
 pub mod order;
 pub mod storage;
-// #[cfg(test)]
-// mod tests_storage; // TODO: Fix imports
 
 use crate::blockchain::Block;
 use crate::storage::Database;

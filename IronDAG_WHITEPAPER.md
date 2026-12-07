@@ -1289,8 +1289,7 @@ IronDAG/
 │   │   │   ├── fairness.rs          # MEV detection
 │   │   │   └── ordering.rs          # Tx ordering
 │   │   ├── pqc/                     # Post-quantum crypto
-│   │   │   ├── accounts.rs          # PQ accounts
-│   │   │   └── tooling.rs           # PQ utilities
+│   │   │   └── accounts.rs          # PQ accounts
 │   │   ├── verkle/                  # Verkle trees
 │   │   │   ├── tree.rs              # Tree implementation
 │   │   │   └── proof.rs             # Proof generation
