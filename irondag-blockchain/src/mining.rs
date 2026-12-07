@@ -2231,10 +2231,10 @@ impl MiningManager {
 
             // Use GhostDAG tips for parent selection if available, otherwise fall back to parent coordinator
             let parent_hashes = if let Some(ref ghostdag) = self.ghostdag {
-                // Get tips from GhostDAG consensus
-                let dag = ghostdag.read().await;
-                let tips = dag.get_tips();
-                drop(dag);
+                // The best tips by fork choice, up to the parent cap. The chain's
+                // tip set answers without scanning every block.
+                let max_parents = ghostdag.read().await.max_parents();
+                let tips = self.blockchain.read().await.ranked_tips(max_parents);
 
                 if tips.is_empty() {
                     // GhostDAG has no tips yet, fall back to parent coordinator
@@ -2685,9 +2685,10 @@ impl MiningManager {
             };
 
             let parent_hashes = if let Some(ref ghostdag) = self.ghostdag {
-                let dag = ghostdag.read().await;
-                let tips = dag.get_tips();
-                drop(dag);
+                // The best tips by fork choice, up to the parent cap. The chain's
+                // tip set answers without scanning every block.
+                let max_parents = ghostdag.read().await.max_parents();
+                let tips = self.blockchain.read().await.ranked_tips(max_parents);
                 if tips.is_empty() {
                     self.parent_coordinator
                         .select_parents(&self.blockchain, StreamType::StreamB)

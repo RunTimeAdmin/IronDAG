@@ -2449,6 +2449,12 @@ impl Blockchain {
             .mergeable_parents(candidates, MERGE_DEPTH, MERGE_SET_LIMIT)
     }
 
+    /// Up to `max` tips of the block DAG, best first by fork choice: the parents a
+    /// miner names. Costs the number of tips, not the number of blocks.
+    pub fn ranked_tips(&self, max: usize) -> Vec<crate::types::Hash> {
+        self.dag.ranked_tips(max)
+    }
+
     /// Cumulative work a new block of `stream_type` and `difficulty` with these
     /// parents must commit in its header.
     ///

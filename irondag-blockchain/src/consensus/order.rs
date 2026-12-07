@@ -368,6 +368,15 @@ impl CanonicalDag {
         self.tips.iter().copied().max_by_key(|h| self.key(h))
     }
 
+    /// Up to `max` tips, best first by fork choice. Reads the tip set kept on insert,
+    /// so it costs the number of tips, not the number of blocks.
+    pub fn ranked_tips(&self, max: usize) -> Vec<Hash> {
+        let mut tips: Vec<Hash> = self.tips.iter().copied().collect();
+        tips.sort_by_key(|h| Reverse(self.key(h)));
+        tips.truncate(max);
+        tips
+    }
+
     /// Selected parents from `tip` back to a block with none, oldest first.
     pub fn selected_chain(&self, tip: &Hash) -> Vec<Hash> {
         if !self.nodes.contains_key(tip) {
@@ -1078,6 +1087,48 @@ mod tests {
     }
 
     #[test]
+    fn ranked_tips_match_a_full_scan() {
+        // Every block no other block names as a parent, best first by fork choice.
+        fn scan(dag: &CanonicalDag, blocks: &[Block], max: usize) -> Vec<Hash> {
+            let named: HashSet<Hash> = blocks
+                .iter()
+                .filter(|b| dag.contains(&b.hash))
+                .flat_map(|b| b.header.parent_hashes.iter().copied())
+                .collect();
+            let mut tips: Vec<Hash> = blocks
+                .iter()
+                .map(|b| b.hash)
+                .filter(|h| dag.contains(h) && !named.contains(h))
+                .collect();
+            tips.sort_by_key(|h| Reverse(dag.key(h)));
+            tips.truncate(max);
+            tips
+        }
+        for seed in 0..20 {
+            let blocks = random_dag(seed, 60);
+            let mut dag = dag_of(&blocks);
+            for max in [1, 4, usize::MAX] {
+                assert_eq!(
+                    dag.ranked_tips(max),
+                    scan(&dag, &blocks, max),
+                    "seed {seed}"
+                );
+            }
+            // Taking tips back out, as a refused block is, exposes their parents.
+            for _ in 0..5 {
+                let tip = dag.ranked_tips(1)[0];
+                assert!(dag.remove_tip(&tip));
+                assert_eq!(
+                    dag.ranked_tips(usize::MAX),
+                    scan(&dag, &blocks, usize::MAX),
+                    "seed {seed}"
+                );
+            }
+        }
+        assert!(CanonicalDag::default().ranked_tips(4).is_empty());
+    }
+
+    #[test]
     fn side_block_changes_nothing_and_a_heavier_branch_switches() {
         let g = block(vec![], 0, 1, T0);
         let a1 = block(vec![g.hash], 1, 10, T0 + 1);
@@ -1166,6 +1217,12 @@ mod tests {
                 assert_eq!(
                     ghostdag.get_tips().first().copied(),
                     dag.best_tip(),
+                    "seed {seed}"
+                );
+                // The miner's tips come from the tip set; they must be GhostDAG's.
+                assert_eq!(
+                    dag.ranked_tips(ghostdag.max_parents()),
+                    ghostdag.get_tips(),
                     "seed {seed}"
                 );
             }
