@@ -6255,7 +6255,7 @@ mod tests {
     #[test]
     fn test_peer_exchange_keeps_private_addresses_local() {
         let a = |s: &str| s.parse::<SocketAddr>().unwrap();
-        let public_peer = a("72.62.41.138:30480");
+        let public_peer = a("5.6.7.8:30480");
         let docker = a("172.17.0.2:30480");
 
         // Private and loopback addresses are not shared with or taken from public peers.
@@ -6284,8 +6284,8 @@ mod tests {
             &a("127.0.0.1:8080")
         ));
         // Public addresses go everywhere.
-        assert!(peer_exchange_allows(&a("76.13.101.31:30480"), &public_peer));
-        assert!(peer_exchange_allows(&a("76.13.101.31:30480"), &docker));
+        assert!(peer_exchange_allows(&a("9.8.7.6:30480"), &public_peer));
+        assert!(peer_exchange_allows(&a("9.8.7.6:30480"), &docker));
         assert!(peer_exchange_allows(&a("[2001:db9::1]:8080"), &public_peer));
     }
 
