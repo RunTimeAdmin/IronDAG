@@ -2731,29 +2731,13 @@ impl RpcServer {
             });
         }
 
+        let stream = match stream_filter.as_str() {
+            "A" => crate::types::StreamType::StreamA,
+            "B" => crate::types::StreamType::StreamB,
+            _ => crate::types::StreamType::StreamC,
+        };
         let blockchain = self.acquire_blockchain_read().await?;
-
-        // Use with_blocks() closure to avoid cloning entire chain. Public method: sort
-        // references and clone only the `count` blocks returned.
-        let filtered: Vec<crate::blockchain::Block> = blockchain.with_blocks(|blocks| {
-            // Filter blocks by stream type and collect matching ones
-            let mut matching: Vec<&crate::blockchain::Block> = blocks
-                .iter()
-                .filter(|b| {
-                    let st = match b.header.stream_type {
-                        crate::types::StreamType::StreamA => "A",
-                        crate::types::StreamType::StreamB => "B",
-                        crate::types::StreamType::StreamC => "C",
-                    };
-                    st == stream_filter
-                })
-                .collect();
-
-            // Sort by block number descending (most recent first) and truncate
-            matching.sort_by_key(|b| std::cmp::Reverse(b.header.block_number));
-            matching.truncate(count);
-            matching.into_iter().cloned().collect()
-        });
+        let filtered = blockchain.latest_stream_blocks(stream, count);
         drop(blockchain);
 
         // Convert to JSON using the existing block_to_json_with_shard function
@@ -2769,19 +2753,7 @@ impl RpcServer {
     /// Returns JSON object like {"A": 2500, "B": 1200, "C": 0}
     async fn irondag_get_stream_counts(&self) -> Result<Value, JsonRpcError> {
         let blockchain = self.acquire_blockchain_read().await?;
-
-        // Count blocks per stream type
-        let (mut count_a, mut count_b, mut count_c) = (0u64, 0u64, 0u64);
-
-        blockchain.with_blocks(|blocks| {
-            for block in blocks.iter() {
-                match block.header.stream_type {
-                    crate::types::StreamType::StreamA => count_a += 1,
-                    crate::types::StreamType::StreamB => count_b += 1,
-                    crate::types::StreamType::StreamC => count_c += 1,
-                }
-            }
-        });
+        let [count_a, count_b, count_c] = blockchain.stream_block_counts();
         drop(blockchain);
 
         // Build JSON result
