@@ -62,7 +62,14 @@ impl OrderingContext {
 
     /// Record transaction arrival
     pub fn record_arrival(&mut self, tx_hash: Hash, timestamp: u64) {
+        super::bound_arrival_map(&mut self.arrival_times, timestamp);
         self.arrival_times.insert(tx_hash, timestamp);
+    }
+
+    /// Drop arrival times recorded before `cutoff` (unix seconds).
+    pub fn prune_before(&mut self, cutoff: u64) {
+        self.arrival_times
+            .retain(|_, &mut arrived| arrived >= cutoff);
     }
 
     /// Get transaction age in seconds
@@ -184,6 +191,33 @@ pub fn order_transactions(
 mod tests {
     use super::*;
     use crate::blockchain::block::Transaction;
+
+    /// Same bound as the fairness map: old entries go at the cap, recent ones are
+    /// cleared rather than kept growing, and prune_before drops older entries.
+    #[test]
+    fn test_arrival_times_stay_bounded() {
+        use crate::mining::{ARRIVAL_WINDOW_SECS, MAX_ARRIVAL_RECORDS};
+        let hash_of = |n: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            Hash(bytes)
+        };
+        let mut context = OrderingContext::new();
+        for n in 0..MAX_ARRIVAL_RECORDS {
+            context.record_arrival(hash_of(n), 1_000);
+        }
+        let later = 1_000 + ARRIVAL_WINDOW_SECS + 1;
+        context.record_arrival(hash_of(MAX_ARRIVAL_RECORDS), later);
+        assert_eq!(context.arrival_times.len(), 1);
+
+        for n in 0..MAX_ARRIVAL_RECORDS * 2 {
+            context.record_arrival(hash_of(n), later);
+            assert!(context.arrival_times.len() <= MAX_ARRIVAL_RECORDS);
+        }
+
+        context.prune_before(later + 1);
+        assert!(context.arrival_times.is_empty());
+    }
 
     fn create_tx(fee: u128, value: u128) -> Transaction {
         Transaction::new([0u8; 20], [0u8; 20], value, fee, 0)

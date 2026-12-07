@@ -76,3 +76,36 @@ async fn test_key_rpcs_are_refused() {
         );
     }
 }
+
+/// Switched off after the old-module audit: the state proof check accepted any
+/// well-formed proof against a root the caller chose, and recurring transactions
+/// took any `from` address without its signature. Both are refused as unavailable,
+/// whatever params are sent.
+#[tokio::test]
+async fn test_audit_switched_off_rpcs_are_refused() {
+    let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+    let rpc_server = RpcServer::without_auth(blockchain);
+    let address = "0x0000000000000000000000000000000000000001";
+
+    for (method, params) in [
+        ("irondag_verifyStateProof", json!([address, "0x1", "0x00"])),
+        (
+            "irondag_createRecurringTransaction",
+            json!({"from": address, "to": address, "value": "0x1", "interval": 10}),
+        ),
+        ("irondag_cancelRecurringTransaction", json!({"id": "0x01"})),
+    ] {
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: method.to_string(),
+            params: Some(params),
+            id: Some(json!(1)),
+        };
+        let response = rpc_server.handle_request(request, None, None).await;
+        assert!(response.result.is_none(), "{} returned a result", method);
+        let error = response
+            .error
+            .expect("switched-off method must return an error");
+        assert_eq!(error.code, -32601, "{}: {}", method, error.message);
+    }
+}

@@ -47,6 +47,7 @@ impl FairnessAnalyzer {
 
     /// Record when a transaction arrived in the mempool
     pub fn record_transaction_arrival(&mut self, tx_hash: Hash, timestamp: u64) {
+        super::bound_arrival_map(&mut self.transaction_arrival_times, timestamp);
         self.transaction_arrival_times.insert(tx_hash, timestamp);
     }
 
@@ -277,6 +278,42 @@ mod tests {
     use super::*;
     use crate::blockchain::block::{Block, BlockHeader, Transaction};
     use crate::types::StreamType;
+
+    fn hash_of(n: usize) -> Hash {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        Hash(bytes)
+    }
+
+    /// Arrival times stay bounded: at the cap, entries older than the pool TTL are
+    /// dropped, and a cap's worth of recent ones is cleared rather than kept growing.
+    #[test]
+    fn test_arrival_times_stay_bounded() {
+        use crate::mining::{ARRIVAL_WINDOW_SECS, MAX_ARRIVAL_RECORDS};
+        let mut analyzer = FairnessAnalyzer::new();
+        for n in 0..MAX_ARRIVAL_RECORDS {
+            analyzer.record_transaction_arrival(hash_of(n), 1_000);
+        }
+        assert_eq!(
+            analyzer.transaction_arrival_times.len(),
+            MAX_ARRIVAL_RECORDS
+        );
+
+        // Past the TTL: the old entries go, the new one stays.
+        let later = 1_000 + ARRIVAL_WINDOW_SECS + 1;
+        analyzer.record_transaction_arrival(hash_of(MAX_ARRIVAL_RECORDS), later);
+        assert_eq!(analyzer.transaction_arrival_times.len(), 1);
+
+        // All recent: the map is cleared instead of growing past the cap.
+        for n in 0..MAX_ARRIVAL_RECORDS * 2 {
+            analyzer.record_transaction_arrival(hash_of(n), later);
+            assert!(analyzer.transaction_arrival_times.len() <= MAX_ARRIVAL_RECORDS);
+        }
+
+        // The periodic clean-up drops whatever is older than the cutoff.
+        analyzer.clear_old_data(later + 1);
+        assert!(analyzer.transaction_arrival_times.is_empty());
+    }
 
     fn create_test_transaction(hash: Hash, from: [u8; 20], to: [u8; 20]) -> Transaction {
         let mut tx = Transaction::new(from, to, 1000, 100, 0);

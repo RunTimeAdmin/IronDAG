@@ -108,6 +108,26 @@ pub const MAX_STREAM_B_POOL_SIZE: usize = 30_000; // 30% of global
 /// Transactions older than this are expired and removed from the pool
 const TX_TTL_SECS: u64 = 600;
 
+/// The fairness and ordering arrival-time maps keep an entry for as long as a
+/// transaction can stay in the pool, and hold at most this many entries.
+const ARRIVAL_WINDOW_SECS: u64 = TX_TTL_SECS;
+const MAX_ARRIVAL_RECORDS: usize = 2 * MAX_TX_POOL_SIZE;
+
+/// Keep an arrival-time map bounded before adding to it. At the cap, entries older
+/// than the pool TTL go; if more than half the cap is still left, the map is cleared,
+/// so each full pass is followed by many cheap inserts. A transaction with no
+/// recorded arrival counts as age 0, so losing entries only affects ordering hints.
+fn bound_arrival_map(map: &mut HashMap<crate::types::Hash, u64>, now: u64) {
+    if map.len() < MAX_ARRIVAL_RECORDS {
+        return;
+    }
+    let cutoff = now.saturating_sub(ARRIVAL_WINDOW_SECS);
+    map.retain(|_, &mut arrived| arrived >= cutoff);
+    if map.len() > MAX_ARRIVAL_RECORDS / 2 {
+        map.clear();
+    }
+}
+
 // =============================================================================
 // EIP-1559: Dynamic Base Fee Mechanism
 // =============================================================================
@@ -1417,6 +1437,15 @@ impl MiningManager {
                 }
             }
         }
+
+        // Arrival times older than the pool TTL belong to transactions that are gone.
+        let cutoff = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(ARRIVAL_WINDOW_SECS);
+        self.fairness_analyzer.write().await.clear_old_data(cutoff);
+        self.ordering_context.write().await.prune_before(cutoff);
 
         // ARC-008: Also clean up stale future-nonce transactions
         self.cleanup_stale_future_txs().await;
