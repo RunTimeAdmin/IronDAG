@@ -1537,7 +1537,13 @@ impl RpcServer {
             "irondag_getFairnessMetrics" => self.irondag_get_fairness_metrics(request.params).await,
             "irondag_getStateRoot" => self.irondag_get_state_root().await,
             "irondag_getStateProof" => self.irondag_get_state_proof(request.params).await,
-            "irondag_verifyStateProof" => self.irondag_verify_state_proof(request.params).await,
+            // Off: the check behind it is a placeholder that accepts any well-formed proof,
+            // and the caller supplies the state root it is checked against.
+            "irondag_verifyStateProof" => Err(JsonRpcError {
+                code: -32601,
+                message: "State proof verification is not available".to_string(),
+                data: None,
+            }),
             "irondag_getCrossShardTransaction" => {
                 self.irondag_get_cross_shard_transaction(request.params)
                     .await
@@ -1631,13 +1637,16 @@ impl RpcServer {
                     .await
             }
             // Recurring transactions
-            "irondag_createRecurringTransaction" => {
-                self.irondag_create_recurring_transaction(request.params)
-                    .await
-            }
-            "irondag_cancelRecurringTransaction" => {
-                self.irondag_cancel_recurring_transaction(request.params)
-                    .await
+            // Off: creation took any `from` address without its signature, cancel had no
+            // owner check, and nothing executes the entries. They need to become signed
+            // on-chain transactions first.
+            "irondag_createRecurringTransaction" | "irondag_cancelRecurringTransaction" => {
+                Err(JsonRpcError {
+                    code: -32601,
+                    message: "Recurring transactions are disabled pending signed on-chain support"
+                        .to_string(),
+                    data: None,
+                })
             }
             "irondag_getRecurringTransaction" => {
                 self.irondag_get_recurring_transaction(request.params).await
@@ -4162,81 +4171,6 @@ impl RpcServer {
         }))
     }
 
-    /// irondag_verifyStateProof - Verify a state proof (for light clients)
-    async fn irondag_verify_state_proof(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let params_array = params.as_array().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params format".to_string(),
-            data: None,
-        })?;
-
-        // Parse address
-        let address_str = params_array
-            .get(0)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid address parameter".to_string(),
-                data: None,
-            })?;
-        let address = parse_address(address_str)?;
-
-        // Parse balance
-        let balance_str = params_array
-            .get(1)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid balance parameter".to_string(),
-                data: None,
-            })?;
-        let balance = parse_hex_number(balance_str)? as u128;
-
-        // Parse proof
-        let proof_str = params_array
-            .get(2)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid proof parameter".to_string(),
-                data: None,
-            })?;
-        let proof_bytes =
-            hex::decode(proof_str.strip_prefix("0x").unwrap_or(proof_str)).map_err(|_| {
-                JsonRpcError {
-                    code: -32602,
-                    message: "Invalid proof format".to_string(),
-                    data: None,
-                }
-            })?;
-
-        let proof =
-            crate::verkle::StateProof::from_bytes(&proof_bytes).map_err(|_| JsonRpcError {
-                code: -32602,
-                message: "Failed to deserialize proof".to_string(),
-                data: None,
-            })?;
-
-        // Verify proof
-        let is_valid = crate::verkle::ProofVerifier::verify_balance_proof(address, balance, &proof);
-
-        Ok(serde_json::json!({
-            "valid": is_valid,
-            "address": format!("0x{}", hex::encode(address)),
-            "balance": format!("0x{:x}", balance),
-            "state_root": format!("0x{}", hex::encode(proof.state_root)),
-        }))
-    }
-
     /// irondag_getStateRootHistory - Get state root history for a block range
     async fn irondag_get_state_root_history(
         &self,
@@ -5887,166 +5821,6 @@ impl RpcServer {
     // -------------------------------------------------------------------------
     // Native Recurring Transactions
     // -------------------------------------------------------------------------
-
-    /// irondag_createRecurringTransaction — Schedule a repeating value transfer.
-    ///
-    /// Params (object): {
-    ///   "from": "0x...",
-    ///   "to": "0x...",
-    ///   "value": "1000000",
-    ///   "schedule": {"Custom": {"interval_seconds": 3600}}
-    ///              | {"Daily": {"hour": 12, "minute": 0}}
-    ///              | {"Weekly": {"day_of_week": 1, "hour": 9, "minute": 0}}
-    ///              | {"Monthly": {"day_of_month": 1, "hour": 0, "minute": 0}},
-    ///   "startDate": 1718000000,    // Unix timestamp
-    ///   "endDate": null | 1750000000,
-    ///   "maxExecutions": null | 12
-    /// }
-    async fn irondag_create_recurring_transaction(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let p = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "params required".to_string(),
-            data: None,
-        })?;
-
-        let obj = p.as_object().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "params must be a JSON object".to_string(),
-            data: None,
-        })?;
-
-        let from = parse_address(obj.get("from").and_then(|v| v.as_str()).ok_or_else(|| {
-            JsonRpcError {
-                code: -32602,
-                message: "Missing field: from".to_string(),
-                data: None,
-            }
-        })?)?;
-
-        let to =
-            parse_address(
-                obj.get("to")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| JsonRpcError {
-                        code: -32602,
-                        message: "Missing field: to".to_string(),
-                        data: None,
-                    })?,
-            )?;
-
-        let value_str = obj
-            .get("value")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing field: value".to_string(),
-                data: None,
-            })?;
-        let value = value_str
-            .parse::<u128>()
-            .or_else(|_| {
-                u128::from_str_radix(value_str.strip_prefix("0x").unwrap_or(value_str), 16)
-            })
-            .map_err(|_| JsonRpcError {
-                code: -32602,
-                message: "value must be a decimal or 0x-hex string".to_string(),
-                data: None,
-            })?;
-
-        let schedule_val = obj.get("schedule").ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Missing field: schedule".to_string(),
-            data: None,
-        })?;
-        let schedule: crate::recurring::Schedule = serde_json::from_value(schedule_val.clone())
-            .map_err(|e| JsonRpcError {
-                code: -32602,
-                message: format!("Invalid schedule: {}", e),
-                data: None,
-            })?;
-
-        let start_date = obj
-            .get("startDate")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing field: startDate (Unix timestamp)".to_string(),
-                data: None,
-            })?;
-
-        let end_date = obj.get("endDate").and_then(|v| v.as_u64());
-        let max_executions = obj.get("maxExecutions").and_then(|v| v.as_u64());
-
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        let bc = self.acquire_blockchain_read().await?;
-        let manager_arc = bc.recurring_manager.as_ref().ok_or_else(|| JsonRpcError {
-            code: -32603,
-            message: "Recurring transaction manager not initialized".to_string(),
-            data: None,
-        })?;
-        let mut manager = manager_arc.write().await;
-
-        let recurring = manager.create_recurring(
-            from,
-            to,
-            value,
-            schedule,
-            start_date,
-            end_date,
-            max_executions,
-            created_at,
-        );
-
-        let recurring_id = hex::encode(recurring.recurring_tx_id);
-        Ok(json!({
-            "recurringTxId": format!("0x{}", recurring_id),
-            "from": format!("0x{}", hex::encode(from)),
-            "to": format!("0x{}", hex::encode(to)),
-            "value": value.to_string(),
-            "startDate": start_date,
-            "endDate": end_date,
-            "maxExecutions": max_executions,
-            "nextExecution": recurring.next_execution,
-            "status": format!("{:?}", recurring.status),
-        }))
-    }
-
-    /// irondag_cancelRecurringTransaction — Cancel a scheduled recurring transfer.
-    ///
-    /// Params (object): { "recurringTxId": "0x..." }
-    async fn irondag_cancel_recurring_transaction(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let id_hash = self.parse_recurring_id(params)?;
-
-        let bc = self.acquire_blockchain_read().await?;
-        let manager_arc = bc.recurring_manager.as_ref().ok_or_else(|| JsonRpcError {
-            code: -32603,
-            message: "Recurring transaction manager not initialized".to_string(),
-            data: None,
-        })?;
-        let mut manager = manager_arc.write().await;
-
-        manager.cancel(&id_hash).map_err(|e| JsonRpcError {
-            code: -32603,
-            message: e,
-            data: None,
-        })?;
-
-        Ok(json!({
-            "success": true,
-            "recurringTxId": format!("0x{}", hex::encode(id_hash)),
-            "status": "Cancelled"
-        }))
-    }
 
     /// irondag_getRecurringTransaction — Get details of a specific recurring transaction.
     ///
