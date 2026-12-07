@@ -74,6 +74,7 @@ use crate::storage::{make_key, Database};
 use crate::types::{Address, StreamType, DEFAULT_CHAIN_ID};
 use dashmap::DashMap; // Lock-free concurrent map
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -258,7 +259,7 @@ pub struct Blockchain {
 }
 
 /// Blocks and metadata grouped together (locked as a unit)
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct BlocksData {
     blocks: Vec<Block>,
     block_hashes: HashSet<crate::types::Hash>,
@@ -268,6 +269,34 @@ struct BlocksData {
     block_by_number: HashMap<u64, usize>,
     /// O(1) transaction lookup: hash → (block_index, tx_index_in_block)
     tx_by_hash: HashMap<crate::types::Hash, (usize, usize)>,
+    /// Per stream (A, B, C), each block as (highest number first, Vec index), so
+    /// the public stream RPCs read a count or the newest blocks without a scan.
+    by_stream: [BTreeSet<(Reverse<u64>, usize)>; 3],
+    /// Each block as (header timestamp, Vec index), for `get_tps` over a window.
+    by_time: BTreeSet<(u64, usize)>,
+}
+
+impl BlocksData {
+    /// Append a block and index it. `blocks` only grows, so indexes stay valid.
+    fn push(&mut self, block: Block) {
+        let idx = self.blocks.len();
+        let number = block.header.block_number;
+        self.block_hashes.insert(block.hash);
+        self.block_by_hash.insert(block.hash, idx);
+        self.block_by_number.insert(number, idx);
+        self.by_stream[stream_slot(block.header.stream_type)].insert((Reverse(number), idx));
+        self.by_time.insert((block.header.timestamp, idx));
+        self.blocks.push(block);
+    }
+}
+
+/// Index of a stream in `BlocksData::by_stream`.
+fn stream_slot(stream: StreamType) -> usize {
+    match stream {
+        StreamType::StreamA => 0,
+        StreamType::StreamB => 1,
+        StreamType::StreamC => 2,
+    }
 }
 
 /// Account state (balance + nonce) stored in lock-free map
@@ -323,13 +352,7 @@ impl Blockchain {
         let bc = Self {
             database: None,
             ghostdag: Some(Arc::new(RwLock::new(GhostDAG::new()))),
-            blocks: Arc::new(RwLock::new(BlocksData {
-                blocks: Vec::new(),
-                block_hashes: HashSet::new(),
-                block_by_hash: HashMap::new(),
-                block_by_number: HashMap::new(),
-                tx_by_hash: HashMap::new(),
-            })),
+            blocks: Arc::new(RwLock::new(BlocksData::default())),
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
@@ -379,13 +402,7 @@ impl Blockchain {
         let bc = Self {
             database: None,
             ghostdag: Some(Arc::new(RwLock::new(GhostDAG::new()))),
-            blocks: Arc::new(RwLock::new(BlocksData {
-                blocks: Vec::new(),
-                block_hashes: HashSet::new(),
-                block_by_hash: HashMap::new(),
-                block_by_number: HashMap::new(),
-                tx_by_hash: HashMap::new(),
-            })),
+            blocks: Arc::new(RwLock::new(BlocksData::default())),
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
@@ -456,13 +473,7 @@ impl Blockchain {
         let mut bc = Self {
             database: Some(database),
             ghostdag,
-            blocks: Arc::new(RwLock::new(BlocksData {
-                blocks: Vec::new(),
-                block_hashes: HashSet::new(),
-                block_by_hash: HashMap::new(),
-                block_by_number: HashMap::new(),
-                tx_by_hash: HashMap::new(),
-            })),
+            blocks: Arc::new(RwLock::new(BlocksData::default())),
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
@@ -533,13 +544,7 @@ impl Blockchain {
         let mut bc = Self {
             database: Some(database),
             ghostdag,
-            blocks: Arc::new(RwLock::new(BlocksData {
-                blocks: Vec::new(),
-                block_hashes: HashSet::new(),
-                block_by_hash: HashMap::new(),
-                block_by_number: HashMap::new(),
-                tx_by_hash: HashMap::new(),
-            })),
+            blocks: Arc::new(RwLock::new(BlocksData::default())),
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
@@ -697,17 +702,12 @@ impl Blockchain {
                 // Add blocks to in-memory cache and GhostDAG storage
                 let mut max_block_number = 0;
                 for block in stored_blocks {
-                    let hash = block.hash;
                     let block_num = block.header.block_number;
                     if block_num > max_block_number {
                         max_block_number = block_num;
                     }
 
-                    blocks_data.block_hashes.insert(hash);
-                    let block_idx = blocks_data.blocks.len();
-                    blocks_data.block_by_hash.insert(hash, block_idx);
-                    blocks_data.block_by_number.insert(block_num, block_idx);
-                    blocks_data.blocks.push(block);
+                    blocks_data.push(block);
                 }
 
                 // The canonical order's view of the DAG, and the order the stored
@@ -1129,11 +1129,7 @@ impl Blockchain {
         }
         let block_number = block.header.block_number;
         let mut blocks_data = self.blocks_write();
-        let block_idx = blocks_data.blocks.len();
-        blocks_data.block_hashes.insert(block.hash);
-        blocks_data.block_by_hash.insert(block.hash, block_idx);
-        blocks_data.block_by_number.insert(block_number, block_idx);
-        blocks_data.blocks.push(block);
+        blocks_data.push(block);
         drop(blocks_data);
 
         // DAG blocks may arrive out of order; keep the max height, not the last write.
@@ -4211,25 +4207,48 @@ impl Blockchain {
         stats
     }
 
-    /// Get transactions per second
+    /// Transactions per second over blocks whose header timestamp is at most
+    /// `duration_seconds` old (blocks stamped in the future count too): their
+    /// transactions over the time between the oldest and newest of them. Reads
+    /// only the blocks in the window.
     pub fn get_tps(&self, duration_seconds: u64) -> f64 {
-        if let Some(ref ghostdag) = self.ghostdag {
-            let dag = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                if matches!(
-                    handle.runtime_flavor(),
-                    tokio::runtime::RuntimeFlavor::MultiThread
-                ) {
-                    tokio::task::block_in_place(|| ghostdag.blocking_read())
-                } else {
-                    ghostdag.blocking_read()
-                }
-            } else {
-                ghostdag.blocking_read()
-            };
-            dag.get_tps(duration_seconds)
-        } else {
-            0.0
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let since = now.saturating_sub(duration_seconds);
+        let blocks_data = self.blocks_read();
+        let mut window = blocks_data.by_time.range((since, 0)..);
+        let Some(&(oldest, first_idx)) = window.next() else {
+            return 0.0;
+        };
+        let mut newest = oldest;
+        let mut total_txs = blocks_data.blocks[first_idx].transactions.len();
+        for &(timestamp, idx) in window {
+            newest = timestamp;
+            total_txs += blocks_data.blocks[idx].transactions.len();
         }
+        if newest == oldest {
+            return 0.0;
+        }
+        total_txs as f64 / (newest - oldest) as f64
+    }
+
+    /// Number of blocks in each stream, as `[A, B, C]`.
+    pub fn stream_block_counts(&self) -> [u64; 3] {
+        let blocks_data = self.blocks_read();
+        std::array::from_fn(|slot| blocks_data.by_stream[slot].len() as u64)
+    }
+
+    /// Up to `count` blocks of a stream, highest block number first (ties in the
+    /// order they were added).
+    pub fn latest_stream_blocks(&self, stream: StreamType, count: usize) -> Vec<Block> {
+        let blocks_data = self.blocks_read();
+        blocks_data.by_stream[stream_slot(stream)]
+            .iter()
+            .take(count)
+            .map(|&(_, idx)| blocks_data.blocks[idx].clone())
+            .collect()
     }
 
     /// Check if block is in blue set (consensus selected)

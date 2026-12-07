@@ -3026,4 +3026,93 @@ mod tests {
             assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
         }
     }
+
+    /// TPS the way it was worked out before the time index: every block whose age
+    /// is at most `duration` seconds, its transactions over its time span.
+    fn tps_by_scan(blocks: &[Block], now: u64, duration: u64) -> f64 {
+        let recent: Vec<&Block> = blocks
+            .iter()
+            .filter(|b| now.saturating_sub(b.header.timestamp) <= duration)
+            .collect();
+        let (Some(min), Some(max)) = (
+            recent.iter().map(|b| b.header.timestamp).min(),
+            recent.iter().map(|b| b.header.timestamp).max(),
+        ) else {
+            return 0.0;
+        };
+        if max == min {
+            return 0.0;
+        }
+        let txs: usize = recent.iter().map(|b| b.transactions.len()).sum();
+        txs as f64 / (max - min) as f64
+    }
+
+    /// The stream and time indexes answer public RPCs (stream counts, newest blocks
+    /// per stream, TPS). They must give what a scan over every block gives, with
+    /// blocks added out of number order, repeated numbers and future timestamps.
+    #[test]
+    fn test_stream_and_time_indexes_match_a_full_scan() {
+        let unix_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let chain = Blockchain::new();
+        let streams = [
+            StreamType::StreamA,
+            StreamType::StreamB,
+            StreamType::StreamC,
+        ];
+        let start = unix_now();
+        let mut all = Vec::new();
+        for i in 0..60u64 {
+            let mut header = BlockHeader::new(
+                vec![],
+                (i * 37) % 23,
+                streams[(i % 3) as usize],
+                1,
+                crate::blockchain::MIN_BASE_FEE_PER_GAS,
+            );
+            // From 200 s ago to 9 s ahead.
+            header.timestamp = start - 200 + (i * 53) % 210;
+            let txs = (0..i % 4)
+                .map(|n| Transaction::new(Address::zero(), Address::zero(), n as u128, 0, i))
+                .collect();
+            let block = Block::new(header, txs);
+            all.push(block.clone());
+            chain.blocks_write().push(block);
+        }
+
+        for (slot, stream) in streams.into_iter().enumerate() {
+            let in_stream: Vec<&Block> = all
+                .iter()
+                .filter(|b| b.header.stream_type == stream)
+                .collect();
+            assert_eq!(chain.stream_block_counts()[slot], in_stream.len() as u64);
+            for count in [0, 1, 5, 100] {
+                let mut expected = in_stream.clone();
+                expected.sort_by_key(|b| std::cmp::Reverse(b.header.block_number));
+                expected.truncate(count);
+                let expected: Vec<_> = expected.iter().map(|b| b.hash).collect();
+                let got: Vec<_> = chain
+                    .latest_stream_blocks(stream, count)
+                    .iter()
+                    .map(|b| b.hash)
+                    .collect();
+                assert_eq!(got, expected, "stream {stream:?}, count {count}");
+            }
+        }
+
+        for duration in [0, 30, 100, 1000] {
+            let before = unix_now();
+            let tps = chain.get_tps(duration);
+            let after = unix_now();
+            assert!(
+                (before..=after).any(|now| tps == tps_by_scan(&all, now, duration)),
+                "duration {duration}: got {tps}"
+            );
+        }
+        assert!(chain.get_tps(1000) > 0.0, "the window holds transactions");
+    }
 }

@@ -935,49 +935,6 @@ impl GhostDAG {
         self.red_set.len()
     }
 
-    /// Calculate transactions per second from ordered blocks
-    pub fn get_tps(&self, duration_seconds: u64) -> f64 {
-        if self.ordering.is_empty() {
-            return 0.0;
-        }
-
-        let current_time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        // Get blocks from recent duration (from storage)
-        let mut recent_blocks: Vec<Block> = Vec::new();
-        for hash in &self.ordering {
-            if let Ok(Some(block)) = self.storage.get_block(hash) {
-                let age = current_time.saturating_sub(block.header.timestamp);
-                if age <= duration_seconds {
-                    recent_blocks.push(block);
-                }
-            }
-        }
-
-        if recent_blocks.is_empty() {
-            return 0.0;
-        }
-
-        let total_txs: usize = recent_blocks.iter().map(|b| b.transactions.len()).sum();
-
-        let timestamps: Vec<u64> = recent_blocks.iter().map(|b| b.header.timestamp).collect();
-
-        let time_span = timestamps
-            .iter()
-            .max()
-            .and_then(|max| timestamps.iter().min().map(|min| max - min))
-            .unwrap_or(1);
-
-        if time_span == 0 {
-            return 0.0;
-        }
-
-        total_txs as f64 / time_span as f64
-    }
-
     /// Get DAG statistics
     ///
     /// Note: Statistics are calculated from hot cache only for performance.
