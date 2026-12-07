@@ -315,16 +315,6 @@ impl<'a> Backend for SputnikBackend<'a> {
         // Check if account has balance, nonce, or code
         // CRITICAL: For contracts, we MUST return true if code exists
         // Otherwise SputnikVM will skip code execution
-        let has_code = self
-            .code_of(native)
-            .map(|c| !c.is_empty())
-            .unwrap_or_else(|| {
-                debug!(
-                    "No contract code found for {}, defaulting to false",
-                    hex::encode(&native)
-                );
-                false
-            });
         let (balance, nonce) = match self.block {
             Some(block) => (block.balance(native), block.nonce(native)),
             None => (
@@ -332,7 +322,21 @@ impl<'a> Backend for SputnikBackend<'a> {
                 self.executor.state.get_nonce(native),
             ),
         };
-        has_code || balance > 0 || nonce > 0
+        // Balance and nonce are cheap; the code lookup copies the whole bytecode,
+        // so it runs only when they do not settle it. Contracts get nonce 1 when
+        // created, so a deployed contract rarely needs it.
+        if balance > 0 || nonce > 0 {
+            return true;
+        }
+        self.code_of(native)
+            .map(|c| !c.is_empty())
+            .unwrap_or_else(|| {
+                debug!(
+                    "No contract code found for {}, defaulting to false",
+                    hex::encode(&native)
+                );
+                false
+            })
     }
 
     fn basic(&self, address: H160) -> Basic {
@@ -402,7 +406,7 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
         I: IntoIterator<Item = (H256, H256)>,
         L: IntoIterator<Item = Log>,
     {
-        tracing::info!(target: "evm::sputnik", "ApplyBackend::apply() called - persisting state changes");
+        tracing::debug!(target: "evm::sputnik", "ApplyBackend::apply() called - persisting state changes");
 
         // Capture EVM logs instead of discarding them
         {
@@ -537,7 +541,7 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                         let key_bytes = h256_to_bytes32(key);
                         let value_bytes = h256_to_bytes32(value);
 
-                        tracing::info!(target: "evm::sputnik",
+                        tracing::trace!(target: "evm::sputnik",
                             address = %hex::encode(&native_addr.0[0..8]),
                             slot = %hex::encode(&key_bytes[0..4]),
                             value = %hex::encode(&value_bytes[0..4]),
@@ -549,13 +553,13 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                         }
                     }
 
-                    tracing::info!(target: "evm::sputnik",
+                    tracing::debug!(target: "evm::sputnik",
                         address = %hex::encode(&native_addr.0[0..8]),
                         "Applied storage changes via ApplyBackend");
                 }
                 Apply::Delete { address } => {
                     let native_addr = sputnik_to_native_address(address);
-                    tracing::info!(target: "evm::sputnik",
+                    tracing::debug!(target: "evm::sputnik",
                         address = %hex::encode(&native_addr.0[0..8]),
                         "Deleting account");
                     // Zero out in-memory state
@@ -714,7 +718,7 @@ impl EvmTransactionExecutor {
         // Execute based on transaction type
         let (exit_reason, output) = if tx.to == Address::zero() && !tx.data.is_empty() {
             // Contract deployment
-            tracing::info!(target: "evm::sputnik", "Contract deployment (CREATE)");
+            tracing::debug!(target: "evm::sputnik", "Contract deployment (CREATE)");
 
             executor.transact_create(
                 native_to_sputnik_address(tx.from),
@@ -725,7 +729,7 @@ impl EvmTransactionExecutor {
             )
         } else {
             // Contract call
-            tracing::info!(target: "evm::sputnik",
+            tracing::debug!(target: "evm::sputnik",
                 contract = %hex::encode(&tx.to.0[0..8]),
                 "Contract call");
             executor.transact_call(
@@ -743,14 +747,14 @@ impl EvmTransactionExecutor {
 
         let used_gas = tx.gas_limit.saturating_sub(executor.gas());
 
-        tracing::info!(target: "evm::sputnik",
+        tracing::debug!(target: "evm::sputnik",
             exit_reason = ?exit_reason,
             gas_used = used_gas,
             "Execution completed");
 
         match exit_reason {
             ExitReason::Succeed(success_reason) => {
-                tracing::info!(target: "evm::sputnik",
+                tracing::debug!(target: "evm::sputnik",
                     success = ?success_reason,
                     gas_used = used_gas,
                     output_len = output.len(),
@@ -761,7 +765,7 @@ impl EvmTransactionExecutor {
                     // For CREATE, output is the deployed contract address
                     // SEC-008: Use sender's nonce from EVM state, not tx.nonce
                     let contract_addr = self.generate_contract_address(tx.from, sender_nonce);
-                    tracing::info!(target: "evm::sputnik",
+                    tracing::debug!(target: "evm::sputnik",
                         contract_address = %hex::encode(&contract_addr.0[0..8]),
                         "Contract created");
                     contract_addr.as_ref().to_vec()
@@ -777,7 +781,7 @@ impl EvmTransactionExecutor {
                     // Apply changes to the backend (THIS persists storage AND captures logs)
                     backend.apply(values, logs, true);
 
-                    tracing::info!(target: "evm::sputnik", "State changes committed");
+                    tracing::debug!(target: "evm::sputnik", "State changes committed");
                     backend.take_logs()
                 } else {
                     vec![]
@@ -896,7 +900,7 @@ impl EvmTransactionExecutor {
             .map_err(|failure| failure.message)
         {
             Ok(result) => {
-                tracing::info!(target: "evm::sputnik", "SputnikVM deployment succeeded");
+                tracing::debug!(target: "evm::sputnik", "SputnikVM deployment succeeded");
                 return Ok(result);
             }
             Err(err) => {
@@ -1231,6 +1235,45 @@ mod tests {
     use super::*;
     use crate::storage::Database;
     use tempfile::TempDir;
+
+    /// SputnikVM runs an account's code only if `exists` reports the account. A
+    /// balance, a nonce or code each make it exist on their own.
+    #[test]
+    fn test_exists_for_balance_nonce_or_code_alone() {
+        let executor = EvmTransactionExecutor::new();
+        let funded = Address([1u8; 20]);
+        let used = Address([2u8; 20]);
+        let contract = Address([3u8; 20]);
+        let empty = Address([4u8; 20]);
+        executor.state.set_balance(funded, 5);
+        executor.state.set_nonce(used, 1);
+        executor.state.store_contract(contract, vec![0x60, 0x00]);
+        let backend = SputnikBackend::new(
+            &executor,
+            SputnikVicinity {
+                block_number: 1,
+                block_timestamp: 0,
+                block_gas_limit: crate::blockchain::MAX_BLOCK_GAS,
+                block_coinbase: Address::zero(),
+                chain_id: DEFAULT_CHAIN_ID,
+                origin: Address::zero(),
+                gas_price: 1,
+            },
+        );
+        for (address, expected) in [
+            (funded, true),
+            (used, true),
+            (contract, true),
+            (empty, false),
+        ] {
+            assert_eq!(
+                backend.exists(native_to_sputnik_address(address)),
+                expected,
+                "{}",
+                hex::encode(address.0)
+            );
+        }
+    }
 
     /// TST-003: Test EVM state persistence across executor restart
     ///
