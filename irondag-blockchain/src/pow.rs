@@ -81,6 +81,19 @@ pub fn meets_difficulty(hash: &Hash, difficulty: u64) -> bool {
     hash.0 <= difficulty_to_target(difficulty)
 }
 
+/// `difficulty_to_target` worked out once for a loop over many nonces, so the
+/// 256-bit division is not repeated per hash. `None` for difficulty 0, which no
+/// hash meets.
+fn loop_target(difficulty: u64) -> Option<[u8; 32]> {
+    (difficulty != 0).then(|| difficulty_to_target(difficulty))
+}
+
+/// `meets_difficulty` against a target from `loop_target`.
+#[inline]
+fn meets_target(hash: &Hash, target: Option<&[u8; 32]>) -> bool {
+    target.is_some_and(|t| hash.0 <= *t)
+}
+
 /// Bytes every proof-of-work hash commits to, and the offset of the nonce in them.
 /// They cover each header field consensus depends on, including the coinbase that
 /// is paid (D2), the base fee that sets the fee split, the state root (D0b), the
@@ -345,7 +358,7 @@ pub fn mine_block(
     max_iterations: Option<u64>,
 ) -> Option<(u64, Hash)> {
     let max_nonce = max_iterations.unwrap_or(MAX_NONCE);
-    let difficulty = header_template.difficulty;
+    let target = loop_target(header_template.difficulty);
 
     // Optimization: Pre-compute static parts of header for faster hashing
     // Only nonce changes during mining, so we can cache everything else
@@ -374,7 +387,7 @@ pub fn mine_block(
         };
 
         // Check if hash meets difficulty (optimized with early termination)
-        if meets_difficulty(&hash, difficulty) {
+        if meets_target(&hash, target.as_ref()) {
             return Some((nonce, hash));
         }
 
@@ -397,7 +410,7 @@ pub fn mine_stream_a_until(
     start_nonce: u64,
     deadline: std::time::Instant,
 ) -> Option<(u64, Hash)> {
-    let difficulty = header_template.difficulty;
+    let target = loop_target(header_template.difficulty);
     let (mut header_bytes, nonce_offset) = pow_preimage(header_template, transactions_root);
     let mut nonce = start_nonce;
     for i in 0u64.. {
@@ -406,7 +419,7 @@ pub fn mine_stream_a_until(
         }
         header_bytes[nonce_offset..nonce_offset + 8].copy_from_slice(&nonce.to_le_bytes());
         let hash = hash_blake3_from_bytes(&header_bytes);
-        if meets_difficulty(&hash, difficulty) {
+        if meets_target(&hash, target.as_ref()) {
             return Some((nonce, hash));
         }
         nonce = nonce.wrapping_add(1);
@@ -454,7 +467,7 @@ pub fn mine_block_parallel(
     let found = Arc::new(AtomicBool::new(false));
     let result_nonce = Arc::new(AtomicU64::new(0));
     let result_hash = Arc::new(std::sync::Mutex::new([0u8; 32]));
-    let difficulty = header_template.difficulty;
+    let target = loop_target(header_template.difficulty);
 
     let mut batch_start = 0u64;
     let max_batch_count = max_batches.unwrap_or(u64::MAX);
@@ -508,7 +521,7 @@ pub fn mine_block_parallel(
                             }
                         };
 
-                        if meets_difficulty(&hash, difficulty) {
+                        if meets_target(&hash, target.as_ref()) {
                             found.store(true, Ordering::Release);
                             result_nonce.store(nonce, Ordering::Relaxed);
                             if let Ok(mut rh) = result_hash.lock() {
@@ -868,6 +881,51 @@ mod tests {
     fn test_difficulty_zero_never_meets() {
         assert!(!meets_difficulty(&Hash([0u8; 32]), 0));
         assert!(!meets_difficulty(&Hash([0xFFu8; 32]), 0));
+    }
+
+    /// The mining loops check against a target worked out once. It must accept
+    /// exactly the hashes `meets_difficulty` accepts, at the target's edges and
+    /// for difficulty 0, where an all-zero target would otherwise pass a zero hash.
+    #[test]
+    fn test_loop_target_agrees_with_meets_difficulty() {
+        let difficulties = [
+            0,
+            1,
+            2,
+            3,
+            7,
+            8,
+            16,
+            255,
+            256,
+            1000,
+            1 << 32,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for difficulty in difficulties {
+            let target = loop_target(difficulty);
+            let edge = difficulty_to_target(difficulty);
+            let edge_num = primitive_types::U256::from_big_endian(&edge);
+            let mut hashes = vec![[0u8; 32], [0xFFu8; 32], edge];
+            for n in [
+                edge_num.saturating_add(1.into()),
+                edge_num.saturating_sub(1.into()),
+            ] {
+                let mut h = [0u8; 32];
+                n.to_big_endian(&mut h);
+                hashes.push(h);
+            }
+            for h in hashes {
+                let hash = Hash(h);
+                assert_eq!(
+                    meets_target(&hash, target.as_ref()),
+                    meets_difficulty(&hash, difficulty),
+                    "difficulty {difficulty}, hash {}",
+                    hex::encode(h)
+                );
+            }
+        }
     }
 
     /// Window of `len` blocks, `step` seconds apart, all at `difficulty`.
