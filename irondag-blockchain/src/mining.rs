@@ -315,6 +315,11 @@ struct PooledTransaction {
     submitted_at: Instant,
 }
 
+/// Sort a pool so that `pop()` returns the highest fee first.
+fn sort_highest_fee_last(pool: &mut [PooledTransaction]) {
+    pool.sort_unstable_by_key(|p| p.tx.fee);
+}
+
 impl PooledTransaction {
     fn new(tx: Transaction) -> Self {
         Self {
@@ -2088,14 +2093,14 @@ impl MiningManager {
                 {
                     let mut pool = self.stream_a_pool.write().await;
 
-                    // BPR-005: Sort by fee descending (highest fee first) before selection
-                    pool.sort_unstable_by_key(|b| std::cmp::Reverse(b.tx.fee));
+                    // BPR-005: highest fee first. `pop()` takes from the end in O(1)
+                    // and keeps the order (`swap_remove(0)` moved the lowest fee
+                    // to the front, so every pick after the first was the cheapest).
+                    sort_highest_fee_last(&mut pool);
 
                     let mut drained = 0;
-                    while drained < count && !pool.is_empty() {
-                        // HIGH-14: Use swap_remove(0) instead of remove(0) for O(1) removal
-                        // Pool is sorted by fee descending before this loop, so ordering doesn't matter
-                        let pooled = pool.swap_remove(0);
+                    while drained < count {
+                        let Some(pooled) = pool.pop() else { break };
                         let tx_hash = pooled.tx.hash;
                         if pooled.is_expired(now) {
                             warn!(
@@ -2540,14 +2545,14 @@ impl MiningManager {
                 {
                     let mut pool = self.stream_b_pool.write().await;
 
-                    // BPR-005: Sort by fee descending (highest fee first) before selection
-                    pool.sort_unstable_by_key(|b| std::cmp::Reverse(b.tx.fee));
+                    // BPR-005: highest fee first. `pop()` takes from the end in O(1)
+                    // and keeps the order (`swap_remove(0)` moved the lowest fee
+                    // to the front, so every pick after the first was the cheapest).
+                    sort_highest_fee_last(&mut pool);
 
                     let mut drained = 0;
-                    while drained < count && !pool.is_empty() {
-                        // HIGH-14: Use swap_remove(0) instead of remove(0) for O(1) removal
-                        // Pool is sorted by fee descending before this loop, so ordering doesn't matter
-                        let pooled = pool.swap_remove(0);
+                    while drained < count {
+                        let Some(pooled) = pool.pop() else { break };
                         let tx_hash = pooled.tx.hash;
                         if pooled.is_expired(now) {
                             warn!(
@@ -4068,5 +4073,38 @@ mod sync_pause_tests {
         pause.hold_until(10_000);
         assert!(pause.is_paused(49_999));
         assert!(!pause.is_paused(50_000));
+    }
+}
+
+#[cfg(test)]
+mod fee_order_tests {
+    use super::*;
+
+    /// Block assembly pops from a fee-sorted pool. Every pick, not just the first,
+    /// must be the highest fee left; `swap_remove(0)` on a descending sort took the
+    /// highest and then the cheapest.
+    #[test]
+    fn popping_a_sorted_pool_takes_the_highest_fees_in_order() {
+        let mut pool: Vec<PooledTransaction> = [5u128, 1, 9, 3, 7, 2]
+            .iter()
+            .enumerate()
+            .map(|(i, &fee)| {
+                PooledTransaction::new(Transaction::new(
+                    Address([i as u8 + 1; 20]),
+                    Address([0xee; 20]),
+                    0,
+                    fee,
+                    0,
+                ))
+            })
+            .collect();
+
+        sort_highest_fee_last(&mut pool);
+        let picked: Vec<u128> = (0..3).map(|_| pool.pop().unwrap().tx.fee).collect();
+
+        assert_eq!(picked, vec![9, 7, 5]);
+        let mut left: Vec<u128> = pool.iter().map(|p| p.tx.fee).collect();
+        left.sort_unstable();
+        assert_eq!(left, vec![1, 2, 3]);
     }
 }
