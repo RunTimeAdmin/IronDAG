@@ -1,6 +1,6 @@
 name: irondag-testnet
 
-# IronDAG public testnet node B, always on. Image irondag-node:testnet5, main 23e77c8 (bootstrap redial fix).
+# IronDAG public testnet node B, always on. Image irondag-node:testnet6, main c6658b7 (PRs 83 to 95: privacy pool closed, audit fixes).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 # .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
@@ -8,7 +8,7 @@ name: irondag-testnet
 
 services:
   node:
-    image: irondag-node:testnet5
+    image: irondag-node:testnet6
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0
