@@ -11,8 +11,6 @@ mod tests;
 mod tests_proptest;
 #[cfg(test)]
 mod tests_quick_wins;
-// #[cfg(test)]
-// mod tests_timestamp_validation; // TODO: Fix imports
 pub use block::{Block, BlockHeader, EcdsaSignature, PublicKey, Transaction, TransactionSignature};
 pub use overlay::BlockUndo;
 

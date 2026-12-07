@@ -5,13 +5,8 @@
 //! (see `quic_transport`).
 
 pub mod accounts;
-pub mod tooling;
 
 pub use accounts::{PqAccount, PqAccountType, PqSignature};
-pub use tooling::{
-    create_pq_transaction, derive_address_from_pq_account, format_pq_account, generate_pq_account,
-    PqAccountExport,
-};
 
 /// Bridge rand 0.8 OsRng to the rand_core 0.10 CryptoRng that slh-dsa expects.
 pub(crate) struct OsRngCompat;

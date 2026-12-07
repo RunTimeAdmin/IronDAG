@@ -50,7 +50,6 @@ pub mod metrics;
 pub mod mining;
 pub mod network;
 pub mod node;
-pub mod noise;
 pub mod oracles;
 pub mod pow;
 pub mod pqc;
