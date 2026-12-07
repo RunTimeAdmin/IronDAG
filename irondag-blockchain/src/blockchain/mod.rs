@@ -3593,6 +3593,18 @@ impl Blockchain {
         }
     }
 
+    /// Hash of the genesis block: the number-0 block with no parents. Other
+    /// blocks can share a number in the DAG, so `get_block_by_number(0)` may not
+    /// return it.
+    pub fn genesis_hash(&self) -> Option<crate::types::Hash> {
+        let data = self.blocks_read();
+        data.by_number
+            .range((0, 0)..(1, 0))
+            .map(|&(_, idx)| &data.blocks[idx])
+            .find(|block| block.header.parent_hashes.is_empty())
+            .map(|block| block.hash)
+    }
+
     /// Get block by number — O(1) via index.
     pub fn get_block_by_number(&self, number: u64) -> Option<Block> {
         let blocks_data = self.blocks_read();

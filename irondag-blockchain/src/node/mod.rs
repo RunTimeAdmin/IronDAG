@@ -64,6 +64,9 @@ pub struct NodeConfig {
     pub genesis_allocations: Vec<crate::types::GenesisAllocation>,
     /// Path to genesis allocations JSON file
     pub genesis_file: Option<String>,
+    /// Expected genesis block hash (`--genesis-hash`). When set, the node refuses
+    /// to start on any other genesis, new or stored (SEC-17).
+    pub genesis_hash: Option<crate::types::Hash>,
     /// Path to TLS certificate file (PEM format) for HTTPS RPC
     pub tls_cert_path: Option<String>,
     /// Path to TLS private key file (PEM format) for HTTPS RPC
@@ -138,6 +141,7 @@ impl Default for NodeConfig {
             privacy_verifying_key_path: None,
             genesis_allocations: Vec::new(),
             genesis_file: None,
+            genesis_hash: None,
             tls_cert_path: None,
             tls_key_path: None,
             cors_allowed_origins: vec![
@@ -815,6 +819,8 @@ impl Node {
 
                 // Log genesis hash for debugging multi-node sync
                 info!("GENESIS HASH: 0x{}", hex::encode(genesis_hash));
+                // Checked before anything is written, so a wrong pin leaves no data.
+                check_genesis_pin(self.config.genesis_hash, genesis_hash)?;
 
                 // Add genesis block (async operation)
                 blockchain
@@ -840,6 +846,19 @@ impl Node {
             } else {
                 let block_count = tokio::task::block_in_place(|| blockchain.get_block_count());
                 info!("Loaded existing blockchain ({} blocks)", block_count);
+                match blockchain.genesis_hash() {
+                    Some(genesis_hash) => {
+                        info!("GENESIS HASH: 0x{}", hex::encode(genesis_hash));
+                        check_genesis_pin(self.config.genesis_hash, genesis_hash)?;
+                    }
+                    None if self.config.genesis_hash.is_some() => {
+                        return Err(
+                            "No genesis block in the stored chain to check --genesis-hash against"
+                                .to_string(),
+                        );
+                    }
+                    None => {}
+                }
             }
         }
 
@@ -2248,6 +2267,23 @@ fn parse_jsonrpc_request(body: &[u8]) -> Result<JsonRpcRequestType, serde_json::
 
 /// Create a deterministic genesis block that all nodes will share
 /// This ensures all nodes start from the same chain state
+/// Refuse to run on another network's genesis (SEC-17). `pin` is the operator's
+/// `--genesis-hash`; without one any genesis is accepted.
+fn check_genesis_pin(
+    pin: Option<crate::types::Hash>,
+    genesis: crate::types::Hash,
+) -> Result<(), String> {
+    match pin {
+        Some(pin) if pin != genesis => Err(format!(
+            "Genesis hash 0x{} does not match --genesis-hash 0x{}: this data dir or genesis \
+             config belongs to another network",
+            hex::encode(genesis),
+            hex::encode(pin)
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn create_deterministic_genesis(
     config: &GenesisConfig,
     allocations_digest: crate::types::Hash,

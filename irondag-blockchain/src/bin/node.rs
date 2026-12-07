@@ -196,6 +196,7 @@ fn print_help() {
     println!("    --max-peers <N>                  Maximum peer connections (default: 50)");
     println!("    --chain-id <N>                  Chain ID for EIP-155 replay protection (default: 11567)");
     println!("    --genesis-file <PATH>            Genesis file (JSON or TOML) with signed PQ allocations");
+    println!("    --genesis-hash <HEX>             Expected genesis block hash; refuse to start on any other");
     println!("    --miner-address <HEX>            Miner reward address (40 hex chars, optional 0x prefix)");
     println!("    --tls-cert <PATH>                TLS certificate file for HTTPS RPC");
     println!("    --tls-key <PATH>                 TLS private key file for HTTPS RPC");
@@ -662,6 +663,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
+        } else if arg == "--genesis-hash" && idx + 1 < args.len() {
+            match irondag::types::Hash::from_hex(&args[idx + 1]) {
+                Ok(hash) => {
+                    config.genesis_hash = Some(hash);
+                    info!("Genesis hash pin: {}", hash);
+                }
+                Err(e) => {
+                    eprintln!("Invalid --genesis-hash: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            skip_indices.insert(idx + 1);
+            skip_next = true;
         } else if arg == "--data-dir" && idx + 1 < args.len() {
             let data_dir_path = args[idx + 1].clone();
             match validate_path(&data_dir_path, "--data-dir") {
@@ -1070,6 +1084,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--max-peers",
         "--chain-id",
         "--genesis-file",
+        "--genesis-hash",
         "--miner-address",
         "--privacy-proving-key",
         "--privacy-verifying-key",
@@ -1099,6 +1114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--max-peers",
         "--chain-id",
         "--genesis-file",
+        "--genesis-hash",
         "--miner-address",
         "--tls-cert",
         "--tls-key",
