@@ -595,10 +595,13 @@ impl Transaction {
 
         let recovery_id = RecoveryId::try_from(recovery_id).ok()?;
 
-        // For EIP-155 transactions, recalculate the signing hash with chain ID
-        let effective_chain_id = self.chain_id.or(chain_id);
-        let message_hash = if let Some(cid) = effective_chain_id {
-            // EIP-155: Include chain_id, 0, 0 in RLP for signing
+        // EIP-155 signing hash. The chain ID must be set on the transaction, and a
+        // chain ID encoded in `v` must match it (audit SEC-12).
+        let cid = self.chain_id?;
+        if chain_id.is_some_and(|c| c != cid) {
+            return None;
+        }
+        let message_hash = {
             let mut buf = BytesMut::new();
             self.nonce.encode(&mut buf);
             let gas_price = self.fee.checked_div(self.gas_limit as u128).unwrap_or(0);
@@ -618,8 +621,6 @@ impl Transaction {
             0u8.encode(&mut buf);
 
             keccak256(&buf[..])
-        } else {
-            self.hash
         };
 
         // Create signature from r and s
@@ -694,16 +695,21 @@ impl Transaction {
             }
         };
 
-        // For EIP-155 transactions, we need to recalculate the signing hash
-        // with chain ID included: hash(RLP([nonce, gasPrice, gasLimit, to, value, data, chainId, 0, 0]))
-        // Prefer self.chain_id (set from RPC), fallback to chain_id extracted from v
-        let effective_chain_id = self.chain_id.or(chain_id);
-        debug!(
-            "Effective chain_id: {:?} (self.chain_id={:?}, extracted={:?})",
-            effective_chain_id, self.chain_id, chain_id
-        );
-        let message_hash = if let Some(cid) = effective_chain_id {
-            // EIP-155: Include chain_id, 0, 0 in RLP for signing
+        // EIP-155 signing hash: RLP([nonce, gasPrice, gasLimit, to, value, data, chainId, 0, 0]).
+        // The transaction must carry its chain ID: a signature without one could be
+        // replayed on any chain (audit SEC-12). A chain ID encoded in `v` must match.
+        let Some(cid) = self.chain_id else {
+            debug!("ECDSA signature refused: the transaction has no chain ID");
+            return false;
+        };
+        if chain_id.is_some_and(|c| c != cid) {
+            debug!(
+                "ECDSA signature refused: v encodes chain ID {:?}, the transaction has {}",
+                chain_id, cid
+            );
+            return false;
+        }
+        let message_hash = {
             let mut buf = BytesMut::new();
             self.nonce.encode(&mut buf);
             // gasPrice = fee / gas_limit
@@ -723,23 +729,6 @@ impl Transaction {
             cid.encode(&mut buf); // chain_id
             0u8.encode(&mut buf); // 0
             0u8.encode(&mut buf); // 0
-
-            keccak256(&buf[..])
-        } else {
-            // Legacy transaction: reconstruct signing hash
-            // hash(RLP([nonce, gasPrice, gasLimit, to, value, data]))
-            let mut buf = BytesMut::new();
-            self.nonce.encode(&mut buf);
-            let gas_price = if self.gas_limit > 0 {
-                self.fee / (self.gas_limit as u128)
-            } else {
-                0
-            };
-            gas_price.encode(&mut buf);
-            self.gas_limit.encode(&mut buf);
-            self.to.0.as_slice().encode(&mut buf);
-            self.value.encode(&mut buf);
-            self.data.encode(&mut buf);
 
             keccak256(&buf[..])
         };
@@ -1017,13 +1006,15 @@ mod tests {
         let ecdsa_sig = EcdsaSignature { r, s, v };
 
         // Set ECDSA signature in transaction
-        tx.ecdsa_signature = Some(ecdsa_sig);
+        tx.ecdsa_signature = Some(ecdsa_sig.clone());
 
-        // Verify signature (at block 1, not genesis)
+        // A legacy signature without a chain ID could be replayed on any chain, so
+        // it is refused (audit SEC-12), and no sender can be recovered from it.
         assert!(
-            tx.verify_signature(1).unwrap(),
-            "ECDSA signature verification should pass"
+            !tx.verify_signature(1).unwrap(),
+            "an ECDSA signature without a chain ID is refused"
         );
+        assert_eq!(tx.recover_ecdsa_address(&ecdsa_sig), None);
 
         // Test with wrong address (should fail)
         let mut tx_wrong = tx.clone();
@@ -1134,7 +1125,8 @@ mod tests {
 
         let test_address = derive_eth_address(pub_key);
 
-        // Create a test transaction WITHOUT chain_id (legacy format)
+        // Create a test transaction with a chain ID (EIP-155; SEC-12 refuses none)
+        let chain_id: u64 = 1337;
         let mut tx = Transaction::new(
             test_address,
             [0x02; 20],
@@ -1142,10 +1134,10 @@ mod tests {
             21_000,
             0,
         );
-        // Do NOT set chain_id - use legacy signing
+        tx.chain_id = Some(chain_id);
         tx.hash = tx.calculate_hash();
 
-        // Sign legacy format (no chain_id)
+        // Sign EIP-155 format
         let mut buf = BytesMut::new();
         tx.nonce.encode(&mut buf);
         let gas_price = if tx.gas_limit > 0 {
@@ -1158,6 +1150,9 @@ mod tests {
         tx.to.as_ref().encode(&mut buf);
         tx.value.encode(&mut buf);
         tx.data.encode(&mut buf);
+        chain_id.encode(&mut buf);
+        0u8.encode(&mut buf);
+        0u8.encode(&mut buf);
 
         let mut message_digest = Keccak256::new();
         message_digest.update(&buf[..]);
@@ -1171,8 +1166,8 @@ mod tests {
         r.copy_from_slice(&sig_bytes[..32]);
         s.copy_from_slice(&sig_bytes[32..]);
 
-        // Legacy format: v = 27 or 28
-        let v = (recovery_id.to_byte() + 27) as u64;
+        // EIP-155: v = chain_id * 2 + 35 + recovery_id
+        let v = chain_id * 2 + 35 + recovery_id.to_byte() as u64;
         let ecdsa_sig = EcdsaSignature { r, s, v };
         tx.ecdsa_signature = Some(ecdsa_sig);
 

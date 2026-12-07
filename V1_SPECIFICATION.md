@@ -60,11 +60,11 @@ Stream C had no proof of work. The node no longer mines it and Stream C blocks a
 ### **Block & Transaction Limits**
 
 ```rust
-MAX_BLOCK_SIZE: 10,000,000 bytes (10 MB)
+MAX_BLOCK_SIZE: 4,194,304 bytes (4 MiB)
 MAX_PARENT_HASHES: 10
 MAX_TRANSACTION_DATA_SIZE: 131,072 bytes (128 KB)
 MAX_TRANSACTION_POOL_SIZE: 100,000 transactions
-MAX_NETWORK_MESSAGE_SIZE: 10,000,000 bytes (10 MB)
+MAX_NETWORK_MESSAGE_SIZE: 10,485,760 bytes (10 MiB)
 ```
 
 ### **Chain Configuration**
@@ -535,7 +535,7 @@ struct GenesisBlock {
 
 ### **Network Security**
 
-- **Message Size Limit**: 10 MB
+- **Message Size Limit**: 10 MiB
 - **Connection Limits**: 50 peers per node
 - **Rate Limiting**: Per-peer and per-IP
 - **Peer Scoring**: Track and ban malicious peers
