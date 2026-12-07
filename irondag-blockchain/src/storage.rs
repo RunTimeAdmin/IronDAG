@@ -532,6 +532,31 @@ fn migrate_v0_to_v1(_db: &sled::Db) -> crate::error::BlockchainResult<()> {
 // DATABASE
 // ============================================================================
 
+/// How long to wait for sled's file lock before giving up.
+const SLED_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Open sled, retrying while its file lock is still held.
+///
+/// sled's background threads can keep the lock for a moment after the last
+/// handle to a database is dropped, so reopening the same path right away can
+/// fail with "could not acquire lock". sled waits on the lock in its own test
+/// builds for this reason. Any other error, or a lock still held after `wait`,
+/// is returned as is.
+fn open_sled(config: &sled::Config, wait: std::time::Duration) -> sled::Result<Db> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match config.open() {
+            Err(sled::Error::Io(e))
+                if e.to_string().contains("could not acquire lock")
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Database handle with optimized operations.
 /// Holds an exclusive lock on `db.lock` in the data directory to prevent multi-process use.
 #[derive(Clone)]
@@ -595,7 +620,7 @@ impl Database {
             sled_config = sled_config.mode(sled::Mode::HighThroughput);
         }
 
-        let db = sled_config.open().map_err(|e| {
+        let db = open_sled(&sled_config, SLED_LOCK_WAIT).map_err(|e| {
             crate::error::BlockchainError::Storage(format!("Failed to open database: {}", e))
         })?;
 
@@ -2245,6 +2270,25 @@ mod tests {
     use super::*;
     use crate::types::Hash;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_open_waits_for_a_lock_released_shortly_after() {
+        let dir = TempDir::new().unwrap();
+        let config = sled::Config::new().path(dir.path().join("db"));
+        let held = config.open().unwrap();
+
+        // With no wait, a held lock fails at once with sled's lock error.
+        let err = open_sled(&config, std::time::Duration::ZERO).unwrap_err();
+        assert!(err.to_string().contains("could not acquire lock"), "{err}");
+
+        // A lock released while waiting is picked up.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        open_sled(&config, std::time::Duration::from_secs(10)).unwrap();
+        releaser.join().unwrap();
+    }
 
     #[test]
     fn test_snapshot_create_and_restore() {
