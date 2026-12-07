@@ -118,6 +118,13 @@ impl HybridDagStorage {
         }
     }
 
+    /// Whether blocks added here are written to `database`.
+    pub fn uses_database(&self, database: &Arc<Database>) -> bool {
+        self.database
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, database))
+    }
+
     /// Get block (checks hot cache first, then disk)
     pub fn get_block(&self, hash: &Hash) -> crate::error::BlockchainResult<Option<Block>> {
         // Check hot cache first (fast)

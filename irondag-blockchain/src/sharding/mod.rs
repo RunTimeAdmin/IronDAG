@@ -940,7 +940,7 @@ impl ShardManager {
 
             Some(ShardStats {
                 shard_id,
-                block_count: blockchain.get_blocks().len(),
+                block_count: blockchain.get_block_count(),
                 transaction_pool_size: shard.transaction_pool.len(),
                 cross_shard_outgoing: shard.cross_shard_outgoing.len(),
                 cross_shard_incoming: shard.cross_shard_incoming.len(),
