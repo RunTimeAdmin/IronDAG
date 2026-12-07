@@ -3,6 +3,7 @@
 //! Full GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
 //! Orders blocks in a DAG structure using blue score calculation.
 
+pub mod kcluster;
 pub mod order;
 pub mod storage;
 // #[cfg(test)]
