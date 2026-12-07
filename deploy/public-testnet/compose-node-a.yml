@@ -1,6 +1,6 @@
 name: irondag-testnet
 
-# IronDAG public testnet node A, always on. Image irondag-node:testnet8, main 05a39a4 (PRs 102 and 103: one connection per peer, peer count fix).
+# IronDAG public testnet node A, always on. Image irondag-node:testnet9, main 0480ef6 (PR 106: no per-message Ed25519 signatures, ALPN irondag/5).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 # .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
@@ -8,7 +8,7 @@ name: irondag-testnet
 
 services:
   node:
-    image: irondag-node:testnet8
+    image: irondag-node:testnet9
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0
