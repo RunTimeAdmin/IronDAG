@@ -1792,8 +1792,11 @@ impl NetworkManager {
                                     }
                                 }
 
-                                // Count the peer once, however many times it connected.
-                                if peers.write().await.insert(addr) {
+                                // Count the peer when its first connection is recorded. A
+                                // replacement keeps the count. `peers` may already hold the
+                                // address: startup adds saved peers there uncounted.
+                                peers.write().await.insert(addr);
+                                if !replacing {
                                     peer_count_atomic.fetch_add(1, Ordering::Relaxed);
                                 }
                                 peer_scores.write().await.insert(addr, PeerScore::default());
@@ -2262,7 +2265,8 @@ impl NetworkManager {
             &peer_node_id,
         )
         .await;
-        if !matches!(registration, Registration::New) {
+        let first_connection = matches!(registration, Registration::New);
+        if !first_connection {
             // The peer already holds its subnet place; this dial counted it again.
             if let Some(prefix) = subnet_prefix_16(&addr) {
                 let mut subnet_counts = self.subnet_peer_counts.write().await;
@@ -2292,8 +2296,10 @@ impl NetworkManager {
             }
         }
 
-        // Count the peer once, however many times it connected.
-        if self.peers.write().await.insert(addr) {
+        // Count the peer when its first connection is recorded (see the inbound
+        // path: `peers` may already hold a saved peer, uncounted).
+        self.peers.write().await.insert(addr);
+        if first_connection {
             self.peer_count_atomic.fetch_add(1, Ordering::Relaxed);
         }
         self.peer_scores
@@ -4252,18 +4258,21 @@ async fn cleanup_peer_state_on_error(
     use std::sync::atomic::Ordering;
 
     // A connection that another one to the same peer replaced (`register_connection`)
-    // must not clear the state that now belongs to its replacement.
-    if quic_connections
-        .lock()
-        .await
-        .get(&peer_addr)
-        .is_some_and(|c| c.stable_id() != conn_id)
+    // must not clear the state that now belongs to its replacement. Checked and
+    // removed under one lock, so a replacement recorded in between keeps its entry.
     {
-        debug!(
-            "Not clearing {}: its state belongs to a newer connection",
-            peer_addr
-        );
-        return false;
+        let mut connections = quic_connections.lock().await;
+        if connections
+            .get(&peer_addr)
+            .is_some_and(|c| c.stable_id() != conn_id)
+        {
+            debug!(
+                "Not clearing {}: its state belongs to a newer connection",
+                peer_addr
+            );
+            return false;
+        }
+        connections.remove(&peer_addr);
     }
 
     let was_present = peers.write().await.remove(&peer_addr);
@@ -4275,7 +4284,6 @@ async fn cleanup_peer_state_on_error(
         }
     }
     connection_types.write().await.remove(&peer_addr);
-    quic_connections.lock().await.remove(&peer_addr);
     gossip_streams.lock().await.remove(&peer_addr);
     peer_public_keys.write().await.remove(&peer_addr);
     peer_advertised_addrs.write().await.remove(&peer_addr);

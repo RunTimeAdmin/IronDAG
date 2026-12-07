@@ -310,6 +310,57 @@ async fn test_simultaneous_dial_keeps_one_connection() {
     }
 }
 
+/// A node that starts with a saved peer loads it as known before dialling it. It
+/// must still count the peer once connected; it used to report 0 peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_saved_peer_is_counted_once_connected() {
+    let node2 = TestNode::new(44, 52311, 53311, false)
+        .await
+        .expect("Failed to create node2");
+    node2.start().await.expect("Failed to start node2");
+
+    // node1 saved node2 as a peer on an earlier run, so it redials node2 at
+    // startup. One dial, as when node B rejoined the testnet: with a second dial
+    // racing it, the loser's cleanup removed the peer and hid the bug.
+    let temp_dir = TempDir::new().unwrap();
+    let node1 = Node::new(NodeConfig {
+        port: 52301,
+        rpc_port: 53301,
+        http_api_port: 54301,
+        miner_address: Address([43; 20]),
+        data_dir: temp_dir.path().to_str().unwrap().to_string(),
+        enable_mining: false,
+        single_stream: true,
+        max_peers: 10,
+        ..Default::default()
+    })
+    .await;
+    let db = node1
+        .blockchain()
+        .read()
+        .await
+        .database()
+        .expect("node1 has a database");
+    db.insert_raw(format!("peer:{}", node2.p2p_addr()).into_bytes(), vec![])
+        .expect("save node2 as a peer");
+    node1.start().await.expect("Failed to start node1");
+
+    let network = node1.network_manager();
+    timeout(Duration::from_secs(30), async {
+        while network.open_connection_count().await == 0 {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("node1 dials node2");
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(network.peer_count(), 1, "node1 counts its saved peer once");
+    assert_eq!(node2.peer_count(), 1, "node2 counts node1 once");
+
+    let _ = node1.shutdown().await;
+    let _ = node2.shutdown().await;
+}
+
 // =============================================================================
 // Test 2: Block Propagation Across Network
 // =============================================================================
