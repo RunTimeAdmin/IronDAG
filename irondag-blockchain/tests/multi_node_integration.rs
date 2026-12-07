@@ -264,6 +264,52 @@ async fn test_three_node_network_formation() {
     let _ = node3.shutdown().await;
 }
 
+/// Both nodes dial each other at the same moment (a restart, or each listing the
+/// other as a peer). Each must end with one peer and one open connection. Before
+/// the fix one dial often failed, and some rounds kept both connections and
+/// counted the peer twice, so the race runs several times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_simultaneous_dial_keeps_one_connection() {
+    for round in 0..6u16 {
+        let p2p = 52101 + round * 20;
+        let node1 = TestNode::new(41, p2p, p2p + 1000, false)
+            .await
+            .expect("Failed to create node1");
+        let node2 = TestNode::new(42, p2p + 10, p2p + 1010, false)
+            .await
+            .expect("Failed to create node2");
+        node1.start().await.expect("Failed to start node1");
+        node2.start().await.expect("Failed to start node2");
+
+        let (one, two) = tokio::join!(
+            node1.connect_peer(node2.p2p_addr()),
+            node2.connect_peer(node1.p2p_addr())
+        );
+        one.unwrap_or_else(|e| panic!("round {round}: node1 dials node2: {e}"));
+        two.unwrap_or_else(|e| panic!("round {round}: node2 dials node1: {e}"));
+
+        // Long enough for a connection closed on one side to be seen closed on the
+        // other, which would leave that side with none.
+        sleep(Duration::from_secs(3)).await;
+        for (name, node) in [("node1", &node1), ("node2", &node2)] {
+            assert_eq!(
+                node.peer_count(),
+                1,
+                "round {round}: {name} counts its one peer once"
+            );
+            assert_eq!(
+                node.network_manager().open_connection_count().await,
+                1,
+                "round {round}: {name} keeps exactly one open connection"
+            );
+        }
+
+        let _ = node1.shutdown().await;
+        let _ = node2.shutdown().await;
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
 // =============================================================================
 // Test 2: Block Propagation Across Network
 // =============================================================================
