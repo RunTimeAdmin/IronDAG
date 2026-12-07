@@ -3730,12 +3730,6 @@ impl Blockchain {
         Some((block, tx, tx_idx))
     }
 
-    /// Get blocks from a specific index onwards (clones only the tail, not full chain)
-    pub fn get_blocks_from(&self, start_index: usize) -> Vec<Block> {
-        let blocks_data = self.blocks_read();
-        blocks_data.blocks[start_index..].to_vec()
-    }
-
     /// Get blocks from storage with block_number >= from_block, sorted by block_number, limited to count
     ///
     /// This is used by the sync server to serve historical blocks that may not be in the in-memory cache.
