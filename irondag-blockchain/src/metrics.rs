@@ -541,11 +541,6 @@ impl Metrics {
     // Fee Metrics
     // ========================================================================
 
-    /// Record fees burned (EIP-1559 style)
-    pub fn record_fees_burned(&self, amount: u128) {
-        self.total_fees_burned.inc_by(amount as f64);
-    }
-
     /// Record fees collected by miners
     pub fn record_fees_collected(&self, amount: u128) {
         self.total_fees_collected.inc_by(amount as f64);
@@ -558,4 +553,35 @@ pub type MetricsHandle = Arc<Mutex<Metrics>>;
 /// Create a metrics handle
 pub fn create_metrics(shard_count: usize) -> Result<MetricsHandle, prometheus::Error> {
     Ok(Arc::new(Mutex::new(Metrics::new(shard_count)?)))
+}
+
+/// Raise a counter to a running total kept elsewhere (the node's RPC and fee
+/// totals). Each scrape reads the full totals, so adding them every time would
+/// count everything before it again.
+pub fn raise_counter_to(counter: &Counter, total: f64) {
+    let missing = total - counter.get();
+    if missing > 0.0 {
+        counter.inc_by(missing);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_counter_follows_a_running_total_across_scrapes() {
+        let counter = Counter::new("scrapes_test", "test").unwrap();
+        raise_counter_to(&counter, 10.0);
+        raise_counter_to(&counter, 10.0);
+        assert_eq!(
+            counter.get(),
+            10.0,
+            "a scrape with no new requests adds nothing"
+        );
+        raise_counter_to(&counter, 25.0);
+        assert_eq!(counter.get(), 25.0);
+        raise_counter_to(&counter, 5.0);
+        assert_eq!(counter.get(), 25.0, "a counter never goes down");
+    }
 }

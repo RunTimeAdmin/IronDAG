@@ -998,10 +998,6 @@ impl Node {
             );
         }
 
-        // Get references for block broadcasting (needed regardless of mining)
-        let blockchain_broadcast = self.blockchain.clone();
-        let network_broadcast = self.network_manager.clone();
-
         // Show configured chain ID for clarity (helps debug MetaMask mismatches)
         info!(
             "Chain ID: {} (eth_chainId: 0x{:x})",
@@ -1051,34 +1047,8 @@ impl Node {
         self.return_reorged_transactions();
         self.sync_with_peers();
 
-        // Broadcast blocks when mined (disabled for minimal/testing nodes)
-        if self.config.enable_mining {
-            tokio::spawn(async move {
-                // Blocks added from now on. Starting at 0 sent a peer that was
-                // connected at startup the whole stored chain as gossip.
-                let mut last_block_count = blockchain_broadcast.read().await.get_block_count();
-                let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
-                loop {
-                    interval.tick().await;
-                    let bc = blockchain_broadcast.read().await;
-                    let current_count = bc.get_block_count();
-                    if current_count > last_block_count {
-                        // New blocks mined - broadcast them
-                        let new_blocks: Vec<_> = bc.get_blocks_from(last_block_count);
-                        drop(bc);
-
-                        for block in new_blocks {
-                            // is_own_block = true since these are blocks mined by this node
-                            if let Err(e) = network_broadcast.broadcast_block(&block, true).await {
-                                // Log error but don't fail - network errors are non-fatal
-                                warn!("Failed to broadcast block: {}", e);
-                            }
-                        }
-                        last_block_count = current_count;
-                    }
-                }
-            });
-        }
+        // Blocks this node mines are broadcast by the miner when they commit
+        // (`mining::process_blocks`); blocks from peers are relayed as they arrive.
 
         // Stats reporting loop (disabled for minimal/testing nodes)
         if self.config.enable_mining {
@@ -2061,18 +2031,22 @@ async fn start_rpc_server(
                     metrics_guard.update_block_height(block_height);
                     metrics_guard.update_transaction_pool_size(tx_count);
 
-                    // Update fee metrics
-                    metrics_guard.record_fees_burned(fees_burned);
-
-                    // Update RPC metrics (using direct counter values)
-                    metrics_guard
-                        .rpc_requests_total
-                        .with_label_values(&["all"])
-                        .inc_by(rpc_requests_total as f64);
-                    metrics_guard
-                        .rpc_errors_total
-                        .with_label_values(&["all", "all"])
-                        .inc_by(rpc_errors_total as f64);
+                    // Fee and RPC totals are kept by the chain and the RPC server;
+                    // bring the counters up to them.
+                    crate::metrics::raise_counter_to(
+                        &metrics_guard.total_fees_burned,
+                        fees_burned as f64,
+                    );
+                    crate::metrics::raise_counter_to(
+                        &metrics_guard.rpc_requests_total.with_label_values(&["all"]),
+                        rpc_requests_total as f64,
+                    );
+                    crate::metrics::raise_counter_to(
+                        &metrics_guard
+                            .rpc_errors_total
+                            .with_label_values(&["all", "all"]),
+                        rpc_errors_total as f64,
+                    );
 
                     metrics_guard.gather()
                 } else {
