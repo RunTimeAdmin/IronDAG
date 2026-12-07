@@ -274,6 +274,8 @@ Business Source License 1.1. See [LICENSE](LICENSE).
 
 Converts to Apache License 2.0 on April 1, 2030 (or four years after a version's first public release, if that comes first).
 
+The desktop app in `irondag-desktop/` is under the MIT License ([irondag-desktop/LICENSE](irondag-desktop/LICENSE)). It builds against the node crate, which stays under BUSL 1.1.
+
 **Copyright © 2024-2026 IronDAG**
 
 ---
