@@ -104,11 +104,12 @@ IronDAG uses **SputnikVM** (evm crate) with **Shanghai** fork configuration:
 
 - **Config**: `Config::shanghai()`
 - **EVM Revision**: Shanghai (supports PUSH0 opcode from EIP-3855)
-- **Precompiles**: Standard Ethereum precompiles
+- **Precompiles**: none registered yet. A call to 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) returns empty output instead of a result, so contracts that depend on them do not work. See D10 in the post-quantum threat model.
+- **Block context**: BASEFEE returns 1, COINBASE returns the zero address, PREVRANDAO returns 0, and BLOCKHASH looks up a DAG block number, so these differ from Ethereum.
 
 ### Supported Opcodes
 
-All Shanghai fork opcodes are supported, including:
+All Shanghai fork opcodes are implemented (block-context values differ, see above), including:
 
 | Opcode | Description |
 |--------|-------------|

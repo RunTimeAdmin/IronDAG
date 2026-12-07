@@ -90,7 +90,7 @@ GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
 
 #### Blue Score Calculation
 
-Blocks are classified as "blue" (selected) or "red" (not selected) based on their connectivity to previous blue blocks. K defaults to 4 (`--ghostdag-k`, range 1 to 64).
+Today a block is blue if any parent is blue, so in practice every block is blue; `consensus::kcluster` holds the k-cluster check planned for Fork 2 and is not used by consensus yet. `--ghostdag-k` (default 4, range 1 to 64) caps the parents a miner names; it is not the k-cluster parameter.
 
 ```
 Blue Score = max(blue scores of blue parents) + 1

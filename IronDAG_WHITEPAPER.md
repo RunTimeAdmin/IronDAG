@@ -4,18 +4,25 @@
 
 ## Executive Summary
 
+> **Status note (December 2026).** Parts of this whitepaper describe plans, not the code on the public testnet. Where it differs from the [README](README.md) status table, the README is current. Not true today:
+> - **GhostDAG:** ordering is GhostDAG-style (selected chain by work). There is no k-cluster rule yet, so every block is blue and late blocks are still paid. k-cluster colouring and no reward for red blocks are planned for Fork 2.
+> - **EVM:** SputnikVM with Shanghai opcodes, but no precompiles (0x01 to 0x09 return empty output), and BASEFEE, COINBASE, PREVRANDAO and BLOCKHASH differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
+> - **Signatures:** consensus accepts only ML-DSA-65 and SLH-DSA-SHA2-192s. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
+> - **Mining:** B3MemHash is not memory-hard and neither stream is ASIC-resistant (threat model D7).
+> - **Sharding:** off by default and not enabled in `irondagd`. The TPS figures below are not measured on the testnet.
+
 IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quantum cryptography and BraidCore mining architecture. Currently ready for testnet deployment, IronDAG integrates advanced features at the protocol level rather than as afterthoughts.
 
 **Websites**: [IRONDAG.network](https://irondag.network) | [IRONDAG.io](https://irondag.io) | [IRONDAG.xyz](https://irondag.xyz)
 
 **Key Differentiators:**
-- BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single GhostDAG consensus layer
+- BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered GhostDAG-style (k-cluster colouring planned for Fork 2)
 - Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-768), FIPS 204 (ML-DSA-65), FIPS 205 (SLH-DSA)
 - Verkle Trees for stateless validation
 - Rule-Based Fraud Detection & Forensics
 - MEV-Aware Transaction Ordering
 - Native Sharding with cross-shard support (160,000+ TPS with 10 shards)
-- Full EVM Compatibility
+- EVM via SputnikVM (Shanghai opcodes; no precompiles yet)
 
 ---
 
@@ -45,7 +52,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 
 1. **Inclusivity**: Multiple mining algorithms allow various hardware participation
 2. **Speed**: Two parallel streams (10 s and 5 s targets) keep blocks arriving frequently
-3. **Security**: Stream A provides Bitcoin-level security through ASIC resistance
+3. **Security**: both streams are proof of work; neither is ASIC-resistant today (D7)
 4. **Decentralization**: Two parallel streams prevent single-point centralization
 
 **Implementation**: `src/mining.rs` - Full BraidCore production code
@@ -64,20 +71,18 @@ IronDAG implements all three finalized NIST post-quantum cryptography standards 
 **Signature Schemes:**
 - **ML-DSA-65 (FIPS 204)** — Lattice-based digital signatures. Mandatory for block signing and the default account type. Consensus accepts no classical (ECDSA or Ed25519) transaction signatures.
 - **SLH-DSA-SHA2-192s (FIPS 205)** — Stateless hash-based signatures. Alternative account type for holders who want security resting only on hash functions, independent of lattice hardness.
-- **Ed25519** — Classical fallback for Ethereum wallet compatibility.
+- **Ed25519**: the account type still exists in the library, but consensus refuses Ed25519 transaction signatures.
 
 **Account Types:**
 
 ```rust
 PqAccount::new_dilithium3()   // ML-DSA-65 (FIPS 204) — recommended default
 PqAccount::new_sphincsplus()  // SLH-DSA-SHA2-192s (FIPS 205), hash-only trust
-PqAccount::new_ed25519()      // Ed25519 — Ethereum compatibility
+PqAccount::new_ed25519()      // Ed25519: library only, refused by consensus
 ```
 
 **Features:**
-- Dual-signature transactions (classical + PQ)
 - Account type auto-detection
-- Backward compatibility with Ethereum wallets
 
 **Implementation**: `src/pqc/accounts.rs`, `src/quic_transport.rs`
 
@@ -299,7 +304,7 @@ CrossShardTransaction {
 
 ### Ethereum Smart Contract Support
 
-IronDAG is fully EVM-compatible:
+IronDAG runs an EVM (SputnikVM, Shanghai opcodes). It is not fully EVM-compatible yet: no precompiles are registered, block-context opcodes differ from Ethereum, and transactions need a post-quantum signature. The list below is the target:
 
 **Supported:**
 - Solidity smart contracts
@@ -331,7 +336,7 @@ IronDAG_traceFunds(address)
 
 ### BlockDAG Architecture
 
-IronDAG uses GhostDAG for high throughput:
+IronDAG orders its BlockDAG GhostDAG-style. Today every block is blue; the k-cluster blue/red classification below is planned for Fork 2:
 
 **Features:**
 - Parallel block production
@@ -998,8 +1003,8 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 | **MEV Protection** | ✅ Built-in | 🟡 External | ❌ | ❌ | ✅ |
 | **Verkle Trees** | ✅ | 🟡 Planned | ❌ | ❌ | ❌ |
 | **Rule-Based Security** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
-| **DAG Consensus** | ✅ GhostDAG | ❌ | ❌ | ❌ | ✅ |
-| **EVM Compatible** | ✅ | ✅ | ❌ | ❌ | ❌ |
+| **DAG Consensus** | 🟡 GhostDAG-style (k-cluster in Fork 2) | ❌ | ❌ | ❌ | ✅ |
+| **EVM Compatible** | 🟡 No precompiles yet | ✅ | ❌ | ❌ | ❌ |
 | **Sharding** | ✅ Native | 🟡 Planned | ❌ | ✅ | ❌ |
 | **TPS** | 160,000+ (10 shards)<br>1.6M+ (100 shards) | 15-30 | 65,000 | 250 | 32,000+ |
 | **Block Time** | 5-10s | 12s | 0.4s | 20s | 1s |
@@ -1045,7 +1050,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 ### Phase 1: Core Implementation ✅
 - Core blockchain ✅
 - BraidCore mining ✅
-- GhostDAG consensus ✅
+- GhostDAG-style ordering ✅ (k-cluster colouring: Fork 2)
 - P2P networking ✅
 - Storage persistence ✅
 - Full RPC API (129+ methods) ✅
@@ -1271,7 +1276,7 @@ IronDAG is a Layer 1 blockchain that integrates:
 ✅ **Advanced State Management** - Verkle trees
 ✅ **Fair Transaction Ordering** - MEV protection
 ✅ **Horizontal Scaling** - Native sharding
-✅ **Full EVM Compatibility** - Ethereum ecosystem access
+🟡 **EVM** - SputnikVM, Shanghai opcodes; precompiles and block context not yet Ethereum-equal
 
 **IronDAG delivers post-quantum security with BraidCore mining architecture.**
 

@@ -666,7 +666,7 @@ pub fn get_block_reward(block_height: u64, stream: StreamType) -> u128 {
 2. **Stream C relies entirely on transaction fees**
 3. **Hardware requirements differ:**
    - Stream A: ASIC-optimized Blake3
-   - Stream B: CPU/GPU with memory-hard KHeavyHash
+   - Stream B: CPU/GPU with B3MemHash (not memory-hard, see D7)
    - Stream C: Any hardware (no PoW)
 
 **Rational Choice:**
