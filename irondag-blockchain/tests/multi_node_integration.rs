@@ -957,3 +957,85 @@ async fn test_unreachable_bootstrap_peer_does_not_delay_mining() {
     let _ = node.shutdown().await;
     assert!(mined.is_ok(), "no block mined within 30 s of startup");
 }
+
+/// A bootstrap peer that refuses every startup dial (it is restarting, or still
+/// holds this node's last connection until it times out) must be redialled until
+/// it answers. Before, it was never tried again and the node stayed isolated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_bootstrap_peer_refused_at_startup_is_redialled() {
+    irondag::quic_transport::init_crypto_provider();
+    let peer_addr: SocketAddr = "127.0.0.1:56211".parse().unwrap();
+
+    // Stand-in for the bootstrap peer: a QUIC listener that refuses every dial.
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let refuser = irondag::quic_transport::create_endpoint(peer_addr, &key, 30).unwrap();
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refusing = {
+        let (endpoint, refused) = (refuser.clone(), refused.clone());
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                incoming.refuse();
+                refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+    };
+
+    let temp_dir = TempDir::new().unwrap();
+    let config = NodeConfig {
+        port: 56201,
+        rpc_port: 57201,
+        http_api_port: 58201,
+        miner_address: Address([8; 20]),
+        data_dir: temp_dir.path().to_str().unwrap().to_string(),
+        enable_mining: false,
+        single_stream: true,
+        bootstrap_peers: vec![peer_addr.to_string()],
+        max_peers: 10,
+        ..Default::default()
+    };
+    let node = Node::new(config).await;
+    node.start().await.expect("Failed to start node");
+
+    // Wait until the startup attempts are over: dials were refused, then none
+    // came for 8 s, longer than any pause between startup attempts.
+    timeout(Duration::from_secs(90), async {
+        let mut seen = 0;
+        let mut quiet_since = tokio::time::Instant::now();
+        loop {
+            let now = refused.load(std::sync::atomic::Ordering::SeqCst);
+            if now != seen {
+                seen = now;
+                quiet_since = tokio::time::Instant::now();
+            } else if seen > 0 && quiet_since.elapsed() >= Duration::from_secs(8) {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the startup dials never stopped");
+    refusing.abort();
+    let _ = refusing.await;
+    refuser.close(0u32.into(), b"");
+    refuser.wait_idle().await;
+    drop(refuser);
+
+    // The real peer comes up on the same address.
+    let peer = TestNode::new(2, 56211, 57211, false)
+        .await
+        .expect("Failed to create bootstrap peer");
+    peer.start().await.expect("Failed to start bootstrap peer");
+
+    let connected = timeout(Duration::from_secs(40), async {
+        while node.network_manager().peer_count() == 0 {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    let _ = node.shutdown().await;
+    let _ = peer.shutdown().await;
+    assert!(
+        connected.is_ok(),
+        "the node never redialled its bootstrap peer after it came up"
+    );
+}
