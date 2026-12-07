@@ -2560,16 +2560,16 @@ impl NetworkManager {
                 )));
             }
 
-            for &peer_addr in &selected_peers {
-                // Send via the stored QUIC gossip stream
-                match write_gossip(
-                    &self.peer_gossip_streams,
-                    peer_addr,
-                    MSG_FRAME_PLAINTEXT,
-                    &data,
-                )
-                .await
-                {
+            // Send via the stored QUIC gossip streams, to all selected peers at once
+            for (peer_addr, result) in write_gossip_to_all(
+                &self.peer_gossip_streams,
+                &selected_peers,
+                MSG_FRAME_PLAINTEXT,
+                &data,
+            )
+            .await
+            {
+                match result {
                     Ok(true) => self.record_send_success(peer_addr).await,
                     Ok(false) => {}
                     Err(e) => {
@@ -2601,15 +2601,15 @@ impl NetworkManager {
                 return self.broadcast_full_block(block, &selected_peers).await;
             }
 
-            for &peer_addr in &selected_peers {
-                match write_gossip(
-                    &self.peer_gossip_streams,
-                    peer_addr,
-                    MSG_FRAME_PLAINTEXT,
-                    &data,
-                )
-                .await
-                {
+            for (peer_addr, result) in write_gossip_to_all(
+                &self.peer_gossip_streams,
+                &selected_peers,
+                MSG_FRAME_PLAINTEXT,
+                &data,
+            )
+            .await
+            {
+                match result {
                     Ok(true) => self.record_send_success(peer_addr).await,
                     Ok(false) => {}
                     Err(e) => {
@@ -2745,11 +2745,14 @@ impl NetworkManager {
         }
 
         // Send to selected peers only
-        for &peer_addr in &selected_peers {
+        // All selected peers at once, so a stalled peer does not hold up the rest.
+        let data = &data;
+        let sends = selected_peers.iter().map(|peer_addr| async move {
             debug!("[BROADCAST_TX] Attempting to send to peer: {}", peer_addr);
-
-            // Use send_to_peer which properly handles frame bytes
-            if let Err(e) = self.send_to_peer(&peer_addr, &data).await {
+            (*peer_addr, self.send_to_peer(peer_addr, data).await)
+        });
+        for (peer_addr, result) in futures::future::join_all(sends).await {
+            if let Err(e) = result {
                 warn!(
                     "[BROADCAST_TX] Failed to send transaction to {}: {}",
                     peer_addr, e
@@ -3158,15 +3161,15 @@ impl NetworkManager {
         }
 
         // Send to selected peers
-        for &peer_addr in &selected_peers {
-            match write_gossip(
-                &self.peer_gossip_streams,
-                peer_addr,
-                MSG_FRAME_PLAINTEXT,
-                &data,
-            )
-            .await
-            {
+        for (peer_addr, result) in write_gossip_to_all(
+            &self.peer_gossip_streams,
+            &selected_peers,
+            MSG_FRAME_PLAINTEXT,
+            &data,
+        )
+        .await
+        {
+            match result {
                 Ok(true) => self.record_send_success(peer_addr).await,
                 Ok(false) => {}
                 Err(e) => {
@@ -4126,6 +4129,32 @@ async fn write_gossip_within(
             ))
         }
     }
+}
+
+/// Write one frame to several peers at once. A stalled peer can take up to
+/// `GOSSIP_WRITE_TIMEOUT` to give up on; written one after another, every peer
+/// after it in the list waited that long too. Results are in `peers` order.
+async fn write_gossip_to_all(
+    streams: &Mutex<HashMap<SocketAddr, GossipStream>>,
+    peers: &[SocketAddr],
+    frame_byte: u8,
+    data: &[u8],
+) -> Vec<(SocketAddr, Result<bool, String>)> {
+    write_gossip_to_all_within(streams, peers, frame_byte, data, GOSSIP_WRITE_TIMEOUT).await
+}
+
+async fn write_gossip_to_all_within(
+    streams: &Mutex<HashMap<SocketAddr, GossipStream>>,
+    peers: &[SocketAddr],
+    frame_byte: u8,
+    data: &[u8],
+    timeout: std::time::Duration,
+) -> Vec<(SocketAddr, Result<bool, String>)> {
+    futures::future::join_all(peers.iter().map(|&addr| async move {
+        let result = write_gossip_within(streams, addr, frame_byte, data, timeout).await;
+        (addr, result)
+    }))
+    .await
 }
 
 /// Write one length-prefixed frame with the given frame byte.
@@ -5732,8 +5761,10 @@ async fn relay_block_to_peers(
     };
 
     // Send to selected peers using stored connections
-    for &peer_addr in &selected_peers {
-        match write_gossip(gossip_streams, peer_addr, MSG_FRAME_PLAINTEXT, &data).await {
+    for (peer_addr, result) in
+        write_gossip_to_all(gossip_streams, &selected_peers, MSG_FRAME_PLAINTEXT, &data).await
+    {
+        match result {
             Ok(true) => debug!(
                 "[RELAY] Block #{} relayed to {}",
                 block.header.block_number, peer_addr
@@ -5826,6 +5857,79 @@ mod tests {
             write_gossip(&streams, unknown, MSG_FRAME_PLAINTEXT, b"x").await,
             Ok(false)
         );
+    }
+
+    /// A peer that stops reading must not hold up gossip to the others: the healthy
+    /// peer after it in the list gets the whole frame before the stalled write
+    /// gives up. Written one peer after another, it waited out that timeout first.
+    #[tokio::test]
+    async fn test_gossip_to_all_does_not_wait_for_a_stalled_peer() {
+        use rand::rngs::OsRng;
+        crate::quic_transport::init_crypto_provider();
+        let key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let dialer = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let connect = |listener: &quinn::Endpoint| {
+            let peer = listener.local_addr().unwrap();
+            let connecting = dialer
+                .connect_with(
+                    crate::quic_transport::get_or_init_client_config(),
+                    peer,
+                    "irondag",
+                )
+                .unwrap();
+            let listener = listener.clone();
+            async move {
+                let accepting = async { listener.accept().await.unwrap().await.unwrap() };
+                let (dialed, accepted) = tokio::join!(connecting, accepting);
+                (peer, dialed.unwrap(), accepted)
+            }
+        };
+
+        // Stalled: never accepts the stream, so the 1.25 MB window fills.
+        let stalled_listener = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let (stalled, stalled_conn, _stalled_accepted) = connect(&stalled_listener).await;
+        // Healthy: reads the whole frame.
+        let healthy_listener = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let (healthy, healthy_conn, healthy_accepted) = connect(&healthy_listener).await;
+
+        let payload = vec![7u8; 4 * 1024 * 1024];
+        let streams: Mutex<HashMap<SocketAddr, GossipStream>> = Mutex::new(HashMap::from([
+            (
+                stalled,
+                Arc::new(Mutex::new(stalled_conn.open_uni().await.unwrap())),
+            ),
+            (
+                healthy,
+                Arc::new(Mutex::new(healthy_conn.open_uni().await.unwrap())),
+            ),
+        ]));
+
+        let timeout = std::time::Duration::from_secs(3);
+        let started = Instant::now();
+        let reader = tokio::spawn(async move {
+            let mut recv = healthy_accepted.accept_uni().await.unwrap();
+            let mut frame = vec![0u8; 4 + 1 + 4 * 1024 * 1024];
+            recv.read_exact(&mut frame).await.unwrap();
+            started.elapsed()
+        });
+        let results = write_gossip_to_all_within(
+            &streams,
+            &[stalled, healthy],
+            MSG_FRAME_PLAINTEXT,
+            &payload,
+            timeout,
+        )
+        .await;
+        let healthy_got_it_after = reader.await.unwrap();
+
+        assert!(
+            healthy_got_it_after < timeout,
+            "the healthy peer waited {healthy_got_it_after:?}, past the stalled write's {timeout:?}"
+        );
+        assert_eq!(results[0].0, stalled);
+        assert!(results[0].1.as_ref().unwrap_err().contains("timed out"));
+        assert_eq!(results[1], (healthy, Ok(true)));
     }
 
     /// The node keeps its ML-DSA identity across restarts, and a damaged key file
