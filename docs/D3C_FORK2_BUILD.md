@@ -13,7 +13,7 @@ Claims are marked **verified** (read in the code at `65696ff`), **reasoned** (fo
 - `consensus::kcluster::KCluster` implements both k-cluster conditions, stores anticone sizes per block as Kaspa does, and counts merge-set blues chosen earlier in the same pass (**verified**). It is used only by `examples/ghostdag_shadow.rs`. The shadow tool has never been run on live node data, so k is still unmeasured (**verified**: no results in the repo or the run logs).
 - Every executed block except genesis gets its full subsidy and coinbase fee share (`Blockchain::credit_coinbase`, **verified**).
 - `GhostDAG::get_tips` scans the whole blue and red set and asks storage for each block's children: O(n) sled reads per call (**verified**, `consensus/mod.rs:1007`). `CanonicalDag` already counts each block's children.
-- The P2P ALPN is `irondag/4` and the database version is 2; a node refuses a data dir with another version (**verified**, `quic_transport.rs:87`, `storage.rs:33`).
+- The P2P ALPN is `irondag/5` (D5-5; it was 4 when this plan was written) and the database version is 2; a node refuses a data dir with another version (**verified**, `quic_transport.rs:87`, `storage.rs:33`).
 
 ## 2. Goals and non-goals
 
@@ -93,7 +93,7 @@ The miner's "actual reward" log line (`mining.rs:2959`) assumes the block is pai
 - Covered by the header hash, the signing hash and the PoW preimage, like `cumulative_work`.
 - `validate_block_structure` and the sync variant refuse any other value. Genesis is built with 2, so its hash changes.
 - `hash_version` stays the PoW algorithm selector; the two bytes mean different things.
-- ALPN goes to `irondag/5`, so an old node fails at the handshake instead of sending blocks that are refused one by one. This is the "carry it in the P2P handshake" item from D3C.
+- ALPN goes to `irondag/6` (D5-5 took 5), so an old node fails at the handshake instead of sending blocks that are refused one by one. This is the "carry it in the P2P handshake" item from D3C.
 - `CURRENT_DB_VERSION` goes to 3, so an old data dir is refused at start with a clear message, as Fork 1 did.
 - The `GhostDAG` checkpoint no longer stores a blue set. Classification is rebuilt from stored blocks at start, as `CanonicalDag::new` already rebuilds work today.
 
@@ -117,7 +117,7 @@ One measurement caveat stays open from D3C: k counts blocks while weight counts 
 The genesis restart is the cheap moment for other breaking changes. Each stays its own PR:
 
 - **Binary encoding of `Hash` and `Address`.** They serialize as hex strings even in bincode. Branching on `is_human_readable()` keeps JSON as hex and stores each hash in 32 bytes instead of about 72, on disk and on the wire. Storage and wire break, so it rides the same DB version bump. Recommended.
-- **D5-5** (drop per-message Ed25519 signatures on gossip and sync, the Ed25519 node key and the TOFU maps). Wire break only. It can share the ALPN bump if it is ready; it should not hold Fork 2 back.
+- **D5-5** (drop per-message Ed25519 signatures on gossip and sync, the Ed25519 node key and the TOFU maps). Done ahead of Fork 2 with its own ALPN bump, `irondag/5`.
 
 ## 6. PR plan
 
@@ -125,7 +125,7 @@ The genesis restart is the cheap moment for other breaking changes. Each stays i
 |---|---|---|---|
 | 1 | Tip set in `CanonicalDag`; tips read from it; `GhostDAG.k` renamed `max_parents` | No | Normal rolling update |
 | 2 | Shadow tool reports check depth; first measurement written into D3C | No | None (offline) |
-| 3 | Classification in `CanonicalDag`, red by depth, blue work, colour through the order to `credit_coinbase`, `consensus_version`, ALPN 5, DB version 3, `GhostDAG` reads from `CanonicalDag`, checkpoint without blue set, tests | Yes | Genesis restart of both nodes together |
+| 3 | Classification in `CanonicalDag`, red by depth, blue work, colour through the order to `credit_coinbase`, `consensus_version`, ALPN 6, DB version 3, `GhostDAG` reads from `CanonicalDag`, checkpoint without blue set, tests | Yes | Genesis restart of both nodes together |
 | 4 | Binary `Hash` and `Address` encoding (optional) | Storage and wire | Same restart as PR 3 |
 
 PR 3 is large. If review needs it smaller, it splits into 3a (classification and work with k = unbounded, so every block stays blue and nothing visible changes, plus the `GhostDAG` delegation) and 3b (k set, red payout, version bytes). 3a can deploy without a restart only if the merge-set order change is left to 3b.

@@ -10,7 +10,7 @@
 - **Gossip** uses bidirectional streams with leading byte `0x01` (`STREAM_TYPE_GOSSIP`).
 - **Sync** uses separate bidirectional streams with leading byte `0x02` (`STREAM_TYPE_SYNC`), on any QUIC connection, inbound or outbound.
 - **Node authentication** (design item D5-2): the first stream of every connection has leading byte `0x04` (`STREAM_TYPE_AUTH`). Both nodes prove their ML-DSA-65 node key over a secret of this TLS session before anything else is accepted. The node ID is logged at startup (`Node ID: ...`) and for each peer (`Peer ... authenticated as node ...`). The key is `node_pq_key` in the data directory: back it up with the node, since a new key is a new node ID.
-- The ALPN is `irondag/4` (Fork 1). Older nodes fail the TLS handshake with newer ones. P2P TLS 1.3 accepts only the hybrid X25519MLKEM768 key exchange (D5-3): a peer that offers only classical groups fails the handshake, and there is no plaintext fallback.
+- The ALPN is `irondag/5` (D5-5: no per-message Ed25519 signatures; sync protocol version 3). Older nodes fail the TLS handshake with newer ones. P2P TLS 1.3 accepts only the hybrid X25519MLKEM768 key exchange (D5-3): a peer that offers only classical groups fails the handshake, and there is no plaintext fallback.
 
 Files of interest: `src/quic_transport.rs`, `src/network.rs` (`handle_connection_streams`, `handle_sync_stream`), `src/network/sync.rs` (`SyncClient::full_sync_quic`), `src/node/mod.rs` (`Node::sync_with_peers`).
 

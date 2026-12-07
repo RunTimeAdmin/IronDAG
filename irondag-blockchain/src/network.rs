@@ -10,7 +10,7 @@
 pub mod stun;
 pub mod sync;
 
-use crate::blockchain::{Block, Blockchain, PublicKey, Transaction};
+use crate::blockchain::{Block, Blockchain, Transaction};
 use crate::quic_transport::{STREAM_TYPE_GOSSIP, STREAM_TYPE_SYNC};
 use crate::types::Hash;
 use std::collections::HashSet;
@@ -277,7 +277,7 @@ pub struct PeerScore {
     pub invalid_blocks: u64,       // count of invalid blocks sent
     pub blocks_delivered: u64,     // count of valid blocks delivered
     pub invalid_txs: u64,          // count of invalid transactions sent
-    pub invalid_messages: u32,     // count of failed verify_message() or invalid messages
+    pub invalid_messages: u32,     // count of invalid messages (bad timestamp, malformed, etc.)
     // Latency measurement fields
     pub latency_ms: Option<u64>,         // measured RTT in milliseconds
     pub ping_sent_at: Option<Instant>,   // when last ping was sent
@@ -339,7 +339,7 @@ impl Default for PeerScore {
 
 // Rate limiting and reputation constants
 const MAX_MESSAGES_PER_MINUTE: u64 = 3000; // ~50 messages/sec per peer (increased for sync)
-const MAX_INVALID_MESSAGES: u32 = 5; // ban after 5 invalid messages (verify_message failure)
+const MAX_INVALID_MESSAGES: u32 = 5; // ban after 5 invalid messages
 const MAX_INVALID_BLOCKS: u64 = 3; // ban after 3 invalid blocks
 const MAX_INVALID_TXS: u64 = 50; // ban after 50 invalid txs
 const RATE_WINDOW_SECS: u64 = 60; // 1-minute rate window
@@ -469,7 +469,7 @@ impl PeerScore {
 
         // Final score: base + bonuses - penalties + adjustments
         // Clock drift penalty — peers with consistent timestamp drift lose reputation
-        // Accumulated from drift > 2 minutes in verify_message path
+        // Accumulated from drift > 2 minutes on received messages
         let drift_penalty = self.clock_drift_penalties.min(20.0); // cap at -20 points
         let score = block_score + delivery_bonus + latency_bonus + connection_bonus - tx_penalty
             + freshness_adjustment
@@ -695,7 +695,6 @@ enum PenaltyReason {
     Spam,
     Timeout,
     ProtocolViolation,
-    SignatureVerificationFailed,
     MalformedMessage,
 }
 
@@ -708,7 +707,6 @@ impl PenaltyReason {
             PenaltyReason::Spam => "spam",
             PenaltyReason::Timeout => "timeout",
             PenaltyReason::ProtocolViolation => "protocol_violation",
-            PenaltyReason::SignatureVerificationFailed => "signature_verification_failed",
             PenaltyReason::MalformedMessage => "malformed_message",
         }
     }
@@ -726,10 +724,8 @@ fn penalize_peer(
     // Increment the appropriate counter based on reason
     let reason_str = reason.as_str();
     match reason {
-        PenaltyReason::InvalidMessage
-        | PenaltyReason::SignatureVerificationFailed
-        | PenaltyReason::MalformedMessage => {
-            // Invalid message (verify_message failure, bad signature, etc.)
+        PenaltyReason::InvalidMessage | PenaltyReason::MalformedMessage => {
+            // Invalid message (timestamp out of range, malformed, etc.)
             score.invalid_messages = score.invalid_messages.saturating_add(1);
             if score.invalid_messages >= MAX_INVALID_MESSAGES {
                 score.offense_count = score.offense_count.saturating_add(1);
@@ -817,17 +813,40 @@ const MAX_ORPHAN_RESOLUTION_PASSES: usize = 50;
 /// exchange, D5-3); 0x01, the frame of the removed ML-KEM layer, is refused.
 const MSG_FRAME_PLAINTEXT: u8 = 0x00;
 
-/// Authenticated network message wrapper
+/// A network message with the sender's clock time.
+///
+/// Carries no signature: the QUIC connection it arrives on is the authentication
+/// (TLS 1.3 with hybrid ML-KEM key exchange, then the peer's ML-DSA-65 identity
+/// proof, D5-2). The timestamp feeds the receiver's clock-drift scoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthenticatedMessage {
+pub struct TimestampedMessage {
     /// The actual message payload
     pub message: NetworkMessage,
-    /// Ed25519 signature (64 bytes) - signs the serialized message
-    pub signature: Vec<u8>,
-    /// Ed25519 public key (32 bytes) - for signature verification
-    pub public_key: PublicKey,
-    /// Message timestamp (Unix epoch seconds) - prevents replay attacks
+    /// Sender's clock (Unix epoch seconds)
     pub timestamp: u64,
+}
+
+/// Wrap a message with this node's clock time.
+fn timestamped(message: NetworkMessage) -> TimestampedMessage {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    TimestampedMessage { message, timestamp }
+}
+
+/// Refuse a message whose timestamp is more than 5 minutes from this node's clock.
+fn check_message_time(msg: &TimestampedMessage) -> crate::error::BlockchainResult<()> {
+    let current_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if msg.timestamp > current_time + 300 || msg.timestamp < current_time.saturating_sub(300) {
+        return Err(crate::error::BlockchainError::Network(
+            "Message timestamp out of acceptable range".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Network message types
@@ -907,10 +926,6 @@ pub struct NetworkContext {
     pub listen_addr: SocketAddr,
     /// Running state flag
     pub is_running: Arc<RwLock<bool>>,
-    /// Ed25519 signing key for message authentication
-    pub signing_key: ed25519_dalek::SigningKey,
-    /// Node public key (derived from signing key)
-    pub node_public_key: PublicKey,
     /// Gossip streams for each peer
     pub gossip_streams: Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
     /// Orphan pool for out-of-order BlockDAG blocks
@@ -937,8 +952,6 @@ pub struct NetworkContext {
     pub last_block_received: Arc<RwLock<Instant>>,
     /// Local tip height
     pub local_tip_height: Arc<AtomicU64>,
-    /// Peer Ed25519 public keys
-    pub peer_public_keys: Arc<RwLock<HashMap<SocketAddr, PublicKey>>>,
     /// Peer advertised listen addresses
     pub peer_advertised_addrs: Arc<RwLock<HashMap<SocketAddr, String>>>,
     /// RequestPeers rate limiting
@@ -974,12 +987,6 @@ pub struct NetworkManager {
     /// Override for handshake (e.g. public IP:port). If set, used instead of listen_addr for advertising.
     advertise_addr: Option<String>,
     is_running: Arc<RwLock<bool>>,
-    /// Node's signing key for message authentication (32 bytes Ed25519 secret key)
-    #[allow(dead_code)]
-    node_secret_key: [u8; 32],
-    /// Node's public key (derived from secret key)
-    #[allow(dead_code)]
-    node_public_key: PublicKey,
     /// QUIC endpoint for P2P connections (set up during start())
     quic_endpoint: Arc<RwLock<Option<quinn::Endpoint>>>,
     /// Active QUIC connections (peer_addr -> connection)
@@ -988,8 +995,6 @@ pub struct NetworkManager {
     peer_gossip_streams: Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
     /// Shard manager for shard-aware block/transaction propagation
     shard_manager: Option<Arc<crate::sharding::ShardManager>>,
-    /// Ed25519 signing key for QUIC certificate generation
-    signing_key: ed25519_dalek::SigningKey,
     /// ML-DSA-65 node identity key, proven to every peer on connect (D5-1, D5-2)
     identity: Arc<crate::pqc::PqAccount>,
     // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
@@ -1025,8 +1030,6 @@ pub struct NetworkManager {
     /// Local tip height (block number) for peer divergence comparison
     local_tip_height: Arc<AtomicU64>,
 
-    /// Peer Ed25519 public keys for message signature verification (peer_addr -> public_key)
-    peer_public_keys: Arc<RwLock<HashMap<SocketAddr, PublicKey>>>,
     /// Node ID each connected peer proved on connect (peer_addr -> node ID, D5-2)
     peer_identities: Arc<RwLock<HashMap<SocketAddr, crate::quic_transport::NodeId>>>,
     /// Shutdown signal sender for graceful shutdown (watch channel)
@@ -1050,37 +1053,6 @@ pub struct NetworkManager {
     public_ip: Option<std::net::IpAddr>,
     /// Shared network context for handle_peer/process_message (bundled Arc state)
     ctx: Arc<NetworkContext>,
-}
-
-/// Loads the node identity key from `{data_dir}/node_key` or generates and saves a new one.
-pub fn load_or_generate_signing_key(data_dir: &str) -> [u8; 32] {
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    use std::path::Path;
-
-    let key_path = Path::new(data_dir).join("node_key");
-    if let Ok(bytes) = std::fs::read(&key_path) {
-        if bytes.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            info!("Loaded persisted node identity key from {:?}", key_path);
-            return arr;
-        }
-    }
-    let key = SigningKey::generate(&mut OsRng);
-    let bytes = key.to_bytes();
-    if let Err(e) = std::fs::write(&key_path, &bytes) {
-        warn!(
-            "Could not persist node identity key to {:?}: {}",
-            key_path, e
-        );
-    } else {
-        info!(
-            "Generated and saved new node identity key to {:?}",
-            key_path
-        );
-    }
-    bytes
 }
 
 /// Loads the node's ML-DSA-65 identity key (D5-1) from `{data_dir}/node_pq_key`, a
@@ -1129,7 +1101,7 @@ pub fn load_or_generate_node_identity(data_dir: &str) -> Result<crate::pqc::PqAc
 }
 
 impl NetworkManager {
-    /// Creates a new network manager, loading a persisted Ed25519 identity key or generating one.
+    /// Creates a new network manager, loading the persisted ML-DSA-65 identity key or generating one.
     ///
     /// # Arguments
     /// * `blockchain` - The blockchain instance to share with peers
@@ -1140,26 +1112,16 @@ impl NetworkManager {
         listen_addr: SocketAddr,
         data_dir: &str,
     ) -> Self {
-        let secret = load_or_generate_signing_key(data_dir);
-        use ed25519_dalek::SigningKey;
-        let signing_key = SigningKey::from_bytes(&secret);
         let identity = load_or_generate_node_identity(data_dir)
             .unwrap_or_else(|e| panic!("Cannot load the node identity key: {}", e));
-        Self::new_inner(blockchain, listen_addr, signing_key, identity)
+        Self::new_inner(blockchain, listen_addr, identity)
     }
 
-    /// Creates a new network manager with a freshly-generated Ed25519 identity key.
+    /// Creates a new network manager with a freshly generated ML-DSA-65 identity key.
     pub fn new(blockchain: Arc<RwLock<Blockchain>>, listen_addr: SocketAddr) -> Self {
-        // Generate a new Ed25519 keypair for node identity (single generation)
-        use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
-        let signing_key = SigningKey::generate(&mut OsRng);
-        info!("Generated new node identity key");
-
         Self::new_inner(
             blockchain,
             listen_addr,
-            signing_key,
             crate::pqc::PqAccount::new_dilithium3(),
         )
     }
@@ -1174,35 +1136,10 @@ impl NetworkManager {
         self.mining_manager = Some(mining_manager);
     }
 
-    /// Creates a network manager with an existing node identity.
-    ///
-    /// # Arguments
-    /// * `blockchain` - The blockchain instance to share with peers
-    /// * `listen_addr` - The local address to bind for P2P connections
-    /// * `secret_key` - The 32-byte Ed25519 secret key for signing messages
-    pub fn with_identity(
-        blockchain: Arc<RwLock<Blockchain>>,
-        listen_addr: SocketAddr,
-        secret_key: [u8; 32],
-    ) -> Self {
-        use ed25519_dalek::SigningKey;
-
-        // Derive signing key from provided secret key
-        let signing_key = SigningKey::from_bytes(&secret_key);
-
-        Self::new_inner(
-            blockchain,
-            listen_addr,
-            signing_key,
-            crate::pqc::PqAccount::new_dilithium3(),
-        )
-    }
-
-    /// Shared initialization logic for both `new()` and `with_identity()` constructors.
+    /// Shared initialization logic for the constructors.
     fn new_inner(
         blockchain: Arc<RwLock<Blockchain>>,
         listen_addr: SocketAddr,
-        signing_key: ed25519_dalek::SigningKey,
         identity: crate::pqc::PqAccount,
     ) -> Self {
         let identity = Arc::new(identity);
@@ -1210,8 +1147,6 @@ impl NetworkManager {
             "Node ID: {}",
             hex::encode(crate::quic_transport::node_id(identity.public_key()))
         );
-        let node_secret_key = signing_key.to_bytes();
-        let node_public_key = signing_key.verifying_key().to_bytes().to_vec();
 
         // Create shutdown signal channel (watch channel for graceful shutdown)
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -1233,7 +1168,6 @@ impl NetworkManager {
         let partition_start = Arc::new(RwLock::new(None));
         let last_block_received = Arc::new(RwLock::new(Instant::now()));
         let local_tip_height = Arc::new(AtomicU64::new(0));
-        let peer_public_keys = Arc::new(RwLock::new(HashMap::new()));
         let peer_identities = Arc::new(RwLock::new(HashMap::new()));
         let subnet_peer_counts = Arc::new(RwLock::new(HashMap::new()));
         let connection_types = Arc::new(RwLock::new(HashMap::new()));
@@ -1246,8 +1180,6 @@ impl NetworkManager {
             peer_count_atomic: peer_count_atomic.clone(),
             listen_addr,
             is_running: is_running.clone(),
-            signing_key: signing_key.clone(),
-            node_public_key: node_public_key.clone(),
             gossip_streams: peer_gossip_streams.clone(),
             orphan_pool: orphan_pool.clone(),
             mining_manager: None,
@@ -1261,7 +1193,6 @@ impl NetworkManager {
             partition_start: partition_start.clone(),
             last_block_received: last_block_received.clone(),
             local_tip_height: local_tip_height.clone(),
-            peer_public_keys: peer_public_keys.clone(),
             peer_advertised_addrs: peer_advertised_addrs.clone(),
             peer_request_peers_time: peer_request_peers_time.clone(),
             subnet_peer_counts: subnet_peer_counts.clone(),
@@ -1279,12 +1210,9 @@ impl NetworkManager {
             listen_addr,
             advertise_addr: None,
             is_running,
-            node_secret_key,
-            node_public_key,
             quic_endpoint: Arc::new(RwLock::new(None)),
             peer_quic_connections,
             peer_gossip_streams,
-            signing_key,
             identity,
             shard_manager: None,
             // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
@@ -1303,7 +1231,6 @@ impl NetworkManager {
             partition_start,
             last_block_received,
             local_tip_height,
-            peer_public_keys,
             peer_identities,
             shutdown_tx,
             shutdown_rx,
@@ -1378,137 +1305,6 @@ impl NetworkManager {
         self.shard_manager = Some(shard_manager);
     }
 
-    /// Sign a network message
-    fn sign_message(
-        &self,
-        message: NetworkMessage,
-    ) -> crate::error::BlockchainResult<AuthenticatedMessage> {
-        use bincode;
-        use ed25519_dalek::Signer;
-
-        // Serialize message for signing
-        let message_bytes = bincode::serialize(&message)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-
-        // Sign message with the cached signing key
-        let signing_key = &self.signing_key;
-        let verifying_key = signing_key.verifying_key();
-        let public_key_bytes: [u8; 32] = verifying_key.to_bytes();
-
-        // Compute timestamp BEFORE signing so it's included in signed payload
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        // Sign message bytes + timestamp together to prevent replay with altered timestamps
-        let mut signed_payload = message_bytes;
-        signed_payload.extend_from_slice(&timestamp.to_le_bytes());
-        let signature = signing_key.sign(&signed_payload);
-        let signature = signature.to_bytes().to_vec();
-        let public_key = public_key_bytes.to_vec();
-
-        Ok(AuthenticatedMessage {
-            message,
-            signature,
-            public_key,
-            timestamp,
-        })
-    }
-
-    /// Verify an authenticated message
-    ///
-    /// # Arguments
-    /// * `msg` - The authenticated message to verify
-    /// * `pinned_key` - Optional pinned public key for TOFU (Trust On First Use) verification.
-    ///   If provided, the message's public key must match exactly.
-    fn verify_message(
-        msg: &AuthenticatedMessage,
-        pinned_key: Option<&[u8; 32]>,
-    ) -> crate::error::BlockchainResult<()> {
-        use bincode;
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
-        // Check timestamp (prevent replay attacks - allow 5 minute window)
-        let current_time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        // Allow 5 minute clock skew
-        if msg.timestamp > current_time + 300 || msg.timestamp < current_time.saturating_sub(300) {
-            return Err(crate::error::BlockchainError::Network(
-                "Message timestamp out of acceptable range (possible replay attack)".to_string(),
-            ));
-        }
-
-        // Require valid signature on all messages (no unsigned messages allowed)
-        if msg.signature.is_empty() || msg.public_key.is_empty() {
-            return Err(crate::error::BlockchainError::Network(
-                "Message missing signature or public key - unsigned messages are not allowed"
-                    .to_string(),
-            ));
-        }
-
-        // Verify signature
-        if msg.signature.len() != 64 {
-            return Err(crate::error::BlockchainError::Network(
-                "Invalid signature length".to_string(),
-            ));
-        }
-
-        if msg.public_key.len() != 32 {
-            return Err(crate::error::BlockchainError::Network(
-                "Invalid public key length".to_string(),
-            ));
-        }
-
-        // Check key pin FIRST (TOFU - Trust On First Use)
-        if let Some(expected) = pinned_key {
-            if msg.public_key.as_slice() != expected.as_slice() {
-                return Err(crate::error::BlockchainError::Network(
-                    "Public key mismatch: peer key changed (possible MITM)".to_string(),
-                ));
-            }
-        }
-
-        // Parse public key
-        let pub_key_bytes: [u8; 32] = msg.public_key.as_slice().try_into().map_err(|_| {
-            crate::error::BlockchainError::Network("Invalid public key format".to_string())
-        })?;
-
-        let verifying_key = VerifyingKey::from_bytes(&pub_key_bytes).map_err(|_| {
-            crate::error::BlockchainError::Network("Invalid public key".to_string())
-        })?;
-
-        // Parse signature
-        let sig_bytes: [u8; 64] = msg.signature.as_slice().try_into().map_err(|_| {
-            crate::error::BlockchainError::Network("Invalid signature format".to_string())
-        })?;
-
-        let signature = Signature::try_from(&sig_bytes[..])
-            .map_err(|_| crate::error::BlockchainError::Network("Invalid signature".to_string()))?;
-
-        // Serialize message for verification
-        let message_bytes = bincode::serialize(&msg.message)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-
-        // Reconstruct the signed payload: message bytes + timestamp
-        let mut signed_payload = message_bytes;
-        signed_payload.extend_from_slice(&msg.timestamp.to_le_bytes());
-
-        // Verify signature
-        verifying_key
-            .verify(&signed_payload, &signature)
-            .map_err(|_| {
-                crate::error::BlockchainError::Network(
-                    "Message signature verification failed".to_string(),
-                )
-            })?;
-
-        Ok(())
-    }
-
     /// Get a QUIC connection for a peer (for sync operations)
     ///
     /// # Arguments
@@ -1522,27 +1318,6 @@ impl NetworkManager {
             .await
             .get(&peer_addr)
             .cloned()
-    }
-
-    /// Gets a peer's Ed25519 public key for signature verification (VULN-006)
-    ///
-    /// # Arguments
-    /// * `peer_addr` - The address of the peer to get public key for
-    ///
-    /// # Returns
-    /// The peer's public key as [u8; 32] if it exists, None otherwise
-    pub async fn get_peer_public_key(&self, peer_addr: SocketAddr) -> Option<[u8; 32]> {
-        let keys = self.peer_public_keys.read().await;
-        keys.get(&peer_addr).and_then(|pk| {
-            // PublicKey is a Vec<u8>, convert to [u8; 32]
-            if pk.len() == 32 {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(pk);
-                Some(arr)
-            } else {
-                None
-            }
-        })
     }
 
     /// This node's ID: the hash of its ML-DSA-65 identity key (D5-1).
@@ -1588,17 +1363,14 @@ impl NetworkManager {
         }
 
         // Create QUIC endpoint with TLS 1.3
-        let endpoint = crate::quic_transport::create_endpoint(
-            self.listen_addr,
-            &self.signing_key,
-            self.quic_idle_timeout_secs,
-        )
-        .map_err(|e| {
-            crate::error::BlockchainError::Network(format!(
-                "Failed to create QUIC endpoint on {}: {}",
-                self.listen_addr, e
-            ))
-        })?;
+        let endpoint =
+            crate::quic_transport::create_endpoint(self.listen_addr, self.quic_idle_timeout_secs)
+                .map_err(|e| {
+                crate::error::BlockchainError::Network(format!(
+                    "Failed to create QUIC endpoint on {}: {}",
+                    self.listen_addr, e
+                ))
+            })?;
 
         // Store endpoint in the struct
         *self.quic_endpoint.write().await = Some(endpoint.clone());
@@ -1646,13 +1418,8 @@ impl NetworkManager {
         let local_tip_height = self.local_tip_height.clone();
         // Advertise address for handshake
         let _advertise_addr = self.advertise_addr.clone();
-        // Peer public keys for signature verification
-        let peer_public_keys = self.peer_public_keys.clone();
         // Peer identities for TOFU tracking
         let peer_identities = self.peer_identities.clone();
-        // Node identity for signing messages
-        let signing_key = self.signing_key.clone();
-        let node_public_key = self.node_public_key.clone();
         // Peer exchange fields
         let peer_advertised_addrs = self.peer_advertised_addrs.clone();
         let peer_request_peers_time = self.peer_request_peers_time.clone();
@@ -1825,8 +1592,6 @@ impl NetworkManager {
                                     peer_count_atomic: peer_count_atomic.clone(),
                                     listen_addr,
                                     is_running: is_running.clone(),
-                                    signing_key: signing_key.clone(),
-                                    node_public_key: node_public_key.clone(),
                                     gossip_streams: gossip_streams.clone(),
                                     orphan_pool: orphan_pool.clone(),
                                     mining_manager: mining_manager.clone(),
@@ -1840,7 +1605,6 @@ impl NetworkManager {
                                     partition_start: partition_start.clone(),
                                     last_block_received: last_block_received.clone(),
                                     local_tip_height: local_tip_height.clone(),
-                                    peer_public_keys: peer_public_keys.clone(),
                                     peer_advertised_addrs: peer_advertised_addrs.clone(),
                                     peer_request_peers_time: peer_request_peers_time.clone(),
                                     subnet_peer_counts: subnet_peer_counts.clone(),
@@ -1896,8 +1660,6 @@ impl NetworkManager {
         let peer_scores = self.peer_scores.clone();
         let recent_request_peers = self.recent_request_peers.clone();
         let is_running = self.is_running.clone();
-        let signing_key = self.signing_key.clone();
-        let node_public_key = self.node_public_key.clone();
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(90)); // 90 seconds
@@ -2016,15 +1778,7 @@ impl NetworkManager {
                         };
 
                         let ping = NetworkMessage::Ping { nonce };
-                        // Sign message + timestamp, the payload verify_message checks
-                        let authenticated = match sign_message_with_key(
-                            ping,
-                            &signing_key.to_bytes(),
-                            &node_public_key,
-                        ) {
-                            Ok(a) => a,
-                            Err(_) => continue,
-                        };
+                        let authenticated = timestamped(ping);
                         if let Ok(data) = bincode::serialize(&authenticated) {
                             let _ = write_gossip(
                                 &peer_gossip_streams,
@@ -2056,16 +1810,7 @@ impl NetworkManager {
                     // Send RequestPeers to the selected peer
                     let request = NetworkMessage::RequestPeers;
 
-                    // Sign message + timestamp, the payload verify_message checks (the
-                    // message bytes alone failed verification at every peer)
-                    let authenticated = match sign_message_with_key(
-                        request,
-                        &signing_key.to_bytes(),
-                        &node_public_key,
-                    ) {
-                        Ok(a) => a,
-                        Err(_) => continue,
-                    };
+                    let authenticated = timestamped(request);
 
                     if let Ok(data) = bincode::serialize(&authenticated) {
                         if let Ok(true) = write_gossip(
@@ -2448,7 +2193,7 @@ impl NetworkManager {
             capabilities: LOCAL_CAPABILITIES,
         };
 
-        let authenticated = self.sign_message(handshake)?;
+        let authenticated = timestamped(handshake);
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
         // Protocol v2: Send with frame byte (0x00 = plaintext)
@@ -2480,19 +2225,17 @@ impl NetworkManager {
 
         // Send RequestPeers to discover more peers from this new connection
         let request_peers_msg = NetworkMessage::RequestPeers;
-        if let Ok(authenticated) = self.sign_message(request_peers_msg) {
-            if let Ok(data) = bincode::serialize(&authenticated) {
-                // Protocol v2: Send with frame byte (0x00 = plaintext)
-                let total_len = 1 + data.len();
-                if let Err(e) = send_stream.write_u32(total_len as u32).await {
-                    warn!("Failed to send RequestPeers length to {}: {}", addr, e);
-                } else if let Err(e) = send_stream.write_u8(MSG_FRAME_PLAINTEXT).await {
-                    warn!("Failed to send RequestPeers frame byte to {}: {}", addr, e);
-                } else if let Err(e) = send_stream.write_all(&data).await {
-                    warn!("Failed to send RequestPeers to {}: {}", addr, e);
-                } else {
-                    debug!("Sent RequestPeers to {}", addr);
-                }
+        if let Ok(data) = bincode::serialize(&timestamped(request_peers_msg)) {
+            // Protocol v2: Send with frame byte (0x00 = plaintext)
+            let total_len = 1 + data.len();
+            if let Err(e) = send_stream.write_u32(total_len as u32).await {
+                warn!("Failed to send RequestPeers length to {}: {}", addr, e);
+            } else if let Err(e) = send_stream.write_u8(MSG_FRAME_PLAINTEXT).await {
+                warn!("Failed to send RequestPeers frame byte to {}: {}", addr, e);
+            } else if let Err(e) = send_stream.write_all(&data).await {
+                warn!("Failed to send RequestPeers to {}: {}", addr, e);
+            } else {
+                debug!("Sent RequestPeers to {}", addr);
             }
         }
 
@@ -2622,7 +2365,7 @@ impl NetworkManager {
                 }
             };
 
-            let authenticated = self.sign_message(message)?;
+            let authenticated = timestamped(message);
             let data = bincode::serialize(&authenticated)
                 .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -2667,7 +2410,7 @@ impl NetworkManager {
             let compact_block = sync::CompactBlock::from_block(block, &mempool_hashes);
 
             let message = NetworkMessage::NewCompactBlock { compact_block };
-            let authenticated = self.sign_message(message)?;
+            let authenticated = timestamped(message);
             let data = bincode::serialize(&authenticated)
                 .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -2707,7 +2450,7 @@ impl NetworkManager {
         let message = NetworkMessage::NewBlock {
             block: block.clone(),
         };
-        let authenticated = self.sign_message(message)?;
+        let authenticated = timestamped(message);
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -2744,7 +2487,7 @@ impl NetworkManager {
             block: block.clone(),
             shard_id,
         };
-        let authenticated = self.sign_message(message)?;
+        let authenticated = timestamped(message);
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -2801,7 +2544,7 @@ impl NetworkManager {
         let message = NetworkMessage::NewTransaction {
             transaction: tx.clone(),
         };
-        let authenticated = self.sign_message(message)?;
+        let authenticated = timestamped(message);
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -2941,7 +2684,7 @@ impl NetworkManager {
 
         // Send authenticated ping message
         let ping = NetworkMessage::Ping { nonce };
-        let authenticated = self.sign_message(ping)?;
+        let authenticated = timestamped(ping);
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -3135,7 +2878,7 @@ impl NetworkManager {
         peer_addr: SocketAddr,
     ) -> crate::error::BlockchainResult<()> {
         let request = NetworkMessage::RequestPeers;
-        let authenticated = self.sign_message(request)?;
+        let authenticated = timestamped(request);
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -3231,7 +2974,7 @@ impl NetworkManager {
 
         // Create the compact block message
         let message = NetworkMessage::NewCompactBlock { compact_block };
-        let authenticated = self.sign_message(message)?;
+        let authenticated = timestamped(message);
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -3280,7 +3023,7 @@ impl NetworkManager {
             from_block,
             count,
         };
-        let authenticated = self.sign_message(request)?;
+        let authenticated = timestamped(request);
         let data = bincode::serialize(&authenticated)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
 
@@ -3381,7 +3124,6 @@ async fn handle_peer(
                     &ctx.subnet_peer_counts,
                     &ctx.quic_connections,
                     &ctx.gossip_streams,
-                    &ctx.peer_public_keys,
                     &ctx.peer_advertised_addrs,
                     &ctx.peer_request_peers_time,
                     &ctx.peer_exchange_lists,
@@ -3420,7 +3162,6 @@ async fn handle_peer(
                     &ctx.subnet_peer_counts,
                     &ctx.quic_connections,
                     &ctx.gossip_streams,
-                    &ctx.peer_public_keys,
                     &ctx.peer_advertised_addrs,
                     &ctx.peer_request_peers_time,
                     &ctx.peer_exchange_lists,
@@ -3458,7 +3199,6 @@ async fn handle_peer(
                     &ctx.subnet_peer_counts,
                     &ctx.quic_connections,
                     &ctx.gossip_streams,
-                    &ctx.peer_public_keys,
                     &ctx.peer_advertised_addrs,
                     &ctx.peer_request_peers_time,
                     &ctx.peer_exchange_lists,
@@ -3520,19 +3260,16 @@ async fn handle_peer(
         // Read message data
         match read_result {
             Ok(_) => {
-                // VULN-007: Only rate-limit known peers; allow TOFU-identified peers
-                // FIX: Softened check - if peer has TOFU identity (known public key), auto-register and allow
+                // VULN-007: Only rate-limit known peers. A peer with a registered QUIC
+                // connection proved its ML-DSA identity on connect (D5-2).
                 let is_known = ctx.peers.read().await.contains(&addr);
                 if !is_known {
-                    // Check for TOFU identity (peer has registered public key)
-                    let has_tofu_identity = ctx.peer_public_keys.read().await.contains_key(&addr);
-                    // Also check if peer has an active QUIC connection (authenticated via QUIC TLS)
-                    // This handles outbound connections where peer_identities is set but peer_public_keys isn't yet
                     let has_quic_connection = ctx.quic_connections.lock().await.contains_key(&addr);
-                    if has_tofu_identity || has_quic_connection {
-                        // Auto-register peer with TOFU identity or active QUIC connection
-                        info!("Auto-registering peer {} with TOFU identity (public_key={}, quic_conn={})",
-                              addr, has_tofu_identity, has_quic_connection);
+                    if has_quic_connection {
+                        info!(
+                            "Auto-registering peer {} with an authenticated connection",
+                            addr
+                        );
                         ctx.peers.write().await.insert(addr);
                         ctx.peer_scores
                             .write()
@@ -3543,7 +3280,7 @@ async fn handle_peer(
                             .fetch_add(1, std::sync::atomic::Ordering::Release);
                     } else {
                         warn!(
-                            "Message from unknown peer {} (no TOFU identity), rejecting",
+                            "Message from unknown peer {} (no authenticated connection), rejecting",
                             addr
                         );
                         continue; // Drop message from unknown peer
@@ -3568,31 +3305,14 @@ async fn handle_peer(
                     }
                 };
 
-                // Try to deserialize as authenticated message first
-                if let Ok(authenticated) =
-                    bincode::deserialize::<AuthenticatedMessage>(message_bytes)
+                if let Ok(authenticated) = bincode::deserialize::<TimestampedMessage>(message_bytes)
                 {
-                    // Look up pinned key for this peer (TOFU)
-                    let pinned_key: Option<[u8; 32]> = ctx
-                        .peer_public_keys
-                        .read()
-                        .await
-                        .get(&addr)
-                        .and_then(|k| k.as_slice().try_into().ok());
-
-                    // Verify message signature with key pinning
-                    if let Err(e) =
-                        NetworkManager::verify_message(&authenticated, pinned_key.as_ref())
-                    {
+                    if let Err(e) = check_message_time(&authenticated) {
                         warn!("Message verification failed from {}: {}", addr, e);
                         // BPR-008: Penalize peer for invalid message (may result in ban)
                         {
                             let mut scores = ctx.peer_scores.write().await;
-                            penalize_peer(
-                                &mut scores,
-                                &addr,
-                                PenaltyReason::SignatureVerificationFailed,
-                            );
+                            penalize_peer(&mut scores, &addr, PenaltyReason::InvalidMessage);
                             // Check if peer was banned
                             if let Some(score) = scores.get(&addr) {
                                 if score.is_banned() {
@@ -3605,7 +3325,6 @@ async fn handle_peer(
                                         &ctx.subnet_peer_counts,
                                         &ctx.quic_connections,
                                         &ctx.gossip_streams,
-                                        &ctx.peer_public_keys,
                                         &ctx.peer_advertised_addrs,
                                         &ctx.peer_request_peers_time,
                                         &ctx.peer_exchange_lists,
@@ -3664,20 +3383,6 @@ async fn handle_peer(
                         }
                     }
 
-                    // Check for peer public key change (possible MITM attack)
-                    {
-                        let mut keys = ctx.peer_public_keys.write().await;
-                        if let Some(existing_key) = keys.get(&addr) {
-                            if existing_key != &authenticated.public_key {
-                                error!("SECURITY WARNING: Peer {} public key changed unexpectedly! (possible MITM attack)", addr);
-                                // Log the key change but continue processing with the new key
-                                // The signature was verified, so the message is authentic from the new key holder
-                            }
-                        }
-                        // Store/update the peer's public key
-                        keys.insert(addr, authenticated.public_key.clone());
-                    }
-
                     // Process the verified message (this may need to write responses)
                     if let Err(e) = process_message_with_arc(
                         authenticated.message,
@@ -3699,8 +3404,6 @@ async fn handle_peer(
                         &ctx.partition_start,
                         &ctx.last_block_received,
                         &ctx.local_tip_height,
-                        ctx.signing_key.clone(),
-                        ctx.node_public_key.clone(),
                         &ctx.peer_advertised_addrs,
                         &ctx.peer_request_peers_time,
                         &ctx.peer_exchange_lists,
@@ -3734,7 +3437,6 @@ async fn handle_peer(
                                     &ctx.subnet_peer_counts,
                                     &ctx.quic_connections,
                                     &ctx.gossip_streams,
-                                    &ctx.peer_public_keys,
                                     &ctx.peer_advertised_addrs,
                                     &ctx.peer_request_peers_time,
                                     &ctx.peer_exchange_lists,
@@ -3760,7 +3462,6 @@ async fn handle_peer(
                     &ctx.subnet_peer_counts,
                     &ctx.quic_connections,
                     &ctx.gossip_streams,
-                    &ctx.peer_public_keys,
                     &ctx.peer_advertised_addrs,
                     &ctx.peer_request_peers_time,
                     &ctx.peer_exchange_lists,
@@ -3773,45 +3474,6 @@ async fn handle_peer(
             }
         }
     }
-}
-
-/// Sign a network message using provided secret key (standalone function version)
-/// Use this when you don't have access to `self` (NetworkManager)
-fn sign_message_with_key(
-    message: NetworkMessage,
-    node_secret_key: &[u8; 32],
-    _node_public_key: &PublicKey,
-) -> crate::error::BlockchainResult<AuthenticatedMessage> {
-    use ed25519_dalek::{Signer, SigningKey};
-
-    // Serialize message for signing
-    let message_bytes = bincode::serialize(&message)
-        .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-
-    // Sign message with the node's secret key
-    let signing_key = SigningKey::from_bytes(node_secret_key);
-    let verifying_key = signing_key.verifying_key();
-    let public_key_bytes: [u8; 32] = verifying_key.to_bytes();
-
-    // Compute timestamp BEFORE signing so it's included in signed payload
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    // Sign message bytes + timestamp together to prevent replay with altered timestamps
-    let mut signed_payload = message_bytes;
-    signed_payload.extend_from_slice(&timestamp.to_le_bytes());
-    let signature = signing_key.sign(&signed_payload);
-    let signature = signature.to_bytes().to_vec();
-    let public_key = public_key_bytes.to_vec();
-
-    Ok(AuthenticatedMessage {
-        message,
-        signature,
-        public_key,
-        timestamp,
-    })
 }
 
 /// Handle incoming streams opened by the peer
@@ -3860,11 +3522,8 @@ async fn handle_connection_streams(
                                     recv_stream,
                                     peer_addr,
                                     &ctx.gossip_streams,
-                                    &ctx.peer_public_keys,
                                     &ctx.peer_advertised_addrs,
                                     ctx.listen_addr,
-                                    ctx.signing_key.clone(),
-                                    ctx.node_public_key.clone(),
                                 )
                                 .await
                                 {
@@ -3896,7 +3555,6 @@ async fn handle_connection_streams(
                                             &ctx.subnet_peer_counts,
                                             &ctx.quic_connections,
                                             &ctx.gossip_streams,
-                                            &ctx.peer_public_keys,
                                             &ctx.peer_advertised_addrs,
                                             &ctx.peer_request_peers_time,
                                             &ctx.peer_exchange_lists,
@@ -3913,7 +3571,6 @@ async fn handle_connection_streams(
                                 debug!("Received sync stream from {}", peer_addr);
                                 // Handle sync request in a spawned task
                                 let blockchain_clone = ctx.blockchain.clone();
-                                let signing_key_clone = ctx.signing_key.clone();
                                 let peer_addr_clone = peer_addr;
                                 tokio::spawn(async move {
                                     if let Err(e) = handle_sync_stream(
@@ -3921,7 +3578,6 @@ async fn handle_connection_streams(
                                         &mut recv_stream,
                                         peer_addr_clone,
                                         blockchain_clone,
-                                        signing_key_clone,
                                     )
                                     .await
                                     {
@@ -3965,11 +3621,8 @@ async fn process_gossip_handshake(
     recv_stream: quinn::RecvStream,
     peer_addr: SocketAddr,
     gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
-    peer_public_keys: &Arc<RwLock<HashMap<SocketAddr, PublicKey>>>,
     peer_advertised_addrs: &Arc<RwLock<HashMap<SocketAddr, String>>>,
     listen_addr: SocketAddr,
-    signing_key: ed25519_dalek::SigningKey,
-    node_public_key: PublicKey,
 ) -> Result<(GossipStream, quinn::RecvStream), String> {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4023,22 +3676,12 @@ async fn process_gossip_handshake(
     {
         Ok(Ok(_)) => {
             // Deserialize and verify handshake
-            match bincode::deserialize::<AuthenticatedMessage>(&handshake_buf) {
+            match bincode::deserialize::<TimestampedMessage>(&handshake_buf) {
                 Ok(auth_msg) => {
                     debug!("Received handshake from inbound peer {}", peer_addr);
 
-                    // Verify signature before trusting the key (BUG-005 fix)
-                    NetworkManager::verify_message(&auth_msg, None)
-                        .map_err(|e| format!("Handshake signature invalid: {}", e))?;
-
-                    // Store peer's public key for message verification
-                    if auth_msg.public_key.len() == 32 {
-                        peer_public_keys
-                            .write()
-                            .await
-                            .insert(peer_addr, auth_msg.public_key.clone());
-                        debug!("Stored public key for peer {}", peer_addr);
-                    }
+                    check_message_time(&auth_msg)
+                        .map_err(|e| format!("Handshake refused: {}", e))?;
                     // Extract advertised address from handshake
                     if let NetworkMessage::Handshake {
                         listen_addr: peer_listen_addr,
@@ -4076,25 +3719,7 @@ async fn process_gossip_handshake(
         capabilities: LOCAL_CAPABILITIES,
     };
 
-    // Sign the handshake message with the cached signing key
-    use ed25519_dalek::Signer;
-    let message_bytes = bincode::serialize(&handshake)
-        .map_err(|e| format!("Failed to serialize handshake: {}", e))?;
-    // Compute timestamp BEFORE signing — verify_message reconstructs message+timestamp payload
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut signed_payload = message_bytes;
-    signed_payload.extend_from_slice(&timestamp.to_le_bytes());
-    let signature = signing_key.sign(&signed_payload);
-
-    let auth_msg = AuthenticatedMessage {
-        message: handshake,
-        signature: signature.to_bytes().to_vec(),
-        public_key: node_public_key,
-        timestamp,
-    };
+    let auth_msg = timestamped(handshake);
     let handshake_data = bincode::serialize(&auth_msg)
         .map_err(|e| format!("Failed to serialize handshake: {}", e))?;
 
@@ -4247,7 +3872,6 @@ async fn cleanup_peer_state_on_error(
     subnet_peer_counts: &Arc<RwLock<HashMap<[u8; 2], usize>>>,
     quic_connections: &Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
     gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
-    peer_public_keys: &Arc<RwLock<HashMap<SocketAddr, PublicKey>>>,
     peer_advertised_addrs: &Arc<RwLock<HashMap<SocketAddr, String>>>,
     peer_request_peers_time: &Arc<RwLock<HashMap<SocketAddr, Instant>>>,
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
@@ -4285,7 +3909,6 @@ async fn cleanup_peer_state_on_error(
     }
     connection_types.write().await.remove(&peer_addr);
     gossip_streams.lock().await.remove(&peer_addr);
-    peer_public_keys.write().await.remove(&peer_addr);
     peer_advertised_addrs.write().await.remove(&peer_addr);
     peer_request_peers_time.write().await.remove(&peer_addr);
     peer_exchange_lists.write().await.remove(&peer_addr);
@@ -4410,10 +4033,9 @@ async fn handle_sync_stream(
     recv_stream: &mut quinn::RecvStream,
     peer_addr: SocketAddr,
     blockchain: Arc<RwLock<Blockchain>>,
-    signing_key: ed25519_dalek::SigningKey,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use crate::network::sync::{
-        SignedSyncResponse, MAX_BLOCKS_PER_REQUEST, SYNC_MAGIC, SYNC_TIMEOUT_SECS, SYNC_VERSION,
+        MAX_BLOCKS_PER_REQUEST, SYNC_MAGIC, SYNC_TIMEOUT_SECS, SYNC_VERSION,
     };
     use std::time::Duration;
 
@@ -4434,7 +4056,7 @@ async fn handle_sync_stream(
     let version = header[8];
     let request_type = header[9];
 
-    // Only the signed (v2) protocol: tip and locator requests (D3b-5).
+    // Only the current protocol: tip and locator requests (D3b-5).
     if version != SYNC_VERSION {
         warn!("Unsupported sync version {} from {}", version, peer_addr);
         return Ok(());
@@ -4445,12 +4067,10 @@ async fn handle_sync_stream(
             // GetTip (D3b-5): the applied tip and its cumulative work.
             let tip = blockchain.read().await.sync_tip();
             let payload = crate::network::sync::encode_tip(tip);
-            let response = SignedSyncResponse::sign(payload, &signing_key.to_bytes());
-            let response_bytes = bincode::serialize(&response)?;
             send_stream
-                .write_all(&(response_bytes.len() as u32).to_le_bytes())
+                .write_all(&(payload.len() as u32).to_le_bytes())
                 .await?;
-            send_stream.write_all(&response_bytes).await?;
+            send_stream.write_all(&payload).await?;
             send_stream.flush().await?;
         }
         3 => {
@@ -4488,8 +4108,7 @@ async fn handle_sync_stream(
             let offset = usize::try_from(offset).unwrap_or(usize::MAX);
             let candidates = blockchain.read().await.blocks_after(&locator, offset, max);
 
-            // Keep the reply under the client's response limit, with room for the
-            // signature envelope.
+            // Keep the reply under the client's response limit, with some room spare.
             const BUDGET: u64 = crate::network::sync::MAX_SYNC_RESPONSE_SIZE - 64 * 1024;
             let mut blocks = Vec::with_capacity(candidates.len());
             let mut size = 8u64;
@@ -4511,12 +4130,10 @@ async fn handle_sync_stream(
             let mut payload = Vec::with_capacity(size as usize);
             payload.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
             payload.extend_from_slice(&bincode::serialize(&blocks)?);
-            let response = SignedSyncResponse::sign(payload, &signing_key.to_bytes());
-            let response_bytes = bincode::serialize(&response)?;
             send_stream
-                .write_all(&(response_bytes.len() as u32).to_le_bytes())
+                .write_all(&(payload.len() as u32).to_le_bytes())
                 .await?;
-            send_stream.write_all(&response_bytes).await?;
+            send_stream.write_all(&payload).await?;
             send_stream.flush().await?;
         }
         _ => {
@@ -4553,9 +4170,6 @@ async fn process_message_with_arc(
     partition_start: &Arc<RwLock<Option<Instant>>>,
     last_block_received: &Arc<RwLock<Instant>>,
     local_tip_height: &Arc<AtomicU64>,
-    // Node identity for signing messages
-    signing_key: ed25519_dalek::SigningKey,
-    node_public_key: PublicKey,
     // Peer exchange fields
     peer_advertised_addrs: &Arc<RwLock<HashMap<SocketAddr, String>>>,
     peer_request_peers_time: &Arc<RwLock<HashMap<SocketAddr, Instant>>>,
@@ -4584,8 +4198,6 @@ async fn process_message_with_arc(
         partition_start,
         last_block_received,
         local_tip_height,
-        signing_key,
-        node_public_key,
         peer_advertised_addrs,
         peer_request_peers_time,
         peer_exchange_lists,
@@ -4617,9 +4229,6 @@ async fn process_message(
     partition_start: &Arc<RwLock<Option<Instant>>>,
     last_block_received: &Arc<RwLock<Instant>>,
     local_tip_height: &Arc<AtomicU64>,
-    // Node identity for signing messages
-    signing_key: ed25519_dalek::SigningKey,
-    node_public_key: PublicKey,
     // Peer exchange fields
     peer_advertised_addrs: &Arc<RwLock<HashMap<SocketAddr, String>>>,
     peer_request_peers_time: &Arc<RwLock<HashMap<SocketAddr, Instant>>>,
@@ -4740,11 +4349,7 @@ async fn process_message(
                     let request = NetworkMessage::RequestMissingParents {
                         hashes: missing_parents,
                     };
-                    let data = bincode::serialize(&sign_message_with_key(
-                        request,
-                        &signing_key.to_bytes(),
-                        &node_public_key,
-                    )?)?;
+                    let data = bincode::serialize(&timestamped(request))?;
                     let _ = write_framed(&mut *send_stream.lock().await, &data).await;
                 }
                 // The direct parents may not be enough: the sender is on a branch
@@ -4819,8 +4424,6 @@ async fn process_message(
                             _gossip_streams,
                             block_seen,
                             mining_manager,
-                            &signing_key,
-                            &node_public_key,
                         )
                         .await;
                     }
@@ -4923,11 +4526,7 @@ async fn process_message(
                             let request = NetworkMessage::RequestMissingParents {
                                 hashes: missing_parents,
                             };
-                            let data = bincode::serialize(&sign_message_with_key(
-                                request,
-                                &signing_key.to_bytes(),
-                                &node_public_key,
-                            )?)?;
+                            let data = bincode::serialize(&timestamped(request))?;
                             let _ = write_framed(&mut *send_stream.lock().await, &data).await;
                         }
                         // As for a full block: sync from the sender (D3b-5).
@@ -4980,11 +4579,7 @@ async fn process_message(
                         short_ids: missing_short_ids,
                         nonce: compact_block.nonce,
                     };
-                    let data = bincode::serialize(&sign_message_with_key(
-                        request,
-                        &signing_key.to_bytes(),
-                        &node_public_key,
-                    )?)?;
+                    let data = bincode::serialize(&timestamped(request))?;
                     write_framed(&mut *send_stream.lock().await, &data)
                         .await
                         .map_err(crate::error::BlockchainError::Network)?;
@@ -5004,8 +4599,6 @@ async fn process_message(
                     _gossip_streams,
                     block_seen,
                     mining_manager,
-                    &signing_key,
-                    &node_public_key,
                 )
                 .await;
             }
@@ -5020,11 +4613,7 @@ async fn process_message(
                 let request = NetworkMessage::RequestBlocksByHash {
                     hashes: vec![block_hash],
                 };
-                let data = bincode::serialize(&sign_message_with_key(
-                    request,
-                    &signing_key.to_bytes(),
-                    &node_public_key,
-                )?)?;
+                let data = bincode::serialize(&timestamped(request))?;
                 write_framed(&mut *send_stream.lock().await, &data)
                     .await
                     .map_err(crate::error::BlockchainError::Network)?;
@@ -5110,9 +4699,7 @@ async fn process_message(
                 blocks.len()
             );
             let response = NetworkMessage::Blocks { blocks };
-            let node_secret_key = signing_key.to_bytes();
-            let authenticated =
-                sign_message_with_key(response, &node_secret_key, &node_public_key)?;
+            let authenticated = timestamped(response);
             let data = bincode::serialize(&authenticated)?;
 
             write_framed(&mut *send_stream.lock().await, &data)
@@ -5145,9 +4732,7 @@ async fn process_message(
             );
 
             let response = NetworkMessage::Blocks { blocks };
-            let node_secret_key = signing_key.to_bytes();
-            let authenticated =
-                sign_message_with_key(response, &node_secret_key, &node_public_key)?;
+            let authenticated = timestamped(response);
             let data = bincode::serialize(&authenticated)?;
 
             write_framed(&mut *send_stream.lock().await, &data)
@@ -5399,9 +4984,7 @@ async fn process_message(
         NetworkMessage::Ping { nonce } => {
             // Respond with authenticated Pong echoing the nonce back
             let response = NetworkMessage::Pong { nonce };
-            // Sign message + timestamp, the payload verify_message checks
-            let authenticated =
-                sign_message_with_key(response, &signing_key.to_bytes(), &node_public_key)?;
+            let authenticated = timestamped(response);
             let data = bincode::serialize(&authenticated)?;
             write_framed(&mut *send_stream.lock().await, &data)
                 .await
@@ -5580,9 +5163,7 @@ async fn process_message(
                 let response = NetworkMessage::Peers {
                     addresses: peer_list,
                 };
-                let node_secret_key = signing_key.to_bytes();
-                let authenticated =
-                    sign_message_with_key(response, &node_secret_key, &node_public_key)?;
+                let authenticated = timestamped(response);
                 let data = bincode::serialize(&authenticated)?;
                 write_framed(&mut *send_stream.lock().await, &data)
                     .await
@@ -5825,9 +5406,7 @@ async fn process_message(
                 block_hash,
                 transactions: found_txs,
             };
-            let node_secret_key = signing_key.to_bytes();
-            let authenticated =
-                sign_message_with_key(response, &node_secret_key, &node_public_key)?;
+            let authenticated = timestamped(response);
             let data = bincode::serialize(&authenticated)?;
             write_framed(&mut *send_stream.lock().await, &data)
                 .await
@@ -5854,11 +5433,7 @@ async fn process_message(
                 let request = NetworkMessage::RequestBlocksByHash {
                     hashes: vec![block_hash],
                 };
-                let data = bincode::serialize(&sign_message_with_key(
-                    request,
-                    &signing_key.to_bytes(),
-                    &node_public_key,
-                )?)?;
+                let data = bincode::serialize(&timestamped(request))?;
                 write_framed(&mut *send_stream.lock().await, &data)
                     .await
                     .map_err(crate::error::BlockchainError::Network)?;
@@ -5882,11 +5457,7 @@ async fn process_message(
                 let request = NetworkMessage::RequestBlocksByHash {
                     hashes: vec![block_hash],
                 };
-                let data = bincode::serialize(&sign_message_with_key(
-                    request,
-                    &signing_key.to_bytes(),
-                    &node_public_key,
-                )?)?;
+                let data = bincode::serialize(&timestamped(request))?;
                 write_framed(&mut *send_stream.lock().await, &data)
                     .await
                     .map_err(crate::error::BlockchainError::Network)?;
@@ -5909,8 +5480,6 @@ async fn relay_block_to_peers(
     gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
     _block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     mining_manager: Option<&Arc<crate::mining::MiningManager>>,
-    signing_key: &ed25519_dalek::SigningKey,
-    node_public_key: &PublicKey,
 ) {
     let peers_guard = peers.read().await;
     let peer_count = peers_guard.len();
@@ -5963,18 +5532,10 @@ async fn relay_block_to_peers(
         }
     };
 
-    // Sign the message before relaying
-    let node_secret_key = signing_key.to_bytes();
-    let data = match sign_message_with_key(message, &node_secret_key, node_public_key) {
-        Ok(authenticated) => match bincode::serialize(&authenticated) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!("[RELAY] Failed to serialize authenticated message: {}", e);
-                return;
-            }
-        },
+    let data = match bincode::serialize(&timestamped(message)) {
+        Ok(d) => d,
         Err(e) => {
-            warn!("[RELAY] Failed to sign message: {}", e);
+            warn!("[RELAY] Failed to serialize message: {}", e);
             return;
         }
     };
@@ -6051,12 +5612,10 @@ mod tests {
     /// timeout, and that peer's stream is dropped. A peer with no stream is `Ok(false)`.
     #[tokio::test]
     async fn test_gossip_to_a_peer_that_stops_reading_gives_up() {
-        use rand::rngs::OsRng;
         crate::quic_transport::init_crypto_provider();
-        let key = ed25519_dalek::SigningKey::generate(&mut OsRng);
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let dialer = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
-        let listener = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let dialer = crate::quic_transport::create_endpoint(any, 30).unwrap();
+        let listener = crate::quic_transport::create_endpoint(any, 30).unwrap();
         let peer = listener.local_addr().unwrap();
         let connecting = dialer
             .connect_with(
@@ -6112,11 +5671,9 @@ mod tests {
     /// gives up. Written one peer after another, it waited out that timeout first.
     #[tokio::test]
     async fn test_gossip_to_all_does_not_wait_for_a_stalled_peer() {
-        use rand::rngs::OsRng;
         crate::quic_transport::init_crypto_provider();
-        let key = ed25519_dalek::SigningKey::generate(&mut OsRng);
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let dialer = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let dialer = crate::quic_transport::create_endpoint(any, 30).unwrap();
         let connect = |listener: &quinn::Endpoint| {
             let peer = listener.local_addr().unwrap();
             let connecting = dialer
@@ -6135,10 +5692,10 @@ mod tests {
         };
 
         // Stalled: never accepts the stream, so the 1.25 MB window fills.
-        let stalled_listener = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let stalled_listener = crate::quic_transport::create_endpoint(any, 30).unwrap();
         let (stalled, stalled_conn, _stalled_accepted) = connect(&stalled_listener).await;
         // Healthy: reads the whole frame.
-        let healthy_listener = crate::quic_transport::create_endpoint(any, &key, 30).unwrap();
+        let healthy_listener = crate::quic_transport::create_endpoint(any, 30).unwrap();
         let (healthy, healthy_conn, healthy_accepted) = connect(&healthy_listener).await;
 
         let payload = vec![7u8; 4 * 1024 * 1024];
@@ -6274,41 +5831,21 @@ mod tests {
         assert_eq!(MSG_FRAME_PLAINTEXT, 0x00);
     }
 
-    /// Every gossip message must be signed over message bytes plus timestamp, the payload
-    /// verify_message checks. RequestPeers, the connect-time block request (since
-    /// removed), Ping and Pong were signed over the message bytes alone, so peers
-    /// rejected and penalized them.
+    /// Messages carry no signature (the connection authenticates the peer, D5-2),
+    /// only the sender's clock. A timestamp more than 5 minutes off is refused.
     #[test]
-    fn test_signed_gossip_messages_verify() {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let public_key = key.verifying_key().to_bytes().to_vec();
-        let pinned = key.verifying_key().to_bytes();
-        for message in [
-            NetworkMessage::RequestPeers,
-            NetworkMessage::RequestMissingParents {
-                hashes: vec![Hash([1u8; 32])],
-            },
-            NetworkMessage::Ping { nonce: 9 },
-            NetworkMessage::Pong { nonce: 9 },
-        ] {
-            let signed = sign_message_with_key(message, &key.to_bytes(), &public_key).unwrap();
-            assert!(NetworkManager::verify_message(&signed, Some(&pinned)).is_ok());
-        }
-
-        // The old hand-written signing (message bytes only) does not verify.
-        use ed25519_dalek::Signer;
-        let message = NetworkMessage::RequestPeers;
+    fn test_message_timestamp_window() {
+        let mut message = timestamped(NetworkMessage::Ping { nonce: 9 });
+        assert!(check_message_time(&message).is_ok());
         let bytes = bincode::serialize(&message).unwrap();
-        let unsigned_timestamp = AuthenticatedMessage {
-            message,
-            signature: key.sign(&bytes).to_bytes().to_vec(),
-            public_key,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        };
-        assert!(NetworkManager::verify_message(&unsigned_timestamp, Some(&pinned)).is_err());
+        let decoded: TimestampedMessage = bincode::deserialize(&bytes).unwrap();
+        assert!(matches!(decoded.message, NetworkMessage::Ping { nonce: 9 }));
+
+        let now = message.timestamp;
+        message.timestamp = now + 301;
+        assert!(check_message_time(&message).is_err());
+        message.timestamp = now - 301;
+        assert!(check_message_time(&message).is_err());
     }
 
     // Tests for global peer limit constant

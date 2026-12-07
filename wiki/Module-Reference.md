@@ -507,7 +507,7 @@ Node identity, longevity tracking, and scheduled protocol upgrades.
 
 **Location**: `src/network.rs`, `src/network/`, `src/quic_transport.rs`
 
-Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768 key exchange only, no plaintext fallback). Peers are authenticated with ML-DSA-65 node keys on the first stream of each connection (type 0x04, ALPN `irondag/4`). Gossip and sync messages are also signed per message with an Ed25519 node key.
+Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768 key exchange only, no plaintext fallback). Peers are authenticated with ML-DSA-65 node keys on the first stream of each connection (type 0x04, ALPN `irondag/5`). Gossip and sync messages carry no signatures of their own (D5-5).
 
 #### Features
 

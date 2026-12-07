@@ -277,21 +277,21 @@ impl OrphanPool {
 //
 // SECURITY FEATURES:
 // 1. Block integrity validation - PoW and hash verification before acceptance
-// 2. Response signing - Ed25519 signatures on sync responses
+// 2. Authentication - sync runs on the peer's QUIC connection: TLS 1.3 with
+//    hybrid ML-KEM key exchange, and the ML-DSA-65 identity proof (D5-2)
 // 3. Rate limiting - Max requests per second per IP
 // 4. Connection timeout - Prevents slow-loris attacks
 // 5. Size limits - DoS protection against oversized responses
 //
-// Protocol format (v2 - authenticated):
+// Protocol format (v3):
 // - Magic: "MSHWSYNC" (8 bytes)
-// - Version: u8 (2 = authenticated)
-// - Request type: u8 (0=GetHeight, 1=GetBlocks)
+// - Version: u8 (3)
+// - Request type: u8 (2=GetTip, 3=GetBlocksAfter)
 // - Payload: varies by request type
 //
-// Response format (authenticated):
+// Response format:
+// - Length: u32 little-endian
 // - Data payload
-// - Signature (64 bytes Ed25519)
-// - Public key (32 bytes)
 
 use async_trait::async_trait;
 use std::time::Duration;
@@ -302,8 +302,9 @@ const STREAM_TYPE_SYNC: u8 = 0x02;
 
 /// Sync protocol magic bytes
 pub const SYNC_MAGIC: &[u8; 8] = b"MSHWSYNC";
-/// Sync protocol version (2 = authenticated)
-pub const SYNC_VERSION: u8 = 2;
+/// Sync protocol version. 3 drops v2's Ed25519 response signatures: the
+/// connection already authenticates the peer (D5-2).
+pub const SYNC_VERSION: u8 = 3;
 /// Maximum sync response size (5MB pre-auth limit to prevent memory exhaustion)
 pub const MAX_SYNC_RESPONSE_SIZE: u64 = 5 * 1024 * 1024;
 /// Sync timeout in seconds (2 minutes for large block transfers)
@@ -326,7 +327,6 @@ pub trait SyncTransportOps: Send + Sync {
     /// The peer's applied tip and its cumulative work (D3b-5).
     async fn get_peer_tip(
         &self,
-        expected_pubkey: &[u8; 32],
     ) -> Result<Option<(Hash, u128)>, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Blocks of the peer's applied order after the newest block both selected
@@ -336,7 +336,6 @@ pub trait SyncTransportOps: Send + Sync {
         locator: &[Hash],
         offset: u64,
         max: u32,
-        expected_pubkey: &[u8; 32],
     ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Get a description of the peer for logging purposes.
@@ -347,13 +346,12 @@ pub trait SyncTransportOps: Send + Sync {
 }
 
 impl<'a> QuicTransport<'a> {
-    /// Send one signed (v2) sync request and return the verified response payload.
-    async fn signed_request(
+    /// Send one sync request and return the response payload.
+    async fn request(
         &self,
         request_type: SyncRequestType,
         body: &[u8],
         max_response: u64,
-        expected_pubkey: &[u8; 32],
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
         let (mut send_stream, mut recv_stream) =
             tokio::time::timeout(Duration::from_secs(10), self.connection.open_bi()).await??;
@@ -382,11 +380,7 @@ impl<'a> QuicTransport<'a> {
             recv_stream.read_exact(&mut response_bytes),
         )
         .await??;
-        let response: SignedSyncResponse = bincode::deserialize(&response_bytes)?;
-        if !response.verify(expected_pubkey) {
-            return Err("Invalid signature on sync response - possible MITM attack".into());
-        }
-        Ok(response.data)
+        Ok(response_bytes)
     }
 }
 
@@ -405,11 +399,8 @@ impl<'a> QuicTransport<'a> {
 impl<'a> SyncTransportOps for QuicTransport<'a> {
     async fn get_peer_tip(
         &self,
-        expected_pubkey: &[u8; 32],
     ) -> Result<Option<(Hash, u128)>, Box<dyn std::error::Error + Send + Sync>> {
-        let data = self
-            .signed_request(SyncRequestType::GetTip, &[], 1024, expected_pubkey)
-            .await?;
+        let data = self.request(SyncRequestType::GetTip, &[], 1024).await?;
         Ok(decode_tip(&data)?)
     }
 
@@ -418,15 +409,13 @@ impl<'a> SyncTransportOps for QuicTransport<'a> {
         locator: &[Hash],
         offset: u64,
         max: u32,
-        expected_pubkey: &[u8; 32],
     ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>> {
         let body = encode_blocks_after(locator, offset, max);
         let data = self
-            .signed_request(
+            .request(
                 SyncRequestType::GetBlocksAfter,
                 &body,
                 MAX_SYNC_RESPONSE_SIZE,
-                expected_pubkey,
             )
             .await?;
         if data.len() < 8 {
@@ -469,10 +458,10 @@ impl<'a> SyncTransportOps for QuicTransport<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum SyncRequestType {
     // 0 and 1 were the number-based GetHeight and GetBlocks, removed in D3b-5.
-    /// The peer's applied tip and its cumulative work (D3b-5). Signed only.
+    /// The peer's applied tip and its cumulative work (D3b-5).
     GetTip = 2,
     /// Blocks of the peer's applied order after the newest block both selected
-    /// chains share, found from a locator (D3b-5). Signed only.
+    /// chains share, found from a locator (D3b-5).
     GetBlocksAfter = 3,
 }
 
@@ -565,107 +554,10 @@ pub fn decode_blocks_after(locator_len: u32, rest: &[u8]) -> Result<(Vec<Hash>, 
     Ok((locator, offset, max))
 }
 
-/// Signed sync response
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SignedSyncResponse {
-    /// Response data (serialized)
-    pub data: Vec<u8>,
-    /// Ed25519 signature over data (64 bytes)
-    pub signature: Vec<u8>,
-    /// Signer's public key (32 bytes)
-    pub public_key: Vec<u8>,
-    /// Timestamp (Unix epoch) - for replay protection
-    pub timestamp: u64,
-}
-
-impl SignedSyncResponse {
-    /// Create and sign a response
-    pub fn sign(data: Vec<u8>, secret_key: &[u8; 32]) -> Self {
-        use ed25519_dalek::{Signer, SigningKey};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        // Sign: data || timestamp
-        let mut to_sign = data.clone();
-        to_sign.extend_from_slice(&timestamp.to_le_bytes());
-
-        let signing_key = SigningKey::from_bytes(secret_key);
-        let signature = signing_key.sign(&to_sign);
-        let public_key = signing_key.verifying_key().to_bytes();
-
-        Self {
-            data,
-            signature: signature.to_bytes().to_vec(),
-            public_key: public_key.to_vec(),
-            timestamp,
-        }
-    }
-
-    /// Verify signature and check timestamp freshness
-    /// SECURITY: The expected_pubkey parameter pins the peer's identity to prevent
-    /// self-signing attacks where an attacker could sign with their own key.
-    pub fn verify(&self, expected_pubkey: &[u8; 32]) -> bool {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        // SECURITY: First check that the response's public key matches the expected peer key
-        // This prevents an attacker from self-signing with their own key
-        if self.public_key.len() != 32 || self.public_key.as_slice() != expected_pubkey.as_slice() {
-            warn!("Public key mismatch in signed response - possible MITM attack");
-            return false;
-        }
-
-        // Check timestamp freshness (must be within 5 minutes)
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        if self.timestamp > now + 300 || self.timestamp < now.saturating_sub(300) {
-            warn!(
-                timestamp = self.timestamp,
-                now = now,
-                "Response timestamp out of range"
-            );
-            return false;
-        }
-
-        // Convert public key Vec to array
-        let Ok(pk_array): Result<[u8; 32], _> = self.public_key.clone().try_into() else {
-            warn!(key_len = self.public_key.len(), "Invalid public key length");
-            return false;
-        };
-
-        // Verify signature
-        let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_array) else {
-            warn!("Invalid public key");
-            return false;
-        };
-
-        // Convert signature Vec to array
-        let Ok(sig_array): Result<[u8; 64], _> = self.signature.clone().try_into() else {
-            warn!(sig_len = self.signature.len(), "Invalid signature length");
-            return false;
-        };
-
-        let signature = Signature::from_bytes(&sig_array);
-
-        // Reconstruct signed data: data || timestamp
-        let mut to_verify = self.data.clone();
-        to_verify.extend_from_slice(&self.timestamp.to_le_bytes());
-
-        verifying_key.verify(&to_verify, &signature).is_ok()
-    }
-}
-
 /// Sync client - connects to peer's sync port to download blocks
 ///
 /// SECURITY:
-/// - Uses authenticated protocol (v2) with Ed25519 signed responses
+/// - Runs on the peer's authenticated QUIC connection (D5-2)
 /// - Validates block integrity (hash, PoW) before accepting
 /// - Connection timeout protection
 /// - Size limits on responses
@@ -685,7 +577,6 @@ impl SyncClient {
         transport: &dyn SyncTransportOps,
         blockchain: Arc<tokio::sync::RwLock<crate::blockchain::Blockchain>>,
         mining_manager: Option<Arc<crate::mining::MiningManager>>,
-        expected_pubkey: &[u8; 32],
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
         let peer_desc = transport.peer_description();
 
@@ -706,7 +597,7 @@ impl SyncClient {
         // its applied tip is a block this node lacks and the peer claims more work
         // for it. The claim is not trusted: blocks are added only if they validate,
         // and state moves to the peer's branch only if it really has more work.
-        let Some((peer_tip, peer_work)) = transport.get_peer_tip(expected_pubkey).await? else {
+        let Some((peer_tip, peer_work)) = transport.get_peer_tip().await? else {
             return Ok(0);
         };
         let (our_work, locator) = {
@@ -756,12 +647,7 @@ impl SyncClient {
         let mut offset = 0u64;
         for _ in 0..MAX_PAGES {
             let blocks = transport
-                .download_blocks_after(
-                    &locator,
-                    offset,
-                    MAX_BLOCKS_PER_REQUEST as u32,
-                    expected_pubkey,
-                )
+                .download_blocks_after(&locator, offset, MAX_BLOCKS_PER_REQUEST as u32)
                 .await?;
             if blocks.is_empty() {
                 break;
@@ -807,10 +693,9 @@ impl SyncClient {
         connection: &quinn::Connection,
         blockchain: Arc<tokio::sync::RwLock<crate::blockchain::Blockchain>>,
         mining_manager: Option<Arc<crate::mining::MiningManager>>,
-        expected_pubkey: &[u8; 32],
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
         let transport = QuicTransport::new(connection);
-        Self::full_sync_impl(&transport, blockchain, mining_manager, expected_pubkey).await
+        Self::full_sync_impl(&transport, blockchain, mining_manager).await
     }
 }
 

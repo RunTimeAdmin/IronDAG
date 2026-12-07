@@ -444,7 +444,7 @@ the zero-knowledge circuits.
 
 - **Sharding**: Placeholder framework — all transactions execute on shard 0
 - **DAG Finality**: No BFT finality gadget; deep reorgs possible with sufficient hashrate
-- **PQ Crypto**: P2P TLS uses the hybrid X25519MLKEM768 key exchange, but gossip and sync messages still carry per-message Ed25519 signatures (to be removed in D5-5)
+- **PQ Crypto**: P2P TLS uses the hybrid X25519MLKEM768 key exchange and ML-DSA-65 peer authentication; gossip and sync messages carry no Ed25519 signatures (D5-5). Peer pinning (D5-4) is open
 - **EVM Revision**: SputnikVM 0.41 with `Config::shanghai()`; PUSH0 (EIP-3855) verified; other Shanghai/Cancun changes untested
 
 ---

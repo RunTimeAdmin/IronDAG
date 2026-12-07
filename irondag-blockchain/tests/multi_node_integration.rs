@@ -1064,8 +1064,7 @@ async fn test_bootstrap_peer_refused_at_startup_is_redialled() {
     let peer_addr: SocketAddr = "127.0.0.1:56211".parse().unwrap();
 
     // Stand-in for the bootstrap peer: a QUIC listener that refuses every dial.
-    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-    let refuser = irondag::quic_transport::create_endpoint(peer_addr, &key, 30).unwrap();
+    let refuser = irondag::quic_transport::create_endpoint(peer_addr, 30).unwrap();
     let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let refusing = {
         let (endpoint, refused) = (refuser.clone(), refused.clone());
