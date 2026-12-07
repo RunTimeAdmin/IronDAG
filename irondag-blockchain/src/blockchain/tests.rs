@@ -295,7 +295,9 @@ mod tests {
     // BLOCK VALIDATION HARDENING TESTS
     // ============================================================================
 
-    use crate::blockchain::{MAX_TIMESTAMP_DRIFT, MAX_TRANSACTIONS_PER_BLOCK, MIN_TIMESTAMP};
+    use crate::blockchain::{
+        MAX_BLOCK_SIZE, MAX_TIMESTAMP_DRIFT, MAX_TRANSACTIONS_PER_BLOCK, MIN_TIMESTAMP,
+    };
     use crate::error::BlockValidationError;
 
     #[test]
@@ -1188,6 +1190,37 @@ mod tests {
             err,
             BlockValidationError::MaxTransactionsExceeded { .. }
         ));
+    }
+
+    /// The size limit is checked on the exact serialized size: a block of
+    /// MAX_BLOCK_SIZE bytes passes and one byte more is refused.
+    #[test]
+    fn test_block_size_limit_uses_the_serialized_size() {
+        let blockchain = Blockchain::new();
+        let header = BlockHeader::new(
+            vec![[1u8; 32].into()],
+            1,
+            StreamType::StreamA,
+            4,
+            1_000_000_000,
+        );
+        let mut tx = Transaction::new([1u8; 20], [2u8; 20], 1, 1, 0);
+        let base = bincode::serialize(&Block::new(header.clone(), vec![tx.clone()]))
+            .unwrap()
+            .len();
+        tx.data = vec![0u8; MAX_BLOCK_SIZE - base];
+        let at_limit = Block::new(header.clone(), vec![tx.clone()]);
+        assert_eq!(bincode::serialize(&at_limit).unwrap().len(), MAX_BLOCK_SIZE);
+        assert!(blockchain.validate_block_limits(&at_limit).is_ok());
+
+        tx.data.push(0);
+        let over = Block::new(header, vec![tx]);
+        match blockchain.validate_block_limits(&over) {
+            Err(BlockValidationError::BlockSizeExceeded { size, max }) => {
+                assert_eq!((size, max), (MAX_BLOCK_SIZE + 1, MAX_BLOCK_SIZE));
+            }
+            other => panic!("expected BlockSizeExceeded, got {:?}", other),
+        }
     }
 
     #[test]
@@ -2535,6 +2568,62 @@ mod tests {
             );
             assert_eq!(chain.get_balance(RECEIVER), 0);
             assert!(chain.get_transaction_by_hash(&tx.hash).is_none());
+        }
+
+        /// The transaction count and the stored-blocks check read cheap sources and
+        /// still give the right answers, before and after a restart. A transaction
+        /// counts once, when applied: the side block's copy of it does not count.
+        #[test]
+        fn test_counts_and_storage_check_across_a_restart() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let alice = address_of(&ALICE);
+            let tx = transfer(&ALICE, RECEIVER, 100, 0);
+            let a1 = block_with_work(vec![genesis.hash], 1, 10, vec![tx.clone()]);
+            let side = block_with_work(vec![genesis.hash], 1, 5, vec![tx.clone()]);
+            {
+                let empty = Arc::new(Database::open(dir.path().join("empty")).unwrap());
+                assert!(!Blockchain::with_storage(empty)
+                    .unwrap()
+                    .has_blocks_in_storage());
+            }
+            {
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                chain.set_balance(alice, 10 * FEE).unwrap();
+                block_on(chain.add_block(a1.clone())).unwrap();
+                block_on(chain.add_block(side.clone())).unwrap();
+                assert!(chain.has_blocks_in_storage());
+                assert_eq!(chain.transaction_count(), 1);
+                let db = chain.database().unwrap();
+                let store = BlockStore::new(&db);
+                for block in [&genesis, &a1, &side] {
+                    assert!(store.get(&block.hash).unwrap().is_some());
+                }
+            }
+
+            let chain = Blockchain::with_storage(reopen(dir.path())).unwrap();
+            assert!(chain.has_blocks_in_storage());
+            assert_eq!(chain.get_block_count(), 3);
+            assert_eq!(chain.transaction_count(), 1);
+        }
+
+        /// GhostDAG writes blocks only to its own database. When that is not the
+        /// chain's database, the chain still writes each block itself.
+        #[test]
+        fn test_block_is_stored_when_ghostdag_uses_another_database() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let other = Arc::new(Database::open(dir.path().join("other")).unwrap());
+            let mut ghostdag = crate::consensus::GhostDAG::with_database(other);
+            ghostdag.add_block(&genesis).unwrap();
+            chain.set_ghostdag(Arc::new(tokio::sync::RwLock::new(ghostdag)));
+
+            let a1 = block_on_top(genesis.hash, 1, vec![]);
+            block_on(chain.add_block(a1.clone())).unwrap();
+            let db = chain.database().unwrap();
+            let store = BlockStore::new(&db);
+            assert!(store.get(&a1.hash).unwrap().is_some());
         }
 
         /// A call that reverts does not reject the block: the sender pays the fee, the

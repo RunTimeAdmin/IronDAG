@@ -981,6 +981,11 @@ impl GhostDAG {
     /// Get block by hash
     ///
     /// Returns block from storage (hot cache or disk).
+    /// Whether `add_block` writes the block itself to `database`.
+    pub fn stores_blocks_in(&self, database: &Arc<crate::storage::Database>) -> bool {
+        self.storage.uses_database(database)
+    }
+
     pub fn get_block(&self, hash: &Hash) -> crate::error::BlockchainResult<Option<Block>> {
         self.storage.get_block(hash)
     }

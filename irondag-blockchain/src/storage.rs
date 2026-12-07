@@ -815,6 +815,36 @@ impl<'a> BlockStore<'a> {
         self.get_all_blocks_paginated(0, usize::MAX)
     }
 
+    /// Whether the store holds at least one block, in any of the formats
+    /// `get_all_blocks` reads. Stops at the first block found.
+    pub fn has_any_block(&self) -> crate::error::BlockchainResult<bool> {
+        let is_block = |value: &[u8]| bincode::deserialize::<Block>(value).is_ok();
+        let prefix = make_prefix(key_prefix::BLOCK);
+        if self
+            .db
+            .scan_prefix_bytes(&prefix)
+            .any(|(_, v)| is_block(&v))
+        {
+            return Ok(true);
+        }
+        if self
+            .db
+            .scan_prefix_bytes(&[legacy_prefix::BLOCK])
+            .any(|(_, v)| is_block(&v))
+        {
+            return Ok(true);
+        }
+        for result in self.db.db.iter() {
+            let (key, value) = result.map_err(|e| {
+                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
+            })?;
+            if key.len() == 32 && is_block(&value) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Get all blocks with pagination support using optimized prefix scanning
     ///
     /// # Arguments
