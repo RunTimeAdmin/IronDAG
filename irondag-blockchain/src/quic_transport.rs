@@ -246,7 +246,50 @@ fn generate_self_signed_cert(
     Ok((cert_chain, key))
 }
 
-/// Create a QUIC endpoint configured for P2P communication
+/// Key for QUIC stateless resets (RFC 9000 section 10.3), derived from the node's
+/// identity seed so it survives restarts. A restarted node then answers packets on
+/// a connection its previous process held with a reset the peer accepts, and the
+/// peer drops that connection at once instead of after the idle timeout.
+pub fn stateless_reset_key(identity_seed: &[u8]) -> [u8; 32] {
+    blake3::derive_key("IronDAG 2026-12-08 QUIC stateless reset key", identity_seed)
+}
+
+/// Key for quinn's connection ID check, from the reset key. quinn answers only
+/// packets whose connection ID passes this check with a reset, so the key must also
+/// survive restarts.
+fn connection_id_key(reset_key: &[u8; 32]) -> u64 {
+    let key = blake3::derive_key("IronDAG 2026-12-08 QUIC connection ID key", reset_key);
+    u64::from_le_bytes(key[..8].try_into().expect("8 bytes"))
+}
+
+/// Keyed BLAKE3 as the HMAC quinn signs reset tokens with.
+struct StatelessResetKey([u8; 32]);
+
+impl quinn::crypto::HmacKey for StatelessResetKey {
+    fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
+        let tag = blake3::keyed_hash(&self.0, data);
+        signature_out.copy_from_slice(&tag.as_bytes()[..signature_out.len()]);
+    }
+
+    fn signature_len(&self) -> usize {
+        blake3::OUT_LEN
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
+        let signature: [u8; blake3::OUT_LEN] = signature
+            .try_into()
+            .map_err(|_| quinn::crypto::CryptoError)?;
+        // blake3::Hash compares in constant time.
+        if blake3::keyed_hash(&self.0, data) == signature {
+            Ok(())
+        } else {
+            Err(quinn::crypto::CryptoError)
+        }
+    }
+}
+
+/// Create a QUIC endpoint configured for P2P communication, with a random
+/// stateless reset key (see `create_endpoint_with_reset_key`).
 ///
 /// # Arguments
 /// * `listen_addr` - The socket address to bind the endpoint to
@@ -260,6 +303,33 @@ fn generate_self_signed_cert(
 pub fn create_endpoint(
     listen_addr: SocketAddr,
     idle_timeout_secs: u64,
+) -> Result<Endpoint, Box<dyn std::error::Error>> {
+    build_endpoint(
+        listen_addr,
+        idle_timeout_secs,
+        quinn::EndpointConfig::default(),
+    )
+}
+
+/// `create_endpoint` with the stateless reset key from `stateless_reset_key`, so
+/// peers learn of a restart from the first packet they send to the old process.
+pub fn create_endpoint_with_reset_key(
+    listen_addr: SocketAddr,
+    idle_timeout_secs: u64,
+    reset_key: [u8; 32],
+) -> Result<Endpoint, Box<dyn std::error::Error>> {
+    let mut endpoint_config = quinn::EndpointConfig::new(Arc::new(StatelessResetKey(reset_key)));
+    let cid_key = connection_id_key(&reset_key);
+    endpoint_config.cid_generator(move || {
+        Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(cid_key))
+    });
+    build_endpoint(listen_addr, idle_timeout_secs, endpoint_config)
+}
+
+fn build_endpoint(
+    listen_addr: SocketAddr,
+    idle_timeout_secs: u64,
+    endpoint_config: quinn::EndpointConfig,
 ) -> Result<Endpoint, Box<dyn std::error::Error>> {
     let (cert_chain, key) = generate_self_signed_cert()?;
 
@@ -292,13 +362,8 @@ pub fn create_endpoint(
         .ok_or("No async runtime found. Ensure this is called from within a Tokio runtime.")?;
 
     // Create endpoint with server capabilities using the pre-bound socket
-    let endpoint = Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(quinn_server_config),
-        socket,
-        runtime,
-    )
-    .map_err(|e| format!("Failed to create QUIC endpoint: {}", e))?;
+    let endpoint = Endpoint::new(endpoint_config, Some(quinn_server_config), socket, runtime)
+        .map_err(|e| format!("Failed to create QUIC endpoint: {}", e))?;
 
     // Note: In quinn 0.11, we set default client config separately
     // The endpoint is created with server config, and client config is used per-connection
@@ -538,6 +603,24 @@ mod tests {
         assert_eq!(STREAM_TYPE_GOSSIP, 0x01);
         assert_eq!(STREAM_TYPE_SYNC, 0x02);
         assert_eq!(STREAM_TYPE_AUTH, 0x04);
+    }
+
+    /// The reset key follows the identity seed, so a restarted node signs the
+    /// tokens its previous process issued; the tag check rejects a wrong tag.
+    #[test]
+    fn test_stateless_reset_key_survives_restart() {
+        use quinn::crypto::HmacKey;
+        let seed = [7u8; 32];
+        assert_eq!(stateless_reset_key(&seed), stateless_reset_key(&seed));
+        assert_ne!(stateless_reset_key(&seed), stateless_reset_key(&[8u8; 32]));
+
+        let key = StatelessResetKey(stateless_reset_key(&seed));
+        let mut tag = vec![0u8; key.signature_len()];
+        key.sign(b"connection id", &mut tag);
+        assert!(key.verify(b"connection id", &tag).is_ok());
+        tag[0] ^= 1;
+        assert!(key.verify(b"connection id", &tag).is_err());
+        assert!(key.verify(b"connection id", &tag[..16]).is_err());
     }
 
     #[tokio::test]

@@ -361,6 +361,153 @@ async fn test_saved_peer_is_counted_once_connected() {
     let _ = node2.shutdown().await;
 }
 
+/// Node config for the restart test: no mining, ports derived from `port`.
+fn restart_test_config(port: u16, data_dir: &std::path::Path, miner: u8) -> NodeConfig {
+    NodeConfig {
+        port,
+        rpc_port: port + 1000,
+        http_api_port: port + 2000,
+        miner_address: Address([miner; 20]),
+        data_dir: data_dir.to_str().unwrap().to_string(),
+        enable_mining: false,
+        single_stream: true,
+        max_peers: 10,
+        ..Default::default()
+    }
+}
+
+/// A node that crashes leaves its peer holding the old connection, which looks
+/// open until the 30 s idle timeout. When the peer has the lower node ID and
+/// dialled, it keeps that connection over the restarted node's dial
+/// (`keep_new_connection`). The restarted node, with the same identity and so the
+/// same stateless reset key, must reset the stale connection so the two reconnect
+/// within seconds. On testnet10 this took about 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_restarted_peer_reconnects_past_stale_connection() {
+    // Two identities. The survivor gets the lower node ID and dials, so its
+    // connection is the one `keep_new_connection` keeps.
+    let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let ids: Vec<_> = dirs
+        .iter()
+        .map(|dir| {
+            let identity =
+                irondag::network::load_or_generate_node_identity(dir.path().to_str().unwrap())
+                    .unwrap();
+            irondag::quic_transport::node_id(identity.public_key())
+        })
+        .collect();
+    let (survivor_dir, crashing_dir) = if ids[0] < ids[1] {
+        (&dirs[0], &dirs[1])
+    } else {
+        (&dirs[1], &dirs[0])
+    };
+    let survivor_addr: SocketAddr = "127.0.0.1:52401".parse().unwrap();
+    let restarted_addr: SocketAddr = "127.0.0.1:52411".parse().unwrap();
+
+    // The first run lives on its own runtime, so it can crash: shutting that
+    // runtime down stops every task without closing a connection.
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (crash_tx, crash_rx) = tokio::sync::oneshot::channel::<()>();
+    let first_dir = crashing_dir.path().to_path_buf();
+    let first_run = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let node = runtime.block_on(async move {
+            let node = Node::new(restart_test_config(52411, &first_dir, 46)).await;
+            node.start().await.expect("first run starts");
+            let _ = started_tx.send(());
+            let _ = crash_rx.await;
+            node
+        });
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        // Free the port; nothing is left to send a close.
+        let cleanup = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        cleanup.block_on(async move { drop(node) });
+    });
+
+    let survivor = Node::new(restart_test_config(52401, survivor_dir.path(), 45)).await;
+    survivor.start().await.expect("survivor starts");
+    started_rx.await.expect("first run started");
+    survivor
+        .connect_peer(restarted_addr)
+        .await
+        .expect("survivor dials the first run");
+    let survivor_network = survivor.network_manager();
+    assert_eq!(survivor_network.open_connection_count().await, 1);
+
+    crash_tx.send(()).unwrap();
+    tokio::task::spawn_blocking(move || first_run.join())
+        .await
+        .unwrap()
+        .expect("first run crashes cleanly");
+    assert_eq!(
+        survivor_network.open_connection_count().await,
+        1,
+        "the survivor still holds the dead connection"
+    );
+
+    // Restart with the same identity and port.
+    let second_dir = TempDir::new().unwrap();
+    std::fs::copy(
+        crashing_dir.path().join("node_pq_key"),
+        second_dir.path().join("node_pq_key"),
+    )
+    .unwrap();
+    let restarted = Node::new(restart_test_config(52411, second_dir.path(), 46)).await;
+    restarted.start().await.expect("restart starts");
+    let restarted_network = restarted.network_manager();
+    let dialled_at = std::time::Instant::now();
+    // Refused while the survivor keeps the stale connection; the survivor redials.
+    let _ = restarted.connect_peer(survivor_addr).await;
+
+    let reconnected = timeout(Duration::from_secs(5), async {
+        loop {
+            if survivor_network.open_connection_count().await == 1
+                && restarted_network.open_connection_count().await == 1
+                && survivor_network.peer_count() == 1
+                && restarted_network.peer_count() == 1
+            {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        reconnected.is_ok(),
+        "no reconnect within 5 s of the restarted node's dial (survivor {} open, restarted {} open)",
+        survivor_network.open_connection_count().await,
+        restarted_network.open_connection_count().await,
+    );
+    println!(
+        "Reconnected {:?} after the restarted node dialled",
+        dialled_at.elapsed()
+    );
+
+    // Stays connected once the old connection's cleanup has run.
+    sleep(Duration::from_secs(2)).await;
+    for (name, network) in [
+        ("survivor", &survivor_network),
+        ("restarted", &restarted_network),
+    ] {
+        assert_eq!(
+            network.open_connection_count().await,
+            1,
+            "{name} keeps one open connection"
+        );
+        assert_eq!(network.peer_count(), 1, "{name} counts its one peer once");
+    }
+
+    let _ = restarted.shutdown().await;
+    let _ = survivor.shutdown().await;
+}
+
 // =============================================================================
 // Test 2: Block Propagation Across Network
 // =============================================================================
