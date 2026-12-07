@@ -26,10 +26,9 @@ use tracing::{debug, info, warn};
 /// CRITICAL: This struct is stateless regarding block data.
 /// All block data comes from `storage` to prevent double-booking memory.
 pub struct GhostDAG {
-    // DAG security parameter K (max parents per block, tips selection)
-    // Controls tradeoff between parallelism and convergence speed
-    // Higher K = more parallelism but slower block ordering finality
-    k: usize,
+    // Most tips a miner names as parents (the `ghostdag_k` setting). Not the
+    // k-cluster parameter of Fork 2, which is a consensus constant.
+    max_parents: usize,
 
     // Hybrid storage (hot cache + disk) - ONLY source of block data
     storage: storage::HybridDagStorage,
@@ -60,7 +59,7 @@ impl GhostDAG {
     /// Create GhostDAG with specific K parameter
     ///
     /// # Arguments
-    /// * `k` - DAG security parameter (1-64). Controls max parents and tips selection.
+    /// * `k` - most parents a miner names (1-64), the `ghostdag_k` setting.
     ///   - K=4 is standard (Kaspa default)
     ///   - Higher K = more parallelism, slower convergence
     ///   - Lower K = faster convergence, less parallelism
@@ -74,7 +73,7 @@ impl GhostDAG {
             k
         );
         Self {
-            k,
+            max_parents: k,
             storage: storage::HybridDagStorage::new(Default::default()),
             genesis_hash: None,
             blue_set: HashSet::new(),
@@ -98,7 +97,7 @@ impl GhostDAG {
     ///
     /// # Arguments
     /// * `database` - Database for persistent storage
-    /// * `k` - DAG security parameter (1-64)
+    /// * `k` - most parents a miner names (1-64), the `ghostdag_k` setting
     ///
     /// # Panics
     /// Panics if K is not in range [1, 64]
@@ -142,7 +141,7 @@ impl GhostDAG {
         };
 
         let mut ghostdag = Self {
-            k,
+            max_parents: k,
             storage,
             genesis_hash,
             blue_set,
@@ -290,10 +289,9 @@ impl GhostDAG {
         !self.blue_set.is_empty() || !self.ordering.is_empty()
     }
 
-    /// Get the GhostDAG K parameter
-    /// Returns the maximum number of tips/parents for block selection
-    pub fn get_k(&self) -> usize {
-        self.k
+    /// The most tips a miner names as parents.
+    pub fn max_parents(&self) -> usize {
+        self.max_parents
     }
 
     /// Add a block to the DAG and recalculate consensus
@@ -1001,9 +999,12 @@ impl GhostDAG {
     /// Get current DAG tips (blocks with no children), heaviest first.
     ///
     /// Tips are blocks in the DAG that have no children pointing to them.
-    /// Returns up to K tips ranked by fork choice: most cumulative work, then
-    /// blue score, timestamp and hash. Red tips rank last.
+    /// Returns up to `max_parents` tips ranked by fork choice: most cumulative
+    /// work, then blue score, timestamp and hash. Red tips rank last.
     /// If DAG is empty or only has genesis, returns genesis hash.
+    ///
+    /// Scans every block and reads its children from storage. Miners use
+    /// `Blockchain::ranked_tips`, which answers from the tip set instead.
     pub fn get_tips(&self) -> Vec<Hash> {
         // If no blocks in DAG, return empty
         if self.blue_set.is_empty() && self.red_set.is_empty() {
@@ -1041,7 +1042,7 @@ impl GhostDAG {
         // Heaviest first; return the top K (the GhostDAG security parameter)
         tips.sort_by(|a, b| self.fork_choice_cmp(a, b));
         tips.dedup(); // red_set can hold stale entries that are also blue
-        tips.truncate(self.k);
+        tips.truncate(self.max_parents);
         tips
     }
 }
