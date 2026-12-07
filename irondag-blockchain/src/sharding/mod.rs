@@ -844,21 +844,14 @@ impl ShardManager {
         &self,
         shard_id: usize,
         from_block: u64,
-        count: u64,
+        count: usize,
     ) -> Option<Vec<crate::blockchain::Block>> {
         if shard_id >= self.shards.len() {
             return None;
         }
         let shard = self.shards[shard_id].read().await;
         let bc = shard.blockchain.read().await;
-        Some(
-            bc.get_blocks()
-                .iter()
-                .filter(|b| b.header.block_number >= from_block)
-                .take(count as usize)
-                .cloned()
-                .collect(),
-        )
+        Some(bc.blocks_from_number(from_block, count))
     }
 
     /// Add a block to a specific shard's blockchain (for network sync)

@@ -4935,25 +4935,20 @@ async fn process_message(
             from_block,
             count,
         } => {
-            // Peer shard block request - query shard-specific blockchain if available
+            // Peer shard block request - query shard-specific blockchain if available.
+            // A peer picks `count`; serve at most one sync batch.
+            let count = count.min(crate::network::sync::MAX_BLOCKS_PER_REQUEST) as usize;
             let blocks = if let Some(ref sm) = shard_manager {
                 // Query shard-specific blockchain
                 sm.get_shard_blocks(shard_id, from_block, count)
                     .await
                     .unwrap_or_default()
             } else {
-                // Fallback: query main chain (non-sharding mode)
-                // CRITICAL: Sort by block_number BEFORE taking to ensure lowest block numbers are returned first
-                let bc = blockchain.read().await;
-                let mut candidates: Vec<Block> = bc.with_blocks(|bs| {
-                    bs.iter()
-                        .filter(|b| b.header.block_number >= from_block)
-                        .cloned()
-                        .collect()
-                });
-                candidates.sort_by_key(|b| b.header.block_number);
-                candidates.truncate(count as usize);
-                candidates
+                // Fallback: query main chain (non-sharding mode), lowest numbers first
+                blockchain
+                    .read()
+                    .await
+                    .blocks_from_number(from_block, count)
             };
 
             let response = NetworkMessage::ShardBlocks { shard_id, blocks };
