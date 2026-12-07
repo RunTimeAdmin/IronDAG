@@ -1026,6 +1026,17 @@ impl Node {
             let mining_manager = self.mining_manager.clone();
             let single_stream = self.config.single_stream;
 
+            // A node with peers gets a moment to connect and find out whether it is
+            // behind before it mines, so a fresh node does not start its own branch
+            // from genesis. A sync that starts keeps mining paused beyond this.
+            if !self.config.bootstrap_peers.is_empty() {
+                info!(
+                    "Mining waits {}s for a first sync with the configured peers",
+                    crate::mining::STARTUP_SYNC_HOLD.as_secs()
+                );
+                mining_manager.hold_mining_for(crate::mining::STARTUP_SYNC_HOLD);
+            }
+
             tokio::spawn(async move {
                 if single_stream {
                     mining_manager.start_mining_single_stream().await;
