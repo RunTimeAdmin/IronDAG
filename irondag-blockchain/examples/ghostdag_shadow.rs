@@ -1,6 +1,8 @@
 //! Fork 2 shadow mode: replay a node's stored DAG through the GHOSTDAG k-cluster rule
-//! (`consensus::kcluster`) and report the k that honest blocks need, and how many
-//! blocks each k would turn red. Consensus is not touched: this only reads blocks.
+//! (`consensus::kcluster`) and report the k that honest blocks need, how far back
+//! the check has to read (the depth a "red by depth" bound must allow), and how
+//! many blocks each k would turn red. Consensus is not touched: this only reads
+//! blocks.
 //!
 //! Run it on a stopped node's data directory or a copy of one. Opening takes the
 //! directory's lock and may upgrade its storage format.
@@ -141,6 +143,30 @@ fn main() {
         for (k, (a, b)) in &histogram {
             println!("  {k:>8}: {:>7} ({a} / {b})", a + b);
         }
+
+        // Heights below the selected parent each check read. Fork 2 marks a block
+        // red if its check would read deeper than a fixed bound, so that bound must
+        // sit well above the honest maximum.
+        let mut depths: Vec<usize> = merged.iter().map(|c| c.depth as usize).collect();
+        depths.sort_unstable();
+        let deepest = |s: char| {
+            merged
+                .iter()
+                .filter(|c| stream[&c.hash] == s)
+                .map(|c| c.depth)
+                .max()
+                .unwrap_or(0)
+        };
+        println!(
+            "check depth (heights below the selected parent): p50 {}  p90 {}  p99 {}  p99.9 {}  max {} (A {}, B {})",
+            quantile(&depths, 0.5),
+            quantile(&depths, 0.9),
+            quantile(&depths, 0.99),
+            quantile(&depths, 0.999),
+            depths[depths.len() - 1],
+            deepest('A'),
+            deepest('B')
+        );
     }
 
     // Each k: red blocks in the best tip's past.
