@@ -2954,6 +2954,14 @@ impl Blockchain {
             ));
         }
 
+        // The privacy pool is closed: nothing can be withdrawn from it yet, so a
+        // transaction to it would lock the value for good.
+        if tx.to == crate::privacy_pool::PRIVACY_POOL_ADDRESS {
+            return Err(crate::error::BlockchainError::InvalidTransaction(
+                "The privacy pool is closed".to_string(),
+            ));
+        }
+
         // Every signed transaction must commit to this chain's ID, otherwise a signature
         // made for one IronDAG network replays on another.
         match tx.chain_id {
@@ -3528,60 +3536,6 @@ impl Blockchain {
     /// Shared handle to the privacy pool.
     pub fn privacy_pool(&self) -> Arc<tokio::sync::RwLock<crate::privacy_pool::PrivacyPool>> {
         Arc::clone(&self.privacy_pool)
-    }
-
-    /// Execute a privacy pool withdrawal outside the normal tx pipeline.
-    ///
-    /// Returns the amount transferred to `recipient` on success.
-    pub async fn pool_withdraw(
-        &self,
-        nullifier: crate::types::Hash,
-        recipient: crate::types::Address,
-        proof: Option<Vec<u8>>,
-    ) -> crate::error::BlockchainResult<u128> {
-        let amount = {
-            let mut pool = self.privacy_pool.write().await;
-            pool.withdraw(nullifier, proof.as_deref()).map_err(|e| {
-                crate::error::BlockchainError::InvalidTransaction(format!(
-                    "Privacy pool withdrawal failed: {}",
-                    e
-                ))
-            })?
-        };
-
-        // Transfer denomination from pool address to recipient
-        let pool_addr = crate::privacy_pool::PRIVACY_POOL_ADDRESS;
-        let pool_balance = self.get_balance(pool_addr);
-        if pool_balance < amount {
-            // Re-insert nullifier to undo state change — pool was already updated,
-            // so we surface an error to the caller who should discard this result.
-            return Err(crate::error::BlockchainError::InvalidTransaction(
-                "Privacy pool account balance inconsistent with pool state".to_string(),
-            ));
-        }
-        self.accounts.insert(
-            pool_addr,
-            AccountState {
-                balance: pool_balance - amount,
-                nonce: self.get_nonce(pool_addr),
-            },
-        );
-        let recipient_balance = self.get_balance(recipient);
-        self.accounts.insert(
-            recipient,
-            AccountState {
-                balance: recipient_balance + amount,
-                nonce: self.get_nonce(recipient),
-            },
-        );
-
-        info!(
-            nullifier = %nullifier,
-            recipient = %hex::encode(recipient.0),
-            amount,
-            "Privacy pool withdrawal executed"
-        );
-        Ok(amount)
     }
 
     /// Set the chain ID for EIP-155 replay protection

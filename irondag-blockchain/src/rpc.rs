@@ -1734,11 +1734,15 @@ impl RpcServer {
                     .await
             }
             // Built-in Privacy Pool
+            // Deposits and withdrawals are closed: a withdrawal paid out on one node only,
+            // without checking any deposit, so deposited value could never really leave.
+            // Consensus refuses transactions to the pool until withdrawals are on chain.
             "irondag_getPoolInfo" => self.irondag_get_pool_info().await,
-            "irondag_getPoolDepositParams" => {
-                self.irondag_get_pool_deposit_params(request.params).await
-            }
-            "irondag_poolWithdraw" => self.irondag_pool_withdraw(request.params).await,
+            "irondag_getPoolDepositParams" | "irondag_poolWithdraw" => Err(JsonRpcError {
+                code: -32601,
+                message: "The privacy pool is closed pending on-chain withdrawals".to_string(),
+                data: None,
+            }),
             "irondag_isNullifierSpent" => self.irondag_is_nullifier_spent(request.params).await,
             // Stop-Loss Operations
             "irondag_createStopLoss" => self.irondag_create_stop_loss(request.params).await,
@@ -6548,117 +6552,6 @@ impl RpcServer {
             "commitmentRoot": format!("0x{}", hex::encode(pool.commitment_root())),
             "stubMode": true,
             "poolAddress": format!("0x{}", hex::encode(crate::privacy_pool::PRIVACY_POOL_ADDRESS.0)),
-        }))
-    }
-
-    /// irondag_getPoolDepositParams — Return the transaction parameters a client should
-    /// use to make a deposit.
-    ///
-    /// Params (object): { "commitment": "0x<32-byte keccak256 hash>" }
-    ///
-    /// Returns: { to, value, data } — client signs and sends via eth_sendRawTransaction.
-    async fn irondag_get_pool_deposit_params(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let p = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "params required".to_string(),
-            data: None,
-        })?;
-
-        let commitment_str = p
-            .as_object()
-            .and_then(|o| o.get("commitment"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing field: commitment".to_string(),
-                data: None,
-            })?;
-
-        let commitment = parse_hash(commitment_str)?;
-
-        let bc = self.acquire_blockchain_read().await?;
-        let pool = bc.privacy_pool();
-        let pool = pool.read().await;
-
-        if pool.contains_commitment(&commitment) {
-            return Err(JsonRpcError {
-                code: -32602,
-                message: "Commitment already exists in the pool".to_string(),
-                data: None,
-            });
-        }
-
-        let denomination = pool.denomination();
-        drop(pool);
-
-        Ok(json!({
-            "to": format!("0x{}", hex::encode(crate::privacy_pool::PRIVACY_POOL_ADDRESS.0)),
-            "value": denomination.to_string(),
-            "data": format!("0x{}", hex::encode(commitment.0)),
-            "note": "Send this transaction to register your commitment. Keep your nullifier and secret private."
-        }))
-    }
-
-    /// irondag_poolWithdraw — Execute a privacy pool withdrawal.
-    ///
-    /// Params (object):
-    ///   - nullifier: "0x<32-byte hash>"  — the nullifier used during deposit
-    ///   - recipient: "0x<address>"        — address to receive the funds
-    ///   - proof: "0x..."                  — (optional) zk-SNARK proof bytes; ignored in stub mode
-    ///
-    /// In stub mode the nullifier is accepted without proof.
-    async fn irondag_pool_withdraw(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
-        let p = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "params required".to_string(),
-            data: None,
-        })?;
-
-        let obj = p.as_object().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "params must be a JSON object".to_string(),
-            data: None,
-        })?;
-
-        let nullifier = parse_hash(obj.get("nullifier").and_then(|v| v.as_str()).ok_or_else(
-            || JsonRpcError {
-                code: -32602,
-                message: "Missing field: nullifier".to_string(),
-                data: None,
-            },
-        )?)?;
-
-        let recipient = parse_address(obj.get("recipient").and_then(|v| v.as_str()).ok_or_else(
-            || JsonRpcError {
-                code: -32602,
-                message: "Missing field: recipient".to_string(),
-                data: None,
-            },
-        )?)?;
-
-        let proof: Option<Vec<u8>> = obj.get("proof").and_then(|v| v.as_str()).map(|s| {
-            let stripped = s.strip_prefix("0x").unwrap_or(s);
-            hex::decode(stripped).unwrap_or_default()
-        });
-
-        let bc = self.acquire_blockchain_read().await?;
-        let amount = bc
-            .pool_withdraw(nullifier, recipient, proof)
-            .await
-            .map_err(|e| JsonRpcError {
-                code: -32603,
-                message: format!("Withdrawal failed: {}", e),
-                data: None,
-            })?;
-
-        Ok(json!({
-            "success": true,
-            "nullifier": format!("0x{}", hex::encode(nullifier.0)),
-            "recipient": format!("0x{}", hex::encode(recipient.0)),
-            "amount": amount.to_string(),
         }))
     }
 

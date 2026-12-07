@@ -800,6 +800,44 @@ mod tests {
         assert!(futures::executor::block_on(chain.add_block(block)).is_err());
     }
 
+    /// The privacy pool has no working withdrawal, so a transaction to it is refused
+    /// at the mempool and in blocks, with or without value, and the sender keeps the
+    /// balance.
+    #[test]
+    fn test_transactions_to_the_privacy_pool_are_refused() {
+        use crate::blockchain::MIN_BASE_FEE_PER_GAS as BASE_FEE;
+        use crate::privacy_pool::PRIVACY_POOL_ADDRESS;
+        let secret = [1u8; 32];
+        let deposit = signed_transaction(&secret, PRIVACY_POOL_ADDRESS, 1, MIN_FEE, 0);
+        let free = signed_transaction(&secret, PRIVACY_POOL_ADDRESS, 0, MIN_FEE, 0);
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE),
+            vec![],
+        );
+        let mut chain = classical_test_chain();
+        futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+        let balance = 1_000_000 * MIN_FEE;
+        chain.set_balance(deposit.from, balance).unwrap();
+
+        for tx in [&deposit, &free] {
+            let err = chain.precheck_transaction(tx).unwrap_err();
+            assert!(err.to_string().contains("privacy pool is closed"), "{err}");
+        }
+
+        let block = with_work(
+            &chain,
+            Block::new(
+                BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE),
+                vec![deposit],
+            ),
+        );
+        let sender = block.transactions[0].from;
+        let err = futures::executor::block_on(chain.add_block(block)).unwrap_err();
+        assert!(err.to_string().contains("privacy pool is closed"), "{err}");
+        assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
+        assert_eq!(chain.get_balance(sender), balance);
+    }
+
     /// The base fee is fixed by the block's past (EIP-1559 over the newest block of its
     /// stream, floor 1 gwei), and every transaction pays it for its declared gas.
     #[test]
@@ -2955,6 +2993,16 @@ mod tests {
                 .collect()
         }
 
+        /// Execute, commit and accept a block the way add_block does once its arrival
+        /// checks pass. Those checks refuse transactions to the closed pool, so the
+        /// deposit tests start here to keep the pool's bookkeeping covered.
+        fn accept_block(chain: &mut Blockchain, block: &Block) -> crate::blockchain::BlockUndo {
+            let overlay = block_on(chain.execute_block(block)).unwrap();
+            let (undo, effects) = block_on(chain.commit_block_state(block, overlay)).unwrap();
+            chain.apply_block_effects(block, effects);
+            undo
+        }
+
         /// A pool deposit is registered at the height of its block, and undoing the
         /// block removes the commitment together with the deposited balance.
         #[test]
@@ -2968,14 +3016,13 @@ mod tests {
             let empty = block_on_top(genesis.hash, 1, vec![]);
             block_on(chain.add_block(empty.clone())).unwrap();
             let block = block_on_top(empty.hash, 2, vec![pool_deposit(&ALICE, commitment, 0)]);
-            block_on(chain.add_block(block.clone())).unwrap();
+            let undo = accept_block(&mut chain, &block);
 
             assert_eq!(pool_commitments(&chain), vec![(commitment, 2)]);
             assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
-            let undo = chain.get_block_undo(&block.hash).unwrap();
             assert_eq!(undo.pool_deposits, vec![commitment]);
 
-            block_on(chain.undo_block(&block.hash)).unwrap();
+            block_on(chain.revert_block_state(&block.hash, &undo, true)).unwrap();
             assert!(pool_commitments(&chain).is_empty());
             assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
             assert_eq!(chain.get_balance(alice), 10 * FEE);
@@ -3008,20 +3055,16 @@ mod tests {
             assert!(pool_commitments(&chain).is_empty());
 
             // The accepted path registers it.
-            block_on(chain.add_block(block.clone())).unwrap();
+            accept_block(&mut chain, &block);
             assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
 
             // The same commitment again: balance credited, nothing registered, and the
             // undo of that block does not remove the first deposit's commitment.
             let again = block_on_top(block.hash, 2, vec![pool_deposit(&ALICE, commitment, 1)]);
-            block_on(chain.add_block(again.clone())).unwrap();
+            let undo = accept_block(&mut chain, &again);
             assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
-            assert!(chain
-                .get_block_undo(&again.hash)
-                .unwrap()
-                .pool_deposits
-                .is_empty());
-            block_on(chain.undo_block(&again.hash)).unwrap();
+            assert!(undo.pool_deposits.is_empty());
+            block_on(chain.revert_block_state(&again.hash, &undo, true)).unwrap();
             assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
             assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
         }
