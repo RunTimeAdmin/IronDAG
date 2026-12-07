@@ -44,6 +44,9 @@ pub enum MultiSigValidationResult {
     UnknownSigner([u8; 20]),
     /// Invalid - signature verification failed
     InvalidSignature([u8; 20]),
+    /// Well formed, but signatures cannot be checked: multisig needs a post-quantum
+    /// design (audit SEC-02). Consensus refuses multisig transactions too.
+    Unsupported,
 }
 
 impl MultiSigTransaction {
@@ -132,21 +135,16 @@ impl MultiSigTransaction {
             }
         }
 
-        // Verify all signatures cryptographically
-        let tx_hash = self.transaction.hash;
         for sig in &self.signatures {
-            // Basic validation: signature should not be empty
             if sig.signature.is_empty() {
-                return MultiSigValidationResult::InvalidSignature(sig.signer);
-            }
-
-            // Verify Ed25519 signature
-            if !verify_ed25519_signature(&tx_hash, &sig.signature, &sig.public_key) {
                 return MultiSigValidationResult::InvalidSignature(sig.signer);
             }
         }
 
-        MultiSigValidationResult::Valid
+        // Signers used to be checked with Ed25519, which breaks the chain's
+        // post-quantum rule (audit SEC-02). Nothing validates until a post-quantum
+        // multisig scheme, with the signer set held in consensus state, exists.
+        MultiSigValidationResult::Unsupported
     }
 
     /// Check if transaction has enough signatures to be executed
@@ -248,39 +246,6 @@ impl Default for MultiSigManager {
     }
 }
 
-/// Verify Ed25519 signature
-fn verify_ed25519_signature(message: &Hash, signature: &[u8], public_key: &[u8]) -> bool {
-    use ed25519_dalek::{Signature, VerifyingKey};
-
-    // Convert public key
-    if public_key.len() != 32 {
-        return false;
-    }
-    let pk_bytes: [u8; 32] = match public_key.try_into() {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-
-    let verifying_key = match VerifyingKey::from_bytes(&pk_bytes) {
-        Ok(k) => k,
-        Err(_) => return false,
-    };
-
-    // Convert signature
-    if signature.len() != 64 {
-        return false;
-    }
-    let sig_bytes: [u8; 64] = match signature.try_into() {
-        Ok(b) => b,
-        Err(_) => return false,
-    };
-
-    let sig = Signature::from_bytes(&sig_bytes);
-
-    // Verify signature
-    verifying_key.verify_strict(message.as_ref(), &sig).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,7 +300,8 @@ mod tests {
         let (sig2, pk2) = sign_for(tx_hash, [4u8; 20]);
         assert!(multisig_tx.add_signature([4u8; 20], sig2, pk2).is_ok());
         assert_eq!(multisig_tx.signature_count(), 2);
-        assert!(multisig_tx.is_ready()); // Now has enough signatures
+        // Enough signatures, but multisig is unsupported until a post-quantum design.
+        assert!(!multisig_tx.is_ready());
     }
 
     #[test]
@@ -400,13 +366,13 @@ mod tests {
             MultiSigValidationResult::InsufficientSignatures { .. }
         ));
 
-        // Add second signature - now valid
+        // Add second signature - enough, but never valid (SEC-02)
         let (sig2, pk2) = sign_for(tx_hash, [4u8; 20]);
         multisig_tx.add_signature([4u8; 20], sig2, pk2).unwrap();
-        assert!(matches!(
+        assert_eq!(
             multisig_tx.validate(),
-            MultiSigValidationResult::Valid
-        ));
+            MultiSigValidationResult::Unsupported
+        );
     }
 
     #[test]

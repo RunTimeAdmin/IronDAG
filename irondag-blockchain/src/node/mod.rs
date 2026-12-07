@@ -1788,18 +1788,19 @@ async fn start_rpc_server(
                 }
             });
 
-            // Helper function to check if origin is allowed and return the appropriate CORS header
+            // Helper function to check if origin is allowed and return the appropriate CORS
+            // headers. The allowed origin is echoed back, so `Vary: Origin` tells caches
+            // the response differs per origin (audit SEC-13).
             let check_cors_origin = |origin: &str, allowed: &[String]| -> Option<String> {
                 if allowed.is_empty() {
                     return None;
                 }
-                // Allow all origins if "*" is in the list
-                if allowed.contains(&"*".to_string()) {
-                    return Some(format!("Access-Control-Allow-Origin: {}", origin));
-                }
-                // Check if the origin is in the allowed list
-                if allowed.contains(&origin.to_string()) {
-                    return Some(format!("Access-Control-Allow-Origin: {}", origin));
+                // Allow all origins if "*" is in the list, else only listed ones
+                if allowed.contains(&"*".to_string()) || allowed.contains(&origin.to_string()) {
+                    return Some(format!(
+                        "Access-Control-Allow-Origin: {}\r\nVary: Origin",
+                        origin
+                    ));
                 }
                 None
             };

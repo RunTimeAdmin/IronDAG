@@ -55,7 +55,8 @@ mod integration_tests {
         let (sig2, pk2) = sign_for(tx_hash, [3u8; 20]);
         assert!(multisig_tx.add_signature([3u8; 20], sig2, pk2).is_ok());
         assert_eq!(multisig_tx.signature_count(), 2);
-        assert!(multisig_tx.is_ready()); // Now ready!
+        // Enough signatures, but multisig is unsupported until a post-quantum design.
+        assert!(!multisig_tx.is_ready());
     }
 
     #[tokio::test]
