@@ -178,6 +178,23 @@ Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 
   - Shadow mode first: classify with k unlimited, so consensus is unchanged, and record a histogram of anticone sizes. This runs offline, so the node is unchanged: `cargo run --release --example ghostdag_shadow -- <data_dir>` replays a stopped node's stored DAG through `consensus::kcluster`, prints the k each merged block needed (p50 to p99.9 and a histogram by stream), and counts the red blocks in the best tip's past for a list of k values.
   - Run 3 nodes for at least 24 hours, then choose k from the 99.9th percentile plus a margin, and record it here with re-check triggers (D7, GPU or ASIC miners, more nodes).
   - Then set k and the version, and restart from genesis.
+  - **First reading (2026-12-07, 2 nodes, measured).** Run on a copy of one public node's sled data (node stopped for 7 s to copy it), main `65696ff` plus the depth output (PR 101).
+    - Data: 23,657 blocks (A 7,847, B 15,810) over 22.2 h, including the 3-node run on 2026-12-06. The best tip's past merges 6,891 blocks.
+    - k needed by merged blocks: p50 2, p90 3, p99 7, p99.9 31, max 32.
+    - Check depth (heights below the selected parent the check read): p50 1, p90 3, p99 6, max 26.
+    - Every block needing more than k = 7 was mined during a known event (matched by time):
+
+      | When (UTC) | Blocks | Max k | Max depth | Event |
+      |---|---|---|---|---|
+      | 12-06 19:30 | 17 | 31 | 21 | Chain start after the Fork 1 restart, before the nodes peered |
+      | 12-06 20:30 to 20:40 | 3 | 8 | 7 | The 3-node run (third node on a desktop) |
+      | 12-07 04:10 | 34 | 32 | 26 | The rejoin freeze |
+      | 12-07 05:30 | 6 | 15 | 13 | The testnet5 restart |
+
+    - Red blocks in the best tip's past by k: 4 gives 206 (0.87%), 6 gives 64, 8 gives 51, 12 gives 47, 16 gives 42 (0.18%), 32 gives 0. Above k = 8 the reds are the partition and restart blocks.
+    - **Reading (reasoned):** steady-state traffic needs k of about 8 on 2 or 3 nodes; partitions and restarts drive the tail. Under Fork 2 a rejoining minority loses its excess blocks' subsidy but not their transactions, which is the intended cost of a partition, so k should cover steady state with a margin, not the partition tail. The deepest check, 26, is far below `MERGE_DEPTH` (200), so a depth bound of 200 leaves wide room.
+    - **Provisional:** k = 16, depth bound 200. Final values wait for the 24-hour 3-node run, which should include a third node on a slower or more distant link, since anticones grow with latency. This data was mined with every block blue and miners naming at most 4 parents, which also shapes anticones.
+    - Rerun: `cargo run --release --example ghostdag_shadow -- <copy of a stopped node's data dir>`. Copy the sled files only (`conf`, `db`, `blobs`, `snap.*`), not the node keys.
 - **Cost:** the classification walk must stay bounded per block. It is not yet shown that the merge-depth floor bounds the anticone check, since a blue block a little below the floor can still sit in a candidate's anticone (open question 5). Until that is proven, use a reachability index or refuse the block. A walk cap that silently skips blocks would change the rule.
 - **Tests to add:**
   - k + 1 parallel blocks stay blue, since each has only k in its anticone;

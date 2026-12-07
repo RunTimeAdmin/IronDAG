@@ -69,6 +69,10 @@ fn main() {
         .iter()
         .map(|b| (b.hash, letter(b.header.stream_type)))
         .collect();
+    let time: HashMap<Hash, u64> = blocks
+        .iter()
+        .map(|b| (b.hash, b.header.timestamp))
+        .collect();
     let known: HashSet<Hash> = stream.keys().copied().collect();
     let orphans = blocks
         .iter()
@@ -167,6 +171,25 @@ fn main() {
             deepest('A'),
             deepest('B')
         );
+
+        // When the tail was mined: bursts point at a partition or restart, not at
+        // steady-state latency, and should not set k on their own.
+        let p99 = quantile(&needs, 0.99);
+        let mut bursts: BTreeMap<u64, (usize, usize, u64)> = BTreeMap::new();
+        for c in merged.iter().filter(|c| c.needs_k > p99) {
+            let entry = bursts.entry(time[&c.hash] / 600 * 600).or_default();
+            entry.0 += 1;
+            entry.1 = entry.1.max(c.needs_k);
+            entry.2 = entry.2.max(c.depth);
+        }
+        println!("  merged blocks needing k above p99 ({p99}), by 10 minutes (UTC): blocks, max k, max depth");
+        for (start, (n, k, depth)) in &bursts {
+            let at = chrono::DateTime::from_timestamp(*start as i64, 0).map_or_else(
+                || start.to_string(),
+                |d| d.format("%Y-%m-%d %H:%M").to_string(),
+            );
+            println!("  {at}: {n:>5}  k {k:>3}  depth {depth:>3}");
+        }
     }
 
     // Each k: red blocks in the best tip's past.
