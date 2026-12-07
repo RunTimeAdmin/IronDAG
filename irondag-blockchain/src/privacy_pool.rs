@@ -3,6 +3,11 @@
 //! A fixed-denomination shielded pool that breaks the on-chain link between
 //! deposit and withdrawal addresses.
 //!
+//! **Closed.** Consensus refuses every transaction to `PRIVACY_POOL_ADDRESS`, and the
+//! deposit and withdraw RPCs return an error. Withdrawals ran outside blocks on one node
+//! and never checked a deposit, so the pool stays closed until they are on-chain
+//! transactions with a verified proof. The steps below describe the intended design.
+//!
 //! # How it works
 //!
 //! **Deposit**
