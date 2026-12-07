@@ -1135,7 +1135,8 @@ impl Node {
 
     /// Dial the saved peers once and the bootstrap peers up to three times each,
     /// all at the same time, in a background task. Bootstrap peers that are also
-    /// saved are dialled once, so two connections to one peer never race.
+    /// saved are dialled once, so two connections to one peer never race. A
+    /// bootstrap peer that fails all three is left to the sync task's redial.
     fn dial_startup_peers(&self, saved: Vec<SocketAddr>) {
         let mut bootstrap: Vec<SocketAddr> = Vec::new();
         for peer in &self.config.bootstrap_peers {
@@ -1195,8 +1196,11 @@ impl Node {
                             }
                         }
                     }
+                    // A configured peer may just be restarting, or still holding our
+                    // last connection until it times out. Keep redialling it.
+                    catchup.write().await.insert(addr);
                     error!(
-                        "Failed to connect to bootstrap peer {} after 3 attempts",
+                        "Failed to connect to bootstrap peer {} after 3 attempts; redialling it every 16 s",
                         addr
                     );
                     false
@@ -1233,6 +1237,7 @@ impl Node {
         let network_manager = self.network_manager.clone();
         let dialled = self.active_catchup_peers.clone();
         let syncing: Arc<RwLock<HashSet<SocketAddr>>> = Arc::new(RwLock::new(HashSet::new()));
+        let redialling: Arc<RwLock<HashSet<SocketAddr>>> = Arc::new(RwLock::new(HashSet::new()));
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
             let mut round: u64 = 0;
@@ -1243,9 +1248,18 @@ impl Node {
                 if round % 8 == 0 {
                     peers.extend(network_manager.get_peers().await);
                     for addr in dialled.read().await.iter().copied().collect::<Vec<_>>() {
-                        if network_manager.get_peer_connection(addr).await.is_none() {
+                        // A dial to a dead peer takes several seconds, so it runs on
+                        // its own task and never holds up syncs with live peers.
+                        if network_manager.get_peer_connection(addr).await.is_none()
+                            && redialling.write().await.insert(addr)
+                        {
                             debug!("Redialling {}", addr);
-                            let _ = network_manager.connect_peer(addr).await;
+                            let (network_manager, redialling) =
+                                (network_manager.clone(), redialling.clone());
+                            tokio::spawn(async move {
+                                let _ = network_manager.connect_peer(addr).await;
+                                redialling.write().await.remove(&addr);
+                            });
                         }
                     }
                 }
