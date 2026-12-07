@@ -1312,7 +1312,7 @@ async fn dial_peer(
 }
 
 /// One locator sync with a connected peer (D3b-5). A peer whose QUIC connection
-/// or public key is not known yet is skipped; the next round tries again.
+/// is not known yet is skipped; the next round tries again.
 async fn sync_with_peer(
     addr: SocketAddr,
     blockchain: &Arc<RwLock<Blockchain>>,
@@ -1322,15 +1322,10 @@ async fn sync_with_peer(
     let Some(connection) = network_manager.get_peer_connection(addr).await else {
         return;
     };
-    // VULN-006: responses are checked against the peer's handshake key.
-    let Some(expected_pubkey) = network_manager.get_peer_public_key(addr).await else {
-        return;
-    };
     match crate::network::sync::SyncClient::full_sync_quic(
         &connection,
         blockchain.clone(),
         Some(mining_manager.clone()),
-        &expected_pubkey,
     )
     .await
     {

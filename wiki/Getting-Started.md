@@ -348,7 +348,6 @@ data/
 ├── (sled database files)  # Blocks, state, contracts and storage in one sled database
 ├── db.lock                # Lock file that stops two nodes sharing a directory
 ├── peers.json             # Known peers
-├── node_key               # P2P message-signing key (Ed25519)
 ├── node_pq_key            # P2P node identity key (ML-DSA-65 seed; the node ID)
 └── node.err               # Error log (normal logs go to stdout)
 ```

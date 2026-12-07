@@ -82,9 +82,10 @@ pub const STREAM_TYPE_AUTH: u8 = 0x04;
 /// ALPN of the P2P protocol. Version 2 added node authentication; version 3 uses
 /// the hybrid TLS key exchange and drops the separate ML-KEM stream. Version 4 is
 /// Fork 1: block headers commit cumulative work and fork choice counts the whole
-/// past, so a version 3 node would follow a different chain. Older nodes fail the
-/// TLS handshake instead of timing out.
-const ALPN: &[u8] = b"irondag/4";
+/// past, so a version 3 node would follow a different chain. Version 5 (D5-5)
+/// drops the per-message Ed25519 signatures on gossip and sync. Older nodes fail
+/// the TLS handshake instead of timing out.
+const ALPN: &[u8] = b"irondag/5";
 /// TLS exporter label of the secret each node signs to prove its identity.
 const AUTH_EXPORTER_LABEL: &[u8] = b"EXPORTER-irondag-p2p-auth-v1";
 /// Role bytes in the signed transcript, so one side's proof cannot be reflected back.
@@ -172,8 +173,8 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
         // - Rejecting based on signature verification would break the P2P model
         //   since self-signed certs aren't signed by a trusted CA
         //
-        // The security model is: "I trust this peer's Ed25519 key" (known peers list)
-        // NOT "I trust this certificate's issuer" (CA model)
+        // The security model is: "this peer proved its ML-DSA-65 node key on this
+        // connection", NOT "I trust this certificate's issuer" (CA model)
 
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
@@ -218,12 +219,11 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
     }
 }
 
-/// Generate a self-signed TLS certificate with the node's Ed25519 public key embedded
+/// Generate a throwaway self-signed TLS certificate.
 ///
-/// The certificate includes the node's Ed25519 public key in the Subject Alternative Name
-/// extension, allowing peers to extract and verify the node identity.
+/// It carries no node identity: peers learn that from the ML-DSA auth exchange
+/// after the handshake (D5-2).
 fn generate_self_signed_cert(
-    node_signing_key: &ed25519_dalek::SigningKey,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Box<dyn std::error::Error>> {
     // Generate ECDSA P-256 key pair for TLS
     let key_pair = rcgen::KeyPair::generate()?;
@@ -234,14 +234,6 @@ fn generate_self_signed_cert(
     // Set the certificate to be self-signed and valid for 1 year
     params.not_before = time::OffsetDateTime::now_utc();
     params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365);
-
-    // Embed the Ed25519 public key as a URI in the Subject Alternative Name
-    // Using URI SAN type is valid per RFC 5280, unlike the previous invalid DNS name approach
-    let verifying_key = node_signing_key.verifying_key();
-    let public_key_bytes = verifying_key.as_bytes();
-    let san_value = format!("irondag:{}", hex::encode(public_key_bytes));
-    let ia5_string = rcgen::Ia5String::try_from(san_value)?;
-    params.subject_alt_names = vec![rcgen::SanType::URI(ia5_string)];
 
     // Self-sign the certificate
     let cert = params.self_signed(&key_pair)?;
@@ -258,7 +250,6 @@ fn generate_self_signed_cert(
 ///
 /// # Arguments
 /// * `listen_addr` - The socket address to bind the endpoint to
-/// * `node_signing_key` - The node's Ed25519 signing key for identity
 /// * `idle_timeout_secs` - QUIC connection idle timeout in seconds (default: 30)
 ///
 /// # Returns
@@ -268,11 +259,9 @@ fn generate_self_signed_cert(
 /// Returns an error if certificate generation fails or the endpoint cannot be created
 pub fn create_endpoint(
     listen_addr: SocketAddr,
-    node_signing_key: &ed25519_dalek::SigningKey,
     idle_timeout_secs: u64,
 ) -> Result<Endpoint, Box<dyn std::error::Error>> {
-    // Generate self-signed certificate with node identity
-    let (cert_chain, key) = generate_self_signed_cert(node_signing_key)?;
+    let (cert_chain, key) = generate_self_signed_cert()?;
 
     // Create server TLS config: TLS 1.3, hybrid key exchange only
     let mut server_config = rustls::ServerConfig::builder_with_provider(p2p_crypto_provider())
@@ -543,7 +532,6 @@ async fn authenticate_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
 
     #[test]
     fn test_stream_type_constants() {
@@ -557,10 +545,9 @@ mod tests {
         // Initialize crypto provider for rustls (required for QUIC TLS)
         init_crypto_provider();
 
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut OsRng);
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-        let result = create_endpoint(addr, &signing_key, 30);
+        let result = create_endpoint(addr, 30);
         assert!(result.is_ok());
 
         let endpoint = result.unwrap();
@@ -573,8 +560,7 @@ mod tests {
 
     fn test_endpoint() -> Endpoint {
         init_crypto_provider();
-        let key = ed25519_dalek::SigningKey::generate(&mut OsRng);
-        create_endpoint("127.0.0.1:0".parse().unwrap(), &key, 30).expect("endpoint")
+        create_endpoint("127.0.0.1:0".parse().unwrap(), 30).expect("endpoint")
     }
 
     /// A raw QUIC connection from `dialer` to `listener`, both ends, with no auth.
