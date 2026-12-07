@@ -1,6 +1,8 @@
 //! Fork 2 shadow mode: replay a node's stored DAG through the GHOSTDAG k-cluster rule
-//! (`consensus::kcluster`) and report the k that honest blocks need, and how many
-//! blocks each k would turn red. Consensus is not touched: this only reads blocks.
+//! (`consensus::kcluster`) and report the k that honest blocks need, how far back
+//! the check has to read (the depth a "red by depth" bound must allow), and how
+//! many blocks each k would turn red. Consensus is not touched: this only reads
+//! blocks.
 //!
 //! Run it on a stopped node's data directory or a copy of one. Opening takes the
 //! directory's lock and may upgrade its storage format.
@@ -66,6 +68,10 @@ fn main() {
     let stream: HashMap<Hash, char> = blocks
         .iter()
         .map(|b| (b.hash, letter(b.header.stream_type)))
+        .collect();
+    let time: HashMap<Hash, u64> = blocks
+        .iter()
+        .map(|b| (b.hash, b.header.timestamp))
         .collect();
     let known: HashSet<Hash> = stream.keys().copied().collect();
     let orphans = blocks
@@ -140,6 +146,49 @@ fn main() {
         println!("  k needed: merged blocks (Stream A / B)");
         for (k, (a, b)) in &histogram {
             println!("  {k:>8}: {:>7} ({a} / {b})", a + b);
+        }
+
+        // Heights below the selected parent each check read. Fork 2 marks a block
+        // red if its check would read deeper than a fixed bound, so that bound must
+        // sit well above the honest maximum.
+        let mut depths: Vec<usize> = merged.iter().map(|c| c.depth as usize).collect();
+        depths.sort_unstable();
+        let deepest = |s: char| {
+            merged
+                .iter()
+                .filter(|c| stream[&c.hash] == s)
+                .map(|c| c.depth)
+                .max()
+                .unwrap_or(0)
+        };
+        println!(
+            "check depth (heights below the selected parent): p50 {}  p90 {}  p99 {}  p99.9 {}  max {} (A {}, B {})",
+            quantile(&depths, 0.5),
+            quantile(&depths, 0.9),
+            quantile(&depths, 0.99),
+            quantile(&depths, 0.999),
+            depths[depths.len() - 1],
+            deepest('A'),
+            deepest('B')
+        );
+
+        // When the tail was mined: bursts point at a partition or restart, not at
+        // steady-state latency, and should not set k on their own.
+        let p99 = quantile(&needs, 0.99);
+        let mut bursts: BTreeMap<u64, (usize, usize, u64)> = BTreeMap::new();
+        for c in merged.iter().filter(|c| c.needs_k > p99) {
+            let entry = bursts.entry(time[&c.hash] / 600 * 600).or_default();
+            entry.0 += 1;
+            entry.1 = entry.1.max(c.needs_k);
+            entry.2 = entry.2.max(c.depth);
+        }
+        println!("  merged blocks needing k above p99 ({p99}), by 10 minutes (UTC): blocks, max k, max depth");
+        for (start, (n, k, depth)) in &bursts {
+            let at = chrono::DateTime::from_timestamp(*start as i64, 0).map_or_else(
+                || start.to_string(),
+                |d| d.format("%Y-%m-%d %H:%M").to_string(),
+            );
+            println!("  {at}: {n:>5}  k {k:>3}  depth {depth:>3}");
         }
     }
 

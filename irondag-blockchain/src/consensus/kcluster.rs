@@ -49,6 +49,12 @@ pub struct Candidate {
     /// the blues already added. Exact when k is `UNBOUNDED`; for a red block it is
     /// only the part found before the check stopped.
     pub needs_k: usize,
+    /// How far below the selected parent's height the check read: the selected
+    /// parent's height minus the lowest height among the chain blocks it walked and
+    /// the blues it compared. A rule that stops the check at a fixed depth must
+    /// allow at least this (Fork 2 build, "red by depth"). For a red block it is
+    /// only as deep as the check got before it stopped.
+    pub depth: u64,
 }
 
 /// A set of classified blocks, inserted parents first.
@@ -198,8 +204,12 @@ impl KCluster {
         };
         let mut taken = Vec::new();
         let mut work = self.data[&sp].blue_work;
+        let sp_height = self.data[&sp].height;
         for candidate in self.merge_set(sp, &parents) {
-            match self.check(&new, &candidate) {
+            let mut lowest = sp_height;
+            let checked = self.check(&new, &candidate, &mut lowest);
+            let depth = sp_height - lowest;
+            match checked {
                 Ok((size, sizes, needs_k)) => {
                     new.mergeset_blues.push(candidate);
                     new.blues_anticone_sizes.insert(candidate, size);
@@ -211,6 +221,7 @@ impl KCluster {
                         hash: candidate,
                         blue: true,
                         needs_k,
+                        depth,
                     });
                 }
                 Err(needs_k) => {
@@ -219,6 +230,7 @@ impl KCluster {
                         hash: candidate,
                         blue: false,
                         needs_k,
+                        depth,
                     });
                 }
             }
@@ -286,12 +298,13 @@ impl KCluster {
     /// Kaspa's blue candidate check against the block being classified (`new`). On
     /// blue: the candidate's blue anticone size, the sizes of the blue blocks in that
     /// anticone, and the k it needs. On red: the k it would have needed, as far as
-    /// the check got.
+    /// the check got. Either way `lowest` is lowered to the lowest height it read.
     #[allow(clippy::type_complexity)]
     fn check(
         &self,
         new: &BlueData,
         candidate: &Hash,
+        lowest: &mut u64,
     ) -> Result<(usize, HashMap<Hash, usize>, usize), usize> {
         let k = self.k;
         // At most k blues besides the selected parent.
@@ -310,6 +323,8 @@ impl KCluster {
                 return Ok((size, sizes, needs_k));
             }
             for peer in &ctx.mergeset_blues {
+                // The ancestor walk reads the candidate's past down to here.
+                *lowest = (*lowest).min(self.data[peer].height);
                 if self.is_ancestor(peer, candidate) {
                     continue;
                 }
@@ -327,6 +342,7 @@ impl KCluster {
                 Some(sp) => {
                     chain_block = Some(sp);
                     ctx = &self.data[&sp];
+                    *lowest = (*lowest).min(ctx.height);
                 }
                 None => return Ok((size, sizes, needs_k)),
             }
@@ -421,16 +437,20 @@ mod tests {
         assert_eq!(
             taken,
             vec![
+                // Settled at g, two below b3.
                 Candidate {
                     hash: h(b1),
                     blue: true,
-                    needs_k: 2
+                    needs_k: 2,
+                    depth: 2
                 },
                 // Its own anticone is {b1, b3}, two blues, but b1 already has 2.
+                // Stopped at b1, one below b3.
                 Candidate {
                     hash: h(b2),
                     blue: false,
-                    needs_k: 3
+                    needs_k: 3,
+                    depth: 1
                 },
             ]
         );
@@ -448,7 +468,26 @@ mod tests {
         assert!(taken.iter().all(|c| c.blue));
         // The last of 5 parallel blocks has the other 4 in its anticone.
         assert_eq!(taken.iter().map(|c| c.needs_k).max(), Some(4));
+        // Each check settles at genesis, one below the selected parent.
+        assert!(taken.iter().all(|c| c.depth == 1));
         assert_eq!(dag.data(&h(99)).unwrap().blue_work, 7);
+    }
+
+    /// The check walks the selected chain back to where the side branch left it.
+    #[test]
+    fn depth_reaches_the_block_the_side_branch_forked_from() {
+        let mut dag = KCluster::new(UNBOUNDED);
+        dag.insert(h(1), node(&[], 1));
+        for n in 2..=12u8 {
+            dag.insert(h(n), node(&[n - 1], u64::from(n)));
+        }
+        // A side block on h(3), height 2; the chain tip h(12) is at height 11.
+        dag.insert(h(50), node(&[3], 50));
+        let taken = dag.insert(h(99), node(&[12, 50], 99));
+        assert_eq!(dag.data(&h(99)).unwrap().selected_parent, Some(h(12)));
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].hash, h(50));
+        assert_eq!(taken[0].depth, 11 - 2);
     }
 
     /// On random DAGs the blue set of every block is a k-cluster.
