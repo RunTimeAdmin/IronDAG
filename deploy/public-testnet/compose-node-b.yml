@@ -1,8 +1,10 @@
 name: irondag-testnet
 
-# IronDAG public testnet node (packrai-vps), always on. Image irondag-node:testnet4, main 8fd6099 (sync pause fix).
+# IronDAG public testnet node B, always on. Image irondag-node:testnet4, main 8fd6099 (sync pause fix).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
+# .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
+# and IRONDAG_PEER (the other node's public IP:30480).
 
 services:
   node:
@@ -19,7 +21,7 @@ services:
       - "127.0.0.1:28546:8546"
     volumes: ["data:/app/data"]
     command: ["--port", "30480", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0", "--data-dir", "data",
-              "--miner-address", "1111111111111111111111111111111111111111", "--advertise", "76.13.101.31:30480", "--peer", "72.62.41.138:30480"]
+              "--miner-address", "2222222222222222222222222222222222222222", "--advertise", "${IRONDAG_ADVERTISE:?set in .env}", "--peer", "${IRONDAG_PEER:?set in .env}"]
     logging:
       driver: json-file
       options: { max-size: "50m", max-file: "3" }
