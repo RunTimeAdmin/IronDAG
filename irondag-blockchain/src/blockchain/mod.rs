@@ -274,6 +274,9 @@ struct BlocksData {
     by_stream: [BTreeSet<(Reverse<u64>, usize)>; 3],
     /// Each block as (header timestamp, Vec index), for `get_tps` over a window.
     by_time: BTreeSet<(u64, usize)>,
+    /// Each block as (block number, Vec index), for serving a peer the blocks
+    /// from a number onwards without a scan.
+    by_number: BTreeSet<(u64, usize)>,
 }
 
 impl BlocksData {
@@ -286,6 +289,7 @@ impl BlocksData {
         self.block_by_number.insert(number, idx);
         self.by_stream[stream_slot(block.header.stream_type)].insert((Reverse(number), idx));
         self.by_time.insert((block.header.timestamp, idx));
+        self.by_number.insert((number, idx));
         self.blocks.push(block);
     }
 }
@@ -4232,6 +4236,18 @@ impl Blockchain {
     pub fn stream_block_counts(&self) -> [u64; 3] {
         let blocks_data = self.blocks_read();
         std::array::from_fn(|slot| blocks_data.by_stream[slot].len() as u64)
+    }
+
+    /// Up to `count` blocks numbered `from_block` or higher, lowest number first
+    /// (ties in the order they were added). Reads only the blocks it returns.
+    pub fn blocks_from_number(&self, from_block: u64, count: usize) -> Vec<Block> {
+        let blocks_data = self.blocks_read();
+        blocks_data
+            .by_number
+            .range((from_block, 0)..)
+            .take(count)
+            .map(|&(_, idx)| blocks_data.blocks[idx].clone())
+            .collect()
     }
 
     /// Up to `count` blocks of a stream, highest block number first (ties in the
