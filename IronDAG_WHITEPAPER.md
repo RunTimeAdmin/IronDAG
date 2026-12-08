@@ -6,7 +6,7 @@
 
 > **Status note (December 2026).** Parts of this whitepaper describe plans, not the code on the public testnet. Where it differs from the [README](README.md) status table, the README is current. Not true today:
 > - **GhostDAG:** ordering is GhostDAG-style (selected chain by work). There is no k-cluster rule yet, so every block is blue and late blocks are still paid. k-cluster colouring and no reward for red blocks are planned for Fork 2.
-> - **EVM:** SputnikVM with Shanghai opcodes, but no precompiles (0x01 to 0x09 return empty output), and BASEFEE, COINBASE, PREVRANDAO and BLOCKHASH differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
+> - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BASEFEE, COINBASE, PREVRANDAO and BLOCKHASH differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
 > - **Signatures:** consensus accepts only ML-DSA-65 and SLH-DSA-SHA2-192s. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
 > - **Mining:** B3MemHash is not memory-hard and neither stream is ASIC-resistant (threat model D7).
 > - **Sharding:** off by default and not enabled in `irondagd`. The TPS figures below are not measured on the testnet.
@@ -22,7 +22,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 - Rule-Based Fraud Detection & Forensics
 - MEV-Aware Transaction Ordering
 - Native Sharding with cross-shard support (160,000+ TPS with 10 shards)
-- EVM via SputnikVM (Shanghai opcodes; no precompiles yet)
+- EVM via SputnikVM (Shanghai opcodes; precompiles 0x01 to 0x09)
 
 ---
 
@@ -304,7 +304,7 @@ CrossShardTransaction {
 
 ### Ethereum Smart Contract Support
 
-IronDAG runs an EVM (SputnikVM, Shanghai opcodes). It is not fully EVM-compatible yet: no precompiles are registered, block-context opcodes differ from Ethereum, and transactions need a post-quantum signature. The list below is the target:
+IronDAG runs an EVM (SputnikVM, Shanghai opcodes). It is not fully EVM-compatible yet: precompiles 0x01 to 0x09 are registered but 0x0a (KZG, Cancun) is not, block-context opcodes differ from Ethereum, and transactions need a post-quantum signature. The list below is the target:
 
 **Supported:**
 - Solidity smart contracts
@@ -1004,7 +1004,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 | **Verkle Trees** | ✅ | 🟡 Planned | ❌ | ❌ | ❌ |
 | **Rule-Based Security** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
 | **DAG Consensus** | 🟡 GhostDAG-style (k-cluster in Fork 2) | ❌ | ❌ | ❌ | ✅ |
-| **EVM Compatible** | 🟡 No precompiles yet | ✅ | ❌ | ❌ | ❌ |
+| **EVM Compatible** | 🟡 Precompiles 0x01-0x09; block context differs | ✅ | ❌ | ❌ | ❌ |
 | **Sharding** | ✅ Native | 🟡 Planned | ❌ | ✅ | ❌ |
 | **TPS** | 160,000+ (10 shards)<br>1.6M+ (100 shards) | 15-30 | 65,000 | 250 | 32,000+ |
 | **Block Time** | 5-10s | 12s | 0.4s | 20s | 1s |
@@ -1276,7 +1276,7 @@ IronDAG is a Layer 1 blockchain that integrates:
 ✅ **Advanced State Management** - Verkle trees
 ✅ **Fair Transaction Ordering** - MEV protection
 ✅ **Horizontal Scaling** - Native sharding
-🟡 **EVM** - SputnikVM, Shanghai opcodes; precompiles and block context not yet Ethereum-equal
+🟡 **EVM** - SputnikVM, Shanghai opcodes, precompiles 0x01 to 0x09; block context not yet Ethereum-equal
 
 **IronDAG delivers post-quantum security with BraidCore mining architecture.**
 

@@ -234,3 +234,57 @@ async fn test_regular_transaction() {
         }
     }
 }
+
+/// Bytecode that STATICCALLs `target` with no input and returns 96 bytes: the first
+/// 32 bytes of return data, the call's success flag and RETURNDATASIZE.
+fn staticcall_probe(target: u8) -> Vec<u8> {
+    vec![
+        0x60, 0x20, // retSize 32
+        0x60, 0x00, // retOffset 0
+        0x60, 0x00, // argsSize 0
+        0x60, 0x00, // argsOffset 0
+        0x60, target, // address
+        0x5a,   // GAS
+        0xfa,   // STATICCALL
+        0x60, 0x20, 0x52, // MSTORE success at 0x20
+        0x3d, 0x60, 0x40, 0x52, // MSTORE RETURNDATASIZE at 0x40
+        0x60, 0x60, 0x60, 0x00, 0xf3, // RETURN memory[0..96]
+    ]
+}
+
+fn run_probe(target: u8) -> Vec<u8> {
+    let executor = EvmTransactionExecutor::new();
+    let caller = Address([0x11u8; 20]);
+    let contract = Address([0x22u8; 20]);
+    executor
+        .state()
+        .store_contract(contract, staticcall_probe(target));
+    let result = executor
+        .execute_sputnik_raw(caller, contract, vec![], 1_000_000, 1, 0, false)
+        .expect("probe runs");
+    assert!(result.success);
+    assert_eq!(result.output.len(), 96);
+    result.output
+}
+
+/// H-3 (roadmap 1.3): STATICCALL to 0x02 used to succeed with no return data.
+/// Now it returns sha256("").
+#[test]
+fn test_sha256_precompile_returns_the_hash() {
+    let out = run_probe(0x02);
+    assert_eq!(
+        hex::encode(&out[0..32]),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(out[63], 1, "call succeeded");
+    assert_eq!(out[95], 32, "returndatasize");
+}
+
+/// 0x0a (KZG point evaluation) is Cancun and not registered: it behaves like a
+/// call to an empty account, as on Shanghai Ethereum.
+#[test]
+fn test_unregistered_precompile_address_is_an_empty_account() {
+    let out = run_probe(0x0a);
+    assert_eq!(out[63], 1, "call to an empty account succeeds");
+    assert_eq!(out[95], 0, "and returns nothing");
+}
