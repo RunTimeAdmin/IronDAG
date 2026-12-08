@@ -514,7 +514,7 @@ async fn send_proof(
     identity: &PqAccount,
     transcript: &Hash,
 ) -> Result<(), String> {
-    let proof = identity.sign(transcript)?;
+    let proof = identity.sign(crate::pqc::SignaturePurpose::PeerAuth, transcript)?;
     let bytes = bincode::serialize(&proof).map_err(|e| e.to_string())?;
     send.write_u32(bytes.len() as u32)
         .await
@@ -541,7 +541,7 @@ fn verify_proof(proof: &PqSignature, transcript: &Hash) -> Result<NodeId, String
     if proof.account_type != PqAccountType::Dilithium3 {
         return Err("node keys must be ML-DSA-65".to_string());
     }
-    if !PqAccount::verify_signature(transcript, proof) {
+    if !PqAccount::verify_signature(crate::pqc::SignaturePurpose::PeerAuth, transcript, proof) {
         return Err("signature does not verify for this connection".to_string());
     }
     Ok(node_id(&proof.public_key))
@@ -693,7 +693,9 @@ mod tests {
         assert_ne!(dialer, elsewhere);
 
         let identity = PqAccount::new_dilithium3();
-        let proof = identity.sign(&dialer).unwrap();
+        let proof = identity
+            .sign(crate::pqc::SignaturePurpose::PeerAuth, &dialer)
+            .unwrap();
         assert_eq!(
             verify_proof(&proof, &dialer),
             Ok(node_id(identity.public_key()))
@@ -751,8 +753,14 @@ mod tests {
     fn test_node_key_must_be_ml_dsa() {
         let transcript = keccak256(b"transcript");
         let slh = PqAccount::new_sphincsplus().expect("SLH-DSA keygen");
-        let proof = slh.sign(&transcript).unwrap();
-        assert!(PqAccount::verify_signature(&transcript, &proof));
+        let proof = slh
+            .sign(crate::pqc::SignaturePurpose::PeerAuth, &transcript)
+            .unwrap();
+        assert!(PqAccount::verify_signature(
+            crate::pqc::SignaturePurpose::PeerAuth,
+            &transcript,
+            &proof
+        ));
         assert_eq!(
             verify_proof(&proof, &transcript),
             Err("node keys must be ML-DSA-65".to_string())

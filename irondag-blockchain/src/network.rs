@@ -7631,7 +7631,10 @@ mod peer_block_check_tests {
         header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         header.pq_signature = Some(
             miner
-                .sign(&header.calculate_signing_hash())
+                .sign(
+                    crate::pqc::SignaturePurpose::BlockHeader,
+                    &header.calculate_signing_hash(),
+                )
                 .expect("ML-DSA signing"),
         );
         Block::with_hash(header, vec![], Hash([0u8; 32]))
@@ -7702,7 +7705,10 @@ mod peer_block_check_tests {
         }
         block.header.pq_signature = Some(
             miner
-                .sign(&block.header.calculate_signing_hash())
+                .sign(
+                    crate::pqc::SignaturePurpose::BlockHeader,
+                    &block.header.calculate_signing_hash(),
+                )
                 .expect("ML-DSA signing"),
         );
         block
@@ -7738,7 +7744,10 @@ mod peer_block_check_tests {
         }
         block.header.pq_signature = Some(
             miner
-                .sign(&block.header.calculate_signing_hash())
+                .sign(
+                    crate::pqc::SignaturePurpose::BlockHeader,
+                    &block.header.calculate_signing_hash(),
+                )
                 .expect("ML-DSA signing"),
         );
         block

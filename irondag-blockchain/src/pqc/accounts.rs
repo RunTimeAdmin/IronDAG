@@ -16,9 +16,39 @@ use std::sync::Arc;
 use tracing::warn;
 use zeroize::Zeroize;
 
-/// FIPS 205 context string. Binds every SLH-DSA signature to IronDAG transactions,
-/// so a signature made for another protocol with the same key cannot be replayed here.
-const SLH_DSA_CONTEXT: &[u8] = b"IronDAG-tx-v1";
+/// What a signature is for. Each purpose signs under its own FIPS 204 / FIPS 205
+/// context string, for ML-DSA and SLH-DSA alike, so a signature made for one purpose
+/// (or for another protocol with the same key) never verifies for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignaturePurpose {
+    /// A transaction's PQ signature over its hash.
+    Transaction,
+    /// A miner's signature over a block header's signing hash.
+    BlockHeader,
+    /// A node's proof of its identity key in the QUIC peer handshake.
+    PeerAuth,
+    /// A genesis allocation owner's proof of the key behind its address.
+    GenesisAllocation,
+}
+
+impl SignaturePurpose {
+    pub const ALL: [SignaturePurpose; 4] = [
+        SignaturePurpose::Transaction,
+        SignaturePurpose::BlockHeader,
+        SignaturePurpose::PeerAuth,
+        SignaturePurpose::GenesisAllocation,
+    ];
+
+    /// The context string passed to ML-DSA.Sign / SLH-DSA.Sign for this purpose.
+    pub const fn context(self) -> &'static [u8] {
+        match self {
+            SignaturePurpose::Transaction => b"IronDAG-tx-v1",
+            SignaturePurpose::BlockHeader => b"IronDAG-block-v1",
+            SignaturePurpose::PeerAuth => b"IronDAG-peer-v1",
+            SignaturePurpose::GenesisAllocation => b"IronDAG-genesis-v1",
+        }
+    }
+}
 
 /// SLH-DSA-SHA2-192s sizes (FIPS 205, Table 2)
 const SLH_DSA_192S_PK: usize = 48;
@@ -219,8 +249,13 @@ impl PqAccount {
         })
     }
 
-    /// Sign a message hash
-    pub fn sign(&self, message_hash: &Hash) -> Result<PqSignature, String> {
+    /// Sign a message hash for `purpose`
+    pub fn sign(
+        &self,
+        purpose: SignaturePurpose,
+        message_hash: &Hash,
+    ) -> Result<PqSignature, String> {
+        let context = purpose.context();
         match self.account_type {
             PqAccountType::Dilithium3 => {
                 let sk = self
@@ -228,10 +263,10 @@ impl PqAccount {
                     .as_ref()
                     .ok_or_else(|| "ML-DSA-65 account has no signing key".to_string())?;
 
-                // Hedged signing (FIPS 204 section 3.4), empty context string.
+                // Hedged signing (FIPS 204 section 3.4) under the purpose's context.
                 let sig = sk
                     .expanded_key()
-                    .sign_randomized(message_hash.as_ref(), &[], &mut super::OsRngCompat)
+                    .sign_randomized(message_hash.as_ref(), context, &mut super::OsRngCompat)
                     .map_err(|_| "ML-DSA-65 signing failed".to_string())?;
                 let mut signature = sig.encode().to_vec();
                 signature.extend_from_slice(message_hash.as_ref());
@@ -253,7 +288,7 @@ impl PqAccount {
                     rand::rngs::OsRng.fill_bytes(&mut opt_rand);
                 }
                 let sig = sk
-                    .try_sign_with_context(message_hash.as_ref(), SLH_DSA_CONTEXT, Some(&opt_rand))
+                    .try_sign_with_context(message_hash.as_ref(), context, Some(&opt_rand))
                     .map_err(|_| "SLH-DSA signing failed".to_string())?;
 
                 Ok(PqSignature::new(
@@ -268,11 +303,16 @@ impl PqAccount {
         }
     }
 
-    /// Verify a signature
-    pub fn verify_signature(message_hash: &Hash, signature: &PqSignature) -> bool {
+    /// Verify a signature made for `purpose`
+    pub fn verify_signature(
+        purpose: SignaturePurpose,
+        message_hash: &Hash,
+        signature: &PqSignature,
+    ) -> bool {
         if !signature.verify_size() {
             return false;
         }
+        let context = purpose.context();
         match signature.account_type {
             PqAccountType::Dilithium3 => {
                 // Attached form: the signed message hash follows the signature.
@@ -293,7 +333,7 @@ impl PqAccount {
                     Ok(sig) => sig,
                     Err(_) => return false,
                 };
-                vk.verify_with_context(message_hash.as_ref(), &[], &sig)
+                vk.verify_with_context(message_hash.as_ref(), context, &sig)
             }
             PqAccountType::SphincsPlus => {
                 let vk = match slh_dsa::VerifyingKey::<Sha2_192s>::try_from(
@@ -308,7 +348,7 @@ impl PqAccount {
                         Ok(sig) => sig,
                         Err(_) => return false,
                     };
-                vk.try_verify_with_context(message_hash.as_ref(), SLH_DSA_CONTEXT, &sig)
+                vk.try_verify_with_context(message_hash.as_ref(), context, &sig)
                     .is_ok()
             }
             PqAccountType::Ed25519 => {
@@ -382,8 +422,14 @@ mod tests {
         drop(original);
         for account in [&from_seed, &from_keypair, &clone] {
             assert_eq!(account.public_key(), clone.public_key());
-            let signature = account.sign(&message).unwrap();
-            assert!(PqAccount::verify_signature(&message, &signature));
+            let signature = account
+                .sign(SignaturePurpose::Transaction, &message)
+                .unwrap();
+            assert!(PqAccount::verify_signature(
+                SignaturePurpose::Transaction,
+                &message,
+                &signature
+            ));
         }
     }
 
@@ -402,17 +448,25 @@ mod tests {
 
         let message_hash = Hash([1u8; 32]);
         let signature = account
-            .sign(&message_hash)
+            .sign(SignaturePurpose::Transaction, &message_hash)
             .expect("ML-DSA-65 signing should succeed");
         assert!(
             signature.verify_size(),
             "ML-DSA-65 size constants are wrong"
         );
-        assert!(PqAccount::verify_signature(&message_hash, &signature));
+        assert!(PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &signature
+        ));
         assert_eq!(signature.signer_address(), account.address());
 
         let wrong_message = Hash([2u8; 32]);
-        assert!(!PqAccount::verify_signature(&wrong_message, &signature));
+        assert!(!PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &wrong_message,
+            &signature
+        ));
     }
 
     #[test]
@@ -422,9 +476,15 @@ mod tests {
         // counters; 0xFF exceeds OMEGA and is never a valid encoding.
         let account = PqAccount::new_dilithium3();
         let message_hash = Hash([3u8; 32]);
-        let mut signature = account.sign(&message_hash).expect("ML-DSA-65 signing");
+        let mut signature = account
+            .sign(SignaturePurpose::Transaction, &message_hash)
+            .expect("ML-DSA-65 signing");
         signature.signature[ML_DSA_65_SIG - 1] = 0xFF;
-        assert!(!PqAccount::verify_signature(&message_hash, &signature));
+        assert!(!PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &signature
+        ));
     }
 
     #[test]
@@ -461,18 +521,32 @@ mod tests {
         assert_eq!(account.secret_key().len(), SLH_DSA_192S_SK);
 
         let message_hash = Hash([1u8; 32]);
-        let signature = account.sign(&message_hash).expect("SLH-DSA signing");
+        let signature = account
+            .sign(SignaturePurpose::Transaction, &message_hash)
+            .expect("SLH-DSA signing");
         assert_eq!(signature.signature.len(), SLH_DSA_192S_SIG);
-        assert!(PqAccount::verify_signature(&message_hash, &signature));
+        assert!(PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &signature
+        ));
         assert_eq!(signature.signer_address(), account.address());
 
         let wrong_message = Hash([2u8; 32]);
-        assert!(!PqAccount::verify_signature(&wrong_message, &signature));
+        assert!(!PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &wrong_message,
+            &signature
+        ));
 
         // A key from one algorithm must not verify as the other.
         let mut relabeled = signature.clone();
         relabeled.account_type = PqAccountType::Dilithium3;
-        assert!(!PqAccount::verify_signature(&message_hash, &relabeled));
+        assert!(!PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &relabeled
+        ));
     }
 
     #[test]
@@ -489,6 +563,110 @@ mod tests {
             foreign.to_vec(),
             account.public_key().to_vec(),
         );
-        assert!(!PqAccount::verify_signature(&message_hash, &sig));
+        assert!(!PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &sig
+        ));
+    }
+
+    #[test]
+    fn test_purpose_contexts_are_distinct_and_non_empty() {
+        let contexts: Vec<&[u8]> = SignaturePurpose::ALL.iter().map(|p| p.context()).collect();
+        for (i, a) in contexts.iter().enumerate() {
+            // FIPS 204 and FIPS 205 allow at most 255 bytes of context.
+            assert!(!a.is_empty() && a.len() <= 255);
+            for b in &contexts[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // SLH-DSA transaction signatures made before contexts were split stay valid.
+        assert_eq!(SignaturePurpose::Transaction.context(), b"IronDAG-tx-v1");
+    }
+
+    /// A signature made for one purpose verifies for that purpose only, for both
+    /// algorithms.
+    #[test]
+    fn test_signature_verifies_only_for_its_purpose() {
+        let message_hash = Hash([9u8; 32]);
+        let accounts = [
+            PqAccount::new_dilithium3(),
+            PqAccount::new_sphincsplus().expect("SLH-DSA keygen"),
+        ];
+        for account in &accounts {
+            for signed_for in SignaturePurpose::ALL {
+                let signature = account.sign(signed_for, &message_hash).unwrap();
+                for checked_for in SignaturePurpose::ALL {
+                    assert_eq!(
+                        PqAccount::verify_signature(checked_for, &message_hash, &signature),
+                        signed_for == checked_for,
+                        "{:?} signed for {:?}, checked for {:?}",
+                        account.account_type(),
+                        signed_for,
+                        checked_for
+                    );
+                }
+                // SLH-DSA signing takes about half a second; one purpose is enough.
+                if account.account_type() == PqAccountType::SphincsPlus {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// ML-DSA signatures with the empty context, the format before contexts were added,
+    /// no longer verify for any purpose.
+    #[test]
+    fn test_ml_dsa_empty_context_is_rejected() {
+        let account = PqAccount::new_dilithium3();
+        let message_hash = Hash([5u8; 32]);
+        let sk = account.ml_dsa_key.as_ref().unwrap();
+        let sig = sk
+            .expanded_key()
+            .sign_randomized(message_hash.as_ref(), &[], &mut super::super::OsRngCompat)
+            .unwrap();
+        let mut bytes = sig.encode().to_vec();
+        bytes.extend_from_slice(message_hash.as_ref());
+        let old = PqSignature::new(
+            PqAccountType::Dilithium3,
+            bytes,
+            account.public_key().to_vec(),
+        );
+        for purpose in SignaturePurpose::ALL {
+            assert!(!PqAccount::verify_signature(purpose, &message_hash, &old));
+        }
+    }
+
+    /// The desktop wallet signs ML-DSA transactions with ML-DSA.Sign_internal over
+    /// M' = 0x00 || len(ctx) || ctx || M (FIPS 204 Algorithm 2). The node must accept
+    /// exactly that encoding under the transaction context.
+    #[test]
+    fn test_wallet_style_ml_dsa_signature_verifies_as_a_transaction() {
+        let account = PqAccount::new_dilithium3();
+        let message_hash = Hash([6u8; 32]);
+        let ctx = SignaturePurpose::Transaction.context();
+        let sk = account.ml_dsa_key.as_ref().unwrap();
+        let rnd = [1u8; 32];
+        let sig = sk.expanded_key().sign_internal(
+            &[&[0u8, ctx.len() as u8], ctx, message_hash.as_ref()],
+            &rnd.into(),
+        );
+        let mut bytes = sig.encode().to_vec();
+        bytes.extend_from_slice(message_hash.as_ref());
+        let signature = PqSignature::new(
+            PqAccountType::Dilithium3,
+            bytes,
+            account.public_key().to_vec(),
+        );
+        assert!(PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &signature
+        ));
+        assert!(!PqAccount::verify_signature(
+            SignaturePurpose::BlockHeader,
+            &message_hash,
+            &signature
+        ));
     }
 }

@@ -282,11 +282,6 @@ pub struct Blockchain {
     /// Sync compares against peer height (5000), sees a massive gap, and triggers fork recovery
     /// This flag ensures sync/mining wait until all blocks are loaded from storage
     blockchain_ready: Arc<AtomicBool>,
-
-    /// Governance-scheduled protocol upgrades (e.g. SetHashAlgorithm).
-    /// Applied deterministically at the activation block height so every node
-    /// transitions at the same point in the chain.
-    governance_scheduler: Arc<tokio::sync::RwLock<crate::governance::GovernanceScheduler>>,
 }
 
 /// Blocks and metadata grouped together (locked as a unit)
@@ -422,9 +417,6 @@ impl Blockchain {
             zk_enforce: false,
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
-            governance_scheduler: Arc::new(tokio::sync::RwLock::new(
-                crate::governance::GovernanceScheduler::new(),
-            )),
         };
         // In-memory blockchain is immediately ready (no storage to load)
         bc.set_ready();
@@ -471,9 +463,6 @@ impl Blockchain {
             zk_enforce: false,
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
-            governance_scheduler: Arc::new(tokio::sync::RwLock::new(
-                crate::governance::GovernanceScheduler::new(),
-            )),
         };
         // In-memory blockchain is immediately ready (no storage to load)
         bc.set_ready();
@@ -541,9 +530,6 @@ impl Blockchain {
             zk_enforce: false,
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
-            governance_scheduler: Arc::new(tokio::sync::RwLock::new(
-                crate::governance::GovernanceScheduler::new(),
-            )),
         };
 
         // Load existing blocks and state from storage
@@ -611,9 +597,6 @@ impl Blockchain {
             zk_enforce: false,
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
-            governance_scheduler: Arc::new(tokio::sync::RwLock::new(
-                crate::governance::GovernanceScheduler::new(),
-            )),
         };
 
         // Load existing blocks and state from storage
@@ -1309,8 +1292,7 @@ impl Blockchain {
 
     /// Execute a stored block on the current state and commit it: state, receipts,
     /// undo record and applied-block log entry in one batch, then the in-memory side
-    /// effects (sponsor spend, privacy pool deposits), the EVM's BLOCKHASH ring and
-    /// governance actions due at its height.
+    /// effects (sponsor spend, privacy pool deposits) and the EVM's BLOCKHASH ring.
     async fn apply_block(&mut self, block: &Block) -> crate::error::BlockchainResult<()> {
         let overlay = self.execute_block(block).await?;
         let (_undo, effects) = self.commit_block_state(block, overlay).await?;
@@ -1321,12 +1303,6 @@ impl Blockchain {
         if let Some(ref executor) = self.evm_executor {
             executor.update_block_hash(block_number, block.hash.0);
         }
-        // Apply any governance actions scheduled at this block height. The scheduler
-        // lives in memory and is not part of the atomic commit or the undo record.
-        self.governance_scheduler
-            .write()
-            .await
-            .apply_at_height(block_number);
         Ok(())
     }
 
@@ -1745,8 +1721,6 @@ impl Blockchain {
     /// Blocks must be undone newest first. The call fails, and changes nothing,
     /// unless the block is the last entry of the applied-block log and every key
     /// still holds the value this block wrote.
-    ///
-    /// Not reverted: governance actions, which live in memory only.
     pub async fn undo_block(
         &mut self,
         block_hash: &crate::types::Hash,
@@ -1911,31 +1885,6 @@ impl Blockchain {
         }
 
         Ok(())
-    }
-
-    /// The `hash_version` byte that miners must commit into new block headers.
-    /// Returns the value currently mandated by the governance scheduler.
-    pub async fn active_hash_version(&self) -> u8 {
-        self.governance_scheduler.read().await.active_hash_version()
-    }
-
-    /// Schedule a governance action to activate at `activation_height`.
-    ///
-    /// Returns `Err` if the action is invalid (height 0, duplicate, etc.).
-    pub async fn schedule_governance_action(
-        &self,
-        action: crate::governance::ScheduledAction,
-    ) -> Result<(), String> {
-        self.governance_scheduler.write().await.schedule(action)
-    }
-
-    /// Pending governance actions (for RPC / status reporting).
-    pub async fn pending_governance_actions(&self) -> Vec<crate::governance::ScheduledAction> {
-        self.governance_scheduler
-            .read()
-            .await
-            .pending_actions()
-            .to_vec()
     }
 
     /// Add a block during sync - relaxes timestamp validation for historical blocks.
@@ -2474,6 +2423,12 @@ impl Blockchain {
         if block.header.stream_type == StreamType::StreamC {
             return Err(BlockValidationError::UnsupportedStream);
         }
+        // One hash algorithm family. Changing it is a planned fork in code (I-3).
+        if block.header.hash_version != crate::blockchain::block::HASH_VERSION_BLAKE3 {
+            return Err(BlockValidationError::UnsupportedHashVersion(
+                block.header.hash_version,
+            ));
+        }
         Self::validate_block_limits(block)?;
         // The consensus difficulty is never below the floor, whatever the ancestry.
         let floor = crate::pow::initial_difficulty(block.header.stream_type);
@@ -2868,7 +2823,11 @@ impl Blockchain {
             ));
         }
         let signing_hash = block.header.calculate_signing_hash();
-        if !crate::pqc::PqAccount::verify_signature(&signing_hash, pq_sig) {
+        if !crate::pqc::PqAccount::verify_signature(
+            crate::pqc::SignaturePurpose::BlockHeader,
+            &signing_hash,
+            pq_sig,
+        ) {
             return Err(BlockValidationError::InvalidMinerSignature(
                 "signature does not verify".to_string(),
             ));

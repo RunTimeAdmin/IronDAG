@@ -18,6 +18,7 @@ use irondag::blockchain::Transaction;
 use irondag::blockchain::MAX_BLOCK_SIZE;
 use irondag::blockchain::MAX_TRANSACTIONS_PER_BLOCK;
 use irondag::pqc::PqAccount;
+use irondag::pqc::SignaturePurpose;
 use irondag::types::Address;
 use rayon::prelude::*;
 use std::time::Duration;
@@ -38,7 +39,11 @@ fn consensus_ok(tx: &Transaction) -> bool {
 fn bench_scheme(c: &mut Criterion, name: &str, account: &PqAccount) {
     let tx = signed_tx(account);
     let sig = tx.pq_signature.clone().expect("signed");
-    assert!(PqAccount::verify_signature(&tx.hash, &sig));
+    assert!(PqAccount::verify_signature(
+        SignaturePurpose::Transaction,
+        &tx.hash,
+        &sig
+    ));
     assert!(consensus_ok(&tx));
 
     let tx_bytes = bincode::serialize(&tx).expect("serialize").len();
@@ -48,7 +53,13 @@ fn bench_scheme(c: &mut Criterion, name: &str, account: &PqAccount) {
 
     let mut group = c.benchmark_group(name);
     group.bench_function("verify", |b| {
-        b.iter(|| PqAccount::verify_signature(black_box(&tx.hash), black_box(&sig)))
+        b.iter(|| {
+            PqAccount::verify_signature(
+                SignaturePurpose::Transaction,
+                black_box(&tx.hash),
+                black_box(&sig),
+            )
+        })
     });
     group.bench_function("tx_consensus_check", |b| {
         b.iter(|| consensus_ok(black_box(&tx)))
