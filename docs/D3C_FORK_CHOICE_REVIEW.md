@@ -46,7 +46,7 @@ The release ratio was measured on 2026-12-06 (main `b2a077b`) with `examples/pow
 
 None of options A to F below closes this. It needs a merge depth bound (a block may not merge blocks older than a fixed age relative to its selected chain), a merge set size limit, and, once a k-cluster rule exists, no reward for red blocks. It should become a test now, before any fork.
 
-**Status (merge bounds done, ahead of Fork 1).** `CanonicalDag::check_merge_bounds` refuses a block whose parents, or the parents of any block in its merge set, are more than `MERGE_DEPTH` (200 block numbers, about 10 minutes) below its selected parent, or whose merge set holds more than `MERGE_SET_LIMIT` (100) blocks. 10 minutes rather than an hour: within 10 minutes a private branch barely lowers its difficulty, while an hour would allow about 120 floor-difficulty Stream B blocks. The test is now `test_old_private_branch_cannot_be_merged`. The reward side stays open until red blocks pay nothing (Fork 2).
+**Status (merge bounds done, ahead of Fork 1).** `CanonicalDag::check_merge_bounds` refuses a block whose parents, or the parents of any block in its merge set, are more than `MERGE_DEPTH` (200 block numbers, about 10 minutes) below its selected parent, or whose merge set holds more than `MERGE_SET_LIMIT` (100) blocks. 10 minutes rather than an hour: within 10 minutes a private branch barely lowers its difficulty, while an hour would allow about 120 floor-difficulty Stream B blocks. The test is now `test_old_private_branch_cannot_be_merged`. The reward side stays open until red blocks pay nothing (Fork 3).
 
 ## 3. How it works today
 
@@ -131,7 +131,7 @@ Three steps, each its own PR with tests and a live 3-node rerun:
 
 1. **No fork: measure, then fix the miner (option 0).** Log, for each switch, the stream, difficulty and age (now minus timestamp) of the old and new tip. Make Stream A rebuild its template at least every 2 s (`STREAM_A_TEMPLATE_REFRESH`), so its parents are never more than about 2 s plus propagation behind. Rerun. Add the emission attack from section 2 as a test now: it pins today's behaviour and must be inverted by step 2.
 2. **Fork 1: C + A + merge bounds.** Whole-past work with `blue_work` committed in the header and validated; one implementation shared by GhostDAG and CanonicalDag; a merge set size limit and a merge depth bound (done ahead of the fork: 100 blocks, 200 numbers or about 10 minutes); a fixed Stream B weight K from a release-build measurement on the VPS, written up as an assumption about attacker cost with a re-check trigger (D7 work, or GPU or ASIC miners appearing).
-3. **Fork 2: D.** k-cluster blue set, no reward for red blocks, k from the measured anticone distribution after step 1.
+3. **Fork 3: D.** k-cluster blue set, no reward for red blocks, k from the measured anticone distribution after step 1.
 
 B and E are not recommended. Revisit E only if K is shown to drift in practice.
 
@@ -149,9 +149,9 @@ B and E are not recommended. Revisit E only if K is shown to drift in practice.
 - Fork choice still reads the work computed when the block is inserted, which the check has just shown equal to the header. Reading the header field instead would remove no code.
 - GhostDAG's rebuild paths (`update_blue_set`, `rebuild_from_scratch`, and a start without a checkpoint) now score blocks parents first, the score `CanonicalDag` gives. They used to score in BFS order, so a block reached first through a short path could get a score no higher than a parent's. The merge set walk relies on scores rising from parent to child, and the rebuilt work could differ from `CanonicalDag`'s.
 
-Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 1"). Left for Fork 2: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
+Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 1"). Left for Fork 3: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
 
-**Fork 2 design (2026-12-06, not started).** Option D, with these parts decided:
+**Fork 3 design (2026-12-06, not started).** Called Fork 2 until 2026-12-08, when the Argon2d genesis restart (testnet13) took that name. Option D, with these parts decided:
 
 - **Red blocks are applied and mint nothing.**
   - A red block keeps its place in the order and its transactions execute as they do today.
@@ -171,7 +171,7 @@ Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 
 - **Header version:**
   - A new `consensus_version` header field is covered by the header hash, the signed header and the PoW preimage.
   - A missing field reads as 1; any value but the current one is refused.
-  - It is needed because Fork 2 leaves genesis work unchanged, so without a new hashed field Fork 1 data and peers would share the new genesis.
+  - It is needed because Fork 3 leaves genesis work unchanged, so without a new hashed field Fork 1 data and peers would share the new genesis.
   - It is separate from `hash_version`, which selects the PoW algorithm by governance. The P2P handshake should also carry it, so mismatched peers fail early.
 - **Checkpoint:** the GhostDAG checkpoint (`consensus/storage.rs`) gets a version. A restart rebuilds the classification parents first and refuses a result that differs from the checkpoint.
 - **k is measured, not guessed:**
@@ -192,7 +192,7 @@ Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 
       | 12-07 05:30 | 6 | 15 | 13 | The testnet5 restart |
 
     - Red blocks in the best tip's past by k: 4 gives 206 (0.87%), 6 gives 64, 8 gives 51, 12 gives 47, 16 gives 42 (0.18%), 32 gives 0. Above k = 8 the reds are the partition and restart blocks.
-    - **Reading (reasoned):** steady-state traffic needs k of about 8 on 2 or 3 nodes; partitions and restarts drive the tail. Under Fork 2 a rejoining minority loses its excess blocks' subsidy but not their transactions, which is the intended cost of a partition, so k should cover steady state with a margin, not the partition tail. The deepest check, 26, is far below `MERGE_DEPTH` (200), so a depth bound of 200 leaves wide room.
+    - **Reading (reasoned):** steady-state traffic needs k of about 8 on 2 or 3 nodes; partitions and restarts drive the tail. Under Fork 3 a rejoining minority loses its excess blocks' subsidy but not their transactions, which is the intended cost of a partition, so k should cover steady state with a margin, not the partition tail. The deepest check, 26, is far below `MERGE_DEPTH` (200), so a depth bound of 200 leaves wide room.
     - **Provisional:** k = 16, depth bound 200. Final values wait for the 24-hour 3-node run, which should include a third node on a slower or more distant link, since anticones grow with latency. This data was mined with every block blue and miners naming at most 4 parents, which also shapes anticones.
   - **Second reading (2026-12-08, 2 nodes, measured, roadmap 2.1a).** Same method on node B (stopped 14 s), testnet12, main `9dc9d3f`. Full output of both readings, with the k and depth histograms by stream: `docs/fork2-shadow/`.
     - Data: 33,440 blocks (A 11,069, B 22,371) over 31.2 h, a superset of the first reading. The best tip's past merges 9,856 blocks.
@@ -226,7 +226,7 @@ Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 
   - GhostDAG and CanonicalDag agree on random DAGs with red blocks;
   - a checkpoint rebuild on a non-linear DAG.
 
-An external design review of Fork 2 (Manus AI, 2026-12-06) was checked against this code before these decisions. Its overall plan matches the above. Its classification code missed condition 2, and its final version did not count merge-set blues against each other, so any number of parallel blocks stayed blue. Do not start from that code.
+An external design review of Fork 3 (Manus AI, 2026-12-06) was checked against this code before these decisions. Its overall plan matches the above. Its classification code missed condition 2, and its final version did not count merge-set blues against each other, so any number of parallel blocks stayed blue. Do not start from that code.
 
 ## 7. Open questions
 
@@ -234,7 +234,7 @@ An external design review of Fork 2 (Manus AI, 2026-12-06) was checked against t
 2. Should the weight follow cost or reward share? Both streams emit 5 IDAG/s, which matches cost only if miners split spending evenly.
 3. Merge depth bound and merge set limit: decided, 200 block numbers and 100 blocks. The depth rule is stricter than `MAX_PARENT_AGE` (100,000), which is left in place but no longer binds.
 4. Pruning: with `blue_work` in the header, how does a node validate it for blocks near the retained-window edge? Answered for now (Fork 1 step 2): there is no edge. `CanonicalDag` never drops a block. `red_blocks_to_prune` has selected nothing since D3b-3, a restart rebuilds the set from every stored block, every accept path requires all of a block's parents, and snapshot restore is refused. The set therefore holds the whole past of every block it is asked about, and the header work is validated for every block. GhostDAG's retained window plays no part in the check (its own totals count pruned blocks as zero, so they are not compared with the header). Still open: a design that prunes blocks or syncs from a snapshot needs a rule for a block whose past is not held, for example trusting the committed work at or below a validated pruning point, as Kaspa does. No such rule exists yet, and none should be added without a decision.
-5. Fork 2 cost bound: can the anticone check stop at `score(SP) - MERGE_DEPTH`?
+5. Fork 3 cost bound: can the anticone check stop at `score(SP) - MERGE_DEPTH`?
    - The merge bounds limit the blocks the new block's walk reaches, but not older blue blocks in its selected parent's past.
    - Example: a block merged by a chain block just below SP only had to be within `MERGE_DEPTH` of that chain block's selected parent, so it can sit just under the floor and still be in a candidate's anticone.
    - Either prove a floor that is enough, or keep a reachability index as Kaspa does.
