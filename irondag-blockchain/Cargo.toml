@@ -41,6 +41,8 @@ sha2 = "0.10"
 ripemd = "0.1"
 aurora-engine-modexp = "1.2"
 bn = { package = "substrate-bn", version = "0.6" }
+# Stream B proof of work: Argon2d, memory-hard (roadmap 2.2)
+argon2 = { version = "0.5", default-features = false }
 # RLP encoding for EIP-155/Ethereum transaction compatibility (alloy-rlp replaces unmaintained rlp 0.5)
 alloy-rlp = { version = "0.3", features = ["derive"] }
 rand = "0.8"
@@ -135,6 +137,13 @@ tokio-test = "0.4"
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
 proptest = "1.4"
+
+# Argon2d is slow unoptimised, and tests hash Stream B blocks often.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

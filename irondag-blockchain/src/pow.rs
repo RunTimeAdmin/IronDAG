@@ -2,14 +2,13 @@
 //!
 //! Implements actual cryptographic mining for BraidCore architecture:
 //! - Stream A: Blake3 hashing (ASIC-friendly)
-//! - Stream B: B3MemHash (CPU; GPU via OpenCL planned)
+//! - Stream B: Argon2d, memory-hard (CPU; GPU via OpenCL planned)
 //! - Stream C: ZK proofs (not PoW, fee-based only)
 //!
 //! ## Performance Optimizations
-//! - Pre-allocated memory buffers for B3MemHash (avoids 1MB alloc per hash)
+//! - Stream B hashes run on a fixed pool, one preallocated buffer per worker
 //! - Early termination on difficulty check (check leading bytes first)
 //! - Zero-allocation mining loop (nonce update inline)
-//! - SIMD-accelerated XOR for B3MemHash memory mixing (AVX2/SSE2)
 //! - Parallel mining with per-thread optimized state
 
 use crate::blockchain::BlockHeader;
@@ -21,7 +20,7 @@ use tracing::{info, warn};
 
 /// Target block times (in seconds)
 pub const STREAM_A_TARGET_TIME: u64 = 10;
-/// Stream B: 5s target (reduces B3MemHash CPU/memory pressure on 4-core nodes)
+/// Stream B: 5s target (reduces Argon2d CPU/memory pressure on 4-core nodes)
 pub const STREAM_B_TARGET_TIME: u64 = 5;
 
 /// Difficulty is the expected number of hashes needed to find a block. A block hash
@@ -126,25 +125,58 @@ pub fn hash_blake3(header: &BlockHeader, transactions_root: &Hash) -> Hash {
     hash_blake3_from_bytes(&pow_preimage(header, transactions_root).0)
 }
 
-/// Blake3-based hash function for Stream B mining (B3MemHash).
+/// Stream B proof-of-work hash: Argon2d (RFC 9106) over the PoW preimage, with
+/// `STREAM_B_MEMORY_KIB` of memory, one pass and one lane.
 ///
-/// Fills a 256 KB buffer with chained Blake3 hashes of the header, mixes it in further
-/// passes, then hashes the buffer. It is not memory-hard and gives no ASIC resistance:
-/// the reads are sequential, so it can be computed in constant memory (threat model
-/// D7). See ADR-003 for the original design.
+/// Argon2d picks each block it reads from the value of the block before, so the
+/// reads jump around the whole buffer in an order nobody knows in advance. Keeping
+/// less than the full buffer means recomputing the blocks that were dropped. That
+/// makes it memory-hard; it is still GPU-mineable and gives no lasting ASIC
+/// resistance. It replaced B3MemHash, whose sequential reads ran in constant memory
+/// (threat model D7). See `docs/STREAM_B_ARGON2D.md`.
 ///
 /// Runs on the Stream B pool (`stream_b_pool`), so however many threads call it, at
 /// most one buffer per pool worker exists. Called from a thread outside the pool, it
 /// blocks until a worker has run it.
-pub fn hash_b3memhash(header: &BlockHeader, transactions_root: &Hash) -> Hash {
+pub fn hash_argon2d(header: &BlockHeader, transactions_root: &Hash) -> Hash {
     stream_b_pool().hash(header, transactions_root)
 }
 
-/// B3MemHash memory size (256KB - reduced from 1MB for CPU/memory bandwidth on 4-core nodes)
-const B3MEM_MEMORY_SIZE: usize = 256 * 1024;
+/// Argon2d memory per Stream B hash, in 1 KiB blocks. Part of consensus: changing
+/// it changes every Stream B hash.
+pub const STREAM_B_MEMORY_KIB: u32 = 64 * 1024;
 
-/// B3MemHash number of memory passes (2 - reduced from 3 for CPU)
-const B3MEM_PASSES: usize = 2;
+/// Argon2 salt for Stream B: a fixed domain tag. The nonce and the rest of the
+/// header are in the password, so every nonce needs its own full memory fill.
+const STREAM_B_SALT: &[u8] = b"IronDAG Stream B PoW v1";
+
+/// Argon2d (version 0x13) with one pass, one lane and a 32-byte output. Part of
+/// consensus.
+const STREAM_B_PARAMS: argon2::Params =
+    match argon2::Params::new(STREAM_B_MEMORY_KIB, 1, 1, Some(32)) {
+        Ok(params) => params,
+        Err(_) => panic!("invalid Stream B Argon2 parameters"),
+    };
+
+fn stream_b_argon2() -> argon2::Argon2<'static> {
+    argon2::Argon2::new(
+        argon2::Algorithm::Argon2d,
+        argon2::Version::V0x13,
+        STREAM_B_PARAMS,
+    )
+}
+
+/// Argon2d over raw preimage bytes with the caller's buffer, which must hold
+/// `STREAM_B_MEMORY_KIB` blocks.
+fn argon2d_with_buffer(input: &[u8], memory: &mut [argon2::Block]) -> Hash {
+    let mut out = [0u8; 32];
+    match stream_b_argon2().hash_password_into_with_memory(input, STREAM_B_SALT, &mut out, memory) {
+        Ok(()) => Hash(out),
+        // Only with a short buffer or a preimage of 4 GiB or more. All ones never
+        // meets a target.
+        Err(_) => Hash([0xff; 32]),
+    }
+}
 
 // ============================================================================
 // Stream B hash pool
@@ -155,7 +187,7 @@ const B3MEM_PASSES: usize = 2;
 pub const STREAM_B_MEMORY_BUDGET: usize = 1 << 30;
 
 /// Working memory one Stream B hash needs.
-pub const STREAM_B_BUFFER_BYTES: usize = B3MEM_MEMORY_SIZE;
+pub const STREAM_B_BUFFER_BYTES: usize = STREAM_B_MEMORY_KIB as usize * 1024;
 
 /// Buffers allocated for Stream B hashing in this process. Only pool workers
 /// allocate one, each once, so this stays at the pool's size.
@@ -163,22 +195,24 @@ static STREAM_B_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 
 thread_local! {
     /// A pool worker's hashing buffer, allocated when the worker starts.
-    static STREAM_B_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static STREAM_B_BUFFER: std::cell::RefCell<Vec<argon2::Block>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Hash with this thread's buffer. Only pool workers call this.
-fn hash_b3memhash_on_worker(header: &BlockHeader, transactions_root: &Hash) -> Hash {
+fn hash_argon2d_on_worker(header: &BlockHeader, transactions_root: &Hash) -> Hash {
+    let (input, _) = pow_preimage(header, transactions_root);
     STREAM_B_BUFFER.with(|buf| {
         let mut memory = buf.borrow_mut();
-        if memory.len() != B3MEM_MEMORY_SIZE {
+        if memory.len() != STREAM_B_MEMORY_KIB as usize {
             allocate_stream_b_buffer(&mut memory);
         }
-        hash_b3memhash_with_buffer(header, transactions_root, &mut memory)
+        argon2d_with_buffer(&input, &mut memory)
     })
 }
 
-fn allocate_stream_b_buffer(memory: &mut Vec<u8>) {
-    *memory = vec![0u8; B3MEM_MEMORY_SIZE];
+/// Argon2 overwrites the whole buffer on every hash, so it is never cleared.
+fn allocate_stream_b_buffer(memory: &mut Vec<argon2::Block>) {
+    *memory = vec![argon2::Block::new(); STREAM_B_MEMORY_KIB as usize];
     STREAM_B_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -287,7 +321,7 @@ impl StreamBPool {
         let _queued = self.enqueue();
         self.workers.install(|| {
             self.record_wait(queued_at);
-            hash_b3memhash_on_worker(header, transactions_root)
+            hash_argon2d_on_worker(header, transactions_root)
         })
     }
 
@@ -347,7 +381,7 @@ impl Drop for QueuedJob<'_> {
 
 /// Take a permit, then hash on a Stream B worker without blocking any thread.
 /// For async code that must hash and can wait its turn.
-pub async fn hash_b3memhash_async(header: &BlockHeader, transactions_root: &Hash) -> Hash {
+pub async fn hash_argon2d_async(header: &BlockHeader, transactions_root: &Hash) -> Hash {
     let pool = stream_b_pool();
     let permit = pool.permit().await;
     let (header, root) = (header.clone(), *transactions_root);
@@ -357,7 +391,7 @@ pub async fn hash_b3memhash_async(header: &BlockHeader, transactions_root: &Hash
     pool.workers.spawn(move || {
         let _permit = permit;
         pool.record_wait(queued_at);
-        let _ = done.send(hash_b3memhash_on_worker(&header, &root));
+        let _ = done.send(hash_argon2d_on_worker(&header, &root));
     });
     // An error means the job panicked. All ones never meets a target, so the
     // block fails its check.
@@ -367,205 +401,6 @@ pub async fn hash_b3memhash_async(header: &BlockHeader, transactions_root: &Hash
 /// Buffers allocated for Stream B hashing so far in this process.
 pub fn stream_b_buffers_allocated() -> usize {
     STREAM_B_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-// ============================================================================
-// SIMD-accelerated XOR for B3MemHash memory mixing
-// ============================================================================
-
-/// XOR bytes with automatic SIMD detection (AVX2 > SSE2 > scalar fallback)
-#[inline]
-pub fn xor_bytes(dst: &mut [u8], src: &[u8]) {
-    let len = dst.len().min(src.len());
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: The AVX2 intrinsic calls in xor_bytes_avx2 are safe because:
-            // 1. `is_x86_feature_detected!("avx2")` confirms CPU support at runtime
-            // 2. The `#[target_feature(enable = "avx2")]` on xor_bytes_avx2 allows
-            //    the function to use AVX2 instructions without undefined behavior
-            // 3. Bounds check above ensures `len <= dst.len()` and `len <= src.len()`
-            // 4. The function uses unaligned loads/stores (_mm256_loadu/storeu) which
-            //    do not require alignment, making them safe for arbitrary slices
-            unsafe {
-                xor_bytes_avx2(dst, src, len);
-            }
-            return;
-        }
-        if is_x86_feature_detected!("sse2") {
-            // SAFETY: The SSE2 intrinsic calls in xor_bytes_sse2 are safe because:
-            // 1. `is_x86_feature_detected!("sse2")` confirms CPU support at runtime
-            // 2. The `#[target_feature(enable = "sse2")]` on xor_bytes_sse2 allows
-            //    the function to use SSE2 instructions without undefined behavior
-            // 3. `len` is bounded by `dst.len().min(src.len())` computed above
-            // 4. The function uses unaligned loads/stores (_mm_loadu/storeu) which
-            //    do not require alignment, making them safe for arbitrary slices
-            unsafe {
-                xor_bytes_sse2(dst, src, len);
-            }
-            return;
-        }
-    }
-
-    // Scalar fallback for non-x86 or missing SIMD
-    xor_bytes_scalar(dst, src, len);
-}
-
-/// Scalar XOR fallback (always available)
-#[inline]
-fn xor_bytes_scalar(dst: &mut [u8], src: &[u8], len: usize) {
-    // Process 8 bytes at a time for better performance
-    let chunks_8 = len / 8;
-    for i in 0..chunks_8 {
-        let offset = i * 8;
-        let dst_val = u64::from_le_bytes(
-            dst.get(offset..offset + 8)
-                .and_then(|s| s.try_into().ok())
-                .unwrap_or([0u8; 8]),
-        );
-        let src_val = u64::from_le_bytes(
-            src.get(offset..offset + 8)
-                .and_then(|s| s.try_into().ok())
-                .unwrap_or([0u8; 8]),
-        );
-        if let Some(dst_slice) = dst.get_mut(offset..offset + 8) {
-            dst_slice.copy_from_slice(&(dst_val ^ src_val).to_le_bytes());
-        }
-    }
-    // Handle remaining bytes
-    for i in (chunks_8 * 8)..len {
-        if i < dst.len() && i < src.len() {
-            dst[i] ^= src[i];
-        }
-    }
-}
-
-/// AVX2 SIMD XOR (32 bytes per operation) - 8x faster than scalar
-///
-/// # Safety
-///
-/// This function is unsafe because it uses AVX2 intrinsics that require CPU support.
-/// Callers must ensure:
-/// - AVX2 is available on the CPU (check with `is_x86_feature_detected!("avx2")`)
-/// - `len <= dst.len()` and `len <= src.len()` to prevent out-of-bounds access
-/// - The function uses unaligned loads/stores, so no alignment is required
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn xor_bytes_avx2(dst: &mut [u8], src: &[u8], len: usize) {
-    use std::arch::x86_64::*;
-
-    let chunks_32 = len / 32;
-    for i in 0..chunks_32 {
-        let offset = i * 32;
-        let dst_ptr = dst.as_mut_ptr().add(offset) as *mut __m256i;
-        let src_ptr = src.as_ptr().add(offset) as *const __m256i;
-
-        let dst_val = _mm256_loadu_si256(dst_ptr);
-        let src_val = _mm256_loadu_si256(src_ptr);
-        let xored = _mm256_xor_si256(dst_val, src_val);
-
-        _mm256_storeu_si256(dst_ptr, xored);
-    }
-
-    // Handle remaining bytes with scalar
-    for i in (chunks_32 * 32)..len {
-        dst[i] ^= src[i];
-    }
-}
-
-/// SSE2 SIMD XOR (16 bytes per operation) - 4x faster than scalar
-///
-/// # Safety
-///
-/// This function is unsafe because it uses SSE2 intrinsics that require CPU support.
-/// Callers must ensure:
-/// - SSE2 is available on the CPU (check with `is_x86_feature_detected!("sse2")`)
-/// - `len <= dst.len()` and `len <= src.len()` to prevent out-of-bounds access
-/// - The function uses unaligned loads/stores, so no alignment is required
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn xor_bytes_sse2(dst: &mut [u8], src: &[u8], len: usize) {
-    use std::arch::x86_64::*;
-
-    let chunks_16 = len / 16;
-    for i in 0..chunks_16 {
-        let offset = i * 16;
-        let dst_ptr = dst.as_mut_ptr().add(offset) as *mut __m128i;
-        let src_ptr = src.as_ptr().add(offset) as *const __m128i;
-
-        let dst_val = _mm_loadu_si128(dst_ptr);
-        let src_val = _mm_loadu_si128(src_ptr);
-        let xored = _mm_xor_si128(dst_val, src_val);
-
-        _mm_storeu_si128(dst_ptr, xored);
-    }
-
-    // Handle remaining bytes with scalar
-    for i in (chunks_16 * 16)..len {
-        dst[i] ^= src[i];
-    }
-}
-
-// ============================================================================
-// B3MemHash Implementation
-// ============================================================================
-
-/// Hash block header using B3MemHash with pre-allocated buffer
-/// This is the optimized version - call hash_b3memhash() for automatic buffer management
-fn hash_b3memhash_with_buffer(
-    header: &BlockHeader,
-    transactions_root: &Hash,
-    memory: &mut [u8],
-) -> Hash {
-    let (input, _) = pow_preimage(header, transactions_root);
-
-    // First pass: Fill memory with Blake3 hashes
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&input);
-    let mut seed = hasher.finalize();
-
-    // Fill memory in chunks (reusing buffer)
-    for chunk in memory.chunks_mut(32) {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(seed.as_bytes());
-        hasher.update(&input);
-        let hash = hasher.finalize();
-        seed = hash;
-        chunk.copy_from_slice(&hash.as_bytes()[..chunk.len()]);
-    }
-
-    // Additional passes: Mix memory (memory-hard property)
-    for pass in 0..B3MEM_PASSES {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&input);
-        // u64, not usize: the encoding must not depend on the platform word size.
-        hasher.update(&(pass as u64).to_le_bytes());
-        let mut mix_seed = hasher.finalize();
-
-        // Mix memory in chunks
-        for chunk in memory.chunks_mut(32) {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(mix_seed.as_bytes());
-            hasher.update(chunk);
-            hasher.update(&input);
-            let hash = hasher.finalize();
-            mix_seed = hash;
-
-            // SIMD-accelerated XOR (8x faster than scalar on AVX2)
-            xor_bytes(chunk, hash.as_bytes());
-        }
-    }
-
-    // Final hash: Hash the entire memory buffer
-    let mut final_hasher = blake3::Hasher::new();
-    final_hasher.update(&input);
-    final_hasher.update(memory);
-    let final_hash = final_hasher.finalize();
-
-    let mut result = [0u8; 32];
-    result.copy_from_slice(final_hash.as_bytes());
-    Hash(result)
 }
 
 /// Mine a block using Proof-of-Work
@@ -594,10 +429,10 @@ pub fn mine_block(
         let hash = match stream_type {
             StreamType::StreamA => hash_blake3_from_bytes(&header_bytes),
             StreamType::StreamB => {
-                // For B3MemHash, we still need the full header structure
+                // The Stream B pool hashes from the header
                 let mut header = header_template.clone();
                 header.nonce = nonce;
-                hash_b3memhash(&header, transactions_root)
+                hash_argon2d(&header, transactions_root)
             }
             StreamType::StreamC => {
                 // Stream C doesn't use PoW (ZK proofs), but we'll still hash it
@@ -734,9 +569,9 @@ pub fn mine_block_parallel(
                                 hash_blake3_from_bytes(&header_bytes)
                             }
                             StreamType::StreamB => {
-                                // B3MemHash needs full header (uses thread-local buffer)
+                                // One pool job per nonce: mining holds nothing between them
                                 thread_header.nonce = nonce;
-                                hash_b3memhash(&thread_header, &tx_root)
+                                hash_argon2d(&thread_header, &tx_root)
                             }
                         };
 
@@ -892,16 +727,18 @@ impl MiningBackend for CpuBackend {
         transactions_root: &Hash,
         _max_iterations: Option<u64>,
     ) -> Option<(u64, Hash)> {
-        // 400 nonces ≈ 3.5 s at the measured ~8.8 ms/hash for B3MemHash on this VPS.
-        // Must stay under the ~4.2 s timestamp freshness window:
+        // A batch must stay under the ~4.2 s timestamp freshness window:
         //   median of 11 A blocks at ~2.5 blocks/s ≈ 2.2 s behind current time;
-        //   MEDIAN_TOLERANCE_SECS = 2 s → max safe mining = 4.2 s = ~477 nonces.
+        //   MEDIAN_TOLERANCE_SECS = 2 s → max safe mining = 4.2 s.
+        // One 64 MiB Argon2d hash took 44 ms on a desktop core (i5-6600K), so 50
+        // nonces on one thread take about 2.2 s, leaving room for a slower host or
+        // a busy Stream B pool.
         // Returning None triggers a fresh header + difficulty decrease in mine_stream_b.
         mine_block_parallel(
             header_template,
             transactions_root,
             StreamType::StreamB,
-            400,
+            50,
             Some(1),
         )
     }
@@ -911,7 +748,7 @@ impl MiningBackend for CpuBackend {
 }
 
 /// GPU mining backend (placeholder for OpenCL integration)
-/// When the `gpu` feature is enabled, this will use OpenCL for B3MemHash mining.
+/// When the `gpu` feature is enabled, this will use OpenCL for Stream B mining.
 /// Currently falls back to CPU mining.
 pub struct GpuBackend {
     fallback: CpuBackend,
@@ -960,7 +797,7 @@ impl MiningBackend for GpuBackend {
         max_iterations: Option<u64>,
     ) -> Option<(u64, Hash)> {
         if self.gpu_available {
-            // TODO: Launch OpenCL kernel for B3MemHash
+            // TODO: Launch OpenCL kernel for Stream B (Argon2d)
             // 1. Upload header_data to GPU buffer
             // 2. Launch kernel with nonce range [0..max_iterations]
             // 3. Poll for result
@@ -1345,7 +1182,7 @@ mod tests {
 
     #[test]
     fn test_stream_b_mining() {
-        // Test Stream B mining (B3MemHash)
+        // Test Stream B mining (Argon2d)
         let header = BlockHeader::new(vec![], 1, StreamType::StreamB, 8, 1_000_000_000);
         let tx_root = calculate_transactions_root(&[]);
 
@@ -1490,11 +1327,11 @@ mod tests {
     fn stream_b_pool_allocates_one_buffer_per_worker() {
         let pool = stream_b_pool();
         let root = calculate_transactions_root(&[]);
-        let expected = hash_b3memhash(&stream_b_header(1), &root);
+        let expected = hash_argon2d(&stream_b_header(1), &root);
         let threads: Vec<_> = (0..32)
             .map(|_| {
                 std::thread::spawn(move || {
-                    (0..3).all(|_| hash_b3memhash(&stream_b_header(1), &root) == expected)
+                    (0..3).all(|_| hash_argon2d(&stream_b_header(1), &root) == expected)
                 })
             })
             .collect();
@@ -1513,8 +1350,8 @@ mod tests {
         for _ in 0..pool.size() * 2 {
             pool.workers.spawn(|| panic!("test job panics"));
         }
-        let first = hash_b3memhash(&stream_b_header(2), &root);
-        assert_eq!(hash_b3memhash(&stream_b_header(2), &root), first);
+        let first = hash_argon2d(&stream_b_header(2), &root);
+        assert_eq!(hash_argon2d(&stream_b_header(2), &root), first);
         assert_eq!(stream_b_buffers_allocated(), pool.size());
     }
 
@@ -1527,7 +1364,7 @@ mod tests {
         let pool = stream_b_pool();
         let root = calculate_transactions_root(&[]);
         let started = std::time::Instant::now();
-        hash_b3memhash_async(&stream_b_header(3), &root).await;
+        hash_argon2d_async(&stream_b_header(3), &root).await;
         let one_hash = started.elapsed();
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1538,7 +1375,7 @@ mod tests {
                     let mut header = stream_b_header(4 + i as u64);
                     while !stop.load(Ordering::Relaxed) {
                         header.nonce += 1;
-                        hash_b3memhash(&header, &root);
+                        hash_argon2d(&header, &root);
                     }
                 })
             })
@@ -1551,7 +1388,7 @@ mod tests {
         let bound = one_hash * 50 + std::time::Duration::from_secs(2);
         for n in 0..10 {
             let asked = std::time::Instant::now();
-            hash_b3memhash_async(&stream_b_header(100 + n), &root).await;
+            hash_argon2d_async(&stream_b_header(100 + n), &root).await;
             let waited = asked.elapsed();
             assert!(waited < bound, "verification {n} waited {waited:?}");
         }
@@ -1563,8 +1400,8 @@ mod tests {
     }
 
     #[test]
-    fn test_hash_b3memhash_deterministic() {
-        // Test that B3MemHash is deterministic
+    fn test_hash_argon2d_deterministic() {
+        // Test that the Stream B hash is deterministic
         let header = BlockHeader::new(
             vec![Hash([0x01u8; 32])],
             1,
@@ -1574,10 +1411,92 @@ mod tests {
         );
         let tx_root = calculate_transactions_root(&[]);
 
-        let hash1 = hash_b3memhash(&header, &tx_root);
-        let hash2 = hash_b3memhash(&header, &tx_root);
+        let hash1 = hash_argon2d(&header, &tx_root);
+        let hash2 = hash_argon2d(&header, &tx_root);
 
-        assert_eq!(hash1, hash2, "B3MemHash should be deterministic");
+        assert_eq!(hash1, hash2, "Argon2d should be deterministic");
+    }
+
+    /// Pins the Stream B hash of a fixed header. Any change to the algorithm,
+    /// version, memory, passes, lanes, salt or PoW preimage changes this value and
+    /// is a hard fork.
+    #[test]
+    fn test_stream_b_hash_known_answer() {
+        let root = calculate_transactions_root(&[]);
+        let hash = hash_argon2d(&stream_b_header(7), &root);
+        assert_eq!(
+            hex::encode(hash.0),
+            "b194a67fd241054742f81495bda2a32f09275e3b61f595be213a1450da0505ee"
+        );
+    }
+
+    #[test]
+    fn test_stream_b_needs_the_full_buffer() {
+        let input = b"IronDAG Stream B memory check";
+        let m = STREAM_B_MEMORY_KIB as usize;
+        let mut full = vec![argon2::Block::new(); m];
+        let expected = argon2d_with_buffer(input, &mut full);
+        assert_ne!(expected, Hash([0xff; 32]));
+
+        // One block short is refused (all ones never meets a target).
+        let mut short = vec![argon2::Block::new(); m - 1];
+        assert_eq!(argon2d_with_buffer(input, &mut short), Hash([0xff; 32]));
+
+        // A smaller memory setting is a different function, not a cheaper route
+        // to the same hash.
+        let half = argon2::Argon2::new(
+            argon2::Algorithm::Argon2d,
+            argon2::Version::V0x13,
+            argon2::Params::new(STREAM_B_MEMORY_KIB / 2, 1, 1, Some(32)).unwrap(),
+        );
+        let mut out = [0u8; 32];
+        half.hash_password_into_with_memory(input, STREAM_B_SALT, &mut out, &mut full[..m / 2])
+            .unwrap();
+        assert_ne!(Hash(out), expected);
+    }
+
+    /// B3MemHash read only the block it had just written, so it ran in constant
+    /// memory (threat model D7). Argon2d reads a block chosen by the data, anywhere
+    /// in the buffer. This replays the RFC 9106 index rule (one lane, one pass) over
+    /// a real fill and counts how many reads a miner keeping only the most recent
+    /// part of the buffer would miss. Each miss means recomputing that block, and
+    /// the blocks it was built from.
+    #[test]
+    fn test_stream_b_reads_reach_across_the_buffer() {
+        let m = STREAM_B_MEMORY_KIB as usize;
+        let mut memory = vec![argon2::Block::new(); m];
+        stream_b_argon2()
+            .fill_memory(b"IronDAG Stream B read check", STREAM_B_SALT, &mut memory)
+            .unwrap();
+
+        let (mut beyond_eighth, mut beyond_half) = (0usize, 0usize);
+        for i in 2..m {
+            // RFC 9106 3.4.2: J1 is the low 32 bits of the previous block's first word.
+            let j1 = memory[i - 1].as_ref()[0] & 0xFFFF_FFFF;
+            let x = (j1 * j1) >> 32;
+            let area = (i - 1) as u64; // every earlier block but the previous one
+            let reference = area - 1 - ((area * x) >> 32);
+            let distance = i as u64 - reference;
+            if distance > (m / 8) as u64 {
+                beyond_eighth += 1;
+            }
+            if distance > (m / 2) as u64 {
+                beyond_half += 1;
+            }
+        }
+        let reads = (m - 2) as f64;
+        let (eighth, half) = (beyond_eighth as f64 / reads, beyond_half as f64 / reads);
+        println!(
+            "reads older than the newest 1/8 of memory: {:.1}%, older than half: {:.1}%",
+            eighth * 100.0,
+            half * 100.0
+        );
+        // Expected about 42% and 8.6% for uniform J1.
+        assert!(
+            eighth > 0.35,
+            "only {eighth:.3} of reads left the newest eighth"
+        );
+        assert!(half > 0.05, "only {half:.3} of reads left the newest half");
     }
 
     #[test]

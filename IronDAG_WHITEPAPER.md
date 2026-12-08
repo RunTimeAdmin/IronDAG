@@ -8,7 +8,7 @@
 > - **GhostDAG:** ordering is GhostDAG-style (selected chain by work). There is no k-cluster rule yet, so every block is blue and late blocks are still paid. k-cluster colouring and no reward for red blocks are planned for Fork 2.
 > - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BASEFEE, COINBASE, PREVRANDAO and BLOCKHASH differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
 > - **Signatures:** consensus accepts only ML-DSA-65 and SLH-DSA-SHA2-192s. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
-> - **Mining:** B3MemHash is not memory-hard and neither stream is ASIC-resistant (threat model D7).
+> - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
 > - **Sharding:** off by default and not enabled in `irondagd`. The TPS figures below are not measured on the testnet.
 
 IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quantum cryptography and BraidCore mining architecture. Currently ready for testnet deployment, IronDAG integrates advanced features at the protocol level rather than as afterthoughts.
@@ -38,7 +38,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 - Purpose: Security & decentralization
 
 **Stream B: CPU Mining**
-- Algorithm: B3MemHash (Blake3 over a 256 KB scratchpad)
+- Algorithm: Argon2d (RFC 9106; 64 MiB, one pass, one lane)
 - Block Time: 5 seconds
 - Transactions: 5,000 per block
 - Reward: 25 IDAG tokens
@@ -99,12 +99,13 @@ Every node advertises its supported algorithms when connecting:
 | Bit | Constant | Meaning |
 |-----|----------|---------|
 | 0 | `CAP_BLAKE3_POW` | BLAKE3 proof-of-work |
-| 1 | `CAP_B3MEMHASH` | B3MemHash Stream B mining |
+| 1 | `CAP_B3MEMHASH` | Retired (B3MemHash); never reused |
 | 2 | `CAP_ML_KEM_768` | FIPS 203 key encapsulation |
 | 3 | `CAP_ML_DSA_65` | FIPS 204 signatures |
 | 4 | `CAP_SLH_DSA` | FIPS 205 signatures |
 | 5 | `CAP_COMPACT_BLOCKS` | Compact block relay |
 | 6 | `CAP_SHARDING` | Cross-shard routing |
+| 7 | `CAP_ARGON2D_POW` | Argon2d Stream B mining (required) |
 
 This lets the network negotiate a safe upgrade window before requiring a new capability and rejecting peers that don't support it.
 

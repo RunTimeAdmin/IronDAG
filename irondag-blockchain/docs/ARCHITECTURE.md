@@ -29,7 +29,7 @@ graph TB
         subgraph "Mining Layer"
             MM["MiningManager"]
             SA["Stream A<br/>Blake3 PoW<br/>10s blocks, 50 IDAG"]
-            SB["Stream B<br/>B3MemHash PoW<br/>5s blocks, 25 IDAG"]
+            SB["Stream B<br/>Argon2d PoW (64 MiB)<br/>5s blocks, 25 IDAG"]
             POOL["Transaction Pool<br/>SegQueue (lock-free)<br/>100K capacity"]
         end
         
@@ -118,7 +118,7 @@ flowchart LR
     end
     
     subgraph "5. Execution"
-        POW["PoW Mining<br/>(Blake3 / B3MemHash)"]
+        POW["PoW Mining<br/>(Blake3 / Argon2d)"]
         PROC["process_blocks()<br/>BLOCK_PROCESSING_LOCK"]
         EVM_EXEC["EVM Execution<br/>(if contract tx)"]
         STATE["State Update<br/>DashMap + Sled"]
@@ -219,8 +219,8 @@ graph TB
         SA_BLOCK["Max 10,000 TXs<br/>10s target block time<br/>Reward: 50 IDAG"]
     end
     
-    subgraph "Stream B - B3MemHash (Active)"
-        SB_MINE["B3MemHash PoW Loop"]
+    subgraph "Stream B - Argon2d (Active)"
+        SB_MINE["Argon2d PoW Loop"]
         SB_BLOCK["Max 5,000 TXs<br/>5s target block time<br/>Reward: 25 IDAG"]
     end
     

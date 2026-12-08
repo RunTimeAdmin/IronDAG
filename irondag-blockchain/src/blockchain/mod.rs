@@ -818,7 +818,7 @@ impl Blockchain {
 
     /// Add a locally-mined block whose PoW hash was already verified outside the write lock.
     /// Call this from process_blocks after pre-verifying the hash via spawn_blocking to avoid
-    /// holding the blockchain write lock during the ~8.8ms B3MemHash computation.
+    /// holding the blockchain write lock during the Stream B (Argon2d) hash.
     pub async fn add_block_pre_verified(
         &mut self,
         block: Block,
@@ -868,7 +868,7 @@ impl Blockchain {
         // 2. Validate block hash (SKIP for genesis block or when pre-verified outside the lock)
         if block.header.block_number > 0 && !skip_pow_verify {
             // CRITICAL FIX: Use the correct hashing algorithm based on stream type
-            // Stream A uses Blake3, Stream B uses B3MemHash, Stream C uses Keccak256
+            // Stream A uses Blake3, Stream B uses Argon2d, Stream C uses Keccak256
             let calculated_hash = match block.header.stream_type {
                 StreamType::StreamA => {
                     let tx_hashes: Vec<crate::types::Hash> =
@@ -882,7 +882,7 @@ impl Blockchain {
                         block.transactions.iter().map(|tx| tx.hash).collect();
                     let transactions_root: crate::types::Hash =
                         crate::pow::calculate_transactions_root(&tx_hashes);
-                    crate::pow::hash_b3memhash(&block.header, &transactions_root)
+                    crate::pow::hash_argon2d(&block.header, &transactions_root)
                 }
                 _ => block.calculate_hash(), // Stream C and others use default Keccak256
             };
@@ -2163,7 +2163,7 @@ impl Blockchain {
         // The block hash includes the transaction root via the PoW functions
         let expected_hash = match block.header.stream_type {
             StreamType::StreamA => crate::pow::hash_blake3(&block.header, &computed_root),
-            StreamType::StreamB => crate::pow::hash_b3memhash(&block.header, &computed_root),
+            StreamType::StreamB => crate::pow::hash_argon2d(&block.header, &computed_root),
             _ => {
                 // For Stream C and others, compute using standard Keccak256
                 use sha3::{Digest, Keccak256};

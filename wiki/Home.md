@@ -29,7 +29,7 @@ irondag-blockchain/
 │   ├── evm/                 # Ethereum Virtual Machine integration
 │   ├── sharding/            # Horizontal sharding
 │   ├── mining.rs            # BraidCore Mining (Stream A + B)
-│   ├── pow.rs               # Blake3 and B3MemHash proof of work
+│   ├── pow.rs               # Blake3 and Argon2d proof of work
 │   ├── mining/              # Mining fairness and transaction ordering
 │   ├── network/             # P2P networking
 │   ├── rpc.rs               # JSON-RPC server
@@ -56,7 +56,7 @@ irondag-blockchain/
 
 ### Core Blockchain
 - **GhostDAG-style ordering**: DAG-based ordering for parallel block production; every block is blue until the Fork 2 k-cluster rule
-- **BraidCore Mining**: Two parallel mining streams, Stream A (Blake3, 10s target) and Stream B (B3MemHash, 5s target). Block difficulty is set by consensus, not by the miner.
+- **BraidCore Mining**: Two parallel mining streams, Stream A (Blake3, 10s target) and Stream B (Argon2d, 64 MiB, 5s target). Block difficulty is set by consensus, not by the miner.
 - **Horizontal Sharding**: Multiple shards and cross-shard transactions (off by default)
 
 ### Smart Contracts

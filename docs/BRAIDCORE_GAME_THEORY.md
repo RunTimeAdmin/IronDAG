@@ -1,6 +1,6 @@
 # BraidCore Game Theory Analysis
 
-> Historical document (April 2026). Parts are out of date: Stream C is removed (it had no proof of work and its blocks are refused, so the Stream C attacks no longer apply), Stream B uses B3MemHash instead of KHeavyHash, and GPU mining is not implemented. For current behaviour see README.md and docs/POST_QUANTUM_THREAT_MODEL.md.
+> Historical document (April 2026). Parts are out of date: Stream C is removed (it had no proof of work and its blocks are refused, so the Stream C attacks no longer apply), Stream B uses Argon2d instead of KHeavyHash, and GPU mining is not implemented. For current behaviour see README.md and docs/POST_QUANTUM_THREAT_MODEL.md.
 
 **Date:** April 2026  
 **Scope:** Formal analysis of BraidCore cross-stream failure modes and game-theoretic attack vectors  
@@ -666,7 +666,7 @@ pub fn get_block_reward(block_height: u64, stream: StreamType) -> u128 {
 2. **Stream C relies entirely on transaction fees**
 3. **Hardware requirements differ:**
    - Stream A: ASIC-optimized Blake3
-   - Stream B: CPU/GPU with B3MemHash (not memory-hard, see D7)
+   - Stream B: CPU/GPU with Argon2d (64 MiB, memory-hard, see D7)
    - Stream C: Any hardware (no PoW)
 
 **Rational Choice:**

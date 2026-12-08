@@ -31,7 +31,7 @@ Cryptographic inventory after this branch:
 | Transaction signatures (conservative) | SLH-DSA-SHA2-192s, FIPS 205 | Hash function security only | The most conservative choice known today. Category 3. |
 | Block header signatures | ML-DSA-65 (miner key) | as above | as above |
 | Transaction and block hashes | Keccak-256 | Preimage and collision | Grover gives about 2^128 preimage. Collision stays around 2^85 or more. |
-| Proof of work | Blake3, B3MemHash | Preimage search | Grover gives quadratic mining speedup: a fairness issue, not a break |
+| Proof of work | Blake3, Argon2d | Preimage search | Grover gives quadratic mining speedup: a fairness issue, not a break |
 | Addresses | 160-bit Keccak suffix | Collision | See T7 |
 | P2P key exchange | X25519MLKEM768 hybrid (X25519 plus ML-KEM-768, FIPS 203), QUIC/TLS 1.3 via `aws-lc-rs` | Module-LWE, with X25519 as a second layer | The only accepted group: no downgrade, no plaintext fallback. Covers all P2P streams (D5-3). Holds as long as either X25519 or ML-KEM-768 holds. |
 | P2P node identity | ML-DSA-65 over the TLS exporter secret | Module-LWE/SIS | Each connection is authenticated (D5-2). The exporter secret comes from the hybrid key exchange, so the binding also holds against quantum attackers (D5-3). |
@@ -186,7 +186,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 **D6. Replace pairing-based proofs (T6).** Use hash-based commitments (Merkle/Poseidon2 or Keccak) for state proofs, and transparent hash-based proofs (FRI/STARK) for privacy, or drop the privacy layer. Until then, refuse to start a public network with `privacy` enabled.
 
-**D7. Proof-of-work function.** B3MemHash is not memory-hard: reads are sequential, so it runs in O(1) memory. Use data-dependent reads or a vetted memory-hard function. Grover's speedup applies to any PoW; it is a fairness issue only.
+**D7. Proof-of-work function. Done.** B3MemHash was not memory-hard: reads were sequential, so it ran in O(1) memory. Stream B now uses Argon2d (RFC 9106, 64 MiB, one pass, one lane), whose data-dependent reads force a miner to hold the matrix; the best known trade-off attack cuts the time-area product by 1.33x. It is GPU-mineable and not ASIC-proof. Every Stream B hash runs on a fixed pool of preallocated buffers, capped at 1 GiB per node. Rides the Fork 2 genesis restart; see `docs/STREAM_B_ARGON2D.md`. Grover's speedup applies to any PoW; it is a fairness issue only.
 
 **D8. Sync and timestamps. First step done.**
 - Fork choice ranks by cumulative work. Each block's work is the work of its selected parent (the parent with the most work), plus the own work of every block it merges, plus its own; own work is difficulty times the stream's weight, 1 for Stream A and 31,000 for Stream B (Fork 1 step 1, `consensus::order::cumulative_work`, read through `GhostDAG::get_blue_work`). Mining tips, the block ordering and the finalized block use it, with ties broken by blue score, timestamp, then hash, so every node agrees. The score is rebuilt from stored blocks on restart; blocks older than the retained window count as zero, which keeps comparing two tips exact while the blocks only one of them has in its past are retained.

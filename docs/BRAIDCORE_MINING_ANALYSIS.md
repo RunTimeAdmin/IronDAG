@@ -1,6 +1,6 @@
 # BraidCore Mining — Code vs Documentation Analysis
 
-> Historical document (February 2026). Parts are out of date: Stream C is removed, Stream B uses B3MemHash (not KHeavyHash) with a 5 s target, and difficulty is now a consensus rule (LWMA over the last 60 blocks of each stream). For current behaviour see README.md and docs/POST_QUANTUM_THREAT_MODEL.md.
+> Historical document (February 2026). Parts are out of date: Stream C is removed, Stream B uses Argon2d (not KHeavyHash) with a 5 s target, and difficulty is now a consensus rule (LWMA over the last 60 blocks of each stream). For current behaviour see README.md and docs/POST_QUANTUM_THREAT_MODEL.md.
 
 **Date:** February 2026  
 **Scope:** Implementation in `irondag-blockchain` vs TOKENOMICS.md / IDAG_Tokenomics.docx
