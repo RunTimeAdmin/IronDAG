@@ -32,7 +32,8 @@ Complete list of external crates and libraries used by IronDAG. "Requirement" is
 |-------|-------------|--------|---------|
 | `sha3` | 0.10 | 0.10.9 | Keccak256 hashing (Merkle root, addresses) |
 | `sha2` | 0.10 | 0.10.9 | SHA-256 (used by `benches/pq_verify_bench.rs`) |
-| `blake3` | 1.5 | 1.8.9 | Stream A and B3MemHash proof of work |
+| `blake3` | 1.5 | 1.8.9 | Stream A proof of work |
+| `argon2` | 0.5 | 0.5.3 | Stream B proof of work (Argon2d, no default features) |
 | `zeroize` | 1 | 1.9.2 | Wiping key material from memory |
 | `siphasher` | 1 | 1.0.4 | Compact block short IDs |
 | `ed25519-dalek` | 2.1 | 2.2.0 | Ed25519 verification paths and tests; rejected by consensus |

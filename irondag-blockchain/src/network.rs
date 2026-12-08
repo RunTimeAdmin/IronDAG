@@ -48,22 +48,23 @@ const MAX_TOTAL_PEERS: usize = 500;
 /// Add a new bit when a protocol feature or algorithm variant is introduced.
 /// Never reuse a bit — retired bits must stay 0 forever to avoid false positives.
 pub const CAP_BLAKE3_POW: u32 = 1 << 0; // Blake3 PoW (Stream A/C)
-pub const CAP_B3MEMHASH: u32 = 1 << 1; // B3MemHash PoW (Stream B)
+pub const CAP_B3MEMHASH: u32 = 1 << 1; // Retired: B3MemHash PoW (Stream B), replaced by Argon2d
 pub const CAP_ML_KEM_768: u32 = 1 << 2; // Retired: separate ML-KEM-768 layer, replaced by hybrid TLS (D5-3)
 pub const CAP_DILITHIUM3: u32 = 1 << 3; // Dilithium3 / ML-DSA-65 signatures
 pub const CAP_SPHINCS_PLUS: u32 = 1 << 4; // SPHINCS+-SHA256-128f signatures
 pub const CAP_COMPACT_BLOCKS: u32 = 1 << 5; // BIP-152 style compact block relay
 pub const CAP_SHARDING: u32 = 1 << 6; // Horizontal sharding protocol
+pub const CAP_ARGON2D_POW: u32 = 1 << 7; // Argon2d PoW (Stream B)
 
 /// Bitmask of capabilities this node advertises. Update when new features ship.
 pub const LOCAL_CAPABILITIES: u32 =
-    CAP_BLAKE3_POW | CAP_B3MEMHASH | CAP_DILITHIUM3 | CAP_SPHINCS_PLUS | CAP_COMPACT_BLOCKS;
+    CAP_BLAKE3_POW | CAP_ARGON2D_POW | CAP_DILITHIUM3 | CAP_SPHINCS_PLUS | CAP_COMPACT_BLOCKS;
 
 /// Minimum capability set a peer MUST advertise to be accepted.
 /// Peers missing these bits cannot validate IronDAG blocks and are rejected
 /// during the handshake. Kept conservative: only the two PoW algorithms
 /// required for Stream A/B/C validation.
-pub const REQUIRED_CAPABILITIES: u32 = CAP_BLAKE3_POW | CAP_B3MEMHASH;
+pub const REQUIRED_CAPABILITIES: u32 = CAP_BLAKE3_POW | CAP_ARGON2D_POW;
 
 /// Returns true if `peer_caps` satisfies `REQUIRED_CAPABILITIES`.
 pub fn meets_required_capabilities(peer_caps: u32) -> bool {
@@ -7283,10 +7284,17 @@ mod tests {
     }
 
     #[test]
-    fn test_meets_required_capabilities_missing_b3memhash() {
-        // Missing CAP_B3MEMHASH — cannot validate Stream B blocks
-        let caps = REQUIRED_CAPABILITIES & !CAP_B3MEMHASH;
+    fn test_meets_required_capabilities_missing_argon2d() {
+        // Missing CAP_ARGON2D_POW: cannot validate Stream B blocks
+        let caps = REQUIRED_CAPABILITIES & !CAP_ARGON2D_POW;
         assert!(!meets_required_capabilities(caps));
+    }
+
+    #[test]
+    fn test_b3memhash_only_peer_is_refused() {
+        // A node from before the Argon2d switch advertises the retired B3MemHash bit.
+        let old_node = CAP_BLAKE3_POW | CAP_B3MEMHASH | CAP_COMPACT_BLOCKS;
+        assert!(!meets_required_capabilities(old_node));
     }
 
     #[test]

@@ -26,8 +26,8 @@
 │  │                     BraidCore Mining                              │  │
 │  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────┐     │  │
 │  │  │  Stream A    │  │  Stream B    │  │  Stream C            │     │  │
-│  │  │  Blake3, 10s │  │  B3MemHash,  │  │  removed; blocks     │     │  │
-│  │  │              │  │  5s          │  │  are refused         │     │  │
+│  │  │  Blake3, 10s │  │  Argon2d,    │  │  removed; blocks     │     │  │
+│  │  │              │  │  64 MiB, 5s  │  │  are refused         │     │  │
 │  │  └──────┬───────┘  └──────┬───────┘  └──────────────────────┘     │  │
 │  │         └─────────────────┘                                       │  │
 │  │  Header signed by the miner's ML-DSA-65 key                       │  │
@@ -123,7 +123,7 @@ Transaction → Pool → Mining → Block → Consensus → Blockchain → Stora
 
 These rules are enforced on every block received from a peer (`validate_block_enhanced` in `src/blockchain/mod.rs`):
 
-- **Proof of work.** Stream A blocks hash with Blake3 (10 s target), Stream B blocks with B3MemHash (5 s target). Stream C blocks have no proof of work; the node does not mine them and refuses them on every path.
+- **Proof of work.** Stream A blocks hash with Blake3 (10 s target), Stream B blocks with Argon2d, 64 MiB per hash (5 s target). Stream C blocks have no proof of work; the node does not mine them and refuses them on every path.
 - **Difficulty.** `difficulty` is the expected number of hashes: the target is `(2^256 - 1) / difficulty`. The required value is a linearly weighted moving average (LWMA) over the 61 most recent same-stream blocks in the block's own ancestry (`Blockchain::expected_difficulty`, `pow::lwma_next_difficulty`). Miners cannot choose it; a block declaring any other value is rejected.
 - **Header signature.** Every non-genesis block must carry the miner's post-quantum signature over the header (nodes sign with ML-DSA-65; validation also accepts SLH-DSA), and the signing key must hash to the header's `miner_key_hash`, which the proof-of-work hash covers.
 - **Transaction root.** The Merkle root is domain separated (interior nodes and the root use distinct prefixes, odd nodes are carried up without duplication) and commits to the leaf count (`pow::calculate_transactions_root`).

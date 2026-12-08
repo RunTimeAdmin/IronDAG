@@ -38,16 +38,18 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 /// Work of one unit of Stream B difficulty, in units of Stream A difficulty
 /// (Fork 1). A consensus constant: changing it is a hard fork.
 ///
-/// Difficulty counts expected hashes, and one Stream B hash (B3MemHash) costs far
-/// more than one Stream A hash (Blake3). This is the measured cost ratio for an
-/// honest CPU miner: release build, one core of an AMD EPYC 9354P, 2026-12-06,
-/// with `examples/pow_ratio.rs` (three rounds on each of two hosts gave 28,500 to
-/// 31,800).
+/// Difficulty counts expected hashes, and one Stream B hash (Argon2d, 64 MiB) costs
+/// far more than one Stream A hash (Blake3). On an honest CPU the ratio is about
+/// 110,000: release build, one core of an AMD EPYC 9354P, 2026-12-08, with
+/// `examples/pow_ratio.rs` (rounds 2 and 3 on each of two hosts gave 105,000 to
+/// 115,000, about 30 ms per Argon2d hash).
 ///
-/// It is also an assumption about what an attacker pays. B3MemHash is not
-/// memory-hard (D7), so GPUs may make Stream B cheaper than this says. Check it
-/// again when D7 lands, or when GPU or ASIC miners appear.
-pub const STREAM_B_WORK_WEIGHT: u128 = 31_000;
+/// The weight is set from what an attacker pays, not the honest CPU: the CPU ratio
+/// divided by 5, the high end of the 4x to 6x published GPU gains on Argon2. Fast
+/// hardware then cannot outweigh honest Stream A work as cheaply as the CPU ratio
+/// would allow. Check it again if dedicated Argon2d hardware appears, or when the
+/// Stream B parameters change (`docs/STREAM_B_ARGON2D.md`).
+pub const STREAM_B_WORK_WEIGHT: u128 = 22_000;
 
 /// The work a block adds by itself (Fork 1): its difficulty times its stream's
 /// weight, 1 for Stream A and `STREAM_B_WORK_WEIGHT` for Stream B. A difficulty of
@@ -1326,24 +1328,24 @@ mod tests {
     /// Fork 1: Stream B difficulty counts `STREAM_B_WORK_WEIGHT` times, Stream A
     /// difficulty once.
     #[test]
-    fn stream_b_difficulty_counts_31_000_times() {
-        assert_eq!(STREAM_B_WORK_WEIGHT, 31_000);
+    fn stream_b_difficulty_counts_22_000_times() {
+        assert_eq!(STREAM_B_WORK_WEIGHT, 22_000);
         let g = block(vec![], 0, 1, T0);
         let a = block(vec![g.hash], 1, 7, T0 + 1);
         let b = stream_block(StreamType::StreamB, vec![g.hash], 1, 7, T0 + 1);
         let dag = dag_of(&[g.clone(), a.clone(), b.clone()]);
         assert_eq!(dag.work(&a.hash), Some(1 + 7));
-        assert_eq!(dag.work(&b.hash), Some(1 + 7 * 31_000));
+        assert_eq!(dag.work(&b.hash), Some(1 + 7 * 22_000));
         assert_eq!(dag.best_tip(), Some(b.hash));
 
         assert_eq!(own_work(StreamType::StreamA, 512), 512);
-        assert_eq!(own_work(StreamType::StreamB, 32), 32 * 31_000);
+        assert_eq!(own_work(StreamType::StreamB, 32), 32 * 22_000);
         // A difficulty of 0 counts as 1.
         assert_eq!(own_work(StreamType::StreamA, 0), 1);
-        assert_eq!(own_work(StreamType::StreamB, 0), 31_000);
+        assert_eq!(own_work(StreamType::StreamB, 0), 22_000);
         assert_eq!(
             own_work(StreamType::StreamB, u64::MAX),
-            u128::from(u64::MAX) * 31_000
+            u128::from(u64::MAX) * 22_000
         );
         // Stream C has no proof of work: the minimum, whatever it declares.
         assert_eq!(own_work(StreamType::StreamC, 0), 1);
@@ -1369,7 +1371,7 @@ mod tests {
             m2.clone(),
             top.clone(),
         ]);
-        let side_work = 3 * 31_000;
+        let side_work = 3 * 22_000;
         assert_eq!(dag.work(&main.hash), Some(1 + 100_000));
         assert_eq!(dag.work(&side.hash), Some(1 + side_work));
         assert_eq!(dag.selected_parent(&m1.hash), Some(main.hash));
@@ -1428,7 +1430,7 @@ mod tests {
         let (h, n) = DagNode::of(&stale);
         dag.insert(h, n);
         assert_eq!(dag.work(&stale.hash), Some(1 + 512 + 512));
-        assert_eq!(dag.work(&tip), Some(1 + 512 + 5 * 32 * 31_000));
+        assert_eq!(dag.work(&tip), Some(1 + 512 + 5 * 32 * 22_000));
         assert_eq!(dag.best_tip(), Some(tip));
         // No undo is allowed, and none is needed.
         assert!(dag.transition(&applied, 0).unwrap().is_empty());
@@ -1442,7 +1444,7 @@ mod tests {
         assert_eq!(transition.apply, vec![stale.hash, next.hash]);
         assert_eq!(
             dag.work(&next.hash),
-            Some(1 + 512 + 5 * 32 * 31_000 + 512 + 32 * 31_000)
+            Some(1 + 512 + 5 * 32 * 22_000 + 512 + 32 * 22_000)
         );
     }
 

@@ -92,7 +92,7 @@ Primary brand phrases:
 - **$IDAG | Post-Quantum AI-Native Layer 1 | BraidCore Mining**
 - **Industrial-strength blockchain infrastructure for the post-quantum era**
 
-Mining architecture: always use **BraidCore Mining** (two streams: Blake3 + B3MemHash).
+Mining architecture: always use **BraidCore Mining** (two streams: Blake3 + Argon2d).
 
 Do not reference `Mondoshawan`, `QMON`, or `TriStream Mining` anywhere.
 

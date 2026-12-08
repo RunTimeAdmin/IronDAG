@@ -75,13 +75,14 @@ The protocol is designed so cryptographic algorithms can be upgraded across the 
 
 - **`hash_version: u8` in `BlockHeader`** — The hash algorithm identifier is included as an input to the PoW hash itself. Current value: `0x01` (BLAKE3). When a governance action schedules a new hash algorithm at a future block height, all nodes switch deterministically and the version byte changes, making the upgrade verifiable from block data alone.
 
-- **`capabilities: u32` bitmask in P2P handshake** — Each node advertises which algorithms it supports (`CAP_ML_KEM_768`, `CAP_ML_DSA_65`, `CAP_SLH_DSA`, `CAP_BLAKE3_POW`, `CAP_B3MEMHASH`, `CAP_COMPACT_BLOCKS`). This enables the network to observe capability adoption before enforcing a new minimum, preventing a hard split.
+- **`capabilities: u32` bitmask in P2P handshake**: each node advertises which algorithms it supports (`CAP_ML_KEM_768`, `CAP_ML_DSA_65`, `CAP_SLH_DSA`, `CAP_BLAKE3_POW`, `CAP_ARGON2D_POW`, `CAP_COMPACT_BLOCKS`; bit 1, the old `CAP_B3MEMHASH`, is retired). This enables the network to observe capability adoption before enforcing a new minimum, preventing a hard split.
 
 ### Classical Security Layer
 
 - **ECDSA secp256k1**: not accepted for transactions; consensus takes only ML-DSA-65 or SLH-DSA-SHA2-192s signatures. Chain ID 11567 is enforced for replay protection.
 - **TLS 1.3 (rustls on `aws-lc-rs`)**: P2P transport encryption with the hybrid X25519MLKEM768 key exchange, ALPN `irondag/5`.
-- **BLAKE3**: Block and Merkle hashing; B3MemHash (a BLAKE3 variant over a 256 KB buffer, not memory-hard, see D7) for Stream B PoW.
+- **BLAKE3**: Block and Merkle hashing, and Stream A PoW.
+- **Argon2d (RFC 9106)**: Stream B PoW, 64 MiB, one pass, one lane. Memory-hard, GPU-mineable, not ASIC-proof (D7, `docs/STREAM_B_ARGON2D.md`).
 
 ### Scope for Bug Reports
 

@@ -223,11 +223,11 @@ BraidCore mining with two proof-of-work streams and a third stream that is not a
 | Stream | Algorithm | Target | Reward | Max txs |
 |--------|-----------|--------|--------|---------|
 | Stream A | Blake3 | 10 s | 50 IDAG | 10,000 |
-| Stream B | B3MemHash (CPU; GPU backend not implemented) | 5 s | 25 IDAG | 5,000 |
+| Stream B | Argon2d, 64 MiB (CPU; GPU backend not implemented) | 5 s | 25 IDAG | 5,000 |
 
 Stream C (no proof of work) is not mined, and its blocks are refused on every path. New transactions go only to the pools of the streams that are mining.
 
-Rewards halve every 12,614,400 blocks (`HALVING_INTERVAL`). Every node, while executing a block, pays the reward plus the coinbase share of fees to the header's `coinbase` (design item D2, `Blockchain::credit_coinbase`). The coinbase is covered by the proof-of-work hash and the signed header, so a relayer cannot redirect it. Of each fee the sender pays (`tx.fee`), the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). B3MemHash is not memory-hard (design item D7).
+Rewards halve every 12,614,400 blocks (`HALVING_INTERVAL`). Every node, while executing a block, pays the reward plus the coinbase share of fees to the header's `coinbase` (design item D2, `Blockchain::credit_coinbase`). The coinbase is covered by the proof-of-work hash and the signed header, so a relayer cannot redirect it. Of each fee the sender pays (`tx.fee`), the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). Stream B uses Argon2d at 64 MiB per hash: memory-hard, GPU-mineable, not ASIC-proof (design item D7).
 
 #### Key Types
 
@@ -250,7 +250,7 @@ Proof of work hash functions, difficulty, and the transaction Merkle root.
 
 ```rust
 pub fn hash_blake3(header: &BlockHeader, transactions_root: &Hash) -> Hash      // Stream A
-pub fn hash_b3memhash(header: &BlockHeader, transactions_root: &Hash) -> Hash   // Stream B, 256 KB buffer, 2 passes
+pub fn hash_argon2d(header: &BlockHeader, transactions_root: &Hash) -> Hash     // Stream B, Argon2d 64 MiB, t=1, p=1
 pub fn calculate_transactions_root(transaction_hashes: &[Hash]) -> Hash        // Keccak256 Merkle root
 ```
 

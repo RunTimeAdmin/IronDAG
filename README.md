@@ -28,7 +28,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 |---|---|
 | **Chain ID** | 11567 |
 | **Consensus** | GhostDAG-style ordering (selected chain by work); k-cluster blue/red colouring planned (Fork 2). BlockDAG with parallel block production; fork choice by total work over the whole past (Fork 1) |
-| **Mining** | BraidCore: Stream A (Blake3) and Stream B (B3MemHash), both CPU |
+| **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default) or SLH-DSA-SHA2-192s (FIPS 205) |
 | **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
 | **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); block-context opcodes (BASEFEE, COINBASE, PREVRANDAO, BLOCKHASH) differ from Ethereum |
@@ -58,11 +58,11 @@ Two independent proof-of-work streams reference each other's blocks as parents, 
 | Stream | Algorithm | Target block time | Reward |
 |--------|-----------|-------------------|--------|
 | **Stream A** | Blake3 | ~10 seconds | 50 IDAG |
-| **Stream B** | B3MemHash (SIMD, 256 KB buffer) | ~5 seconds | 25 IDAG |
+| **Stream B** | Argon2d (64 MiB, 1 pass) | ~5 seconds | 25 IDAG |
 
 - Both streams run by default; `--single-stream` mines Stream A only.
 - Difficulty is a consensus rule (design item D1). It is the expected number of hashes, set by an LWMA over the stream's recent blocks in the block's ancestry, so miners cannot choose it.
-- B3MemHash is not memory-hard and gives no ASIC resistance: its reads are sequential, so it runs in constant memory (open item D7).
+- Stream B is memory-hard (Argon2d, 64 MiB per hash), GPU-mineable, not ASIC-proof. It replaced B3MemHash, which ran in constant memory (D7). Why and how: [docs/STREAM_B_ARGON2D.md](docs/STREAM_B_ARGON2D.md).
 - Block rewards halve every 12,614,400 blocks.
 - Stream C (no proof of work) is removed: its blocks are refused on every path and the node does not mine it.
 
@@ -70,7 +70,7 @@ Two independent proof-of-work streams reference each other's blocks as parents, 
 
 Since Fork 1 (6 December 2026), a node follows the branch with the most total work behind it, counting the whole past, not just the selected chain.
 
-- A block's own work is its difficulty times its stream's weight: 1 for Stream A, 31,000 for Stream B. The weight is the measured CPU cost of a B3MemHash hash relative to Blake3, so a Stream B block counts for what it costs to mine.
+- A block's own work is its difficulty times its stream's weight: 1 for Stream A, 22,000 for Stream B. On a CPU one Argon2d hash costs about 110,000 Blake3 hashes; the weight divides that by 5, the high end of published GPU gains on Argon2, so it reflects what a well-equipped attacker pays rather than an honest CPU.
 - Each block header commits to its cumulative work. Every node recomputes it before accepting the block and refuses a mismatch.
 - A merge set is limited to 100 blocks and a merge depth of 200 block numbers.
 - Design, measurements and open questions: [docs/D3C_FORK_CHOICE_REVIEW.md](docs/D3C_FORK_CHOICE_REVIEW.md).
@@ -192,7 +192,7 @@ Run `irondagd --help` for the full reference.
 |-----------|--------|
 | Core blockchain (BlockDAG + BraidCore) | ✅ Running on the public testnet |
 | Stream A mining (Blake3) | ✅ 10 s target |
-| Stream B mining (B3MemHash) | ✅ 5 s target; not memory-hard, no ASIC resistance (D7) |
+| Stream B mining (Argon2d) | ✅ 5 s target; memory-hard, not ASIC-proof (D7) |
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
 | Fork choice | ✅ Fork 1: whole-past work, Stream B weighted, committed in the header. Next: k-cluster blue set and no reward for red blocks (Fork 2) |
 | EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
@@ -223,7 +223,7 @@ IronDAG/
 │       ├── consensus/          # DAG ordering and fork choice
 │       ├── evm/                # EVM integration (SputnikVM)
 │       ├── mining.rs           # BraidCore mining (Stream A + B)
-│       ├── pow.rs              # Blake3 and B3MemHash proof of work
+│       ├── pow.rs              # Blake3 and Argon2d proof of work
 │       ├── network/            # P2P networking (QUIC, TLS 1.3 hybrid X25519MLKEM768)
 │       ├── sharding/           # Horizontal sharding
 │       ├── security/           # Rule-based fraud detection

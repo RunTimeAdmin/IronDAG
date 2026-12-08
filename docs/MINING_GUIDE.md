@@ -42,19 +42,21 @@ Stream A produces about 8,640 blocks a day (one every 10 seconds), shared by all
 
 ---
 
-## Stream B: B3MemHash (CPU)
+## Stream B: Argon2d (CPU)
 
 ### Algorithm Details
 
 | Parameter | Value |
 |-----------|-------|
-| Algorithm | B3MemHash (Blake3 over a 256 KB scratchpad) |
+| Algorithm | Argon2d (RFC 9106), 64 MiB, 1 pass, 1 lane |
 | Target Block Time | 5 seconds |
 | Block Reward | 25 IDAG |
 | Difficulty Adjustment | Every block: LWMA over the stream's last 60 blocks |
-| Hardware | CPU (GPU mining is not implemented) |
+| Hardware | CPU (GPU mining is not implemented in the node) |
 
-B3MemHash fills a 256 KB buffer with chained Blake3 hashes of the block header, mixes it in two more passes (XOR, SIMD-accelerated on AVX2 and SSE2), then hashes the whole buffer. The scratchpad is filled and mixed in order, so the function is not memory-hard yet; a memory-hard version is open design item D7 in `docs/POST_QUANTUM_THREAT_MODEL.md`.
+Each Stream B hash is Argon2d over the block's PoW preimage with a fixed salt, filling a 64 MiB matrix and reading it in a data-dependent order. It is memory-hard: a miner needs about 64 MiB for every hash it runs at once. It is GPU-mineable and not ASIC-proof; it raises the cost of dedicated hardware rather than ruling it out. See `docs/STREAM_B_ARGON2D.md` for the parameters and the reasoning.
+
+Each mining or verifying thread needs its own 64 MiB buffer. The node runs every Stream B hash on a fixed pool capped at 1 GiB of buffers (one worker per core, at most 16), so plan RAM for that on top of the rest of the node.
 
 ### Difficulty Adjustment
 

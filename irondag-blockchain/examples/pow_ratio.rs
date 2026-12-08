@@ -1,4 +1,4 @@
-//! Measure the cost of one Stream A (Blake3) hash against one Stream B (B3MemHash) hash
+//! Measure the cost of one Stream A (Blake3) hash against one Stream B (Argon2d) hash
 //! on this machine, single-threaded, through the miner's own loop (`pow::mine_block`).
 //! The difficulty is u64::MAX so no hash succeeds and every iteration is a full hash.
 //!
@@ -29,6 +29,10 @@ fn rate(stream: StreamType, secs: f64) -> f64 {
 }
 
 fn main() {
+    println!(
+        "stream_b memory per hash: {} KiB",
+        irondag::pow::STREAM_B_MEMORY_KIB
+    );
     for round in 1..=3 {
         let a = rate(StreamType::StreamA, 5.0);
         let b = rate(StreamType::StreamB, 10.0);

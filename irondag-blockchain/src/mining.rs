@@ -2,7 +2,7 @@
 //!
 //! Implements three parallel mining streams:
 //! - Stream A: ASIC mining (Blake3), 10s blocks, 10,000 txs/block, 50 IDAG reward
-//! - Stream B: CPU mining (B3MemHash), 5s blocks, 5,000 txs/block, 25 IDAG reward
+//! - Stream B: CPU mining (Argon2d), 5s blocks, 5,000 txs/block, 25 IDAG reward
 //!   (GPU mining via OpenCL is planned but not yet implemented)
 //!
 //! Stream C (no proof of work) is not mined, and its blocks are refused.
@@ -1833,7 +1833,7 @@ impl MiningManager {
 
     /// Start mining specific streams
     /// stream_a: ASIC mining (Blake3, 10s blocks, 50 IDAG reward)
-    /// stream_b: CPU mining (B3MemHash, 5s blocks, 25 IDAG reward); GPU planned
+    /// stream_b: CPU mining (Argon2d, 5s blocks, 25 IDAG reward); GPU planned
     /// New transactions go only to the pools of the streams started here.
     pub async fn start_mining_streams(&self, stream_a: bool, stream_b: bool) {
         *self.is_mining.write().await = true;
@@ -2978,7 +2978,7 @@ async fn process_blocks(
         }
 
         // Finding 5: Verify PoW hash BEFORE acquiring the blockchain write lock.
-        // B3MemHash (~8.8ms) and Blake3 run in a blocking thread with no locks held,
+        // Argon2d (Stream B) and Blake3 run in a blocking thread with no locks held,
         // so Stream A/sync can proceed concurrently. The write lock is then held only
         // for state-mutation (~1-2ms), not the full ~10ms it held before.
         let pow_hash_valid = if block.header.block_number > 0 {
@@ -2998,7 +2998,7 @@ async fn process_blocks(
                         pow::hash_blake3(&verify_block.header, &transactions_root)
                     }
                     StreamType::StreamB => {
-                        pow::hash_b3memhash(&verify_block.header, &transactions_root)
+                        pow::hash_argon2d(&verify_block.header, &transactions_root)
                     }
                     _ => verify_block.calculate_hash(),
                 };

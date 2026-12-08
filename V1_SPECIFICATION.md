@@ -46,12 +46,12 @@ BLOCK_REWARD: 50 IronDAG tokens (50_000_000_000_000_000_000 base units)
 MINING_ALGORITHM: Blake3
 ```
 
-#### Stream B (CPU - B3MemHash; GPU mining not implemented)
+#### Stream B (CPU - Argon2d; GPU mining not implemented)
 ```rust
 BLOCK_TIME: 5 seconds
 MAX_TRANSACTIONS: 5,000
 BLOCK_REWARD: 25 IronDAG tokens (25_000_000_000_000_000_000 base units)
-MINING_ALGORITHM: B3MemHash (Blake3 over a 256 KB scratchpad; not yet memory-hard)
+MINING_ALGORITHM: Argon2d (RFC 9106; 64 MiB, t=1, p=1; memory-hard, not ASIC-proof)
 ```
 
 #### Stream C (removed)

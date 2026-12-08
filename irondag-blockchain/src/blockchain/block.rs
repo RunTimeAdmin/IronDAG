@@ -9,7 +9,7 @@ use tracing::{debug, error};
 /// Included in the committed header bytes so future nodes can verify old blocks
 /// without guessing. Upgrade to a new algorithm via GovernanceAction at a
 /// specific block height — never change it ad-hoc per-node.
-pub const HASH_VERSION_BLAKE3: u8 = 0x01; // Blake3 (Stream A/C) + B3MemHash (Stream B)
+pub const HASH_VERSION_BLAKE3: u8 = 0x01; // Blake3 (Stream A/C) + Argon2d (Stream B)
 
 /// Domain tag that starts every transaction hash input, so it cannot collide with a
 /// block, message or other hash (SEC-05).
@@ -1600,7 +1600,7 @@ impl Block {
             StreamType::StreamB => {
                 let tx_hashes: Vec<Hash> = self.transactions.iter().map(|tx| tx.hash).collect();
                 let transactions_root = crate::pow::calculate_transactions_root(&tx_hashes);
-                crate::pow::hash_b3memhash(&self.header, &transactions_root)
+                crate::pow::hash_argon2d(&self.header, &transactions_root)
             }
             _ => {
                 let mut hasher = Keccak256::new();

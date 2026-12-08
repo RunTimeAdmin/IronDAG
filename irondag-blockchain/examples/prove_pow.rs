@@ -129,8 +129,8 @@ fn main() {
     println!("   ✅ Difficulty adjustment: PASSED");
     println!();
 
-    // Test 5: Stream B mining (B3MemHash)
-    println!("Test 5: Stream B mining (CPU - B3MemHash; GPU planned)");
+    // Test 5: Stream B mining (Argon2d)
+    println!("Test 5: Stream B mining (CPU - Argon2d; GPU planned)");
     println!("─────────────────────────────────────────────────────");
     let header = BlockHeader::new(vec![], 4, StreamType::StreamB, 8, 1_000_000_000);
     let tx_root = irondag::pow::calculate_transactions_root(&[]);
