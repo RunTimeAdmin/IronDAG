@@ -234,6 +234,16 @@ impl OrphanState {
     }
 }
 
+/// What `OrphanPool::add_orphan` did with a block.
+#[derive(Debug, Default)]
+pub struct OrphanAdded {
+    /// The block's parents, to request from the sender. Empty if it was not stored.
+    pub parents: Vec<Hash>,
+    /// Orphans pushed out to make room. Their hashes must be forgotten as seen, or a
+    /// relay of the same block is dropped as a duplicate.
+    pub evicted: Vec<Hash>,
+}
+
 /// Orphan pool for out-of-order BlockDAG blocks
 ///
 /// In a BlockDAG, blocks arrive out of order constantly.
@@ -274,20 +284,25 @@ impl OrphanPool {
 
     /// Add an orphan block (missing parents) sent by `peer`, evicting oldest first.
     /// Only checked blocks enter (`Blockchain::check_block`).
-    pub async fn add_orphan(&self, block: CheckedBlock, peer: std::net::SocketAddr) -> Vec<Hash> {
+    pub async fn add_orphan(&self, block: CheckedBlock, peer: std::net::SocketAddr) -> OrphanAdded {
         let hash = block.block().hash;
         let parent_hashes = block.block().header.parent_hashes.clone();
         let size = match bincode::serialized_size(block.block()) {
             Ok(size) if (size as usize) <= self.max_bytes => size as usize,
-            _ => return Vec::new(),
+            _ => return OrphanAdded::default(),
         };
 
         let mut state = self.orphan_state.write().await;
 
         // Skip if already in pool
         if state.orphans.contains_key(&hash) {
-            return parent_hashes;
+            return OrphanAdded {
+                parents: parent_hashes,
+                evicted: Vec::new(),
+            };
         }
+
+        let mut evicted = Vec::new();
 
         // A peer at its limit gives up its own oldest orphan.
         if state.per_peer.get(&peer.ip()).copied().unwrap_or(0) >= self.max_per_peer {
@@ -299,6 +314,7 @@ impl OrphanPool {
             }) {
                 if let Some(oldest) = state.queue.remove(pos) {
                     state.take(&oldest);
+                    evicted.push(oldest);
                 }
             }
         }
@@ -308,6 +324,7 @@ impl OrphanPool {
             match state.queue.pop_front() {
                 Some(oldest_hash) => {
                     state.take(&oldest_hash);
+                    evicted.push(oldest_hash);
                 }
                 None => break,
             }
@@ -320,7 +337,10 @@ impl OrphanPool {
             .insert(hash, OrphanEntry { block, size, peer });
         state.queue.push_back(hash);
 
-        parent_hashes
+        OrphanAdded {
+            parents: parent_hashes,
+            evicted,
+        }
     }
 
     /// Serialized bytes held by the pool
@@ -334,25 +354,41 @@ impl OrphanPool {
         state.orphans.contains_key(hash)
     }
 
-    /// Take an orphan out of the pool to try it again.
-    ///
-    /// Returns the block and the peer that sent it, or None if it is not in the pool.
-    pub async fn try_process_orphan(
+    /// Take out every orphan whose parents are all in the chain, as `in_chain`
+    /// reports, oldest first, each with the peer that sent it. Orphans still missing
+    /// a parent stay in the pool (N-2).
+    pub async fn take_ready(
         &self,
-        hash: &Hash,
-    ) -> Option<(CheckedBlock, std::net::SocketAddr)> {
+        in_chain: impl Fn(&Hash) -> bool,
+    ) -> Vec<(CheckedBlock, std::net::SocketAddr)> {
         let mut state = self.orphan_state.write().await;
-
-        let entry = state.take(hash)?;
-        // Remove from queue (maintain consistency)
-        state.queue.retain(|h| h != hash);
-        Some((entry.block, entry.peer))
-    }
-
-    /// Get all orphan hashes (for requesting missing parents)
-    pub async fn get_orphan_hashes(&self) -> Vec<Hash> {
-        let state = self.orphan_state.read().await;
-        state.orphans.keys().copied().collect()
+        let state = &mut *state;
+        let ready: HashSet<Hash> = state
+            .queue
+            .iter()
+            .filter(|h| {
+                state
+                    .orphans
+                    .get(*h)
+                    .is_some_and(|e| e.block.block().header.parent_hashes.iter().all(&in_chain))
+            })
+            .copied()
+            .collect();
+        if ready.is_empty() {
+            return Vec::new();
+        }
+        let order: Vec<Hash> = state
+            .queue
+            .iter()
+            .filter(|h| ready.contains(*h))
+            .copied()
+            .collect();
+        state.queue.retain(|h| !ready.contains(h));
+        order
+            .iter()
+            .filter_map(|h| state.take(h))
+            .map(|e| (e.block, e.peer))
+            .collect()
     }
 
     /// Mark that we're requesting a block from peers
@@ -909,13 +945,12 @@ mod orphan_pool_tests {
         assert!(!pool.is_orphan(&blocks[0].block().hash).await);
 
         // A block bigger than the whole pool is not stored and requests nothing.
-        assert!(pool.add_orphan(orphan(11, limit), peer(1)).await.is_empty());
+        let added = pool.add_orphan(orphan(11, limit), peer(1)).await;
+        assert!(added.parents.is_empty() && added.evicted.is_empty());
         assert!(pool.stored_bytes().await <= limit);
 
         // Taking orphans out gives their bytes back.
-        for block in &blocks {
-            pool.try_process_orphan(&block.block().hash).await;
-        }
+        pool.take_ready(|_| true).await;
         assert_eq!(pool.stored_bytes().await, 0);
     }
 
@@ -926,20 +961,48 @@ mod orphan_pool_tests {
         let other = orphan(100, 0);
         pool.add_orphan(other.clone(), peer(2)).await;
         let flood: Vec<CheckedBlock> = (1..=5).map(|n| orphan(n, 0)).collect();
+        let mut evicted = Vec::new();
         for block in &flood {
-            pool.add_orphan(block.clone(), peer(1)).await;
+            evicted.extend(pool.add_orphan(block.clone(), peer(1)).await.evicted);
         }
         assert_eq!(pool.orphan_count().await, 4);
         assert!(pool.is_orphan(&other.block().hash).await);
         assert!(!pool.is_orphan(&flood[0].block().hash).await);
         assert!(!pool.is_orphan(&flood[1].block().hash).await);
         assert!(pool.is_orphan(&flood[4].block().hash).await);
+        // The evicted hashes are reported, so the caller can forget them as seen.
+        assert_eq!(evicted, [flood[0].block().hash, flood[1].block().hash]);
+        let taken = pool.take_ready(|_| true).await;
         assert_eq!(
-            pool.try_process_orphan(&flood[4].block().hash)
-                .await
-                .map(|(_, p)| p),
+            taken
+                .iter()
+                .find(|(b, _)| b.block().hash == flood[4].block().hash)
+                .map(|(_, p)| *p),
             Some(peer(1))
         );
+    }
+
+    /// N-2: only orphans whose parents are all in the chain come out. The others
+    /// stay, in their order.
+    #[tokio::test]
+    async fn orphans_still_missing_a_parent_stay_in_the_pool() {
+        let pool = OrphanPool::new(1000);
+        let blocks: Vec<CheckedBlock> = (1..=3).map(|n| orphan(n, 0)).collect();
+        let mut waiting = orphan(4, 0).block().clone();
+        waiting.header.parent_hashes = vec![[9u8; 32].into()];
+        let waiting = CheckedBlock::assume_checked(waiting);
+        for block in blocks.iter().chain([&waiting]) {
+            pool.add_orphan(block.clone(), peer(1)).await;
+        }
+
+        let parent: Hash = [7u8; 32].into();
+        let taken = pool.take_ready(|h| *h == parent).await;
+        let order: Vec<Hash> = taken.iter().map(|(b, _)| b.block().hash).collect();
+        let expected: Vec<Hash> = blocks.iter().map(|b| b.block().hash).collect();
+        assert_eq!(order, expected);
+        assert_eq!(pool.orphan_count().await, 1);
+        assert!(pool.is_orphan(&waiting.block().hash).await);
+        assert!(pool.take_ready(|h| *h == parent).await.is_empty());
     }
 
     /// N-4: five connections from one address, each sending 200 orphans, hold at
