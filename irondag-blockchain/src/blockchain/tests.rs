@@ -1293,7 +1293,7 @@ mod tests {
     /// H-1: a block is checked without its parents before it is stored as an orphan.
     /// A mined and signed block passes; each broken field is refused by its check.
     #[test]
-    fn test_precheck_orphan_refuses_blocks_that_fail_parentless_checks() {
+    fn test_precheck_block_refuses_blocks_that_fail_parentless_checks() {
         let floor = crate::pow::initial_difficulty(StreamType::StreamA);
         let header = |parents: Vec<crate::types::Hash>, stream, difficulty| {
             BlockHeader::new(parents, 5, stream, difficulty, 1_000_000_000)
@@ -1303,9 +1303,9 @@ mod tests {
             header(vec![parent], StreamType::StreamA, floor),
             vec![],
         ));
-        assert_eq!(Blockchain::precheck_orphan(&good), Ok(()));
+        assert_eq!(Blockchain::precheck_block(&good), Ok(()));
 
-        let check = |block: &Block| Blockchain::precheck_orphan(block).unwrap_err();
+        let check = |block: &Block| Blockchain::precheck_block(block).unwrap_err();
 
         let mut bad_hash = good.clone();
         bad_hash.hash.0[31] ^= 1;

@@ -10,7 +10,7 @@
 pub mod stun;
 pub mod sync;
 
-use crate::blockchain::{Block, Blockchain, Transaction};
+use crate::blockchain::{Block, Blockchain, CheckedBlock, Transaction};
 use crate::quic_transport::{STREAM_TYPE_GOSSIP, STREAM_TYPE_SYNC};
 use crate::types::Hash;
 use std::collections::HashSet;
@@ -300,6 +300,9 @@ pub struct PeerScore {
     // Clock drift tracking
     pub clock_drift_penalties: f64, // Accumulated reputation penalty from timestamp drift
     pub last_clock_drift_check: Option<Instant>, // Last time clock drift penalty was applied (rate-limited)
+    // Stream B pre-checks this peer may still cause (H-2), and when it was last refilled
+    pub verify_budget: f64,
+    pub verify_budget_at: Instant,
 }
 
 impl Default for PeerScore {
@@ -333,6 +336,8 @@ impl Default for PeerScore {
             last_bandwidth_reset: Instant::now(),
             clock_drift_penalties: 0.0,
             last_clock_drift_check: None,
+            verify_budget: VERIFY_BUDGET_MAX,
+            verify_budget_at: Instant::now(),
         }
     }
 }
@@ -341,6 +346,11 @@ impl Default for PeerScore {
 const MAX_MESSAGES_PER_MINUTE: u64 = 3000; // ~50 messages/sec per peer (increased for sync)
 const MAX_INVALID_MESSAGES: u32 = 5; // ban after 5 invalid messages
 const MAX_INVALID_BLOCKS: u64 = 3; // ban after 3 invalid blocks
+/// Stream B blocks a peer may have pre-checked at once, and how many it regains per
+/// second (H-2). Recomputing a Stream B hash takes about 10 ms; the whole network
+/// makes one Stream B block every 5 s, so an honest peer stays far below this.
+const VERIFY_BUDGET_MAX: f64 = 64.0;
+const VERIFY_BUDGET_PER_SEC: f64 = 1.0;
 const MAX_INVALID_TXS: u64 = 50; // ban after 50 invalid txs
 const RATE_WINDOW_SECS: u64 = 60; // 1-minute rate window
 const PONG_RATE_LIMIT_SECS: u64 = 1; // minimum seconds between pongs
@@ -380,6 +390,22 @@ const FRESHNESS_MIN_SAMPLE_SIZE: u32 = 10; // Minimum blocks before applying fre
 const NOVELTY_MIN_SAMPLE_SIZE: u32 = 10; // Minimum blocks before applying novelty adjustment
 
 impl PeerScore {
+    /// Spend one Stream B pre-check from this peer's budget, refilled at
+    /// `VERIFY_BUDGET_PER_SEC` up to `VERIFY_BUDGET_MAX` (H-2). False if it is empty.
+    fn spend_verify_budget(&mut self, now: Instant) -> bool {
+        let refill = now
+            .saturating_duration_since(self.verify_budget_at)
+            .as_secs_f64()
+            * VERIFY_BUDGET_PER_SEC;
+        self.verify_budget = (self.verify_budget + refill).min(VERIFY_BUDGET_MAX);
+        self.verify_budget_at = now;
+        if self.verify_budget < 1.0 {
+            return false;
+        }
+        self.verify_budget -= 1.0;
+        true
+    }
+
     /// Composite score for ordering (higher = better). Evict lowest first.
     fn eviction_score(&self) -> i64 {
         let success = self.success_count as i64;
@@ -690,6 +716,9 @@ fn is_peer_banned(peer_scores: &HashMap<SocketAddr, PeerScore>, addr: &SocketAdd
 #[allow(dead_code)]
 enum PenaltyReason {
     InvalidBlock,
+    /// A hash that is not the block's, or that misses its difficulty or the floor.
+    /// An honest relay never sends one, so it counts as `MAX_INVALID_BLOCKS` (H-2).
+    InvalidProofOfWork,
     InvalidTransaction,
     InvalidMessage,
     Spam,
@@ -702,6 +731,7 @@ impl PenaltyReason {
     fn as_str(&self) -> &'static str {
         match self {
             PenaltyReason::InvalidBlock => "invalid_block",
+            PenaltyReason::InvalidProofOfWork => "invalid_proof_of_work",
             PenaltyReason::InvalidTransaction => "invalid_transaction",
             PenaltyReason::InvalidMessage => "invalid_message",
             PenaltyReason::Spam => "spam",
@@ -747,8 +777,12 @@ fn penalize_peer(
                 );
             }
         }
-        PenaltyReason::InvalidBlock => {
-            score.invalid_blocks += 1;
+        PenaltyReason::InvalidBlock | PenaltyReason::InvalidProofOfWork => {
+            score.invalid_blocks += if matches!(reason, PenaltyReason::InvalidProofOfWork) {
+                MAX_INVALID_BLOCKS
+            } else {
+                1
+            };
             if score.invalid_blocks >= MAX_INVALID_BLOCKS {
                 score.offense_count = score.offense_count.saturating_add(1);
                 let ban_duration = ban_duration_for_offense(score.offense_count);
@@ -4245,36 +4279,59 @@ async fn process_message_with_arc(
 }
 
 /// Process incoming network message
-/// Store a block whose parents are missing, if it passes the checks that need no
-/// parent (H-1, `Blockchain::precheck_orphan`, run on a blocking thread). Returns
-/// the parents to request, or None if the block was refused. A refused block's
-/// sender is penalized and its declared hash is forgotten, so the genuine block
-/// with that hash is still accepted later (L-4).
-async fn admit_orphan(
+/// Check a block from a peer before it takes the chain lock or enters the orphan
+/// pool (H-1, H-2). `Blockchain::check_block` runs on a blocking thread, so an
+/// invalid block never holds the chain. A Stream B block first spends one unit of
+/// the peer's verification budget. Returns None if the block is refused: over
+/// budget (dropped without penalty), or invalid (penalized; a bad proof of work
+/// bans). Either way its declared hash is forgotten, so the genuine block with that
+/// hash is still accepted later (L-4).
+async fn check_peer_block(
     block: &Block,
     from_addr: SocketAddr,
-    orphan_pool: &sync::OrphanPool,
     block_seen: &RwLock<HashMap<Hash, Instant>>,
     peer_scores: &RwLock<HashMap<SocketAddr, PeerScore>>,
-) -> Option<Vec<Hash>> {
+) -> Option<CheckedBlock> {
+    if block.header.stream_type == crate::types::StreamType::StreamB {
+        let within_budget = peer_scores
+            .write()
+            .await
+            .entry(from_addr)
+            .or_default()
+            .spend_verify_budget(Instant::now());
+        if !within_budget {
+            debug!(
+                "Dropping Stream B block #{} from {}: verification budget spent",
+                block.header.block_number, from_addr
+            );
+            block_seen.write().await.remove(&block.hash);
+            return None;
+        }
+    }
     let candidate = block.clone();
-    let checked = tokio::task::spawn_blocking(move || Blockchain::precheck_orphan(&candidate))
+    let checked = tokio::task::spawn_blocking(move || Blockchain::check_block(candidate))
         .await
         .unwrap_or(Err(crate::error::BlockValidationError::UnsupportedStream));
-    if let Err(e) = checked {
-        warn!(
-            "Orphan block #{} from {} refused: {}",
-            block.header.block_number, from_addr, e
-        );
-        block_seen.write().await.remove(&block.hash);
-        penalize_peer(
-            &mut *peer_scores.write().await,
-            &from_addr,
-            PenaltyReason::InvalidBlock,
-        );
-        return None;
+    match checked {
+        Ok(checked) => Some(checked),
+        Err(e) => {
+            warn!(
+                "Block #{} from {} refused: {}",
+                block.header.block_number, from_addr, e
+            );
+            block_seen.write().await.remove(&block.hash);
+            let reason = match e {
+                crate::error::BlockValidationError::InvalidBlockHash { .. }
+                | crate::error::BlockValidationError::InsufficientProofOfWork { .. }
+                | crate::error::BlockValidationError::UnexpectedDifficulty { .. } => {
+                    PenaltyReason::InvalidProofOfWork
+                }
+                _ => PenaltyReason::InvalidBlock,
+            };
+            penalize_peer(&mut *peer_scores.write().await, &from_addr, reason);
+            None
+        }
     }
-    Some(orphan_pool.add_orphan(block.clone(), from_addr).await)
 }
 
 async fn process_message(
@@ -4397,6 +4454,12 @@ async fn process_message(
                 0
             };
 
+            // Checked off the chain lock (H-2): an invalid block never takes it.
+            let Some(checked) = check_peer_block(&block, from_addr, block_seen, peer_scores).await
+            else {
+                return Ok(());
+            };
+
             let mut bc = blockchain.write().await;
 
             // Check if block is orphan (missing parents)
@@ -4414,11 +4477,7 @@ async fn process_message(
                 // Not while holding the chain: the reply below waits on the
                 // peer's flow control, and a stalled peer would stall this node.
                 drop(bc);
-                let Some(missing_parents) =
-                    admit_orphan(&block, from_addr, orphan_pool, block_seen, peer_scores).await
-                else {
-                    return Ok(());
-                };
+                let missing_parents = orphan_pool.add_orphan(checked, from_addr).await;
                 if !missing_parents.is_empty() {
                     let request = NetworkMessage::RequestMissingParents {
                         hashes: missing_parents,
@@ -4430,7 +4489,7 @@ async fn process_message(
                 // this node lacks. Sync from it (D3b-5).
                 sync_wanted.lock().await.insert(from_addr);
             } else {
-                match bc.add_block_for_sync(block.clone()).await {
+                match bc.add_checked_block(checked).await {
                     Ok(true) => {
                         // Update local tip height
                         local_tip_height.store(block.header.block_number, Ordering::Relaxed);
@@ -4484,7 +4543,7 @@ async fn process_message(
                             if let Some((orphan_block, _)) =
                                 orphan_pool.try_process_orphan(&orphan_hash).await
                             {
-                                let _ = bc.add_block_for_sync(orphan_block).await;
+                                let _ = bc.add_checked_block(orphan_block).await;
                             }
                         }
 
@@ -4581,6 +4640,13 @@ async fn process_message(
                     // Set the block hash (to_block doesn't set it)
                     block.hash = block_hash;
 
+                    // Checked off the chain lock, as for a full block (H-2).
+                    let Some(checked) =
+                        check_peer_block(&block, from_addr, block_seen, peer_scores).await
+                    else {
+                        return Ok(());
+                    };
+
                     let mut bc = blockchain.write().await;
 
                     // Check if block is orphan (missing parents)
@@ -4595,12 +4661,7 @@ async fn process_message(
                     if is_orphan {
                         // Not while holding the chain (see the full-block case).
                         drop(bc);
-                        let Some(missing_parents) =
-                            admit_orphan(&block, from_addr, orphan_pool, block_seen, peer_scores)
-                                .await
-                        else {
-                            return Ok(());
-                        };
+                        let missing_parents = orphan_pool.add_orphan(checked, from_addr).await;
                         if !missing_parents.is_empty() {
                             let request = NetworkMessage::RequestMissingParents {
                                 hashes: missing_parents,
@@ -4611,7 +4672,7 @@ async fn process_message(
                         // As for a full block: sync from the sender (D3b-5).
                         sync_wanted.lock().await.insert(from_addr);
                     } else {
-                        match bc.add_block_for_sync(block.clone()).await {
+                        match bc.add_checked_block(checked).await {
                             Ok(true) => {
                                 reconstructed = true;
                                 reconstructed_block = Some(block.clone());
@@ -4641,7 +4702,7 @@ async fn process_message(
                                     if let Some((orphan_block, _)) =
                                         orphan_pool.try_process_orphan(&orphan_hash).await
                                     {
-                                        let _ = bc.add_block_for_sync(orphan_block).await;
+                                        let _ = bc.add_checked_block(orphan_block).await;
                                     }
                                 }
                             }
@@ -4699,9 +4760,12 @@ async fn process_message(
             }
         }
         NetworkMessage::NewShardBlock { block, shard_id: _ } => {
-            let mut bc = blockchain.write().await;
-            if let Err(e) = bc.add_block_for_sync(block).await {
-                warn!("Failed to add shard block: {}", e);
+            if let Some(checked) =
+                check_peer_block(&block, from_addr, block_seen, peer_scores).await
+            {
+                if let Err(e) = blockchain.write().await.add_checked_block(checked).await {
+                    warn!("Failed to add shard block: {}", e);
+                }
             }
         }
         NetworkMessage::NewTransaction { transaction } => {
@@ -4884,6 +4948,23 @@ async fn process_message(
             // Process blocks ONE AT A TIME, releasing lock between each
             // This allows mining to interleave and prevents lock starvation
             for block in sorted_blocks {
+                // A block already held costs nothing to skip; anything else is checked
+                // off the chain lock (H-2).
+                if blockchain
+                    .read()
+                    .await
+                    .get_block_by_hash(&block.hash)
+                    .is_some()
+                {
+                    continue;
+                }
+                let Some(checked) =
+                    check_peer_block(&block, from_addr, block_seen, peer_scores).await
+                else {
+                    blocks_failed += 1;
+                    continue;
+                };
+                let mut orphan = None;
                 // Acquire lock, check, add, release - for EACH block
                 let result = {
                     let mut bc = blockchain.write().await;
@@ -4901,12 +4982,13 @@ async fn process_message(
                         .all(|parent_hash| bc.get_block_by_hash(parent_hash).is_some());
 
                     if all_parents_available {
-                        match bc.add_block_for_sync(block.clone()).await {
+                        match bc.add_checked_block(checked).await {
                             Ok(true) => Ok(Some(true)),
                             Ok(false) => Ok(Some(false)), // duplicate
                             Err(e) => Err(e),
                         }
                     } else {
+                        orphan = Some(checked);
                         Ok(None) // Missing parents
                     }
                     // Lock released here at end of scope
@@ -4923,13 +5005,9 @@ async fn process_message(
                     }
                     Ok(Some(false)) => { /* duplicate */ }
                     Ok(None) => {
-                        if admit_orphan(&block, from_addr, orphan_pool, block_seen, peer_scores)
-                            .await
-                            .is_some()
-                        {
+                        if let Some(checked) = orphan {
+                            orphan_pool.add_orphan(checked, from_addr).await;
                             blocks_orphaned += 1;
-                        } else {
-                            blocks_failed += 1;
                         }
                     }
                     Err(e) => {
@@ -4996,12 +5074,12 @@ async fn process_message(
                             let result = {
                                 let mut bc = blockchain.write().await;
                                 let all_parents_available =
-                                    orphan_block.header.parent_hashes.iter().all(|parent_hash| {
-                                        bc.get_block_by_hash(parent_hash).is_some()
-                                    });
+                                    orphan_block.block().header.parent_hashes.iter().all(
+                                        |parent_hash| bc.get_block_by_hash(parent_hash).is_some(),
+                                    );
 
                                 if all_parents_available {
-                                    bc.add_block_for_sync(orphan_block.clone()).await.map(Some)
+                                    bc.add_checked_block(orphan_block.clone()).await.map(Some)
                                 } else {
                                     Err(crate::error::BlockchainError::Validation(
                                         "Missing parents".to_string(),
@@ -5054,9 +5132,11 @@ async fn process_message(
                     }
                 } else {
                     // Fallback: add to main chain
-                    let result = {
-                        let mut bc = blockchain.write().await;
-                        bc.add_block_for_sync(block.clone()).await
+                    let result = match check_peer_block(&block, from_addr, block_seen, peer_scores)
+                        .await
+                    {
+                        Some(checked) => blockchain.write().await.add_checked_block(checked).await,
+                        None => Ok(false),
                     };
                     if let Err(e) = result {
                         warn!("Failed to add shard block: {}", e);
@@ -7221,46 +7301,92 @@ mod tests {
 }
 
 #[cfg(test)]
-mod orphan_admission_tests {
+mod peer_block_check_tests {
     use super::*;
     use crate::blockchain::BlockHeader;
     use crate::types::StreamType;
 
-    /// H-1 roadmap check: 1,000 orphans that are oversized, carry no proof of work or
-    /// declare a hash they do not have are all refused. None is stored, none asks for
-    /// parents, each one's hash is forgotten and the sender is penalized.
+    fn bad_block(n: u64, stream: StreamType, kind: u64) -> Block {
+        let difficulty = if kind == 1 {
+            1 << 40
+        } else {
+            crate::pow::initial_difficulty(stream)
+        };
+        let header = BlockHeader::new(
+            vec![[7u8; 32].into()],
+            n + 1,
+            stream,
+            difficulty,
+            1_000_000_000,
+        );
+        let mut tx = Transaction::new([1u8; 20], [2u8; 20], 1, 1, n);
+        if kind == 0 {
+            tx.data = vec![0u8; crate::blockchain::MAX_BLOCK_SIZE];
+        }
+        let mut block = Block::new(header, vec![tx]);
+        if kind == 2 {
+            block.hash.0[0] ^= 0xff;
+        }
+        block
+    }
+
+    /// H-1 roadmap check: 1,000 blocks that are oversized, carry no proof of work or
+    /// declare a hash they do not have are all refused before the chain or the
+    /// orphan pool sees them. Each one's hash is forgotten and the sender is banned.
     #[tokio::test]
-    async fn invalid_orphans_are_not_stored() {
-        let pool = sync::OrphanPool::new(1000);
+    async fn invalid_blocks_are_refused_before_the_chain() {
         let block_seen = RwLock::new(HashMap::new());
         let peer_scores = RwLock::new(HashMap::new());
         let from = SocketAddr::from(([10, 0, 0, 1], 9000));
 
         for n in 0..1000u64 {
-            let difficulty = if n % 3 == 1 { 1 << 40 } else { 512 };
-            let header = BlockHeader::new(
-                vec![[7u8; 32].into()],
-                n + 1,
-                StreamType::StreamA,
-                difficulty,
-                1_000_000_000,
-            );
-            let mut tx = Transaction::new([1u8; 20], [2u8; 20], 1, 1, n);
-            if n % 3 == 0 {
-                tx.data = vec![0u8; crate::blockchain::MAX_BLOCK_SIZE];
-            }
-            let mut block = Block::new(header, vec![tx]);
-            if n % 3 == 2 {
-                block.hash.0[0] ^= 0xff;
-            }
+            let block = bad_block(n, StreamType::StreamA, n % 3);
             block_seen.write().await.insert(block.hash, Instant::now());
-
-            let admitted = admit_orphan(&block, from, &pool, &block_seen, &peer_scores).await;
-            assert!(admitted.is_none(), "orphan {n} was admitted");
+            let checked = check_peer_block(&block, from, &block_seen, &peer_scores).await;
+            assert!(checked.is_none(), "block {n} passed");
             assert!(!block_seen.read().await.contains_key(&block.hash));
         }
-        assert_eq!(pool.orphan_count().await, 0);
-        assert_eq!(pool.stored_bytes().await, 0);
-        assert!(peer_scores.read().await.contains_key(&from));
+        let scores = peer_scores.read().await;
+        assert!(scores[&from].banned_until.is_some());
+    }
+
+    /// H-2: one peer flooding Stream B blocks gets at most `VERIFY_BUDGET_MAX`
+    /// hashes recomputed; the rest are dropped without hashing.
+    #[tokio::test]
+    async fn stream_b_flood_is_capped_by_the_verify_budget() {
+        let block_seen = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(HashMap::new());
+        let from = SocketAddr::from(([10, 0, 0, 2], 9000));
+
+        for n in 0..100u64 {
+            let block = bad_block(n, StreamType::StreamB, 1);
+            assert!(check_peer_block(&block, from, &block_seen, &peer_scores)
+                .await
+                .is_none());
+        }
+        let scores = peer_scores.read().await;
+        assert!(scores[&from].verify_budget < 1.0);
+        // Another peer keeps its own budget.
+        let other = SocketAddr::from(([10, 0, 0, 3], 9000));
+        drop(scores);
+        let mut scores = peer_scores.write().await;
+        assert!(scores
+            .entry(other)
+            .or_default()
+            .spend_verify_budget(Instant::now()));
+    }
+
+    #[test]
+    fn verify_budget_refills_over_time() {
+        let mut score = PeerScore::default();
+        let start = score.verify_budget_at;
+        for _ in 0..VERIFY_BUDGET_MAX as usize {
+            assert!(score.spend_verify_budget(start));
+        }
+        assert!(!score.spend_verify_budget(start));
+        let later = start + std::time::Duration::from_secs_f64(2.0 / VERIFY_BUDGET_PER_SEC);
+        assert!(score.spend_verify_budget(later));
+        assert!(score.spend_verify_budget(later));
+        assert!(!score.spend_verify_budget(later));
     }
 }

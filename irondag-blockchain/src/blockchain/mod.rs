@@ -141,6 +141,29 @@ pub struct TxReceipt {
 /// Uses tokio::sync::Mutex so the guard is Send-safe across .await points in async spawned tasks.
 static BLOCK_PROCESSING_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A block from a peer that passed `Blockchain::precheck_block`: limits, stream,
+/// difficulty floor, recomputed hash, proof of work and miner signature. Only
+/// `Blockchain::check_block` makes one, so `add_checked_block` can skip those
+/// checks under the chain lock.
+#[derive(Debug, Clone)]
+pub struct CheckedBlock(Block);
+
+impl CheckedBlock {
+    pub fn block(&self) -> &Block {
+        &self.0
+    }
+
+    pub fn into_block(self) -> Block {
+        self.0
+    }
+
+    /// For tests that need pool entries without mining them.
+    #[cfg(test)]
+    pub(crate) fn assume_checked(block: Block) -> Self {
+        Self(block)
+    }
+}
+
 /// Main blockchain structure with fine-grained locking for high concurrency
 ///
 /// ARCHITECTURE NOTES:
@@ -1837,6 +1860,24 @@ impl Blockchain {
         &mut self,
         block: Block,
     ) -> crate::error::BlockchainResult<bool> {
+        self.add_peer_block(block, false).await
+    }
+
+    /// `add_block_for_sync` for a block that passed `precheck_block` off the lock:
+    /// the hash is not recomputed and the signature not verified again, so the chain
+    /// lock is held only for the checks that need the parents (H-2).
+    pub async fn add_checked_block(
+        &mut self,
+        block: CheckedBlock,
+    ) -> crate::error::BlockchainResult<bool> {
+        self.add_peer_block(block.0, true).await
+    }
+
+    async fn add_peer_block(
+        &mut self,
+        block: Block,
+        prechecked: bool,
+    ) -> crate::error::BlockchainResult<bool> {
         // ARC-003/ARC-004: Acquire block processing lock to prevent TOCTOU race condition.
         // This serializes the entire block processing pipeline (validate → process → persist → commit)
         // to ensure that concurrent readers cannot see partially committed state.
@@ -1846,7 +1887,7 @@ impl Blockchain {
 
         // ENHANCED VALIDATION for P2P-received blocks
         // Run all security checks before accepting the block
-        if let Err(validation_err) = self.validate_block_enhanced(&block) {
+        if let Err(validation_err) = self.validate_peer_block(&block, prechecked) {
             warn!(
                 "Block #{} failed enhanced validation: {}",
                 block.header.block_number, validation_err
@@ -2303,14 +2344,14 @@ impl Blockchain {
         Ok(())
     }
 
-    /// The checks a block from a peer must pass before it is stored as an orphan
-    /// (H-1). None of them needs the block's parents: limits, a known stream, a
-    /// difficulty at or above the stream's floor, the declared hash recomputed, that
-    /// hash meeting the declared difficulty, and the miner's signature. Cheapest
-    /// first. Recomputing a Stream B hash takes about 10 ms, so callers run this on
-    /// a blocking thread, not while holding the chain.
-    pub fn precheck_orphan(block: &Block) -> Result<(), BlockValidationError> {
-        // An orphan has parents by definition; genesis is never one.
+    /// The checks a block from a peer must pass before it touches the chain or the
+    /// orphan pool (H-1, H-2). None of them needs the block's parents: limits, a
+    /// known stream, a difficulty at or above the stream's floor, the declared hash
+    /// meeting the declared difficulty, the miner's signature, and the hash
+    /// recomputed. Cheapest first. Recomputing a Stream B hash takes about 10 ms, so
+    /// callers run this on a blocking thread, not while holding the chain.
+    pub fn precheck_block(block: &Block) -> Result<(), BlockValidationError> {
+        // Peers never send genesis: each node builds its own, and sync starts after it.
         if block.header.parent_hashes.is_empty() {
             return Err(BlockValidationError::NoParents);
         }
@@ -2332,20 +2373,42 @@ impl Blockchain {
                 expected: floor,
             });
         }
-        Self::verify_tx_root(block)?;
+        // Cheapest first: compare the declared hash to the target, then check the
+        // signature, and only then recompute the hash (memory-hard on Stream B, H-2).
         if !crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
             return Err(BlockValidationError::InsufficientProofOfWork {
                 difficulty: block.header.difficulty,
             });
         }
-        Self::validate_pq_signature(block)
+        Self::validate_pq_signature(block)?;
+        Self::verify_tx_root(block)
+    }
+
+    /// `precheck_block`, keeping the block as a `CheckedBlock` if it passes.
+    pub fn check_block(block: Block) -> Result<CheckedBlock, BlockValidationError> {
+        Self::precheck_block(&block)?;
+        Ok(CheckedBlock(block))
     }
 
     /// Run all enhanced validations on a block
     /// This is called for blocks received from P2P (not self-mined)
+    #[cfg(test)]
     fn validate_block_enhanced(&self, block: &Block) -> Result<(), BlockValidationError> {
+        self.validate_peer_block(block, false)
+    }
+
+    /// Run every check on a peer block. With `prechecked`, the block passed
+    /// `precheck_block`, so the checks that need no parent (limits, hash recompute,
+    /// miner signature) are not run again under the chain lock (H-2).
+    fn validate_peer_block(
+        &self,
+        block: &Block,
+        prechecked: bool,
+    ) -> Result<(), BlockValidationError> {
         // 1. Validate block limits (size, tx count)
-        Self::validate_block_limits(block)?;
+        if !prechecked {
+            Self::validate_block_limits(block)?;
+        }
 
         // 2. Validate timestamp
         self.validate_block_timestamp(block)?;
@@ -2363,7 +2426,9 @@ impl Blockchain {
         self.check_duplicate_transactions(block)?;
 
         // 6. Verify transaction root (via block hash recomputation)
-        Self::verify_tx_root(block)?;
+        if !prechecked {
+            Self::verify_tx_root(block)?;
+        }
 
         // 7. Proof of work on the (now verified) block hash
         self.validate_proof_of_work(block)?;
@@ -2388,7 +2453,9 @@ impl Blockchain {
         }
 
         // 8. Miner's post-quantum signature over the header (mandatory)
-        Self::validate_pq_signature(block)?;
+        if !prechecked {
+            Self::validate_pq_signature(block)?;
+        }
 
         Ok(())
     }
