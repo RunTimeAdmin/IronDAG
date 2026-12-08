@@ -7286,7 +7286,7 @@ mod tests {
 
     #[test]
     fn test_meets_required_capabilities_missing_argon2d() {
-        // Missing CAP_ARGON2D_POW — cannot validate Stream B blocks
+        // Missing CAP_ARGON2D_POW: cannot validate Stream B blocks
         let caps = REQUIRED_CAPABILITIES & !CAP_ARGON2D_POW;
         assert!(!meets_required_capabilities(caps));
     }

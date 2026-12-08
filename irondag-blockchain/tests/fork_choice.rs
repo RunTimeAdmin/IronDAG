@@ -119,7 +119,7 @@ fn merging_block_counts_its_whole_past() {
     assert_eq!(dag.get_tips()[0], merge.hash);
 }
 
-/// Fork 1: Stream B difficulty counts 31,000 times. A Stream A block that does not
+/// Fork 1: Stream B difficulty counts 22,000 times. A Stream A block that does not
 /// name the newer Stream B blocks ranks below them, though its raw difficulty is
 /// higher than theirs together.
 #[test]
@@ -139,6 +139,6 @@ fn stale_stream_a_block_ranks_below_newer_stream_b_blocks() {
     dag.add_block(&stale).unwrap();
 
     assert_eq!(dag.get_blue_work(&stale.hash), Some(1 + 512));
-    assert_eq!(dag.get_blue_work(&tip), Some(1 + 5 * 32 * 31_000));
+    assert_eq!(dag.get_blue_work(&tip), Some(1 + 5 * 32 * 22_000));
     assert_eq!(dag.get_tips(), vec![tip, stale.hash]);
 }

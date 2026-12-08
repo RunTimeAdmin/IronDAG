@@ -44,7 +44,7 @@ Read distance, measured by `test_stream_b_reads_reach_across_the_buffer`: about 
 | 64 MiB | 43.7 ms |
 | 256 MiB | 177.5 ms |
 
-Release build, one thread, Intel i5-6600K, 2026-12-08. Node figures will differ.
+Release build, one thread, Intel i5-6600K, 2026-12-08. On the testnet nodes (AMD EPYC 9354P) 64 MiB takes about 30 ms.
 
 4 MiB fits in the last-level cache of many server CPUs and in on-chip memory of a GPU or ASIC, so it would buy little. 256 MiB is closer to RFC 9106's mining suggestion but costs every node 177 ms and 256 MiB per Stream B block it checks, on hosts that also run the rest of the node. 64 MiB is well past any cache, keeps verification under 50 ms on desktop hardware, and lets an 8 GB machine run a hundred hashes at once.
 
@@ -52,12 +52,16 @@ Every Stream B hash runs on a fixed pool (PR 117): N workers, each with one prea
 
 ## Fork-choice weight
 
-`STREAM_B_WORK_WEIGHT` in `src/consensus/order.rs` is the work one unit of Stream B difficulty adds, in Stream A units. It was 31,000, the B3MemHash cost on an honest CPU. Two ways to reset it:
+`STREAM_B_WORK_WEIGHT` in `src/consensus/order.rs` is the work one unit of Stream B difficulty adds, in Stream A units. It was 31,000, the B3MemHash cost on an honest CPU. It is now **22,000**.
 
-1. **Honest CPU ratio.** Measure Argon2d against Blake3 on the nodes with `cargo run --release --example pow_ratio`. Simple and reproducible, but it describes the honest miner, not the attacker.
-2. **Cheapest plausible attacker.** Start from the CPU ratio and divide by the advantage the best known hardware has on 64 MiB Argon2d. Published GPU figures put that at a few times, not orders of magnitude, because the cost is DRAM bandwidth. This makes Stream B count for less, so an attacker with fast hardware cannot outweigh honest Stream A work as cheaply.
+Measured on both testnet nodes (AMD EPYC 9354P, one core, release build of `examples/pow_ratio.rs`, 2026-12-08): about 30 ms per Argon2d hash and 3.6 million Blake3 hashes per second, a CPU ratio of 105,000 to 115,000 (rounds 2 and 3 on each node; the first round on each was slower, probably while the buffers were first touched). Call it 110,000.
 
-Argon2d narrows the gap between these two numbers; it does not close it. The value chosen, and the reason, go in the `STREAM_B_WORK_WEIGHT` comment.
+There were two ways to turn that into a weight:
+
+1. **Honest CPU ratio** (110,000). Simple and reproducible, but it describes the honest miner, not the attacker.
+2. **Cheapest plausible attacker** (chosen). Divide the CPU ratio by the advantage the best known hardware has on Argon2d. Published GPU figures put that at 4x to 6x, not orders of magnitude, because the cost is DRAM bandwidth. Dividing by 5 gives 22,000.
+
+A lower weight makes Stream B count for less in fork choice, so an attacker with fast Stream B hardware cannot outweigh honest Stream A work as cheaply. Argon2d narrows the gap between the honest and attacker numbers; it does not close it.
 
 ## What it does not do
 

@@ -517,7 +517,7 @@ impl GenesisConfig {
 pub enum StreamType {
     /// Stream A: ASIC mining (Blake3, 10s blocks)
     StreamA,
-    /// Stream B: CPU mining (Argon2d, 5s blocks) — GPU via OpenCL planned
+    /// Stream B: CPU mining (Argon2d, 5s blocks); GPU via OpenCL planned
     StreamB,
     /// Stream C: ZK proofs (100ms blocks)
     StreamC,

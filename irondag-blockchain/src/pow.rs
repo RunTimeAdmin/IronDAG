@@ -730,9 +730,9 @@ impl MiningBackend for CpuBackend {
         // A batch must stay under the ~4.2 s timestamp freshness window:
         //   median of 11 A blocks at ~2.5 blocks/s ≈ 2.2 s behind current time;
         //   MEDIAN_TOLERANCE_SECS = 2 s → max safe mining = 4.2 s.
-        // One 64 MiB Argon2d hash took 44 ms on a desktop core (i5-6600K), so 50
-        // nonces on one thread take about 2.2 s, leaving room for a slower host or
-        // a busy Stream B pool.
+        // One 64 MiB Argon2d hash takes about 30 ms on a testnet node (EPYC 9354P)
+        // and 44 ms on a desktop core (i5-6600K), so 50 nonces on one thread take
+        // 1.5 to 2.2 s, leaving room for a slower host or a busy Stream B pool.
         // Returning None triggers a fresh header + difficulty decrease in mine_stream_b.
         mine_block_parallel(
             header_template,
@@ -1319,6 +1319,8 @@ mod tests {
             1_000_000_000,
         );
         header.timestamp = 1_700_000_000;
+        // Fixed, so the known-answer hash does not move with STREAM_B_WORK_WEIGHT.
+        header.cumulative_work = 176_000;
         header
     }
 
@@ -1383,9 +1385,11 @@ mod tests {
         // Let the miners fill the queue.
         tokio::time::sleep(one_hash * 4).await;
 
-        // Other tests share the pool, so the bound is generous: a starved
-        // verification would wait until the miners stop, not a few hashes.
-        let bound = one_hash * 50 + std::time::Duration::from_secs(2);
+        // Other tests share the pool (the 50-peer flood queues hundreds of
+        // hashes), so the bound is generous. A starved verification would wait
+        // until the miners stop, which they never do here, so any finite bound
+        // catches starvation.
+        let bound = one_hash * 50 + std::time::Duration::from_secs(30);
         for n in 0..10 {
             let asked = std::time::Instant::now();
             hash_argon2d_async(&stream_b_header(100 + n), &root).await;
@@ -1426,7 +1430,7 @@ mod tests {
         let hash = hash_argon2d(&stream_b_header(7), &root);
         assert_eq!(
             hex::encode(hash.0),
-            "b194a67fd241054742f81495bda2a32f09275e3b61f595be213a1450da0505ee"
+            "d553265ce0d19d219504be552716930ad5eaad4c4c4ca352f307526ce61df113"
         );
     }
 
