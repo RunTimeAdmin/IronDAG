@@ -7504,6 +7504,44 @@ mod peer_block_check_tests {
         assert!(scores[&from].banned_until.is_some());
     }
 
+    /// N-6: a copy of a real block with a transaction body changed and its hash
+    /// kept carries the real block's hash. It is refused before the chain or the
+    /// orphan pool sees it, its hash is forgotten and its sender penalized, so the
+    /// real copy is still accepted and can be stored as an orphan.
+    #[tokio::test]
+    async fn a_block_with_a_mangled_transaction_body_does_not_shadow_the_real_one() {
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let real = mined_block(&miner, StreamType::StreamA, 1);
+        let mut mangled = real.clone();
+        mangled.transactions[0].fee += 1;
+        assert_eq!(mangled.hash, mangled.calculate_hash());
+        assert!(matches!(
+            Blockchain::check_block(mangled.clone()),
+            Err(crate::error::BlockValidationError::InvalidTransactionHash { index: 0, .. })
+        ));
+
+        let block_seen = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(PeerScores::default());
+        let liar = SocketAddr::from(([10, 0, 0, 1], 9000));
+        let honest = SocketAddr::from(([10, 0, 1, 1], 9000));
+        block_seen
+            .write()
+            .await
+            .insert(mangled.hash, Instant::now());
+        assert!(check_peer_block(&mangled, liar, &block_seen, &peer_scores)
+            .await
+            .is_none());
+        assert!(!block_seen.read().await.contains_key(&real.hash));
+        assert_eq!(peer_scores.read().await[&liar].invalid_blocks, 1);
+
+        let checked = check_peer_block(&real, honest, &block_seen, &peer_scores)
+            .await
+            .expect("the real copy passes");
+        let pool = sync::OrphanPool::new(1000);
+        pool.add_orphan(checked, honest).await;
+        assert!(pool.is_orphan(&real.hash).await);
+    }
+
     /// H-2: one peer flooding Stream B blocks gets at most `VERIFY_BUDGET_MAX`
     /// hashes recomputed; the rest are dropped without hashing.
     #[tokio::test]

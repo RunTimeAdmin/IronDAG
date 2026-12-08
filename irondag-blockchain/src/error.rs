@@ -120,6 +120,13 @@ pub enum BlockValidationError {
     #[error("Block hash mismatch: expected {expected}, computed {computed}")]
     InvalidBlockHash { expected: String, computed: String },
 
+    #[error("Transaction {index} declares hash {declared}, its body hashes to {computed}")]
+    InvalidTransactionHash {
+        index: usize,
+        declared: String,
+        computed: String,
+    },
+
     #[error("Genesis block must be first")]
     GenesisNotFirst,
 
