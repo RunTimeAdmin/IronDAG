@@ -97,7 +97,7 @@ Blue Score = max(blue scores of blue parents) + 1
 Blue Work  = max(blue work of blue parents) + max(difficulty, 1)
 ```
 
-Fork choice ranks by blue work (cumulative proof of work), then blue score, timestamp and hash. Tips offered to miners, the block ordering and the finalized block all use it, so a longer branch of easy blocks loses to a shorter branch with more work. State is still applied as blocks arrive, so switching which state a node holds needs design item D3 (see [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md), D8).
+Fork choice ranks by blue work (cumulative proof of work), then blue score, timestamp and hash. Tips offered to miners and the block ordering use it, so a longer branch of easy blocks loses to a shorter branch with more work. State is still applied as blocks arrive, so switching which state a node holds needs design item D3 (see [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md), D8).
 
 #### Key Methods
 

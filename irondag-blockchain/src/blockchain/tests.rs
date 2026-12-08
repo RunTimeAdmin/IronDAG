@@ -2575,6 +2575,43 @@ mod tests {
             assert!(chain.is_block_applied(&next.hash));
         }
 
+        /// L-3: the finalized block is `MAX_REORG_UNDO` blocks below the newest in
+        /// the applied order, so a branch switch, which undoes at most that many, never
+        /// undoes it. It used to be the 101st block by fork-choice rank, which a
+        /// switch of 150 blocks could undo.
+        #[test]
+        fn test_finalized_block_survives_a_150_block_switch() {
+            let depth = crate::blockchain::MAX_REORG_UNDO as u64;
+            let genesis = genesis_block();
+            let mut chain = test_chain(None, &genesis);
+            assert_eq!(chain.get_finalized_block_hash().unwrap(), None);
+
+            // genesis, a1 .. a350
+            let mut a = vec![genesis.hash];
+            for number in 1..=(depth + 150) {
+                let block = block_with_work(vec![*a.last().unwrap()], number, 1, vec![]);
+                a.push(block.hash);
+                block_on(chain.add_block_unchecked(block)).unwrap();
+            }
+            let finalized = chain.get_finalized_block_hash().unwrap();
+            assert_eq!(finalized, Some(a[150]));
+            assert_eq!(chain.get_finalized_block_number().unwrap(), Some(150));
+
+            // A heavier branch forking off at a200, 150 blocks below the tip: once it
+            // outweighs a201 .. a350, the switch undoes all 150 of them.
+            let mut b = vec![a[200]];
+            for number in 201..=(depth + 150) {
+                let block = block_with_work(vec![*b.last().unwrap()], number, 2, vec![]);
+                b.push(block.hash);
+                block_on(chain.add_block_unchecked(block)).unwrap();
+                assert!(chain.is_block_applied(&a[150]));
+            }
+            assert!(!chain.is_block_applied(&a[201]));
+            assert!(chain.is_block_applied(b.last().unwrap()));
+            assert_eq!(chain.applied_blocks()[150], a[150]);
+            assert_eq!(chain.get_finalized_block_hash().unwrap(), finalized);
+        }
+
         /// Reopen the database a chain in `dir` just closed. sled can release its
         /// file lock a moment after the last handle is dropped, so retry briefly.
         fn reopen(dir: &std::path::Path) -> Arc<Database> {

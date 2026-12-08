@@ -30,6 +30,15 @@ Everything else, including sending transactions, the faucet and node control, ne
 
 ---
 
+## Block tags
+
+Where a method takes a block, it accepts a hex block number or one of these tags:
+
+- `"latest"`, `"pending"`: the newest block this node has applied.
+- `"finalized"`, `"safe"`: the same block, 200 blocks (`MAX_REORG_UNDO`) below the newest in the order this node applied blocks in, counting both streams. The node refuses any branch switch that would undo more than 200 blocks, so it never undoes this one. That finality is this node's, and probabilistic for the network: if the network settled on a branch that forked off deeper, this node would stay on its own branch rather than switch. Until the chain has 201 applied blocks there is none, and `eth_getBlockByNumber` returns `null` for these tags.
+
+---
+
 ## Standard Ethereum Methods
 
 ### eth_blockNumber

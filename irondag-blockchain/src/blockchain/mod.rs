@@ -4455,48 +4455,29 @@ impl Blockchain {
         }
     }
 
-    /// Block number of the finalized tip (GHOST; for RPC "finalized" / "safe" block tag).
+    /// Block number of the finalized block (`get_finalized_block_hash`), for the RPC
+    /// "finalized" and "safe" tags. None while the chain is too short.
     pub fn get_finalized_block_number(&self) -> crate::error::BlockchainResult<Option<u64>> {
-        if let Some(ref ghostdag) = self.ghostdag {
-            let dag = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                if matches!(
-                    handle.runtime_flavor(),
-                    tokio::runtime::RuntimeFlavor::MultiThread
-                ) {
-                    tokio::task::block_in_place(|| ghostdag.blocking_read())
-                } else {
-                    ghostdag.blocking_read()
-                }
-            } else {
-                ghostdag.blocking_read()
-            };
-            dag.get_finalized_block_number()
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .get_finalized_block_hash()?
+            .and_then(|hash| self.get_block_by_hash(&hash))
+            .map(|block| block.header.block_number))
     }
 
-    /// Hash of the finalized tip block.
+    /// The finalized block (L-3): the block `MAX_REORG_UNDO` places below the newest
+    /// in the applied order. A branch switch undoes at most `MAX_REORG_UNDO` blocks of
+    /// that order and a deeper one is refused (`accept_block`), so this node never
+    /// undoes it. That makes it final for this node only: if the network settled on a
+    /// branch that forked off deeper, this node would be left behind on its own
+    /// branch, not switched. None while the applied order is that short.
     pub fn get_finalized_block_hash(
         &self,
     ) -> crate::error::BlockchainResult<Option<crate::types::Hash>> {
-        if let Some(ref ghostdag) = self.ghostdag {
-            let dag = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                if matches!(
-                    handle.runtime_flavor(),
-                    tokio::runtime::RuntimeFlavor::MultiThread
-                ) {
-                    tokio::task::block_in_place(|| ghostdag.blocking_read())
-                } else {
-                    ghostdag.blocking_read()
-                }
-            } else {
-                ghostdag.blocking_read()
-            };
-            dag.get_finalized_block_hash()
-        } else {
-            Ok(None)
-        }
+        let applied = self.applied.as_slice();
+        Ok(applied
+            .len()
+            .checked_sub(MAX_REORG_UNDO + 1)
+            .map(|position| applied[position]))
     }
 
     /// Get a reference to the database (for sled-level block deletion during pruning)

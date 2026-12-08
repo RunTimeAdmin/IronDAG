@@ -1395,11 +1395,6 @@ mod tests {
                     .map(|b| b.hash)
                     .collect();
                 assert_eq!(ordered, sorted, "seed {seed}");
-                assert_eq!(
-                    ghostdag.get_finalized_block_hash().unwrap(),
-                    Some(sorted[100]),
-                    "seed {seed}"
-                );
                 tips.truncate(ghostdag.max_parents());
                 assert_eq!(ghostdag.get_tips(), tips, "seed {seed}");
             }

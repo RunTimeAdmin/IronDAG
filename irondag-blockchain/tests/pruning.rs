@@ -39,8 +39,9 @@ fn linear_chain(dir: &std::path::Path, len: u64) -> (Blockchain, Vec<Hash>) {
 fn pruning_never_selects_chain_blocks() {
     let dir = tempfile::tempdir().unwrap();
     // Longer than GhostDAG's in-memory window (~200 blocks), so early blocks have
-    // left its blue set even though they are on the only chain.
-    let (chain, hashes) = linear_chain(dir.path(), 320);
+    // left its blue set even though they are on the only chain. The finalized block
+    // is `MAX_REORG_UNDO` (200) blocks below the tip.
+    let (chain, hashes) = linear_chain(dir.path(), 420);
 
     let finalized = chain
         .get_finalized_block_number()
