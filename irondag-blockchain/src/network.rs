@@ -904,9 +904,6 @@ fn penalize_peer(peer_scores: &mut PeerScores, addr: &SocketAddr, reason: Penalt
 /// Maximum network message size (10MB - DoS protection)
 pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 
-/// Maximum number of orphan resolution passes during sync
-const MAX_ORPHAN_RESOLUTION_PASSES: usize = 50;
-
 // Protocol v2: All messages use frame byte prefix
 // v1 peers (without framing) will fail to connect - this is intentional
 // as we're pre-mainnet and can break wire format
@@ -4349,6 +4346,72 @@ async fn process_message_with_arc(
 }
 
 /// Process incoming network message
+/// Store a checked block whose parents are missing in the orphan pool. Orphans it
+/// pushes out are forgotten as seen, so a relay of one is not dropped as a
+/// duplicate. Returns the block's parents, to request from the sender.
+async fn store_orphan(
+    orphan_pool: &sync::OrphanPool,
+    block_seen: &RwLock<HashMap<Hash, Instant>>,
+    block: CheckedBlock,
+    from_addr: SocketAddr,
+) -> Vec<Hash> {
+    let added = orphan_pool.add_orphan(block, from_addr).await;
+    if !added.evicted.is_empty() {
+        let mut seen = block_seen.write().await;
+        for hash in &added.evicted {
+            seen.remove(hash);
+        }
+    }
+    added.parents
+}
+
+/// Add every orphan whose parents are all in the chain, again while that makes
+/// more ready (N-2). Orphans still missing a parent stay in the pool. The chain is
+/// taken once per orphan, not for the whole pass. An orphan the chain refuses has
+/// its hash forgotten as seen, so the genuine block with that hash is still
+/// accepted (N-6), and its sender is penalized. Returns how many were added.
+async fn resolve_orphans(
+    blockchain: &RwLock<Blockchain>,
+    orphan_pool: &sync::OrphanPool,
+    block_seen: &RwLock<HashMap<Hash, Instant>>,
+    peer_scores: &RwLock<PeerScores>,
+) -> usize {
+    let mut added = 0;
+    loop {
+        let ready = {
+            let bc = blockchain.read().await;
+            orphan_pool
+                .take_ready(|hash| bc.has_block_hash(hash) || bc.get_block_by_hash(hash).is_some())
+                .await
+        };
+        if ready.is_empty() {
+            return added;
+        }
+        for (orphan, peer) in ready {
+            let hash = orphan.block().hash;
+            let number = orphan.block().header.block_number;
+            let result = blockchain.write().await.add_checked_block(orphan).await;
+            match result {
+                Ok(true) => added += 1,
+                Ok(false) => {}
+                Err(crate::error::BlockchainError::ReorgRefused(reason)) => {
+                    warn!("Orphan #{} from {} refused: {}", number, peer, reason);
+                }
+                Err(e) => {
+                    warn!("Orphan #{} from {} refused: {}", number, peer, e);
+                    block_seen.write().await.remove(&hash);
+                    penalize_peer(
+                        &mut *peer_scores.write().await,
+                        &peer,
+                        PenaltyReason::InvalidBlock,
+                    );
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 /// Check a block from a peer before it takes the chain lock or enters the orphan
 /// pool (H-1, H-2). `Blockchain::check_block` runs on a blocking thread, so an
 /// invalid block never holds the chain. A Stream B block first spends one unit of
@@ -4559,7 +4622,8 @@ async fn process_message(
                 // Not while holding the chain: the reply below waits on the
                 // peer's flow control, and a stalled peer would stall this node.
                 drop(bc);
-                let missing_parents = orphan_pool.add_orphan(checked, from_addr).await;
+                let missing_parents =
+                    store_orphan(orphan_pool, block_seen, checked, from_addr).await;
                 if !missing_parents.is_empty() {
                     let request = NetworkMessage::RequestMissingParents {
                         hashes: missing_parents,
@@ -4619,16 +4683,6 @@ async fn process_message(
                             }
                         }
 
-                        // New block added - check if this unblocks any orphans
-                        let orphan_hashes = orphan_pool.get_orphan_hashes().await;
-                        for orphan_hash in orphan_hashes {
-                            if let Some((orphan_block, _)) =
-                                orphan_pool.try_process_orphan(&orphan_hash).await
-                            {
-                                let _ = bc.add_checked_block(orphan_block).await;
-                            }
-                        }
-
                         // Relay block to random subset of peers (fanout)
                         // Don't relay to the peer we received it from
                         drop(bc); // Release blockchain lock before relay
@@ -4641,6 +4695,9 @@ async fn process_message(
                             mining_manager,
                         )
                         .await;
+
+                        // Then the orphans this block unblocks.
+                        resolve_orphans(blockchain, orphan_pool, block_seen, peer_scores).await;
                     }
                     Ok(false) => { /* duplicate, already had block */ }
                     Err(crate::error::BlockchainError::ReorgRefused(reason)) => {
@@ -4742,7 +4799,8 @@ async fn process_message(
                     if is_orphan {
                         // Not while holding the chain (see the full-block case).
                         drop(bc);
-                        let missing_parents = orphan_pool.add_orphan(checked, from_addr).await;
+                        let missing_parents =
+                            store_orphan(orphan_pool, block_seen, checked, from_addr).await;
                         if !missing_parents.is_empty() {
                             let request = NetworkMessage::RequestMissingParents {
                                 hashes: missing_parents,
@@ -4777,15 +4835,10 @@ async fn process_message(
                                 // Update last_block_received timestamp
                                 *last_block_received.write().await = Instant::now();
 
-                                // Check if this unblocks any orphans
-                                let orphan_hashes = orphan_pool.get_orphan_hashes().await;
-                                for orphan_hash in orphan_hashes {
-                                    if let Some((orphan_block, _)) =
-                                        orphan_pool.try_process_orphan(&orphan_hash).await
-                                    {
-                                        let _ = bc.add_checked_block(orphan_block).await;
-                                    }
-                                }
+                                // Then the orphans this block unblocks.
+                                drop(bc);
+                                resolve_orphans(blockchain, orphan_pool, block_seen, peer_scores)
+                                    .await;
                             }
                             Ok(false) => { /* duplicate, already had block */ }
                             Err(e) => warn!("Failed to add reconstructed block: {}", e),
@@ -5087,7 +5140,7 @@ async fn process_message(
                     Ok(Some(false)) => { /* duplicate */ }
                     Ok(None) => {
                         if let Some(checked) = orphan {
-                            orphan_pool.add_orphan(checked, from_addr).await;
+                            store_orphan(orphan_pool, block_seen, checked, from_addr).await;
                             blocks_orphaned += 1;
                         }
                     }
@@ -5136,58 +5189,9 @@ async fn process_message(
                 }
             }
 
-            // After adding blocks, try to process any orphans that may now be unblocked
+            // After adding blocks, add the orphans they unblock.
             if blocks_added > 0 {
-                let mut orphan_passes = 0;
-                loop {
-                    orphan_passes += 1;
-                    let orphan_hashes = orphan_pool.get_orphan_hashes().await;
-                    if orphan_hashes.is_empty() || orphan_passes > MAX_ORPHAN_RESOLUTION_PASSES {
-                        break;
-                    }
-
-                    let mut processed_any = false;
-                    for orphan_hash in orphan_hashes {
-                        if let Some((orphan_block, orphan_peer)) =
-                            orphan_pool.try_process_orphan(&orphan_hash).await
-                        {
-                            // Acquire lock only for this orphan block
-                            let result = {
-                                let mut bc = blockchain.write().await;
-                                let all_parents_available =
-                                    orphan_block.block().header.parent_hashes.iter().all(
-                                        |parent_hash| bc.get_block_by_hash(parent_hash).is_some(),
-                                    );
-
-                                if all_parents_available {
-                                    bc.add_checked_block(orphan_block.clone()).await.map(Some)
-                                } else {
-                                    Err(crate::error::BlockchainError::Validation(
-                                        "Missing parents".to_string(),
-                                    ))
-                                }
-                            };
-
-                            match result {
-                                Ok(Some(true)) => {
-                                    processed_any = true;
-                                }
-                                Ok(Some(false)) | Ok(None) => { /* duplicate or no-op */ }
-                                Err(_) => {
-                                    orphan_pool.add_orphan(orphan_block, orphan_peer).await;
-                                }
-                            }
-
-                            // Yield between orphan processing
-                            tokio::task::yield_now().await;
-                        }
-                    }
-
-                    if !processed_any {
-                        break;
-                    }
-                }
-                // Summary only when we processed orphans
+                resolve_orphans(blockchain, orphan_pool, block_seen, peer_scores).await;
             }
 
             // Blocks whose parents are still missing mean the peer has a branch this
@@ -7548,6 +7552,149 @@ mod peer_block_check_tests {
                 .expect("ML-DSA signing"),
         );
         block
+    }
+
+    /// A Stream A child of `parent` on `chain`, sealed as a miner would: the
+    /// consensus difficulty and work, a nonce that meets it, and a signature.
+    /// `extra_work` makes the committed work wrong, which only the chain can tell.
+    fn sealed_child(
+        chain: &Blockchain,
+        parent: Hash,
+        number: u64,
+        timestamp: u64,
+        extra_work: u128,
+    ) -> Block {
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let stream = StreamType::StreamA;
+        let parents = vec![parent];
+        let difficulty = chain
+            .expected_difficulty(&parents, stream)
+            .expect("parent known");
+        let work = chain
+            .expected_cumulative_work(&parents, stream, difficulty)
+            .expect("parent known");
+        let mut header = BlockHeader::new(parents, number, stream, difficulty, 1_000_000_000);
+        header.timestamp = timestamp;
+        header.cumulative_work = work + extra_work;
+        header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
+        let mut block = Block::new(header, vec![]);
+        while !crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
+            block.header.nonce += 1;
+            block.hash = block.calculate_hash();
+        }
+        block.header.pq_signature = Some(
+            miner
+                .sign(&block.header.calculate_signing_hash())
+                .expect("ML-DSA signing"),
+        );
+        block
+    }
+
+    /// N-2: when a block arrives, the orphans it unblocks are added, a chain of
+    /// them in one call, and an orphan still missing a parent stays in the pool.
+    /// N-6: an orphan the chain refuses once its parents are in has its hash
+    /// forgotten as seen, and its sender is penalized.
+    #[tokio::test]
+    async fn orphans_resolve_in_chains_and_the_rest_wait() {
+        let t0 = chrono::Utc::now().timestamp() as u64 - 10_000;
+        let stream = StreamType::StreamA;
+        let mut builder = Blockchain::new();
+        let mut header = BlockHeader::new(
+            vec![],
+            0,
+            stream,
+            crate::pow::initial_difficulty(stream),
+            1_000_000_000,
+        );
+        header.timestamp = t0;
+        header.cumulative_work = builder
+            .expected_cumulative_work(&[], stream, header.difficulty)
+            .expect("no parents");
+        let genesis = Block::new(header, vec![]);
+        builder.add_block(genesis.clone()).await.unwrap();
+        let mut target = Blockchain::new();
+        target.add_block(genesis.clone()).await.unwrap();
+
+        // genesis <- b1 <- b2 <- b3 <- x1 <- x2, and `bad`, a child of b1 that
+        // commits the wrong work.
+        let mut built = Vec::new();
+        let mut parent = genesis.hash;
+        for n in 1..=5u64 {
+            let block = sealed_child(&builder, parent, n, t0 + 60 * n, 0);
+            builder.add_block_for_sync(block.clone()).await.unwrap();
+            parent = block.hash;
+            built.push(block);
+        }
+        let [b1, b2, b3, _x1, x2] = <[Block; 5]>::try_from(built).unwrap();
+        let bad = sealed_child(&builder, b1.hash, 2, t0 + 90, 1);
+
+        let blockchain = RwLock::new(target);
+        let pool = sync::OrphanPool::new(1000);
+        let block_seen = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(PeerScores::default());
+        let honest = SocketAddr::from(([10, 0, 0, 1], 9000));
+        let liar = SocketAddr::from(([10, 0, 0, 2], 9000));
+
+        // Orphans arrive children first; x1 never arrives.
+        for (block, from) in [(&x2, honest), (&b3, honest), (&b2, honest), (&bad, liar)] {
+            block_seen.write().await.insert(block.hash, Instant::now());
+            let checked = Blockchain::check_block(block.clone()).expect("valid alone");
+            store_orphan(&pool, &block_seen, checked, from).await;
+        }
+        assert_eq!(pool.orphan_count().await, 4);
+
+        // Nothing is ready before b1.
+        assert_eq!(
+            resolve_orphans(&blockchain, &pool, &block_seen, &peer_scores).await,
+            0
+        );
+        assert_eq!(pool.orphan_count().await, 4);
+
+        let checked = Blockchain::check_block(b1.clone()).unwrap();
+        assert!(blockchain
+            .write()
+            .await
+            .add_checked_block(checked)
+            .await
+            .unwrap());
+        assert_eq!(
+            resolve_orphans(&blockchain, &pool, &block_seen, &peer_scores).await,
+            2
+        );
+
+        let bc = blockchain.read().await;
+        assert!(bc.get_block_by_hash(&b2.hash).is_some());
+        assert!(bc.get_block_by_hash(&b3.hash).is_some());
+        assert!(bc.get_block_by_hash(&bad.hash).is_none());
+        assert_eq!(pool.orphan_count().await, 1);
+        assert!(pool.is_orphan(&x2.hash).await);
+
+        assert!(!block_seen.read().await.contains_key(&bad.hash));
+        assert!(block_seen.read().await.contains_key(&x2.hash));
+        let scores = peer_scores.read().await;
+        assert_eq!(scores[&liar].invalid_blocks, 1);
+        assert!(!scores.contains_key(&honest));
+    }
+
+    /// Orphans pushed out of a full pool are forgotten as seen, so a relay of the
+    /// same block is not dropped as a duplicate.
+    #[tokio::test]
+    async fn evicted_orphans_are_forgotten_as_seen() {
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let pool = sync::OrphanPool::new(2);
+        let block_seen = RwLock::new(HashMap::new());
+        let from = SocketAddr::from(([10, 0, 0, 1], 9000));
+        let blocks: Vec<Block> = (0..3)
+            .map(|n| mined_block(&miner, StreamType::StreamA, n))
+            .collect();
+        for block in &blocks {
+            block_seen.write().await.insert(block.hash, Instant::now());
+            let checked = CheckedBlock::assume_checked(block.clone());
+            store_orphan(&pool, &block_seen, checked, from).await;
+        }
+        let seen = block_seen.read().await;
+        assert!(!seen.contains_key(&blocks[0].hash));
+        assert!(seen.contains_key(&blocks[1].hash) && seen.contains_key(&blocks[2].hash));
     }
 
     /// Relayed blocks travel as compact blocks. Rebuilt, a block must keep its
