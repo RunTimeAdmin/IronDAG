@@ -55,16 +55,24 @@ pub const CAP_SPHINCS_PLUS: u32 = 1 << 4; // SPHINCS+-SHA256-128f signatures
 pub const CAP_COMPACT_BLOCKS: u32 = 1 << 5; // BIP-152 style compact block relay
 pub const CAP_SHARDING: u32 = 1 << 6; // Horizontal sharding protocol
 pub const CAP_ARGON2D_POW: u32 = 1 << 7; // Argon2d PoW (Stream B)
+/// Network era 3 (Fork 3): chain ID 11568, purpose-bound signatures. A node of an
+/// older era lacks it and is refused at the handshake with "missing capability"
+/// (D-1). Each era gets its own bit; the current one is required.
+pub const CAP_NETWORK_ERA_3: u32 = 1 << 8;
 
 /// Bitmask of capabilities this node advertises. Update when new features ship.
-pub const LOCAL_CAPABILITIES: u32 =
-    CAP_BLAKE3_POW | CAP_ARGON2D_POW | CAP_DILITHIUM3 | CAP_SPHINCS_PLUS | CAP_COMPACT_BLOCKS;
+pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
+    | CAP_ARGON2D_POW
+    | CAP_DILITHIUM3
+    | CAP_SPHINCS_PLUS
+    | CAP_COMPACT_BLOCKS
+    | CAP_NETWORK_ERA_3;
 
 /// Minimum capability set a peer MUST advertise to be accepted.
 /// Peers missing these bits cannot validate IronDAG blocks and are rejected
-/// during the handshake. Kept conservative: only the two PoW algorithms
-/// required for Stream A/B/C validation.
-pub const REQUIRED_CAPABILITIES: u32 = CAP_BLAKE3_POW | CAP_ARGON2D_POW;
+/// during the handshake: the two PoW algorithms required for Stream A/B/C
+/// validation, and the current network era (D-1).
+pub const REQUIRED_CAPABILITIES: u32 = CAP_BLAKE3_POW | CAP_ARGON2D_POW | CAP_NETWORK_ERA_3;
 
 /// Returns true if `peer_caps` satisfies `REQUIRED_CAPABILITIES`.
 pub fn meets_required_capabilities(peer_caps: u32) -> bool {
@@ -7428,6 +7436,19 @@ mod tests {
         // A node from before the Argon2d switch advertises the retired B3MemHash bit.
         let old_node = CAP_BLAKE3_POW | CAP_B3MEMHASH | CAP_COMPACT_BLOCKS;
         assert!(!meets_required_capabilities(old_node));
+    }
+
+    /// D-1: a node of era 2 (testnet13) advertises everything a current node needs
+    /// except the era 3 bit, and is refused at the handshake.
+    #[test]
+    fn test_previous_era_peer_is_refused() {
+        let era_2 = CAP_BLAKE3_POW
+            | CAP_ARGON2D_POW
+            | CAP_DILITHIUM3
+            | CAP_SPHINCS_PLUS
+            | CAP_COMPACT_BLOCKS;
+        assert!(!meets_required_capabilities(era_2));
+        assert!(meets_required_capabilities(era_2 | CAP_NETWORK_ERA_3));
     }
 
     #[test]

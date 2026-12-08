@@ -73,7 +73,7 @@ export function HomePage() {
       <section className="grid lg:grid-cols-[minmax(0,24rem)_minmax(0,1fr)] overflow-hidden rounded-2xl border border-brand-border bg-brand-card/80 shadow-panel">
         <div className="flex flex-col justify-between gap-6 p-5 sm:p-7">
           <div>
-            <p className="label">Post-quantum testnet · chain ID 11567</p>
+            <p className="label">Post-quantum testnet · chain ID 11568</p>
             <h1 className="mt-3 text-[1.7rem] sm:text-[2rem] leading-[1.15] font-semibold text-white">
               Two mining streams, one block&nbsp;DAG
             </h1>

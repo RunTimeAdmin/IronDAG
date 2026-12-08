@@ -102,14 +102,15 @@ mod tests {
 
         // Set up balances
         blockchain.set_balance(Address([1u8; 20]), 2000).unwrap(); // Sender has enough for value
-        blockchain.set_balance(Address([3u8; 20]), 500).unwrap(); // Sponsor has enough for fee
+        blockchain.set_balance(Address([3u8; 20]), 21_500).unwrap(); // Sponsor has enough for fee
         blockchain.set_balance(Address([2u8; 20]), 0).unwrap(); // Receiver starts at 0
 
         let from = Address([1u8; 20]);
         let to = Address([2u8; 20]);
         let sponsor = Address([3u8; 20]);
         let value = 1000u128;
-        let fee = 100u128;
+        // 1 per gas: a transfer is charged 21,000.
+        let fee = 21_000u128;
         let nonce = 0u64;
 
         let tx = Transaction::new(from, to, value, fee, nonce).with_sponsor(sponsor);
@@ -119,7 +120,7 @@ mod tests {
 
         // Check balances
         assert_eq!(blockchain.get_balance(from), 1000); // Value deducted
-        assert_eq!(blockchain.get_balance(sponsor), 400); // Fee deducted
+        assert_eq!(blockchain.get_balance(sponsor), 500); // Fee deducted
         assert_eq!(blockchain.get_balance(to), 1000); // Value received
     }
 
@@ -128,13 +129,14 @@ mod tests {
         let mut blockchain = Blockchain::new();
 
         // Set up balances
-        blockchain.set_balance(Address([1u8; 20]), 2000).unwrap(); // Sender has enough for value + fee
+        blockchain.set_balance(Address([1u8; 20]), 23_000).unwrap(); // Sender has enough for value + fee
         blockchain.set_balance(Address([2u8; 20]), 0).unwrap(); // Receiver starts at 0
 
         let from = Address([1u8; 20]);
         let to = Address([2u8; 20]);
         let value = 1000u128;
-        let fee = 100u128;
+        // 1 per gas: a transfer is charged 21,000.
+        let fee = 21_000u128;
         let nonce = 0u64;
 
         let tx = Transaction::new(from, to, value, fee, nonce);
@@ -143,7 +145,7 @@ mod tests {
         process_in_block(&mut blockchain, &tx);
 
         // Check balances
-        assert_eq!(blockchain.get_balance(from), 900); // Value + fee deducted
+        assert_eq!(blockchain.get_balance(from), 1_000); // Value + fee deducted
         assert_eq!(blockchain.get_balance(to), 1000); // Value received
     }
 

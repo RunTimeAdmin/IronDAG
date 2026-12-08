@@ -2973,7 +2973,12 @@ impl RpcServer {
                 from, to, value, 0, nonce, data, gas_limit,
             );
 
-            match executor.execute_readonly(&temp_tx, block_num, block_timestamp) {
+            match executor.execute_readonly(
+                &temp_tx,
+                &blockchain
+                    .latest_evm_block_env()
+                    .unwrap_or_else(|| crate::evm::BlockEnv::at(block_num, block_timestamp)),
+            ) {
                 Ok(result) => {
                     // Add 10% safety buffer on top of actual gas used
                     let estimate = result
@@ -3111,7 +3116,12 @@ impl RpcServer {
             // Execute via EVM - the EVM is the source of truth for contract calls
             // No hardcoded selector matching - rely entirely on EVM execution
 
-            match executor.execute_readonly(&temp_tx, block_num, block_timestamp) {
+            match executor.execute_readonly(
+                &temp_tx,
+                &blockchain
+                    .latest_evm_block_env()
+                    .unwrap_or_else(|| crate::evm::BlockEnv::at(block_num, block_timestamp)),
+            ) {
                 Ok(result) => {
                     // Return the EVM output directly - the EVM is authoritative
                     Ok(Value::String(format!("0x{}", hex::encode(result.output))))
@@ -3282,6 +3292,12 @@ impl RpcServer {
                 }
             });
 
+            // Price per gas the payer was charged; gasUsed times it is the fee paid.
+            let effective_gas_price = receipt
+                .as_ref()
+                .map(|r| r.effective_gas_price)
+                .unwrap_or_else(|| tx.fee / u128::from(tx.gas_limit.max(1)));
+
             let status = if receipt.as_ref().map(|r| r.success).unwrap_or(true) {
                 "0x1"
             } else {
@@ -3340,6 +3356,7 @@ impl RpcServer {
                 "to": if tx.to.is_zero() { Value::Null } else { Value::String(format!("0x{}", hex::encode(tx.to))) },
                 "gasUsed": format!("0x{:x}", gas_used),
                 "cumulativeGasUsed": format!("0x{:x}", cumulative_gas_used),
+                "effectiveGasPrice": format!("0x{:x}", effective_gas_price),
                 "contractAddress": contract_address,
                 "logs": logs_json,
                 "status": status,

@@ -49,7 +49,7 @@ async fn test_complete_transaction_flow() {
 
     // 2. Create transaction
     let tx = Transaction::new(sender, Address([2u8; 20]), 1000, FEE, 0)
-        .with_chain_id(11567)
+        .with_chain_id(irondag::types::DEFAULT_CHAIN_ID)
         .sign(&sender_secret);
 
     // 3. Add to pool

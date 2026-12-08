@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tracing::warn;
 
-/// Default chain ID for IronDAG mainnet
-const DEFAULT_CHAIN_ID: u64 = 11567;
+use crate::types::DEFAULT_CHAIN_ID;
 
 /// Node configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,7 +51,7 @@ pub struct NodeConfig {
     /// Maximum transaction pool size
     pub max_tx_pool_size: usize,
 
-    /// Chain ID 11567)
+    /// Chain ID (`types::DEFAULT_CHAIN_ID` unless overridden)
     pub chain_id: u64,
 
     /// Enable experimental gRPC v2 server (some methods unimplemented)

@@ -344,7 +344,7 @@ impl Node {
         // Set chain_id from config
         blockchain.set_chain_id(config.chain_id);
 
-        // With the EVM attached: fill its BLOCKHASH ring and bring state to the best
+        // With the EVM attached: bring state to the best
         // tip, in case the node stopped between storing a block and applying it.
         if storage_error.is_none() {
             if let Err(e) = blockchain.resume().await {
@@ -821,7 +821,11 @@ impl Node {
                 all_allocations.sort();
 
                 let allocations_digest = GenesisConfig::allocations_digest(&all_allocations)?;
-                let genesis = create_deterministic_genesis(&genesis_config, allocations_digest);
+                let genesis = create_deterministic_genesis(
+                    &genesis_config,
+                    self.config.chain_id,
+                    allocations_digest,
+                );
                 let genesis_hash = genesis.hash;
 
                 // Log genesis hash for debugging multi-node sync
@@ -2295,6 +2299,7 @@ fn check_genesis_pin(
 
 fn create_deterministic_genesis(
     config: &GenesisConfig,
+    chain_id: u64,
     allocations_digest: crate::types::Hash,
 ) -> crate::blockchain::Block {
     use crate::blockchain::{Block, BlockHeader};
@@ -2322,9 +2327,11 @@ fn create_deterministic_genesis(
         config.timestamp
     };
 
-    // Balances are set separately, so commit to them here: nodes with different
-    // allocations get different genesis hashes and reject each other's chains (D0b).
-    header.state_root = allocations_digest;
+    // Balances are set separately, so commit to them here, with the network era and
+    // chain ID: nodes with different allocations (D0b), or of another era or chain
+    // (D-1), get different genesis hashes and reject each other's chains.
+    header.state_root =
+        GenesisConfig::genesis_commitment(crate::types::NETWORK_ERA, chain_id, allocations_digest);
 
     // Create genesis block with no transactions
     Block::new(header, vec![])
@@ -2435,6 +2442,7 @@ mod genesis_tests {
     fn genesis_with(allocations: &[crate::types::GenesisAllocation]) -> crate::blockchain::Block {
         create_deterministic_genesis(
             &GenesisConfig::default(),
+            DEFAULT_CHAIN_ID,
             GenesisConfig::allocations_digest(allocations).unwrap(),
         )
     }
@@ -2455,5 +2463,23 @@ mod genesis_tests {
         let mut richer = funded.clone();
         richer.balance += 1;
         assert_ne!(genesis_with(&[funded]).hash, genesis_with(&[richer]).hash);
+    }
+
+    /// D-1: the genesis block commits to the network era and the chain ID, so a
+    /// restart into a new era, or another chain with the same allocations, has a
+    /// different genesis hash and the `--genesis-hash` pin tells them apart.
+    #[test]
+    fn genesis_hash_commits_to_era_and_chain() {
+        let digest = GenesisConfig::allocations_digest(&[]).unwrap();
+        let commitment = |era, chain| GenesisConfig::genesis_commitment(era, chain, digest);
+        let current = commitment(crate::types::NETWORK_ERA, DEFAULT_CHAIN_ID);
+        assert_eq!(genesis_with(&[]).header.state_root, current);
+        assert_ne!(
+            current,
+            commitment(crate::types::NETWORK_ERA - 1, DEFAULT_CHAIN_ID)
+        );
+        assert_ne!(current, commitment(crate::types::NETWORK_ERA, 11567));
+        let other_chain = create_deterministic_genesis(&GenesisConfig::default(), 11567, digest);
+        assert_ne!(genesis_with(&[]).hash, other_chain.hash);
     }
 }

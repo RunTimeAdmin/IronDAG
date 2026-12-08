@@ -25,6 +25,8 @@ use tracing::{debug, info, warn};
 
 /// Key used to store the database version marker in sled
 const DB_VERSION_KEY: &[u8] = b"__db_version__";
+/// Key of the network era the data directory belongs to (D-1)
+const NETWORK_ERA_KEY: &[u8] = b"__network_era__";
 /// Key used to mark migration in progress
 const MIGRATION_IN_PROGRESS_KEY: &[u8] = b"__migration_in_progress__";
 /// Current database schema version. Version 2 is Fork 1: block headers commit
@@ -435,6 +437,48 @@ impl Default for Batch {
 
 /// Check database version and apply migrations if needed.
 /// This should be called immediately after opening the database, before any reads.
+/// Whether the database holds nothing but the version, migration and era markers,
+/// so it belongs to no era yet. Stops at the first other key.
+fn holds_no_chain_data(db: &sled::Db) -> crate::error::BlockchainResult<bool> {
+    for key in db.iter().keys() {
+        let key = key?;
+        let marker =
+            [DB_VERSION_KEY, MIGRATION_IN_PROGRESS_KEY, NETWORK_ERA_KEY].contains(&key.as_ref());
+        if !marker {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Stamp a fresh database with this build's network era, and refuse a database of
+/// any other era (D-1). Data written before eras were stamped (eras 1 and 2) has no
+/// stamp and counts as era 0. Unlike a schema version there is no migration: a chain
+/// of another era is another network.
+fn check_network_era(db: &sled::Db, fresh: bool) -> crate::error::BlockchainResult<()> {
+    let current = crate::types::NETWORK_ERA;
+    let found = match db.get(NETWORK_ERA_KEY)? {
+        Some(bytes) => {
+            let arr: [u8; 4] = bytes.as_ref().try_into().map_err(|_| {
+                crate::error::BlockchainError::CorruptedVersion(
+                    "Network era key is not 4 bytes".to_string(),
+                )
+            })?;
+            u32::from_le_bytes(arr)
+        }
+        None if fresh => {
+            db.insert(NETWORK_ERA_KEY, &current.to_le_bytes())?;
+            db.flush()?;
+            return Ok(());
+        }
+        None => 0,
+    };
+    if found != current {
+        return Err(crate::error::BlockchainError::WrongNetworkEra { found, current });
+    }
+    Ok(())
+}
+
 fn check_and_migrate(db: &sled::Db) -> crate::error::BlockchainResult<()> {
     // Check for incomplete migration from previous run
     if let Some(incomplete) = db.get(MIGRATION_IN_PROGRESS_KEY)? {
@@ -625,7 +669,9 @@ impl Database {
         })?;
 
         // Check and apply database migrations before any reads
+        let fresh = holds_no_chain_data(&db)?;
         check_and_migrate(&db)?;
+        check_network_era(&db, fresh)?;
 
         let lock_path = path.join("db.lock");
         let lock_file = OpenOptions::new()
@@ -2479,6 +2525,49 @@ mod tests {
         let version_bytes = db.get_raw(DB_VERSION_KEY).unwrap().unwrap();
         let version = u32::from_le_bytes(version_bytes.as_slice().try_into().unwrap());
         assert_eq!(version, CURRENT_DB_VERSION);
+    }
+
+    /// D-1: a fresh data dir is stamped with this build's era, and reopens; one from
+    /// another era, or written before eras were stamped, is refused.
+    #[test]
+    fn test_network_era_stamped_and_enforced() {
+        let temp_dir = TempDir::new().unwrap();
+        let fresh_path = temp_dir.path().join("fresh");
+        {
+            let db = Database::open(&fresh_path).unwrap();
+            let era = db.get_raw(NETWORK_ERA_KEY).unwrap().unwrap();
+            assert_eq!(
+                u32::from_le_bytes(era.as_slice().try_into().unwrap()),
+                crate::types::NETWORK_ERA
+            );
+        }
+        Database::open(&fresh_path).expect("reopens in its own era");
+
+        for (name, stamp) in [
+            ("unstamped", None),
+            ("older", Some(crate::types::NETWORK_ERA - 1)),
+            ("newer", Some(crate::types::NETWORK_ERA + 1)),
+        ] {
+            let path = temp_dir.path().join(name);
+            {
+                let db = sled::Config::new().path(&path).open().unwrap();
+                db.insert(DB_VERSION_KEY, &CURRENT_DB_VERSION.to_le_bytes())
+                    .unwrap();
+                db.insert(b"block:old", b"another era's chain").unwrap();
+                if let Some(era) = stamp {
+                    db.insert(NETWORK_ERA_KEY, &era.to_le_bytes()).unwrap();
+                }
+                db.flush().unwrap();
+            }
+            match Database::open(&path) {
+                Err(crate::error::BlockchainError::WrongNetworkEra { found, current }) => {
+                    assert_eq!(found, stamp.unwrap_or(0), "{}", name);
+                    assert_eq!(current, crate::types::NETWORK_ERA);
+                }
+                Err(e) => panic!("{}: expected WrongNetworkEra, got {}", name, e),
+                Ok(_) => panic!("{}: a data dir from another era was opened", name),
+            }
+        }
     }
 
     #[test]
