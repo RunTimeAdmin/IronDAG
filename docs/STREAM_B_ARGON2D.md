@@ -52,16 +52,50 @@ Every Stream B hash runs on a fixed pool (PR 117): N workers, each with one prea
 
 ## Fork-choice weight
 
-`STREAM_B_WORK_WEIGHT` in `src/consensus/order.rs` is the work one unit of Stream B difficulty adds, in Stream A units. It was 31,000, the B3MemHash cost on an honest CPU. It is now **22,000**.
+`STREAM_B_WORK_WEIGHT` in `src/consensus/order.rs` is the work one unit of Stream B difficulty adds, in Stream A units. It was 31,000, the B3MemHash cost on an honest CPU. It is now **1,000,000**.
 
-Measured on both testnet nodes (AMD EPYC 9354P, one core, release build of `examples/pow_ratio.rs`, 2026-12-08): about 30 ms per Argon2d hash and 3.6 million Blake3 hashes per second, a CPU ratio of 105,000 to 115,000 (rounds 2 and 3 on each node; the first round on each was slower, probably while the buffers were first touched). Call it 110,000.
+### What the weight has to do
 
-There were two ways to turn that into a weight:
+Fork choice adds up work from both streams. If one unit of work is cheaper to produce on one stream, an attacker mines that stream and outweighs honest work on the other for less than it cost. The weight is right when a unit of work costs an attacker the same on either stream:
 
-1. **Honest CPU ratio** (110,000). Simple and reproducible, but it describes the honest miner, not the attacker.
-2. **Cheapest plausible attacker** (chosen). Divide the CPU ratio by the advantage the best known hardware has on Argon2d. Published GPU figures put that at 4x to 6x, not orders of magnitude, because the cost is DRAM bandwidth. Dividing by 5 gives 22,000.
+weight = (cost of one Stream B hash) / (cost of one Stream A hash), each on the cheapest hardware an attacker can use.
 
-A lower weight makes Stream B count for less in fork choice, so an attacker with fast Stream B hardware cannot outweigh honest Stream A work as cheaply. Argon2d narrows the gap between the honest and attacker numbers; it does not close it.
+### Cost per hash
+
+Energy per hash. Hardware price is left out. One GPU mines either stream, so per device the ratio comes out close: an RTX 5090 does 7.5 GH/s on Blake3 and at most about 13,000 H/s on Argon2d, about 580,000.
+
+| Hardware | Stream A: Blake3 | Stream B: Argon2d, 64 MiB, t=1, p=1 |
+|----------|------------------|--------------------------------------|
+| One server CPU core | 3.6 MH/s, about 0.4 MH/J | 33 H/s, about 3.7 H/J |
+| GPU (RTX 5090) | 7.5 GH/s at 400 W, about 19 MH/J | at most about 13,000 H/s at 575 W, about 23 H/J (memory bandwidth limit) |
+| ASIC (Antminer AL1) | 15.6 TH/s at 3,510 W, about 4.4 GH/J | none known |
+
+Sources and method:
+
+- **CPU, both streams:** measured on both testnet nodes (AMD EPYC 9354P, one core, release build of `examples/pow_ratio.rs`, 2026-12-08). Rounds 2 and 3 on each node gave a ratio of 105,000 to 115,000, about 30 ms per Argon2d hash. The first round on each was slower, probably while the buffers were first touched. Energy per core assumes the 280 W socket split over 32 cores, about 9 W.
+- **GPU, Blake3:** WhatToMine's Alephium (Blake3) GPU table, https://whattomine.com/coins/349-alph-blake3/gpus, read 2026-12-08. An RTX 3060 is listed at 0.8 GH/s at 70 W, about 11 MH/J, so the 5090 figure is not an outlier.
+- **ASIC, Blake3:** Bitmain Antminer AL1, https://minerstat.com/hardware/bitmain-antminer-al1, read 2026-12-08. IceRiver AL0 (400 GH/s at 100 W, about 4 GH/J) agrees. Both hash Alephium's header, blake3(blake3(header)). A Stream A hash is one Blake3 call over a preimage of a few hundred bytes, so the work per hash is within about 2x.
+- **GPU, Argon2d:** no GPU miner exists for these parameters. The figure is an upper bound: one hash writes 64 MiB and reads about 64 MiB of reference blocks, about 128 MiB of memory traffic, and an RTX 5090 moves about 1.8 TB/s. Measured GPU Argon2 rates are far lower: Specops (https://specopssoft.com/blog/does-argon2-mean-password-uncrackable/, 2026) got 490 Argon2id hashes per second from eight RTX 5090s with hashcat, against up to 730 from one AMD EPYC 9B14 with mdxfind. Their memory setting is not published.
+
+### Weight under each attacker
+
+| Attacker hardware | Stream B / Stream A cost |
+|-------------------|--------------------------|
+| CPU on both streams (the honest miner) | about 110,000 |
+| GPU on both streams | about 830,000 (GPU at its bandwidth limit on Stream B) to 5,100,000 (CPU on Stream B) |
+| Blake3 ASIC on Stream A | about 190 million to 1.2 billion |
+
+**Chosen: GPUs on both streams, 1,000,000.** No ASIC can mine Stream A today: existing Blake3 ASICs hash Alephium's header format, so one for IronDAG would have to be built. The GPU range runs from 830,000 to 5.1 million; 1,000,000 sits near its low end, the case where Argon2d GPU miners reach the memory-bandwidth limit.
+
+An earlier value, 22,000, divided the CPU ratio by 5 for an assumed GPU gain on Argon2d (4x to 6x). It left Stream A at CPU cost. Per joule, a GPU gains about 50x over a CPU core on Blake3 and at most about 6x on Argon2d, and a Blake3 ASIC about 10,000x. The weight therefore moved the wrong way: Stream B counted for too little, and an attacker with GPUs on Stream A could outweigh honest Stream B miners cheaply. That is the single-stream security `docs/D3C_FORK_CHOICE_REVIEW.md` set out to remove.
+
+### When to check it again
+
+- An ASIC appears that can mine Stream A. Move to the ASIC basis.
+- A Blake3 or Argon2d hardware figure changes the ratio by more than 2x, for example a real Argon2d GPU miner at these parameters.
+- The Stream B parameters change (see the upgrade path below).
+
+Each of these is a consensus change and needs a scheduled fork.
 
 ## What it does not do
 
