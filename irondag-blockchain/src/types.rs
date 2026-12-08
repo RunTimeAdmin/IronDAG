@@ -355,7 +355,10 @@ impl GenesisAllocation {
             public_key: hex::encode(account.public_key()),
             signature: String::new(),
         };
-        let signature = account.sign(&allocation.signing_hash(chain_id)?)?;
+        let signature = account.sign(
+            crate::pqc::SignaturePurpose::GenesisAllocation,
+            &allocation.signing_hash(chain_id)?,
+        )?;
         allocation.signature = hex::encode(&signature.signature);
         Ok(allocation)
     }
@@ -403,7 +406,11 @@ impl GenesisAllocation {
                 self.address
             ));
         }
-        if !PqAccount::verify_signature(&self.signing_hash(chain_id)?, &pq_signature) {
+        if !PqAccount::verify_signature(
+            crate::pqc::SignaturePurpose::GenesisAllocation,
+            &self.signing_hash(chain_id)?,
+            &pq_signature,
+        ) {
             return Err(format!(
                 "Allocation for '{}': signature does not verify for chain {}",
                 self.address, chain_id

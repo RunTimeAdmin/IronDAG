@@ -2325,7 +2325,6 @@ impl MiningManager {
                 continue; // unreachable: checked with the parents above
             };
 
-            let hash_version = self.blockchain.read().await.active_hash_version().await;
             let mut header_template = BlockHeader::new(
                 parent_hashes.clone(),
                 block_number,
@@ -2333,7 +2332,6 @@ impl MiningManager {
                 difficulty,
                 base_fee,
             );
-            header_template.hash_version = hash_version;
             header_template.cumulative_work = cumulative_work;
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             if let Some(ref keypair) = self.dilithium_keypair {
@@ -2400,7 +2398,9 @@ impl MiningManager {
                     // PQ Signature: Sign block header with Dilithium3 if keypair is available
                     if let Some(ref dilithium_keypair) = self.dilithium_keypair {
                         let signing_hash = block.header.calculate_signing_hash();
-                        match dilithium_keypair.sign(&signing_hash) {
+                        match dilithium_keypair
+                            .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
+                        {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
                                 debug!(
@@ -2775,7 +2775,6 @@ impl MiningManager {
                 continue; // unreachable: checked with the parents above
             };
 
-            let hash_version = self.blockchain.read().await.active_hash_version().await;
             let mut header_template = BlockHeader::new(
                 parent_hashes.clone(),
                 block_number,
@@ -2783,7 +2782,6 @@ impl MiningManager {
                 difficulty,
                 base_fee,
             );
-            header_template.hash_version = hash_version;
             header_template.cumulative_work = cumulative_work;
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             if let Some(ref keypair) = self.dilithium_keypair {
@@ -2828,7 +2826,9 @@ impl MiningManager {
                     // PQ Signature: Sign block header with Dilithium3 if keypair is available
                     if let Some(ref dilithium_keypair) = self.dilithium_keypair {
                         let signing_hash = block.header.calculate_signing_hash();
-                        match dilithium_keypair.sign(&signing_hash) {
+                        match dilithium_keypair
+                            .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
+                        {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
                                 debug!(
@@ -3638,7 +3638,10 @@ mod block_processor_tests {
         }
         block.header.pq_signature = Some(
             keypair
-                .sign(&block.header.calculate_signing_hash())
+                .sign(
+                    crate::pqc::SignaturePurpose::BlockHeader,
+                    &block.header.calculate_signing_hash(),
+                )
                 .expect("ML-DSA signing"),
         );
         manager

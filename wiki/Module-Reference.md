@@ -402,8 +402,10 @@ Quantum-resistant cryptographic operations, all pure Rust (RustCrypto crates).
 
 | Algorithm | FIPS Standard | Crate | Purpose |
 |-----------|--------------|-------|---------|
-| ML-DSA-65 | FIPS 204 | `ml-dsa` =0.1.2 | Block header signing, transaction auth. Secret keys are 32-byte seeds |
-| SLH-DSA-SHA2-192s | FIPS 205 | `slh-dsa` =0.2.0-rc.5 | Hash-based transaction signatures (context `IronDAG-tx-v1`) |
+| ML-DSA-65 | FIPS 204 | `ml-dsa` =0.1.2 | Block header signing, transaction auth, P2P auth. Secret keys are 32-byte seeds |
+| SLH-DSA-SHA2-192s | FIPS 205 | `slh-dsa` =0.2.0-rc.5 | Hash-based transaction signatures |
+
+Both sign under a context string per purpose (`SignaturePurpose`): `IronDAG-tx-v1` (transactions), `IronDAG-block-v1` (block headers), `IronDAG-peer-v1` (P2P auth) and `IronDAG-genesis-v1` (genesis allocations).
 
 The enum variants keep their old names for wire compatibility: `PqAccountType::Dilithium3` is ML-DSA-65 and `PqAccountType::SphincsPlus` is SLH-DSA-SHA2-192s. `PqAccountType::Ed25519` is never a valid PQ signature.
 
@@ -499,7 +501,6 @@ Node identity, longevity tracking, and scheduled protocol upgrades.
 | `NodeRegistry` / `LongevityTracker` | Node registration and longevity records |
 | `NodeIdentity` | Node identity with hardware fingerprint |
 | `NodeLongevity` | Active days, blocks mined, uptime index |
-| `GovernanceScheduler` | Activates `GovernanceAction::SetHashAlgorithm` at a set block height |
 
 ---
 

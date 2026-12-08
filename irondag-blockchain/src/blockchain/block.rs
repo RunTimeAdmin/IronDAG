@@ -7,8 +7,8 @@ use tracing::{debug, error};
 
 /// Identifies which hash algorithm family produced a block's PoW hash.
 /// Included in the committed header bytes so future nodes can verify old blocks
-/// without guessing. Upgrade to a new algorithm via GovernanceAction at a
-/// specific block height — never change it ad-hoc per-node.
+/// without guessing. Peers refuse any other value: a new algorithm is a planned
+/// fork in code, never a per-node switch.
 pub const HASH_VERSION_BLAKE3: u8 = 0x01; // Blake3 (Stream A/C) + Argon2d (Stream B)
 
 /// Domain tag that starts every transaction hash input, so it cannot collide with a
@@ -46,8 +46,7 @@ pub struct BlockHeader {
     #[serde(default)]
     pub state_root: Hash,
     /// Hash algorithm version — committed into the PoW hash so verifiers know
-    /// which algorithm to use. Currently always HASH_VERSION_BLAKE3 (0x01).
-    /// A governance vote at block height N can bump this to 0x02 for a new algo.
+    /// which algorithm to use. Must be HASH_VERSION_BLAKE3 (0x01).
     #[serde(default = "default_hash_version")]
     pub hash_version: u8,
     /// Keccak-256 of the miner's ML-DSA-65 public key (`miner_key_hash_for`). Committed
@@ -436,7 +435,7 @@ impl Transaction {
     ///
     /// Returns an error if PQ signing fails (e.g., for unimplemented signature schemes).
     pub fn sign_pq(mut self, pq_account: &crate::pqc::PqAccount) -> Result<Self, String> {
-        let signature = pq_account.sign(&self.hash)?;
+        let signature = pq_account.sign(crate::pqc::SignaturePurpose::Transaction, &self.hash)?;
         self.pq_signature = Some(signature);
         // Clear Ed25519 fields for PQ transactions
         self.signature = vec![];
@@ -493,7 +492,11 @@ impl Transaction {
             if pq_sig.signer_address() != self.from {
                 return Ok(false);
             }
-            return Ok(crate::pqc::PqAccount::verify_signature(&self.hash, pq_sig));
+            return Ok(crate::pqc::PqAccount::verify_signature(
+                crate::pqc::SignaturePurpose::Transaction,
+                &self.hash,
+                pq_sig,
+            ));
         }
 
         // Check for ECDSA signature (Ethereum/Metamask compatibility)

@@ -7,13 +7,13 @@
 //!
 //! Addresses and signature formats match the node (`irondag-blockchain/src/pqc/accounts.rs`):
 //! address = Keccak256(algorithm tag || public key)[12..32]; ML-DSA signatures are sent in
-//! attached form (signature || 32-byte message hash); SLH-DSA signatures use the FIPS 205
-//! context string `IronDAG-tx-v1`.
+//! attached form (signature || 32-byte message hash). Both schemes sign transactions under the
+//! FIPS 204 / FIPS 205 context string `IronDAG-tx-v1` (the node's SignaturePurpose::Transaction).
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-const SLH_DSA_CONTEXT: &[u8] = b"IronDAG-tx-v1";
+const TX_CONTEXT: &[u8] = b"IronDAG-tx-v1";
 const SLH_DSA_SEED_DOMAIN: &[u8] = b"IronDAG SLH-DSA-SHA2-192s keygen v1";
 const SLH_DSA_N: usize = 24;
 
@@ -132,8 +132,11 @@ impl WalletKey {
                 let sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&self.seed.into());
                 let mut rnd = [0u8; 32];
                 rand::rngs::OsRng.fill_bytes(&mut rnd);
-                // FIPS 204 Algorithm 2: M' = 0x00 || len(ctx) || ctx || M, with an empty context.
-                let sig = sk.sign_internal(&[&[0u8, 0u8], message_hash], &rnd.into());
+                // FIPS 204 Algorithm 2: M' = 0x00 || len(ctx) || ctx || M.
+                let sig = sk.sign_internal(
+                    &[&[0u8, TX_CONTEXT.len() as u8], TX_CONTEXT, message_hash],
+                    &rnd.into(),
+                );
                 rnd.zeroize();
                 let mut attached = sig.encode().to_vec();
                 attached.extend_from_slice(message_hash);
@@ -144,7 +147,7 @@ impl WalletKey {
                 let mut opt_rand = [0u8; SLH_DSA_N];
                 rand::rngs::OsRng.fill_bytes(&mut opt_rand);
                 let sig = sk
-                    .try_sign_with_context(message_hash, SLH_DSA_CONTEXT, Some(&opt_rand[..]))
+                    .try_sign_with_context(message_hash, TX_CONTEXT, Some(&opt_rand[..]))
                     .map_err(|_| "SLH-DSA signing failed".to_string())?;
                 opt_rand.zeroize();
                 Ok(sig.to_vec())
@@ -184,6 +187,23 @@ mod tests {
         assert_ne!(a.address(), c.address());
         assert_eq!(a.public_key().len(), 1952);
         assert_eq!(c.public_key().len(), 48);
+    }
+
+    /// The node verifies transaction signatures under `IronDAG-tx-v1`, not the empty
+    /// context.
+    #[test]
+    fn ml_dsa_signature_uses_the_tx_context() {
+        let key = WalletKey::from_seed(Scheme::MlDsa65, &[3u8; 32]);
+        let msg = [4u8; 32];
+        let attached = key.sign(&msg).unwrap();
+        let (sig, tail) = attached.split_at(attached.len() - 32);
+        assert_eq!(tail, msg);
+        let enc =
+            ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(key.public_key()).unwrap();
+        let vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&enc);
+        let sig = ml_dsa::Signature::<ml_dsa::MlDsa65>::try_from(sig).unwrap();
+        assert!(vk.verify_with_context(&msg, TX_CONTEXT, &sig));
+        assert!(!vk.verify_with_context(&msg, &[], &sig));
     }
 
     #[test]

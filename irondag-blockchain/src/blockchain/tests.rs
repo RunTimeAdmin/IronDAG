@@ -63,7 +63,10 @@ mod tests {
             block.header.nonce += 1;
         }
         let sig = miner
-            .sign(&block.header.calculate_signing_hash())
+            .sign(
+                crate::pqc::SignaturePurpose::BlockHeader,
+                &block.header.calculate_signing_hash(),
+            )
             .expect("ML-DSA signing");
         block.header.pq_signature = Some(sig);
         block
@@ -496,7 +499,10 @@ mod tests {
         }
         easy.header.pq_signature = Some(
             miner
-                .sign(&easy.header.calculate_signing_hash())
+                .sign(
+                    crate::pqc::SignaturePurpose::BlockHeader,
+                    &easy.header.calculate_signing_hash(),
+                )
                 .expect("ML-DSA signing"),
         );
         assert_eq!(
@@ -529,7 +535,10 @@ mod tests {
         block.hash = block.calculate_hash();
         block.header.pq_signature = Some(
             miner
-                .sign(&block.header.calculate_signing_hash())
+                .sign(
+                    crate::pqc::SignaturePurpose::BlockHeader,
+                    &block.header.calculate_signing_hash(),
+                )
                 .expect("ML-DSA signing"),
         );
 
@@ -1095,8 +1104,11 @@ mod tests {
         // before the committed key hash, so the scheme is what it is refused for.
         let slh = crate::pqc::PqAccount::new_sphincsplus().expect("SLH-DSA keygen");
         let signing_hash = block.header.calculate_signing_hash();
-        let slh_sig = slh.sign(&signing_hash).expect("SLH-DSA signing");
+        let slh_sig = slh
+            .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
+            .expect("SLH-DSA signing");
         assert!(crate::pqc::PqAccount::verify_signature(
+            crate::pqc::SignaturePurpose::BlockHeader,
             &signing_hash,
             &slh_sig
         ));
@@ -1130,7 +1142,10 @@ mod tests {
         let mut resigned = block.clone();
         resigned.header.pq_signature = Some(
             relayer
-                .sign(&block.header.calculate_signing_hash())
+                .sign(
+                    crate::pqc::SignaturePurpose::BlockHeader,
+                    &block.header.calculate_signing_hash(),
+                )
                 .expect("ML-DSA signing"),
         );
         assert_eq!(
@@ -1426,6 +1441,15 @@ mod tests {
 
         let stream_c = Block::new(header(vec![parent], StreamType::StreamC, floor), vec![]);
         assert_eq!(check(&stream_c), BlockValidationError::UnsupportedStream);
+
+        // A properly mined and signed block with another hash version (I-3).
+        let mut other_version = header(vec![parent], StreamType::StreamA, floor);
+        other_version.hash_version = 2;
+        let other_version = mine_and_sign(Block::new(other_version, vec![]));
+        assert_eq!(
+            check(&other_version),
+            BlockValidationError::UnsupportedHashVersion(2)
+        );
 
         let no_parents = Block::new(header(vec![], StreamType::StreamA, floor), vec![]);
         assert_eq!(check(&no_parents), BlockValidationError::NoParents);
@@ -3067,8 +3091,7 @@ mod tests {
         }
 
         /// The node that mined a block (local path) and a peer that received it (sync
-        /// path) end with the same state, including a governance action that falls
-        /// due with the block.
+        /// path) end with the same state.
         #[test]
         fn test_local_and_sync_paths_agree() {
             let (miner_dir, peer_dir) =
@@ -3084,13 +3107,6 @@ mod tests {
 
             for chain in [&mut miner_node, &mut peer_node] {
                 chain.set_balance(alice, 100 * FEE).unwrap();
-                block_on(
-                    chain.schedule_governance_action(crate::governance::ScheduledAction {
-                        activation_height: 1,
-                        action: crate::governance::GovernanceAction::SetHashAlgorithm(2),
-                    }),
-                )
-                .unwrap();
             }
 
             let txs = vec![
@@ -3121,8 +3137,6 @@ mod tests {
                 );
                 assert_eq!(chain.get_total_fees_burned(), burned + 2 * contract_burned);
                 assert_eq!(slot_0(chain, counter), Some(word(1)));
-                // The governance action ran on both paths.
-                assert_eq!(block_on(chain.active_hash_version()), 2);
                 assert_eq!(
                     chain.get_block_undo(&block.hash),
                     miner_node.get_block_undo(&block.hash)

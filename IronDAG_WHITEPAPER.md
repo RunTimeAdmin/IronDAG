@@ -91,7 +91,7 @@ PqAccount::new_ed25519()      // Ed25519: library only, refused by consensus
 IronDAG is designed so cryptographic algorithms can be upgraded across the network without breaking the chain:
 
 **`hash_version` byte in every BlockHeader:**
-The hash algorithm identifier is committed into the PoW hash input itself — not just metadata — so a future node can unambiguously identify which algorithm produced a given block. Current value: `0x01 = BLAKE3`. Upgrading to a new PoW hash requires only a governance-scheduled block height, after which all nodes switch together.
+The hash algorithm identifier is committed into the PoW hash input itself — not just metadata — so a future node can unambiguously identify which algorithm produced a given block. Current value: `0x01 = BLAKE3`. Peers refuse any other value, so moving to a new PoW hash is a planned fork shipped in a release.
 
 **Capabilities bitmask in P2P handshake:**
 Every node advertises its supported algorithms when connecting:

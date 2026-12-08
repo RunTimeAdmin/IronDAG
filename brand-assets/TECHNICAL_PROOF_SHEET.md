@@ -93,13 +93,12 @@ Core Mining Tests: 17/17 passing (100%)
 
 ### Crypto-Agility
 
--   **`hash_version` byte in BlockHeader**: Every block commits the hash algorithm identifier into the PoW bytes, enabling a governance-scheduled migration to a new hash function without a hard-fork ambiguity.
+-   **`hash_version` byte in BlockHeader**: Every block commits the hash algorithm identifier into the PoW bytes, so a future planned fork to a new hash function leaves no ambiguity about old blocks. Peers refuse any other value today.
 -   **Capabilities bitmask in P2P handshake**: Each node advertises supported algorithms (`CAP_ML_KEM_768`, `CAP_ML_DSA_65`, `CAP_SLH_DSA`, `CAP_BLAKE3_POW`, `CAP_B3MEMHASH`) so the network can negotiate a safe upgrade window.
 
 ### Consensus Security
 
 -   **GhostDAG**: DAG-based consensus protocol
--   **Algorithm Rotation**: Dynamic algorithm switching capability
 -   **Node Identity**: Cryptographic node identification
 -   **Longevity Tracking**: Stake-weighted node reputation
 
@@ -175,7 +174,6 @@ Core Mining Tests: 17/17 passing (100%)
 
 -   Future-proof against quantum attacks
 -   Standards-based approach (ML-KEM, ML-DSA)
--   Algorithm rotation capability for upgrades
 
 ### 2\. BraidCore Mining
 
