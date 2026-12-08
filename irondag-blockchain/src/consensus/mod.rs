@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 /// - Prevents memory exhaustion at scale
 pub struct GhostDAG {
     // Most tips a miner names as parents (the `ghostdag_k` setting). Not the
-    // k-cluster parameter of Fork 2, which is a consensus constant.
+    // k-cluster parameter of Fork 3, which is a consensus constant.
     max_parents: usize,
 
     // Hybrid storage (hot cache + disk) - ONLY source of block data

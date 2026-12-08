@@ -10,7 +10,7 @@
 //! - Its own work is its difficulty times its stream's weight (`own_work`). Its
 //!   work is its selected parent's work, plus the own work of every block in its
 //!   merge set, plus its own (Fork 1, `cumulative_work`). Every block counts until
-//!   there is a k-cluster rule (Fork 2), so a block's work is the total own work of
+//!   there is a k-cluster rule (Fork 3), so a block's work is the total own work of
 //!   the block and its whole past, each block counted once. Its score is the
 //!   highest parent score plus one. `GhostDAG` holds the node's one
 //!   `CanonicalDag` and answers from it.
@@ -402,7 +402,7 @@ impl CanonicalDag {
     }
 
     /// Whether a block in the set is blue. Every block is blue until the k-cluster
-    /// rule (Fork 2) colours them.
+    /// rule (Fork 3) colours them.
     pub fn is_blue(&self, hash: &Hash) -> bool {
         self.nodes.contains_key(hash)
     }

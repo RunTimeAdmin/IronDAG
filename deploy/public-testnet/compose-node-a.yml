@@ -1,6 +1,6 @@
 name: irondag-testnet
 
-# IronDAG public testnet node A, always on. Image irondag-node:testnet12, main 9dc9d3f (PRs 112-114: orphan precheck, PoW off the chain lock, EVM precompiles).
+# IronDAG public testnet node A, always on. Image irondag-node:testnet13, main 51d7663 (Fork 2 restart: Argon2d Stream B, weight 1,000,000, One DAG, PRs 117-126).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 # .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
@@ -8,7 +8,7 @@ name: irondag-testnet
 
 services:
   node:
-    image: irondag-node:testnet12
+    image: irondag-node:testnet13
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0

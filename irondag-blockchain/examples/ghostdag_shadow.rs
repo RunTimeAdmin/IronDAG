@@ -1,4 +1,4 @@
-//! Fork 2 shadow mode: replay a node's stored DAG through the GHOSTDAG k-cluster rule
+//! Fork 3 shadow mode: replay a node's stored DAG through the GHOSTDAG k-cluster rule
 //! (`consensus::kcluster`) and report the k that honest blocks need, how far back
 //! the check has to read (the depth a "red by depth" bound must allow), and how
 //! many blocks each k would turn red. Consensus is not touched: this only reads
@@ -148,7 +148,7 @@ fn main() {
             println!("  {k:>8}: {:>7} ({a} / {b})", a + b);
         }
 
-        // Heights below the selected parent each check read. Fork 2 marks a block
+        // Heights below the selected parent each check read. Fork 3 marks a block
         // red if its check would read deeper than a fixed bound, so that bound must
         // sit well above the honest maximum.
         let mut depths: Vec<usize> = merged.iter().map(|c| c.depth as usize).collect();

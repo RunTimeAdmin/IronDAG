@@ -2,7 +2,7 @@
 
 **IronDAG Protocol** | Ticker: **IDAG**
 
-Post-quantum Layer 1 BlockDAG with BraidCore dual-stream mining and GhostDAG-style ordering (k-cluster colouring planned for Fork 2).
+Post-quantum Layer 1 BlockDAG with BraidCore dual-stream mining and GhostDAG-style ordering (k-cluster colouring planned for Fork 3).
 
 ---
 
@@ -55,7 +55,7 @@ irondag-blockchain/
 ## Key Features
 
 ### Core Blockchain
-- **GhostDAG-style ordering**: DAG-based ordering for parallel block production; every block is blue until the Fork 2 k-cluster rule
+- **GhostDAG-style ordering**: DAG-based ordering for parallel block production; every block is blue until the Fork 3 k-cluster rule
 - **BraidCore Mining**: Two parallel mining streams, Stream A (Blake3, 10s target) and Stream B (Argon2d, 64 MiB, 5s target). Block difficulty is set by consensus, not by the miner.
 - **Horizontal Sharding**: Multiple shards and cross-shard transactions (off by default)
 

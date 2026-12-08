@@ -5,7 +5,7 @@
 ## Executive Summary
 
 > **Status note (December 2026).** Parts of this whitepaper describe plans, not the code on the public testnet. Where it differs from the [README](README.md) status table, the README is current. Not true today:
-> - **GhostDAG:** ordering is GhostDAG-style (selected chain by work). There is no k-cluster rule yet, so every block is blue and late blocks are still paid. k-cluster colouring and no reward for red blocks are planned for Fork 2.
+> - **GhostDAG:** ordering is GhostDAG-style (selected chain by work). There is no k-cluster rule yet, so every block is blue and late blocks are still paid. k-cluster colouring and no reward for red blocks are planned for Fork 3.
 > - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BASEFEE, COINBASE, PREVRANDAO and BLOCKHASH differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
 > - **Signatures:** consensus accepts only ML-DSA-65 and SLH-DSA-SHA2-192s. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
 > - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
@@ -16,7 +16,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 **Websites**: [IRONDAG.network](https://irondag.network) | [IRONDAG.io](https://irondag.io) | [IRONDAG.xyz](https://irondag.xyz)
 
 **Key Differentiators:**
-- BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered GhostDAG-style (k-cluster colouring planned for Fork 2)
+- BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered GhostDAG-style (k-cluster colouring planned for Fork 3)
 - Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-768), FIPS 204 (ML-DSA-65), FIPS 205 (SLH-DSA)
 - Verkle Trees for stateless validation
 - Rule-Based Fraud Detection & Forensics
@@ -337,7 +337,7 @@ IronDAG_traceFunds(address)
 
 ### BlockDAG Architecture
 
-IronDAG orders its BlockDAG GhostDAG-style. Today every block is blue; the k-cluster blue/red classification below is planned for Fork 2:
+IronDAG orders its BlockDAG GhostDAG-style. Today every block is blue; the k-cluster blue/red classification below is planned for Fork 3:
 
 **Features:**
 - Parallel block production
@@ -1004,7 +1004,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 | **MEV Protection** | ✅ Built-in | 🟡 External | ❌ | ❌ | ✅ |
 | **Verkle Trees** | ✅ | 🟡 Planned | ❌ | ❌ | ❌ |
 | **Rule-Based Security** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
-| **DAG Consensus** | 🟡 GhostDAG-style (k-cluster in Fork 2) | ❌ | ❌ | ❌ | ✅ |
+| **DAG Consensus** | 🟡 GhostDAG-style (k-cluster in Fork 3) | ❌ | ❌ | ❌ | ✅ |
 | **EVM Compatible** | 🟡 Precompiles 0x01-0x09; block context differs | ✅ | ❌ | ❌ | ❌ |
 | **Sharding** | ✅ Native | 🟡 Planned | ❌ | ✅ | ❌ |
 | **TPS** | 160,000+ (10 shards)<br>1.6M+ (100 shards) | 15-30 | 65,000 | 250 | 32,000+ |
@@ -1051,7 +1051,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 ### Phase 1: Core Implementation ✅
 - Core blockchain ✅
 - BraidCore mining ✅
-- GhostDAG-style ordering ✅ (k-cluster colouring: Fork 2)
+- GhostDAG-style ordering ✅ (k-cluster colouring: Fork 3)
 - P2P networking ✅
 - Storage persistence ✅
 - Full RPC API (129+ methods) ✅

@@ -1,4 +1,4 @@
-//! GHOSTDAG k-cluster classification (Fork 2). Not used by consensus yet: today it
+//! GHOSTDAG k-cluster classification (Fork 3). Not used by consensus yet: today it
 //! only replays stored DAGs to measure anticone sizes before k is chosen
 //! (`examples/ghostdag_shadow.rs`, shadow mode in `docs/D3C_FORK_CHOICE_REVIEW.md`).
 //!
@@ -52,7 +52,7 @@ pub struct Candidate {
     /// How far below the selected parent's height the check read: the selected
     /// parent's height minus the lowest height among the chain blocks it walked and
     /// the blues it compared. A rule that stops the check at a fixed depth must
-    /// allow at least this (Fork 2 build, "red by depth"). For a red block it is
+    /// allow at least this (Fork 3 build, "red by depth"). For a red block it is
     /// only as deep as the check got before it stopped.
     pub depth: u64,
 }

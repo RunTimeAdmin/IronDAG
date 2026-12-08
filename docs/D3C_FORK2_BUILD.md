@@ -1,8 +1,8 @@
-# D3c Fork 2 build: k-cluster blue set
+# D3c Fork 3 build: k-cluster blue set
 
 Status: proposal for review, 2026-12-07. No code changed. Main at `65696ff`.
 
-The rules of Fork 2 were decided in `docs/D3C_FORK_CHOICE_REVIEW.md` section 6 (PR 73): red blocks' transactions are applied, red blocks mint nothing, only blue work counts, classification is GHOSTDAG's full two-condition check, and a `consensus_version` header field defaults to 1. This document does not reopen those. It decides how to build them: where the classification lives, how a block's colour reaches the payout, how the check stays bounded, how k gets chosen, and the order of the PRs.
+The rules of Fork 3 were decided in `docs/D3C_FORK_CHOICE_REVIEW.md` section 6 (PR 73): red blocks' transactions are applied, red blocks mint nothing, only blue work counts, classification is GHOSTDAG's full two-condition check, and a `consensus_version` header field defaults to 1. This document does not reopen those. It decides how to build them: where the classification lives, how a block's colour reaches the payout, how the check stays bounded, how k gets chosen, and the order of the PRs.
 
 Claims are marked **verified** (read in the code at `65696ff`), **reasoned** (follows from the code, not run) or **open**.
 
@@ -18,7 +18,7 @@ Claims are marked **verified** (read in the code at `65696ff`), **reasoned** (fo
 ## 2. Goals and non-goals
 
 Goals:
-1. The Fork 2 rules from D3C section 6, with every accept path checking them.
+1. The Fork 3 rules from D3C section 6, with every accept path checking them.
 2. One implementation of classification and work, so no two structures can disagree.
 3. A per-block cost bound that is part of the rule, not a cap that silently skips blocks.
 4. k chosen from measured honest anticone sizes before the fork ships.
@@ -34,7 +34,7 @@ Non-goals: pruning, snapshot sync, difficulty changes, `MAX_REORG_UNDO`, the Str
 
 `GhostDAG` stops classifying. Its `is_blue`, `is_red`, blue and red counts, blue work, blue score and tips read from `CanonicalDag`. Its own rebuild paths (`update_blue_set`, `update_blue_set_incremental`, `recompute_blue_work`, `rebuild_from_scratch`) and the blue-set part of its checkpoint are deleted. It keeps block storage, children lookups and finality, now driven by the canonical selected chain.
 
-Why: Fork 1 already shares the work function, but with Fork 2 the work function needs classification state. Sharing the function would mean two copies of that state, kept equal by a test. One copy removes the equivalence problem instead of testing for it.
+Why: Fork 1 already shares the work function, but with Fork 3 the work function needs classification state. Sharing the function would mean two copies of that state, kept equal by a test. One copy removes the equivalence problem instead of testing for it.
 
 `GhostDAG` and `CanonicalDag` live behind different locks today (`ghostdag: Arc<RwLock<GhostDAG>>`, shared with the miner; `dag` inside `Blockchain`). The miner reads tips through `GhostDAG`. The simplest wiring is for `Blockchain` to answer tip and colour queries from `dag` and for the miner to ask `Blockchain`, which it already does for `expected_cumulative_work`. Working out the exact lock path is part of PR 1.
 
@@ -53,7 +53,7 @@ For a new block with selected parent SP (most blue work, then score, timestamp, 
 - Each candidate is blue only if both GHOSTDAG conditions hold, with merge-set blues already chosen in this pass counted. This is `KCluster::check` as it stands.
 - SP is blue in the block's context; the block itself is blue in its own context.
 
-**Execution uses the same merge-set order.** Today `CanonicalDag::order` sorts the merge set by work, then hash. Under Fork 2 a block's colour and its place in the order come from the same walk, so the order changes to score, then hash. It is a state-order change, which is free only because the testnet restarts from genesis.
+**Execution uses the same merge-set order.** Today `CanonicalDag::order` sorts the merge set by work, then hash. Under Fork 3 a block's colour and its place in the order come from the same walk, so the order changes to score, then hash. It is a state-order change, which is free only because the testnet restarts from genesis.
 
 ### 3.4 The cost bound: red by depth
 
@@ -117,7 +117,7 @@ One measurement caveat stays open from D3C: k counts blocks while weight counts 
 The genesis restart is the cheap moment for other breaking changes. Each stays its own PR:
 
 - **Binary encoding of `Hash` and `Address`.** They serialize as hex strings even in bincode. Branching on `is_human_readable()` keeps JSON as hex and stores each hash in 32 bytes instead of about 72, on disk and on the wire. Storage and wire break, so it rides the same DB version bump. Recommended.
-- **D5-5** (drop per-message Ed25519 signatures on gossip and sync, the Ed25519 node key and the TOFU maps). Done ahead of Fork 2 with its own ALPN bump, `irondag/5`.
+- **D5-5** (drop per-message Ed25519 signatures on gossip and sync, the Ed25519 node key and the TOFU maps). Done ahead of Fork 3 with its own ALPN bump, `irondag/5`.
 
 ## 6. PR plan
 

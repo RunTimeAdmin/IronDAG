@@ -1,6 +1,6 @@
 # Stream B proof of work: Argon2d at 64 MiB
 
-Roadmap 2.2, Option A. Closes threat model item D7. A consensus change: it rides the Fork 2 genesis restart and is not compatible with blocks mined under B3MemHash.
+Roadmap 2.2, Option A. Closes threat model item D7. A consensus change: it shipped with the Fork 2 genesis restart (testnet13, 2026-12-08) and is not compatible with blocks mined under B3MemHash.
 
 ## Decision
 
