@@ -442,6 +442,7 @@ Returns a transaction receipt.
     "status": "0x1",
     "gasUsed": "0x5208",
     "cumulativeGasUsed": "0x5208",
+    "effectiveGasPrice": "0x3b9aca0a",
     "contractAddress": null,
     "logs": []
   }

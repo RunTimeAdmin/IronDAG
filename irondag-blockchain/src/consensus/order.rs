@@ -367,6 +367,17 @@ impl CanonicalDag {
             .max_by_key(|p| self.key(p))
     }
 
+    /// The block of `parents` in the set ranked first by fork choice: the selected
+    /// parent a block with these parents gets once inserted. Lets a block's
+    /// selected parent be known before the block itself is in the set.
+    pub fn best_parent(&self, parents: &[Hash]) -> Option<Hash> {
+        parents
+            .iter()
+            .copied()
+            .filter(|p| self.nodes.contains_key(p))
+            .max_by_key(|p| self.key(p))
+    }
+
     /// The tip (a block no block in the set names as parent) ranked first by fork
     /// choice. `None` for an empty set.
     pub fn best_tip(&self) -> Option<Hash> {

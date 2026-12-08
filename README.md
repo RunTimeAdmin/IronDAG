@@ -31,7 +31,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default) or SLH-DSA-SHA2-192s (FIPS 205) |
 | **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
-| **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); block-context opcodes (BASEFEE, COINBASE, PREVRANDAO, BLOCKHASH) differ from Ethereum |
+| **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); BLOCKHASH and PREVRANDAO read the selected-parent chain, so they differ from Ethereum |
 | **Supply** | $IDAG, hard cap 10,000,000,000 in code; see [Tokenomics](#tokenomics) |
 
 ---
@@ -88,7 +88,7 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 
 ### Other features
 
-- **EVM:** deploy and call Solidity contracts, with multi-threaded execution, conflict detection and automatic retry. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE returns 1, COINBASE returns the zero address, PREVRANDAO returns 0, and BLOCKHASH looks up a DAG block number.
+- **EVM:** deploy and call Solidity contracts, with multi-threaded execution, conflict detection and automatic retry. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE and COINBASE return the block header's base fee and coinbase. BLOCKHASH(n) returns the hash of the block numbered n on the executing block's selected-parent chain, for the 256 numbers below its own. A block's number is its highest parent's plus one, so numbers can skip along that chain: a number with no block on it returns 0, as does any number outside the window. PREVRANDAO is keccak256("IronDAG-prevrandao" || selected parent hash). It is known before the block is mined and a miner can steer it by choosing parents, so contracts must not use it as randomness.
 - **Native account abstraction (not ERC-4337):** smart contract wallets with multisig, social recovery and batched transactions. Gas sponsorship is disabled pending a consensus-level redesign.
 - **Gossip:** seen-set deduplication, random fanout relay, compact blocks, latency-aware routing.
 - **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-65 (default) or SLH-DSA.

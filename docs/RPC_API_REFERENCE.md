@@ -163,7 +163,7 @@ Returns the receipt for a transaction.
 **Parameters**:
 - `transactionHash`: String
 
-**Returns**: `Object` - Receipt data with `status`, `gasUsed`, `logs`, etc.
+**Returns**: `Object` - Receipt data with `status`, `gasUsed`, `effectiveGasPrice`, `logs`, etc. `gasUsed` times `effectiveGasPrice` is the fee charged; the rest of the transaction's fee is not taken.
 
 ### eth_call
 Executes a read-only contract call.

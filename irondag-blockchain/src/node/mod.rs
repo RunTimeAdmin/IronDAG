@@ -344,7 +344,7 @@ impl Node {
         // Set chain_id from config
         blockchain.set_chain_id(config.chain_id);
 
-        // With the EVM attached: fill its BLOCKHASH ring and bring state to the best
+        // With the EVM attached: bring state to the best
         // tip, in case the node stopped between storing a block and applying it.
         if storage_error.is_none() {
             if let Err(e) = blockchain.resume().await {
