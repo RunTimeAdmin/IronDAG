@@ -1577,6 +1577,18 @@ impl Block {
         block
     }
 
+    /// A block with a hash the caller already has (a miner's found hash) or does
+    /// not need (sizing a template). `new` computes it, which on Stream B is a
+    /// full proof-of-work hash.
+    pub fn with_hash(header: BlockHeader, transactions: Vec<Transaction>, hash: Hash) -> Self {
+        Self {
+            header,
+            transactions,
+            hash,
+            zk_proof: None,
+        }
+    }
+
     /// Calculate block hash
     pub fn calculate_hash(&self) -> Hash {
         match self.header.stream_type {

@@ -132,17 +132,12 @@ pub fn hash_blake3(header: &BlockHeader, transactions_root: &Hash) -> Hash {
 /// passes, then hashes the buffer. It is not memory-hard and gives no ASIC resistance:
 /// the reads are sequential, so it can be computed in constant memory (threat model
 /// D7). See ADR-003 for the original design.
+///
+/// Runs on the Stream B pool (`stream_b_pool`), so however many threads call it, at
+/// most one buffer per pool worker exists. Called from a thread outside the pool, it
+/// blocks until a worker has run it.
 pub fn hash_b3memhash(header: &BlockHeader, transactions_root: &Hash) -> Hash {
-    // Use thread-local pre-allocated buffer for massive performance gain
-    // Avoids 1MB allocation per hash (was the biggest bottleneck)
-    thread_local! {
-        static MEMORY_BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; B3MEM_MEMORY_SIZE]);
-    }
-
-    MEMORY_BUFFER.with(|buf| {
-        let mut memory = buf.borrow_mut();
-        hash_b3memhash_with_buffer(header, transactions_root, &mut memory)
-    })
+    stream_b_pool().hash(header, transactions_root)
 }
 
 /// B3MemHash memory size (256KB - reduced from 1MB for CPU/memory bandwidth on 4-core nodes)
@@ -150,6 +145,229 @@ const B3MEM_MEMORY_SIZE: usize = 256 * 1024;
 
 /// B3MemHash number of memory passes (2 - reduced from 3 for CPU)
 const B3MEM_PASSES: usize = 2;
+
+// ============================================================================
+// Stream B hash pool
+// ============================================================================
+
+/// Most memory all Stream B hash buffers may take together. The pool has one
+/// worker per CPU, fewer if their buffers would not fit.
+pub const STREAM_B_MEMORY_BUDGET: usize = 1 << 30;
+
+/// Working memory one Stream B hash needs.
+pub const STREAM_B_BUFFER_BYTES: usize = B3MEM_MEMORY_SIZE;
+
+/// Buffers allocated for Stream B hashing in this process. Only pool workers
+/// allocate one, each once, so this stays at the pool's size.
+static STREAM_B_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// A pool worker's hashing buffer, allocated when the worker starts.
+    static STREAM_B_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Hash with this thread's buffer. Only pool workers call this.
+fn hash_b3memhash_on_worker(header: &BlockHeader, transactions_root: &Hash) -> Hash {
+    STREAM_B_BUFFER.with(|buf| {
+        let mut memory = buf.borrow_mut();
+        if memory.len() != B3MEM_MEMORY_SIZE {
+            allocate_stream_b_buffer(&mut memory);
+        }
+        hash_b3memhash_with_buffer(header, transactions_root, &mut memory)
+    })
+}
+
+fn allocate_stream_b_buffer(memory: &mut Vec<u8>) {
+    *memory = vec![0u8; B3MEM_MEMORY_SIZE];
+    STREAM_B_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Every Stream B hash runs on this pool's fixed set of worker threads, each with
+/// one buffer allocated when it starts, so hashing memory never exceeds
+/// `size * STREAM_B_BUFFER_BYTES`. Async callers take a permit before queueing
+/// work: a permit stands for one worker, so waiting happens in async tasks, not
+/// in blocked threads. Mining queues one job per nonce and holds nothing between
+/// them, so it cannot keep verification waiting for long: the queue is first in,
+/// first out.
+pub struct StreamBPool {
+    workers: rayon::ThreadPool,
+    permits: Arc<tokio::sync::Semaphore>,
+    size: usize,
+    queued: std::sync::atomic::AtomicUsize,
+    jobs: std::sync::atomic::AtomicU64,
+    wait_nanos: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+/// A snapshot of the pool's counters, for metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamBPoolStats {
+    /// Worker threads, and buffers.
+    pub size: usize,
+    /// Jobs queued or running now.
+    pub queued: usize,
+    /// Jobs run since start.
+    pub jobs: u64,
+    /// Total time jobs waited for a worker, in nanoseconds.
+    pub wait_nanos: u64,
+    /// Peer blocks dropped because every permit was taken.
+    pub dropped: u64,
+}
+
+static STREAM_B_POOL: std::sync::OnceLock<StreamBPool> = std::sync::OnceLock::new();
+
+/// The process-wide Stream B pool, started with default settings on first use.
+pub fn stream_b_pool() -> &'static StreamBPool {
+    STREAM_B_POOL.get_or_init(|| {
+        let size = stream_b_pool_size(STREAM_B_MEMORY_BUDGET, STREAM_B_BUFFER_BYTES);
+        match StreamBPool::start(size) {
+            Ok(pool) => pool,
+            Err(e) => panic!("cannot start the Stream B hash pool: {e}"),
+        }
+    })
+}
+
+/// Start the Stream B pool at node startup, so its buffers are allocated before
+/// the node takes work and a failure stops the node at once.
+pub fn init_stream_b_pool() -> Result<StreamBPoolStats, String> {
+    let budget_fits = STREAM_B_BUFFER_BYTES <= STREAM_B_MEMORY_BUDGET;
+    if !budget_fits {
+        return Err(format!(
+            "one Stream B buffer ({STREAM_B_BUFFER_BYTES} bytes) exceeds the \
+             {STREAM_B_MEMORY_BUDGET}-byte budget"
+        ));
+    }
+    Ok(stream_b_pool().stats())
+}
+
+/// One worker per CPU, but no more than the memory budget holds, and at least one.
+fn stream_b_pool_size(budget: usize, buffer: usize) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1);
+    cpus.min(budget / buffer.max(1)).max(1)
+}
+
+impl StreamBPool {
+    fn start(size: usize) -> Result<Self, String> {
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(size)
+            .thread_name(|i| format!("stream-b-{i}"))
+            .start_handler(|_| {
+                STREAM_B_BUFFER.with(|buf| allocate_stream_b_buffer(&mut buf.borrow_mut()))
+            })
+            // A panicking job must not take the process down. The worker lives on
+            // and keeps its buffer; the job's caller sees the failure.
+            .panic_handler(|_| warn!("a Stream B hash job panicked"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        // Wait until every worker has started and holds its buffer.
+        workers.broadcast(|_| ());
+        Ok(Self {
+            workers,
+            permits: Arc::new(tokio::sync::Semaphore::new(size)),
+            size,
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            jobs: std::sync::atomic::AtomicU64::new(0),
+            wait_nanos: std::sync::atomic::AtomicU64::new(0),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Number of workers, and of buffers.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Hash on a worker, blocking this thread until it is done. Async code should
+    /// hold a permit first (`permit` or `try_permit`), so that at most `size`
+    /// threads ever wait here on its behalf.
+    pub fn hash(&self, header: &BlockHeader, transactions_root: &Hash) -> Hash {
+        let queued_at = std::time::Instant::now();
+        let _queued = self.enqueue();
+        self.workers.install(|| {
+            self.record_wait(queued_at);
+            hash_b3memhash_on_worker(header, transactions_root)
+        })
+    }
+
+    /// Count a job as queued until the guard drops, panics included.
+    fn enqueue(&self) -> QueuedJob<'_> {
+        self.queued
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        QueuedJob(&self.queued)
+    }
+
+    /// Wait for a permit. For work the node asked for: sync and its own blocks.
+    pub async fn permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        match self.permits.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => unreachable!("the Stream B permits are never closed"),
+        }
+    }
+
+    /// A permit if one is free now. For blocks peers push at us: when every
+    /// permit is taken the caller drops the block rather than queue it.
+    pub fn try_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self.permits.clone().try_acquire_owned().ok();
+        if permit.is_none() {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        permit
+    }
+
+    fn record_wait(&self, queued_at: std::time::Instant) {
+        use std::sync::atomic::Ordering;
+        let waited = queued_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        self.wait_nanos.fetch_add(waited, Ordering::Relaxed);
+    }
+
+    /// The pool's counters now.
+    pub fn stats(&self) -> StreamBPoolStats {
+        use std::sync::atomic::Ordering;
+        StreamBPoolStats {
+            size: self.size,
+            queued: self.queued.load(Ordering::Relaxed),
+            jobs: self.jobs.load(Ordering::Relaxed),
+            wait_nanos: self.wait_nanos.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct QueuedJob<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for QueuedJob<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Take a permit, then hash on a Stream B worker without blocking any thread.
+/// For async code that must hash and can wait its turn.
+pub async fn hash_b3memhash_async(header: &BlockHeader, transactions_root: &Hash) -> Hash {
+    let pool = stream_b_pool();
+    let permit = pool.permit().await;
+    let (header, root) = (header.clone(), *transactions_root);
+    let (done, result) = tokio::sync::oneshot::channel();
+    let queued_at = std::time::Instant::now();
+    let _queued = pool.enqueue();
+    pool.workers.spawn(move || {
+        let _permit = permit;
+        pool.record_wait(queued_at);
+        let _ = done.send(hash_b3memhash_on_worker(&header, &root));
+    });
+    // An error means the job panicked. All ones never meets a target, so the
+    // block fails its check.
+    result.await.unwrap_or(Hash([0xff; 32]))
+}
+
+/// Buffers allocated for Stream B hashing so far in this process.
+pub fn stream_b_buffers_allocated() -> usize {
+    STREAM_B_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 // ============================================================================
 // SIMD-accelerated XOR for B3MemHash memory mixing
@@ -1251,6 +1469,97 @@ mod tests {
         let hash2 = hash_blake3(&header, &tx_root);
 
         assert_eq!(hash1, hash2, "Blake3 hashing should be deterministic");
+    }
+
+    /// A Stream B header with a fixed timestamp (`new` reads the clock), so the
+    /// same `n` always gives the same hash.
+    fn stream_b_header(n: u64) -> BlockHeader {
+        let mut header = BlockHeader::new(
+            vec![Hash([0x05u8; 32])],
+            n,
+            StreamType::StreamB,
+            8,
+            1_000_000_000,
+        );
+        header.timestamp = 1_700_000_000;
+        header
+    }
+
+    /// However many threads hash, only the pool's workers hold a buffer.
+    #[test]
+    fn stream_b_pool_allocates_one_buffer_per_worker() {
+        let pool = stream_b_pool();
+        let root = calculate_transactions_root(&[]);
+        let expected = hash_b3memhash(&stream_b_header(1), &root);
+        let threads: Vec<_> = (0..32)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    (0..3).all(|_| hash_b3memhash(&stream_b_header(1), &root) == expected)
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert!(thread.join().unwrap(), "a hash differed between threads");
+        }
+        assert_eq!(stream_b_buffers_allocated(), pool.size());
+        assert!(pool.size() * STREAM_B_BUFFER_BYTES <= STREAM_B_MEMORY_BUDGET);
+    }
+
+    /// A job that panics on a worker does not kill the worker or lose its buffer.
+    #[test]
+    fn stream_b_pool_survives_a_panicking_job() {
+        let pool = stream_b_pool();
+        let root = calculate_transactions_root(&[]);
+        for _ in 0..pool.size() * 2 {
+            pool.workers.spawn(|| panic!("test job panics"));
+        }
+        let first = hash_b3memhash(&stream_b_header(2), &root);
+        assert_eq!(hash_b3memhash(&stream_b_header(2), &root), first);
+        assert_eq!(stream_b_buffers_allocated(), pool.size());
+    }
+
+    /// Miners queue one nonce at a time, so twice as many mining threads as
+    /// workers, hashing without pause, cannot keep verification waiting: each
+    /// verification waits behind a few hashes, not behind the mining loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_b_mining_cannot_starve_verification() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pool = stream_b_pool();
+        let root = calculate_transactions_root(&[]);
+        let started = std::time::Instant::now();
+        hash_b3memhash_async(&stream_b_header(3), &root).await;
+        let one_hash = started.elapsed();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let miners: Vec<_> = (0..pool.size() * 2)
+            .map(|i| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut header = stream_b_header(4 + i as u64);
+                    while !stop.load(Ordering::Relaxed) {
+                        header.nonce += 1;
+                        hash_b3memhash(&header, &root);
+                    }
+                })
+            })
+            .collect();
+        // Let the miners fill the queue.
+        tokio::time::sleep(one_hash * 4).await;
+
+        // Other tests share the pool, so the bound is generous: a starved
+        // verification would wait until the miners stop, not a few hashes.
+        let bound = one_hash * 50 + std::time::Duration::from_secs(2);
+        for n in 0..10 {
+            let asked = std::time::Instant::now();
+            hash_b3memhash_async(&stream_b_header(100 + n), &root).await;
+            let waited = asked.elapsed();
+            assert!(waited < bound, "verification {n} waited {waited:?}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        for miner in miners {
+            miner.join().unwrap();
+        }
+        assert_eq!(stream_b_buffers_allocated(), pool.size());
     }
 
     #[test]

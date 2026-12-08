@@ -666,7 +666,14 @@ impl Node {
             ));
         }
         check_rpc_exposure(self.config.rpc_bind, self.config.rpc_no_auth)?;
+        // Allocate the Stream B hash buffers now, so a node that cannot fails here.
+        let stream_b_pool = crate::pow::init_stream_b_pool()?;
         info!("Starting IronDAG Node...");
+        info!(
+            "  Stream B hash pool: {} workers, {} KiB each",
+            stream_b_pool.size,
+            crate::pow::STREAM_B_BUFFER_BYTES / 1024
+        );
         info!(
             "  Miner Address: {}",
             hex::encode(self.config.miner_address)
@@ -2041,6 +2048,8 @@ async fn start_rpc_server(
                         mempool_sizes.2,
                         mempool_sizes.3,
                     );
+
+                    metrics_guard.update_stream_b_pool(crate::pow::stream_b_pool().stats());
 
                     // Update blockchain metrics
                     metrics_guard.update_block_height(block_height);
