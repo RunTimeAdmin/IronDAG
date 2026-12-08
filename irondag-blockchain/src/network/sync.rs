@@ -14,7 +14,7 @@
 //! - Proper FIFO orphan eviction using VecDeque
 //! - Reduced lock contention with batch operations
 
-use crate::blockchain::{Block, BlockHeader};
+use crate::blockchain::{Block, BlockHeader, CheckedBlock};
 use crate::types::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -171,7 +171,7 @@ pub const MAX_ORPHANS_PER_PEER: usize = 200;
 
 /// An orphan, its serialized size and the peer that sent it.
 struct OrphanEntry {
-    block: Block,
+    block: CheckedBlock,
     size: usize,
     peer: std::net::SocketAddr,
 }
@@ -245,11 +245,11 @@ impl OrphanPool {
     }
 
     /// Add an orphan block (missing parents) sent by `peer`, evicting oldest first.
-    /// The block must already have passed `Blockchain::precheck_orphan`.
-    pub async fn add_orphan(&self, block: Block, peer: std::net::SocketAddr) -> Vec<Hash> {
-        let hash = block.hash;
-        let parent_hashes = block.header.parent_hashes.clone();
-        let size = match bincode::serialized_size(&block) {
+    /// Only checked blocks enter (`Blockchain::check_block`).
+    pub async fn add_orphan(&self, block: CheckedBlock, peer: std::net::SocketAddr) -> Vec<Hash> {
+        let hash = block.block().hash;
+        let parent_hashes = block.block().header.parent_hashes.clone();
+        let size = match bincode::serialized_size(block.block()) {
             Ok(size) if (size as usize) <= self.max_bytes => size as usize,
             _ => return Vec::new(),
         };
@@ -308,7 +308,10 @@ impl OrphanPool {
     /// Take an orphan out of the pool to try it again.
     ///
     /// Returns the block and the peer that sent it, or None if it is not in the pool.
-    pub async fn try_process_orphan(&self, hash: &Hash) -> Option<(Block, std::net::SocketAddr)> {
+    pub async fn try_process_orphan(
+        &self,
+        hash: &Hash,
+    ) -> Option<(CheckedBlock, std::net::SocketAddr)> {
         let mut state = self.orphan_state.write().await;
 
         let entry = state.take(hash)?;
@@ -726,7 +729,16 @@ impl SyncClient {
             offset += blocks.len() as u64;
             for block in blocks {
                 let hash = block.hash;
-                let result = blockchain.write().await.add_block_for_sync(block).await;
+                // Checked off the chain lock (H-2); the chain then skips those checks.
+                let checked = tokio::task::spawn_blocking(move || {
+                    crate::blockchain::Blockchain::check_block(block)
+                })
+                .await;
+                let result = match checked {
+                    Ok(Ok(checked)) => blockchain.write().await.add_checked_block(checked).await,
+                    Ok(Err(e)) => Err(crate::error::BlockchainError::Validation(e.to_string())),
+                    Err(e) => Err(crate::error::BlockchainError::Validation(e.to_string())),
+                };
                 match result {
                     Ok(true) => added += 1,
                     Ok(false) => {}
@@ -825,7 +837,7 @@ mod orphan_pool_tests {
     use std::net::SocketAddr;
 
     /// An orphan with `data_len` bytes of transaction data, distinct per `number`.
-    fn orphan(number: u64, data_len: usize) -> Block {
+    fn orphan(number: u64, data_len: usize) -> CheckedBlock {
         let header = BlockHeader::new(
             vec![[7u8; 32].into()],
             number,
@@ -835,7 +847,7 @@ mod orphan_pool_tests {
         );
         let mut tx = Transaction::new(Address([1; 20]), Address([2; 20]), 1, 1, number);
         tx.data = vec![0u8; data_len];
-        Block::new(header, vec![tx])
+        CheckedBlock::assume_checked(Block::new(header, vec![tx]))
     }
 
     fn peer(n: u8) -> SocketAddr {
@@ -847,14 +859,14 @@ mod orphan_pool_tests {
     async fn stored_bytes_stay_under_the_byte_limit() {
         let limit = 1024 * 1024;
         let pool = OrphanPool::with_limits(1000, limit, 1000);
-        let blocks: Vec<Block> = (1..=10).map(|n| orphan(n, 200 * 1024)).collect();
+        let blocks: Vec<CheckedBlock> = (1..=10).map(|n| orphan(n, 200 * 1024)).collect();
         for (i, block) in blocks.iter().enumerate() {
             pool.add_orphan(block.clone(), peer(i as u8)).await;
             assert!(pool.stored_bytes().await <= limit);
         }
         assert!(pool.orphan_count().await < 10);
-        assert!(pool.is_orphan(&blocks[9].hash).await);
-        assert!(!pool.is_orphan(&blocks[0].hash).await);
+        assert!(pool.is_orphan(&blocks[9].block().hash).await);
+        assert!(!pool.is_orphan(&blocks[0].block().hash).await);
 
         // A block bigger than the whole pool is not stored and requests nothing.
         assert!(pool.add_orphan(orphan(11, limit), peer(1)).await.is_empty());
@@ -862,7 +874,7 @@ mod orphan_pool_tests {
 
         // Taking orphans out gives their bytes back.
         for block in &blocks {
-            pool.try_process_orphan(&block.hash).await;
+            pool.try_process_orphan(&block.block().hash).await;
         }
         assert_eq!(pool.stored_bytes().await, 0);
     }
@@ -873,17 +885,17 @@ mod orphan_pool_tests {
         let pool = OrphanPool::with_limits(1000, MAX_ORPHAN_BYTES, 3);
         let other = orphan(100, 0);
         pool.add_orphan(other.clone(), peer(2)).await;
-        let flood: Vec<Block> = (1..=5).map(|n| orphan(n, 0)).collect();
+        let flood: Vec<CheckedBlock> = (1..=5).map(|n| orphan(n, 0)).collect();
         for block in &flood {
             pool.add_orphan(block.clone(), peer(1)).await;
         }
         assert_eq!(pool.orphan_count().await, 4);
-        assert!(pool.is_orphan(&other.hash).await);
-        assert!(!pool.is_orphan(&flood[0].hash).await);
-        assert!(!pool.is_orphan(&flood[1].hash).await);
-        assert!(pool.is_orphan(&flood[4].hash).await);
+        assert!(pool.is_orphan(&other.block().hash).await);
+        assert!(!pool.is_orphan(&flood[0].block().hash).await);
+        assert!(!pool.is_orphan(&flood[1].block().hash).await);
+        assert!(pool.is_orphan(&flood[4].block().hash).await);
         assert_eq!(
-            pool.try_process_orphan(&flood[4].hash)
+            pool.try_process_orphan(&flood[4].block().hash)
                 .await
                 .map(|(_, p)| p),
             Some(peer(1))
