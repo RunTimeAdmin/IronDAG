@@ -88,7 +88,6 @@ impl GhostDAG {
         let config = storage::DagStorageConfig {
             hot_cache_size: 1000,
             finalized_depth: 500,
-            confirmations_for_checkpoint: 100, // Finality depth (`get_finalized_block_hash`)
         };
         let storage = storage::HybridDagStorage::with_database(database, config);
 
@@ -207,32 +206,6 @@ impl GhostDAG {
     /// (Fork 1). This is what fork choice ranks by.
     pub fn get_blue_work(&self, hash: &Hash) -> Option<u128> {
         self.dag.work(hash)
-    }
-
-    /// Finality depth for "finalized" block (blocks with this many confirmations). Uses config or 1.
-    fn finality_depth(&self) -> usize {
-        let n = self.storage.confirmations_for_checkpoint();
-        if n > 0 {
-            n
-        } else {
-            1
-        }
-    }
-
-    /// Hash of the finalized tip: the block with `finality_depth` blocks ranked
-    /// above it by fork choice. None if not enough blocks.
-    pub fn get_finalized_block_hash(&self) -> crate::error::BlockchainResult<Option<Hash>> {
-        Ok(self.dag.ranked().nth(self.finality_depth()))
-    }
-
-    /// Block number of the finalized tip (for RPC "finalized" / "safe" tags). None if not enough blocks.
-    pub fn get_finalized_block_number(&self) -> crate::error::BlockchainResult<Option<u64>> {
-        let hash = self.get_finalized_block_hash()?;
-        let Some(hash) = hash else {
-            return Ok(None);
-        };
-        let block = self.storage.get_block(&hash)?;
-        Ok(block.map(|b| b.header.block_number))
     }
 
     /// Prune old red blocks from the DAG to bound memory usage.

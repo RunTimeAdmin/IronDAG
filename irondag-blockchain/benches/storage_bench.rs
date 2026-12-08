@@ -179,7 +179,6 @@ fn benchmark_hot_cache_hit_rate(c: &mut Criterion) {
             let config = DagStorageConfig {
                 hot_cache_size: 1000,
                 finalized_depth: 500,
-                confirmations_for_checkpoint: 100,
             };
 
             let mut storage = HybridDagStorage::with_database(db, config);
@@ -215,7 +214,6 @@ fn benchmark_hot_cache_hit_rate(c: &mut Criterion) {
             let config = DagStorageConfig {
                 hot_cache_size: 1000,
                 finalized_depth: 500,
-                confirmations_for_checkpoint: 100,
             };
 
             let mut storage = HybridDagStorage::with_database(db, config);
@@ -263,7 +261,6 @@ fn benchmark_checkpoint_save_load(c: &mut Criterion) {
             let config = DagStorageConfig {
                 hot_cache_size: 1000,
                 finalized_depth: 500,
-                confirmations_for_checkpoint: 100,
             };
 
             let storage = HybridDagStorage::with_database(db, config);
@@ -301,7 +298,6 @@ fn benchmark_checkpoint_save_load(c: &mut Criterion) {
             let config = DagStorageConfig {
                 hot_cache_size: 1000,
                 finalized_depth: 500,
-                confirmations_for_checkpoint: 100,
             };
 
             let storage = HybridDagStorage::with_database(db, config);

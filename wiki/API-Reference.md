@@ -319,7 +319,7 @@ Returns contract storage at a slot.
 Returns a block by number, or `null` if it does not exist.
 
 **Parameters:**
-1. `block` - Hex block number, `"latest"`, `"pending"`, `"finalized"` or `"safe"`
+1. `block` - Hex block number, `"latest"`, `"pending"`, `"finalized"` or `"safe"`. `"finalized"` and `"safe"` are the same block: 200 blocks below the newest this node applied, too deep for it to undo. Final for this node, probabilistic for the network (see `docs/RPC_API_REFERENCE.md`, Block tags)
 2. `fullTransactions` - Ignored. `transactions` always holds transaction hashes
 
 **Request:**

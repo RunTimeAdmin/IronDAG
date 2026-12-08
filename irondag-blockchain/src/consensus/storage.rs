@@ -29,8 +29,6 @@ pub struct DagStorageConfig {
     pub hot_cache_size: usize,
     /// Blocks older than this are considered "finalized" and can be flushed to disk
     pub finalized_depth: usize,
-    /// Blocks with at least this many confirmations are checkpointed (pruned from hot state). 0 = disable checkpoint pruning.
-    pub confirmations_for_checkpoint: usize,
 }
 
 /// Statistics for DAG pruning operations
@@ -47,7 +45,6 @@ impl Default for DagStorageConfig {
         Self {
             hot_cache_size: 1000,
             finalized_depth: 500,
-            confirmations_for_checkpoint: 100, // Prune blocks with 100+ confirmations to bound hot DAG memory
         }
     }
 }
@@ -289,11 +286,6 @@ impl HybridDagStorage {
     /// Check if block is finalized (on disk only)
     pub fn is_finalized(&self, hash: &Hash) -> bool {
         self.finalized_blocks.contains(hash)
-    }
-
-    /// Confirmations required before a block is checkpointed (0 = disabled).
-    pub fn confirmations_for_checkpoint(&self) -> usize {
-        self.config.confirmations_for_checkpoint
     }
 
     /// Prune specific blocks (checkpoint): remove from hot cache and mark finalized.

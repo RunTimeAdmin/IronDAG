@@ -1930,8 +1930,9 @@ impl RpcServer {
             blockchain.get_latest_block()
         } else if block_num_str == "finalized" || block_num_str == "safe" {
             // Do not fall back to `latest`: callers (e.g. explorer) need a distinct finalized height.
-            match blockchain.get_finalized_block_number() {
-                Ok(Some(n)) => blockchain.get_block_by_number(n),
+            // By hash: in a DAG several blocks can share the finalized block's number.
+            match blockchain.get_finalized_block_hash() {
+                Ok(Some(hash)) => blockchain.get_block_by_hash(&hash),
                 _ => None,
             }
         } else {
