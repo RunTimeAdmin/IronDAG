@@ -1,6 +1,6 @@
 # IronDAG Brand Assets
 
-Official brand assets for IronDAG — Post-Quantum AI-Native Layer 1 with BraidCore Mining.
+Brand assets for IronDAG, a post-quantum Layer 1 with BraidCore Mining.
 
 ---
 
@@ -10,7 +10,7 @@ Official brand assets for IronDAG — Post-Quantum AI-Native Layer 1 with BraidC
 |-------|-------|
 | **Name** | IronDAG |
 | **Ticker** | $IDAG |
-| **Chain** | IronDAG Mainnet |
+| **Chain** | IronDAG testnet (no mainnet yet) |
 | **Chain ID** | 11567 |
 | **Positioning** | Industrial-strength, quantum-resistant DAG infrastructure |
 
@@ -31,23 +31,15 @@ Official brand assets for IronDAG — Post-Quantum AI-Native Layer 1 with BraidC
 
 ---
 
-## Primary Assets (Use These)
+## Primary Asset
 
 ### Square Logo / Icon
-**File**: `logos/irondag_project_logo.png`
+**File**: `logos/irondag_project_logo.png` (1024x1024 PNG)
 - Forged hexagonal shield with DAG network nodes in Electric Cyan
 - Molten Amber outer ring
 - Use for: GitHub, exchanges, wallets, CoinGecko, CoinMarketCap
 
-### Horizontal Banner
-**File**: `banners/irondag_banner_horizontal.png`
-- Full IronDAG logotype with `$IDAG | Post-Quantum AI-Native Layer 1 | BraidCore Mining`
-- Use for: Twitter/X header, website hero, exchange listings
-
-### Square Banner
-**File**: `banners/irondag_banner_square.png`
-- Square promotional graphic for launch announcements and community posts
-- Use for: Instagram, Telegram, Discord, promotional campaigns
+There is no current banner. The old banners are in `archive/` and carry a tagline that no longer describes the project, so do not use them.
 
 ---
 
@@ -55,41 +47,41 @@ Official brand assets for IronDAG — Post-Quantum AI-Native Layer 1 with BraidC
 
 ### Logos (`/logos/`)
 
-| File | Description | Primary Use |
-|------|-------------|-------------|
-| `irondag_project_logo.png` | ⭐ **PRIMARY** Square logo icon | All platforms |
-| `irondag-logo-512.png` | 512px variant | Large displays |
-| `irondag-logo-310.png` | 310px variant | Tiles / store |
-| `irondag-logo-256.png` | 256px variant | Website / docs |
-| `irondag-logo-128.png` | 128px variant | Favicon / small icons |
-| `idag_token_logo.png` | Token logo variant | Exchange listings |
+Every file here is the same 1024x1024 image. Sized variants have not been made yet, so scale the file yourself where a smaller size is needed.
 
-### Banners (`/banners/`)
-
-| File | Description | Dimensions |
-|------|-------------|------------|
-| `irondag_banner_horizontal.png` | ⭐ **PRIMARY** Main banner | Wide/horizontal |
-| `irondag_banner_square.png` | ⭐ **PRIMARY** Square banner | Square format |
-| `irondag_social_header.png` | Social media header | Twitter/X, GitHub |
+| File | Intended use |
+|------|--------------|
+| `irondag_project_logo.png` | **Primary**, all platforms |
+| `irondag-logo-512.png` | Large displays |
+| `irondag-logo-310.png` | Tiles / store |
+| `irondag-logo-256.png` | Website / docs |
+| `irondag-logo-128.png` | Favicon / small icons |
+| `idag_token_logo.png` | Exchange listings |
 
 ### Icons (`/icons/`)
 
 | File | Description |
 |------|-------------|
-| `irondag.png` | Main icon (PNG) |
 | `irondag.ico` | Windows icon |
 | `irondag.icns` | macOS icon |
+| `security-badge.png` | Same image as the logo |
 
 ### Archive (`/archive/`)
-Previous generation assets — superseded by the above. Do not use for new materials.
+
+Superseded assets, kept for the record. Do not use them for new materials.
+
+| File | Description |
+|------|-------------|
+| `irondag-banner.png` | Old horizontal banner (retired tagline) |
+| `idag_banner_square.png` | Old square banner (retired tagline) |
+| `idag-symbol-clean.png`, `idag-token-logo.png`, `idag-token-logo-light.png` | Same image as the current logo |
 
 ---
 
 ## Messaging
 
 Primary brand phrases:
-- **IronDAG — Quantum-Resistant DAG Infrastructure**
-- **$IDAG | Post-Quantum AI-Native Layer 1 | BraidCore Mining**
+- **IronDAG: Quantum-Resistant DAG Infrastructure**
 - **Industrial-strength blockchain infrastructure for the post-quantum era**
 
 Mining architecture: always use **BraidCore Mining** (two streams: Blake3 + Argon2d).
@@ -106,4 +98,4 @@ Do not reference `Mondoshawan`, `QMON`, or `TriStream Mining` anywhere.
 
 ---
 
-**Copyright © 2026 IronDAG** | MIT License
+**Copyright © 2026 IronDAG**
