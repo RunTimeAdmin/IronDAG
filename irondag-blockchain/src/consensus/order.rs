@@ -1460,7 +1460,7 @@ mod tests {
     #[test]
     fn merged_side_block_is_counted_once() {
         let g = block(vec![], 0, 1, T0);
-        let main = block(vec![g.hash], 1, 100_000, T0 + 1);
+        let main = block(vec![g.hash], 1, 10_000_000, T0 + 1);
         let side = stream_block(StreamType::StreamB, vec![g.hash], 1, 3, T0 + 1);
         // Two blocks merge the side block, and one block merges those two.
         let m1 = block(vec![main.hash, side.hash], 2, 10, T0 + 2);
@@ -1475,17 +1475,17 @@ mod tests {
             top.clone(),
         ]);
         let side_work = 3 * 1_000_000;
-        assert_eq!(dag.work(&main.hash), Some(1 + 100_000));
+        assert_eq!(dag.work(&main.hash), Some(1 + 10_000_000));
         assert_eq!(dag.work(&side.hash), Some(1 + side_work));
         assert_eq!(dag.selected_parent(&m1.hash), Some(main.hash));
-        assert_eq!(dag.work(&m1.hash), Some(1 + 100_000 + side_work + 10));
-        assert_eq!(dag.work(&m2.hash), Some(1 + 100_000 + side_work + 20));
+        assert_eq!(dag.work(&m1.hash), Some(1 + 10_000_000 + side_work + 10));
+        assert_eq!(dag.work(&m2.hash), Some(1 + 10_000_000 + side_work + 20));
         // m2 is the selected parent; m1 is the merge set. The side block reaches
         // `top` through both and still counts once.
         assert_eq!(dag.selected_parent(&top.hash), Some(m2.hash));
         assert_eq!(
             dag.work(&top.hash),
-            Some(1 + 100_000 + side_work + 10 + 20 + 5)
+            Some(1 + 10_000_000 + side_work + 10 + 20 + 5)
         );
     }
 
