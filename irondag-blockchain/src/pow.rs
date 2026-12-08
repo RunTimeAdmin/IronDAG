@@ -503,6 +503,7 @@ fn hash_blake3_from_bytes(data: &[u8]) -> Hash {
 /// * `header_template` - Block header template
 /// * `transactions_root` - Merkle root of transactions
 /// * `stream_type` - Mining stream type
+/// * `start_nonce` - First nonce to try; the search wraps past `u64::MAX`
 /// * `batch_size` - Number of nonces to try per batch (default: 100_000)
 /// * `max_batches` - Maximum number of batches to try (None = unlimited)
 ///
@@ -512,6 +513,7 @@ pub fn mine_block_parallel(
     header_template: &BlockHeader,
     transactions_root: &Hash,
     stream_type: StreamType,
+    start_nonce: u64,
     batch_size: u64,
     max_batches: Option<u64>,
 ) -> Option<(u64, Hash)> {
@@ -523,7 +525,7 @@ pub fn mine_block_parallel(
     let result_hash = Arc::new(std::sync::Mutex::new([0u8; 32]));
     let target = loop_target(header_template.difficulty);
 
-    let mut batch_start = 0u64;
+    let mut batch_start = start_nonce;
     let max_batch_count = max_batches.unwrap_or(u64::MAX);
     let mut batch_count = 0u64;
 
@@ -546,8 +548,7 @@ pub fn mine_block_parallel(
                 let result_nonce = result_nonce.clone();
                 let result_hash = result_hash.clone();
                 let tx_root = *transactions_root;
-                let start = batch_start + (thread_id as u64 * nonces_per_thread);
-                let end = start + nonces_per_thread;
+                let start = batch_start.wrapping_add(thread_id as u64 * nonces_per_thread);
 
                 // Clone header ONCE per thread (not per iteration)
                 let mut thread_header = header_template.clone();
@@ -556,7 +557,8 @@ pub fn mine_block_parallel(
                 let (mut header_bytes, nonce_offset) = pow_preimage(header_template, &tx_root);
 
                 s.spawn(move || {
-                    for nonce in start..end {
+                    for i in 0..nonces_per_thread {
+                        let nonce = start.wrapping_add(i);
                         if found.load(Ordering::Acquire) {
                             return; // Another thread found solution
                         }
@@ -588,7 +590,7 @@ pub fn mine_block_parallel(
             }
         });
 
-        batch_start += batch_size;
+        batch_start = batch_start.wrapping_add(batch_size);
         batch_count += 1;
 
         // PER-006: Yield CPU between batches to prevent saturation on resource-constrained VPS
@@ -734,10 +736,13 @@ impl MiningBackend for CpuBackend {
         // and 44 ms on a desktop core (i5-6600K), so 50 nonces on one thread take
         // 1.5 to 2.2 s, leaving room for a slower host or a busy Stream B pool.
         // Returning None triggers a fresh header + difficulty decrease in mine_stream_b.
+        // Two templates built in the same second are identical, so a fixed start would
+        // find the same nonce twice and mine a duplicate block. Start at random instead.
         mine_block_parallel(
             header_template,
             transactions_root,
             StreamType::StreamB,
+            rand::random::<u64>(),
             50,
             Some(1),
         )
@@ -1257,6 +1262,7 @@ mod tests {
             &header,
             &tx_root,
             StreamType::StreamA,
+            0,        // Start nonce
             1000,     // Small batch
             Some(10), // Max 10 batches
         );
@@ -1268,6 +1274,61 @@ mod tests {
             assert!(nonce < 1000 * 10); // Should be within our search space
         }
         // If None, it's acceptable - we limited the search
+    }
+
+    /// Two Stream B templates built in the same second are identical. Starting both
+    /// searches at nonce 0 found the same nonce twice, and the second block was
+    /// refused as "Block already exists". At difficulty 1 the first nonce tried
+    /// wins, so the backend's start nonce is what comes back.
+    #[test]
+    fn stream_b_backend_does_not_mine_the_same_nonce_twice() {
+        use crate::blockchain::BlockHeader;
+
+        let header = BlockHeader::new(
+            vec![Hash([0u8; 32])],
+            1,
+            StreamType::StreamB,
+            1,
+            1_000_000_000,
+        );
+        let tx_root = calculate_transactions_root(&[]);
+        let backend = CpuBackend::new();
+
+        let (first, first_hash) = backend.mine(&header, &tx_root, None).unwrap();
+        let (second, _) = backend.mine(&header, &tx_root, None).unwrap();
+
+        assert_ne!(first, second);
+        let mut solved = header.clone();
+        solved.nonce = first;
+        assert_eq!(hash_argon2d(&solved, &tx_root), first_hash);
+    }
+
+    #[test]
+    fn parallel_mining_wraps_past_the_last_nonce() {
+        use crate::blockchain::BlockHeader;
+
+        let header = BlockHeader::new(
+            vec![Hash([0u8; 32])],
+            1,
+            StreamType::StreamA,
+            8,
+            1_000_000_000,
+        );
+        let tx_root = calculate_transactions_root(&[]);
+
+        // 1000 nonces per batch starting 5 below u64::MAX: the range must wrap, not overflow.
+        let (nonce, hash) = mine_block_parallel(
+            &header,
+            &tx_root,
+            StreamType::StreamA,
+            u64::MAX - 5,
+            1000,
+            Some(10),
+        )
+        .expect("difficulty 8 is solved well within 10,000 nonces");
+
+        assert!(meets_difficulty(&hash, 8));
+        assert!(nonce >= u64::MAX - 5 || nonce < 10_000 - 6);
     }
 
     #[test]
