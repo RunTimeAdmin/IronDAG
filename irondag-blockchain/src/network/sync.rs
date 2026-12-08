@@ -505,12 +505,14 @@ impl<'a> SyncTransportOps for QuicTransport<'a> {
             )
             .into());
         }
-        // Hash and proof of work are checked here; everything else when added.
-        // A block failing them ends the batch: the rest may build on it.
+        // The declared hash must meet the declared difficulty; the hash itself is
+        // recomputed when the block is checked (`Blockchain::check_block`), on the
+        // Stream B pool rather than this async task. A block failing ends the
+        // batch: the rest may build on it.
         let mut checked = Vec::with_capacity(blocks.len());
         for block in blocks {
-            if block.calculate_hash() != block.hash || !verify_block_pow(&block) {
-                warn!(block = %block.hash, "Peer sent a block with a bad hash or proof of work");
+            if !verify_block_pow(&block) {
+                warn!(block = %block.hash, "Peer sent a block whose hash does not meet its difficulty");
                 break;
             }
             checked.push(block);
@@ -729,8 +731,17 @@ impl SyncClient {
             offset += blocks.len() as u64;
             for block in blocks {
                 let hash = block.hash;
+                // A Stream B block waits for a pool permit here, in this task, not
+                // in a blocked thread.
+                let permit = match block.header.stream_type {
+                    crate::types::StreamType::StreamB => {
+                        Some(crate::pow::stream_b_pool().permit().await)
+                    }
+                    _ => None,
+                };
                 // Checked off the chain lock (H-2); the chain then skips those checks.
                 let checked = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     crate::blockchain::Blockchain::check_block(block)
                 })
                 .await;

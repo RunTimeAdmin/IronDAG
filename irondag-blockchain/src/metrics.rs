@@ -36,6 +36,13 @@ pub struct Metrics {
     pub mining_rewards: Counter,
     pub mining_duration_ms: HistogramVec,
 
+    // Stream B hash pool
+    pub stream_b_pool_workers: Gauge,
+    pub stream_b_pool_queued: Gauge,
+    pub stream_b_pool_jobs: Counter,
+    pub stream_b_pool_wait_seconds: Counter,
+    pub stream_b_pool_dropped: Counter,
+
     // Mempool metrics (per-stream)
     pub mempool_size_total: Gauge,
     pub mempool_size_stream_a: Gauge,
@@ -191,6 +198,43 @@ impl Metrics {
             &["stream"],
         )?;
 
+        // Stream B hash pool
+        let stream_b_pool_workers = Gauge::with_opts(
+            Opts::new(
+                "irondag_stream_b_pool_workers",
+                "Stream B hash pool workers, one hashing buffer each",
+            )
+            .namespace("irondag"),
+        )?;
+        let stream_b_pool_queued = Gauge::with_opts(
+            Opts::new(
+                "irondag_stream_b_pool_queued",
+                "Stream B hashes queued or running",
+            )
+            .namespace("irondag"),
+        )?;
+        let stream_b_pool_jobs = Counter::with_opts(
+            Opts::new(
+                "irondag_stream_b_pool_jobs_total",
+                "Stream B hashes run by the pool",
+            )
+            .namespace("irondag"),
+        )?;
+        let stream_b_pool_wait_seconds = Counter::with_opts(
+            Opts::new(
+                "irondag_stream_b_pool_wait_seconds_total",
+                "Total time Stream B hashes waited for a pool worker",
+            )
+            .namespace("irondag"),
+        )?;
+        let stream_b_pool_dropped = Counter::with_opts(
+            Opts::new(
+                "irondag_stream_b_pool_dropped_total",
+                "Peer Stream B blocks dropped because the pool was full",
+            )
+            .namespace("irondag"),
+        )?;
+
         // Mempool metrics (per-stream)
         let mempool_size_total = Gauge::with_opts(
             Opts::new(
@@ -332,6 +376,11 @@ impl Metrics {
         registry.register(Box::new(blocks_mined_stream_c.clone()))?;
         registry.register(Box::new(mining_rewards.clone()))?;
         registry.register(Box::new(mining_duration_ms.clone()))?;
+        registry.register(Box::new(stream_b_pool_workers.clone()))?;
+        registry.register(Box::new(stream_b_pool_queued.clone()))?;
+        registry.register(Box::new(stream_b_pool_jobs.clone()))?;
+        registry.register(Box::new(stream_b_pool_wait_seconds.clone()))?;
+        registry.register(Box::new(stream_b_pool_dropped.clone()))?;
         registry.register(Box::new(mempool_size_total.clone()))?;
         registry.register(Box::new(mempool_size_stream_a.clone()))?;
         registry.register(Box::new(mempool_size_stream_b.clone()))?;
@@ -368,6 +417,11 @@ impl Metrics {
             blocks_mined_stream_c,
             mining_rewards,
             mining_duration_ms,
+            stream_b_pool_workers,
+            stream_b_pool_queued,
+            stream_b_pool_jobs,
+            stream_b_pool_wait_seconds,
+            stream_b_pool_dropped,
             mempool_size_total,
             mempool_size_stream_a,
             mempool_size_stream_b,
@@ -393,6 +447,18 @@ impl Metrics {
         let mut buffer = Vec::new();
         encoder.encode(&metric_families, &mut buffer)?;
         Ok(String::from_utf8_lossy(&buffer).to_string())
+    }
+
+    /// Bring the Stream B pool metrics up to the pool's counters.
+    pub fn update_stream_b_pool(&self, stats: crate::pow::StreamBPoolStats) {
+        self.stream_b_pool_workers.set(stats.size as f64);
+        self.stream_b_pool_queued.set(stats.queued as f64);
+        raise_counter_to(&self.stream_b_pool_jobs, stats.jobs as f64);
+        raise_counter_to(
+            &self.stream_b_pool_wait_seconds,
+            stats.wait_nanos as f64 / 1e9,
+        );
+        raise_counter_to(&self.stream_b_pool_dropped, stats.dropped as f64);
     }
 
     /// Record a block being mined

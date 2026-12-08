@@ -247,7 +247,12 @@ fn trim_block_transactions(
     }
 
     // Try to serialize with all transactions first
-    let temp_block = crate::blockchain::Block::new(header_template.clone(), transactions.to_vec());
+    // Sizing only: the hash is a fixed 32 bytes, so skip computing it.
+    let temp_block = crate::blockchain::Block::with_hash(
+        header_template.clone(),
+        transactions.to_vec(),
+        Hash::zero(),
+    );
     match bincode::serialize(&temp_block) {
         Ok(bytes) if bytes.len() <= MAX_BLOCK_SIZE => {
             // All transactions fit, return the full list
@@ -296,8 +301,11 @@ fn trim_block_transactions(
             }
 
             let trimmed = transactions[..best_fit].to_vec();
-            let final_block =
-                crate::blockchain::Block::new(header_template.clone(), trimmed.clone());
+            let final_block = crate::blockchain::Block::with_hash(
+                header_template.clone(),
+                trimmed.clone(),
+                Hash::zero(),
+            );
             if let Ok(final_bytes) = bincode::serialize(&final_block) {
                 tracing::info!(
                     "{}: Trimmed block to {} transactions ({} bytes)",
@@ -2814,10 +2822,8 @@ impl MiningManager {
                     // Mining successful!
                     let mut header = header_template_clone.clone();
                     header.nonce = nonce;
-                    let mut block = Block::new(header, txs.clone());
-
-                    // Use the mined hash (from PoW) instead of calculated hash
-                    block.hash = block_hash;
+                    // The mined hash: recomputing it would cost another Stream B hash.
+                    let mut block = Block::with_hash(header, txs.clone(), block_hash);
 
                     // PQ Signature: Sign block header with Dilithium3 if keypair is available
                     if let Some(ref dilithium_keypair) = self.dilithium_keypair {
@@ -2977,7 +2983,13 @@ async fn process_blocks(
         // for state-mutation (~1-2ms), not the full ~10ms it held before.
         let pow_hash_valid = if block.header.block_number > 0 {
             let verify_block = block.clone();
+            // A Stream B block waits for a pool permit here, not in a blocked thread.
+            let permit = match block.header.stream_type {
+                StreamType::StreamB => Some(pow::stream_b_pool().permit().await),
+                _ => None,
+            };
             tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 let tx_hashes: Vec<Hash> =
                     verify_block.transactions.iter().map(|tx| tx.hash).collect();
                 let transactions_root = pow::calculate_transactions_root(&tx_hashes);

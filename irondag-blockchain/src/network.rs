@@ -4282,9 +4282,10 @@ async fn process_message_with_arc(
 /// Check a block from a peer before it takes the chain lock or enters the orphan
 /// pool (H-1, H-2). `Blockchain::check_block` runs on a blocking thread, so an
 /// invalid block never holds the chain. A Stream B block first spends one unit of
-/// the peer's verification budget. Returns None if the block is refused: over
-/// budget (dropped without penalty), or invalid (penalized; a bad proof of work
-/// bans). Either way its declared hash is forgotten, so the genuine block with that
+/// the peer's verification budget, then needs a free Stream B pool permit, so all
+/// peers together queue at most one hash per pool worker. Returns None if the
+/// block is refused: over budget or no permit free (dropped without penalty), or
+/// invalid (penalized; a bad proof of work bans). Either way its declared hash is forgotten, so the genuine block with that
 /// hash is still accepted later (L-4).
 async fn check_peer_block(
     block: &Block,
@@ -4292,6 +4293,7 @@ async fn check_peer_block(
     block_seen: &RwLock<HashMap<Hash, Instant>>,
     peer_scores: &RwLock<HashMap<SocketAddr, PeerScore>>,
 ) -> Option<CheckedBlock> {
+    let mut permit = None;
     if block.header.stream_type == crate::types::StreamType::StreamB {
         let within_budget = peer_scores
             .write()
@@ -4307,11 +4309,23 @@ async fn check_peer_block(
             block_seen.write().await.remove(&block.hash);
             return None;
         }
+        permit = crate::pow::stream_b_pool().try_permit();
+        if permit.is_none() {
+            debug!(
+                "Dropping Stream B block #{} from {}: Stream B pool is full",
+                block.header.block_number, from_addr
+            );
+            block_seen.write().await.remove(&block.hash);
+            return None;
+        }
     }
     let candidate = block.clone();
-    let checked = tokio::task::spawn_blocking(move || Blockchain::check_block(candidate))
-        .await
-        .unwrap_or(Err(crate::error::BlockValidationError::UnsupportedStream));
+    let checked = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        Blockchain::check_block(candidate)
+    })
+    .await
+    .unwrap_or(Err(crate::error::BlockValidationError::UnsupportedStream));
     match checked {
         Ok(checked) => Some(checked),
         Err(e) => {
@@ -7374,6 +7388,70 @@ mod peer_block_check_tests {
             .entry(other)
             .or_default()
             .spend_verify_budget(Instant::now()));
+    }
+
+    /// A Stream B block that passes every cheap check (floor difficulty, a declared
+    /// hash that meets it, a valid miner signature) but whose hash is made up, so
+    /// refusing it costs a full Stream B hash.
+    fn forged_stream_b_block(miner: &crate::pqc::PqAccount, n: u64) -> Block {
+        let mut header = BlockHeader::new(
+            vec![[7u8; 32].into()],
+            n + 1,
+            StreamType::StreamB,
+            crate::pow::initial_difficulty(StreamType::StreamB),
+            1_000_000_000,
+        );
+        header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
+        header.pq_signature = Some(
+            miner
+                .sign(&header.calculate_signing_hash())
+                .expect("ML-DSA signing"),
+        );
+        Block::with_hash(header, vec![], Hash([0u8; 32]))
+    }
+
+    /// 50 peers each push forged Stream B blocks at once. Every block is refused,
+    /// no check waits forever, and hashing never uses more buffers than the pool
+    /// has workers: blocks that find every permit taken are dropped unhashed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fifty_peers_flooding_stream_b_cannot_outgrow_the_pool() {
+        let pool = crate::pow::stream_b_pool();
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let block_seen = Arc::new(RwLock::new(HashMap::new()));
+        let peer_scores = Arc::new(RwLock::new(HashMap::new()));
+        let jobs_before = pool.stats().jobs;
+
+        let mut peers = tokio::task::JoinSet::new();
+        for peer in 0..50u64 {
+            let blocks: Vec<Block> = (0..4)
+                .map(|i| forged_stream_b_block(&miner, peer * 4 + i))
+                .collect();
+            let (block_seen, peer_scores) = (block_seen.clone(), peer_scores.clone());
+            let from = SocketAddr::from(([10, 1, 0, peer as u8], 9000));
+            peers.spawn(async move {
+                for block in blocks {
+                    block_seen.write().await.insert(block.hash, Instant::now());
+                    let checked = check_peer_block(&block, from, &block_seen, &peer_scores).await;
+                    assert!(checked.is_none(), "a forged block passed");
+                }
+            });
+        }
+        let all_done = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while let Some(peer) = peers.join_next().await {
+                peer.expect("peer task");
+            }
+        })
+        .await;
+        assert!(all_done.is_ok(), "a peer's check never finished");
+
+        assert_eq!(crate::pow::stream_b_buffers_allocated(), pool.size());
+        assert!(
+            pool.stats().jobs > jobs_before,
+            "no forged block was hashed"
+        );
+        // Every hashed block was a bad proof of work: its sender is banned.
+        let scores = peer_scores.read().await;
+        assert!(scores.values().any(|s| s.banned_until.is_some()));
     }
 
     #[test]
