@@ -71,6 +71,9 @@ pub enum BlockchainError {
     #[error("Database version {found} is newer than supported version {supported}")]
     FutureVersion { found: u32, supported: u32 },
 
+    #[error("This data directory holds the chain of network era {found} (0: written before eras were stamped), but this node runs era {current}. Chains of different eras are separate networks: stop the node, move the data directory away and start from genesis, or run a build for era {found}")]
+    WrongNetworkEra { found: u32, current: u32 },
+
     #[error("Database migration from v{from} to v{to} failed: {reason}")]
     MigrationFailed { from: u32, to: u32, reason: String },
 }

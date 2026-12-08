@@ -18,7 +18,7 @@ USING METAMASK:
 2. Add Custom Network:
    - Network Name: IronDAG Testnet
    - RPC URL: http://127.0.0.1:8546
-   - Chain ID: 11567
+   - Chain ID: 11568
    - Currency Symbol: IDAG
 3. Connect and start using!
 

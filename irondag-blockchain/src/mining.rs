@@ -3574,7 +3574,9 @@ mod block_processor_tests {
         let mut tx = Transaction::new(account.address(), RECEIVER, 1_000, FEE, nonce);
         tx.max_fee_per_gas = Some(1_000_000_000);
         tx.max_priority_fee_per_gas = Some(1_000_000_000);
-        tx.with_chain_id(11567).sign_pq(account).unwrap()
+        tx.with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(account)
+            .unwrap()
     }
 
     /// What a stream loop does when it takes the whole Stream A pool for a block.
@@ -3874,7 +3876,10 @@ mod block_processor_tests {
             .with_execute_at_block(100);
         locked.max_fee_per_gas = Some(1_000_000_000);
         locked.max_priority_fee_per_gas = Some(1_000_000_000);
-        let locked = locked.with_chain_id(11567).sign_pq(&locked_sender).unwrap();
+        let locked = locked
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(&locked_sender)
+            .unwrap();
 
         let manager = single_stream_manager(&blockchain);
         for tx in [&tx_1, &tx_2] {

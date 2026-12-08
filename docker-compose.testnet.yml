@@ -29,7 +29,7 @@ services:
     volumes:
       - bootstrap1-data:/app/data
     command: ["--port", "8080", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0",
-              "--data-dir", "data", "--chain-id", "11567",
+              "--data-dir", "data", "--chain-id", "11568",
               "--advertise", "172.29.0.11:8080"]
     networks:
       testnet:
@@ -44,7 +44,7 @@ services:
     volumes:
       - bootstrap2-data:/app/data
     command: ["--port", "8080", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0",
-              "--data-dir", "data", "--chain-id", "11567",
+              "--data-dir", "data", "--chain-id", "11568",
               "--peer", "172.29.0.11:8080",
               "--advertise", "172.29.0.12:8080"]
     depends_on:
@@ -62,7 +62,7 @@ services:
     volumes:
       - bootstrap3-data:/app/data
     command: ["--port", "8080", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0",
-              "--data-dir", "data", "--chain-id", "11567",
+              "--data-dir", "data", "--chain-id", "11568",
               "--peer", "172.29.0.11:8080", "--peer", "172.29.0.12:8080",
               "--advertise", "172.29.0.13:8080"]
     depends_on:

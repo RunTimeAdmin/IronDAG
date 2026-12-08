@@ -5,9 +5,18 @@ use sha3::{Digest, Keccak256};
 use std::fmt;
 use std::ops::{Deref, Index};
 
-/// Default IronDAG chain ID (11567 — registered on chainlist.org).
+/// Consensus era of this build. Every genesis restart that changes the rules starts
+/// a new era (D-1): the era goes into the genesis block, so the genesis hash changes;
+/// it is stamped in the data directory, so a node refuses data from another era; and
+/// its capability bit is required of peers. Bump it, `DEFAULT_CHAIN_ID` and the
+/// required era capability together. Era 3 is Fork 3.
+pub const NETWORK_ERA: u32 = 3;
+
+/// Default IronDAG chain ID, new in each era so a transaction signed in one era is
+/// refused in the next (it is part of every transaction hash). 11567 was eras 1 and
+/// 2 (registered on chainlist.org); 11568 is era 3.
 /// Override via --chain-id for a separate testnet deployment.
-pub const DEFAULT_CHAIN_ID: u64 = 11567;
+pub const DEFAULT_CHAIN_ID: u64 = 11568;
 
 /// Legacy alias for DEFAULT_CHAIN_ID (deprecated, use DEFAULT_CHAIN_ID instead)
 pub const CHAIN_ID: u64 = DEFAULT_CHAIN_ID;
@@ -296,6 +305,7 @@ where
 
 /// Domain separator for genesis allocation signatures.
 const GENESIS_ALLOCATION_DOMAIN: &[u8] = b"IronDAG genesis allocation v1";
+const GENESIS_ERA_DOMAIN: &[u8] = b"IronDAG genesis era v1";
 
 impl GenesisAllocation {
     /// Validate the allocation entry
@@ -497,6 +507,18 @@ impl GenesisConfig {
             toml::from_str(&content)
                 .map_err(|e| format!("Invalid genesis TOML {}: {}", path.display(), e))
         }
+    }
+
+    /// What the genesis block's `state_root` commits to: the network era, the chain ID
+    /// and the allocations digest. Nodes of different eras or chains, or with
+    /// different allocations, get different genesis hashes and never peer (D-1, D0b).
+    pub fn genesis_commitment(era: u32, chain_id: u64, allocations_digest: Hash) -> Hash {
+        let mut data = Vec::with_capacity(GENESIS_ERA_DOMAIN.len() + 4 + 8 + 32);
+        data.extend_from_slice(GENESIS_ERA_DOMAIN);
+        data.extend_from_slice(&era.to_le_bytes());
+        data.extend_from_slice(&chain_id.to_le_bytes());
+        data.extend_from_slice(&allocations_digest.0);
+        keccak256(&data)
     }
 
     /// Digest of the allocations, committed in the genesis block's `state_root` so that
