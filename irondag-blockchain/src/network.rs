@@ -4405,13 +4405,29 @@ async fn add_shard_blocks(
 
 /// Store a checked block whose parents are missing in the orphan pool. Orphans it
 /// pushes out are forgotten as seen, so a relay of one is not dropped as a
-/// duplicate. Returns the block's parents, to request from the sender.
+/// duplicate. A block outside the window around the local `tip` is not stored
+/// (N-5). Returns the block's parents, to request from the sender, or nothing if
+/// it was not stored.
 async fn store_orphan(
     orphan_pool: &sync::OrphanPool,
     block_seen: &RwLock<HashMap<Hash, Instant>>,
     block: CheckedBlock,
     from_addr: SocketAddr,
+    tip: u64,
 ) -> Vec<Hash> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if !sync::orphan_in_window(block.block(), tip, now) {
+        debug!(
+            "Orphan #{} from {} is outside the window around tip {}; not stored",
+            block.block().header.block_number,
+            from_addr,
+            tip
+        );
+        return Vec::new();
+    }
     let added = orphan_pool.add_orphan(block, from_addr).await;
     if !added.evicted.is_empty() {
         let mut seen = block_seen.write().await;
@@ -4678,9 +4694,10 @@ async fn process_message(
             if is_orphan {
                 // Not while holding the chain: the reply below waits on the
                 // peer's flow control, and a stalled peer would stall this node.
+                let tip = bc.latest_block_number();
                 drop(bc);
                 let missing_parents =
-                    store_orphan(orphan_pool, block_seen, checked, from_addr).await;
+                    store_orphan(orphan_pool, block_seen, checked, from_addr, tip).await;
                 if !missing_parents.is_empty() {
                     let request = NetworkMessage::RequestMissingParents {
                         hashes: missing_parents,
@@ -4855,9 +4872,10 @@ async fn process_message(
 
                     if is_orphan {
                         // Not while holding the chain (see the full-block case).
+                        let tip = bc.latest_block_number();
                         drop(bc);
                         let missing_parents =
-                            store_orphan(orphan_pool, block_seen, checked, from_addr).await;
+                            store_orphan(orphan_pool, block_seen, checked, from_addr, tip).await;
                         if !missing_parents.is_empty() {
                             let request = NetworkMessage::RequestMissingParents {
                                 hashes: missing_parents,
@@ -5179,7 +5197,7 @@ async fn process_message(
                             Err(e) => Err(e),
                         }
                     } else {
-                        orphan = Some(checked);
+                        orphan = Some((checked, bc.latest_block_number()));
                         Ok(None) // Missing parents
                     }
                     // Lock released here at end of scope
@@ -5196,8 +5214,8 @@ async fn process_message(
                     }
                     Ok(Some(false)) => { /* duplicate */ }
                     Ok(None) => {
-                        if let Some(checked) = orphan {
-                            store_orphan(orphan_pool, block_seen, checked, from_addr).await;
+                        if let Some((checked, tip)) = orphan {
+                            store_orphan(orphan_pool, block_seen, checked, from_addr, tip).await;
                             blocks_orphaned += 1;
                         }
                     }
@@ -7737,7 +7755,7 @@ mod peer_block_check_tests {
         for (block, from) in [(&x2, honest), (&b3, honest), (&b2, honest), (&bad, liar)] {
             block_seen.write().await.insert(block.hash, Instant::now());
             let checked = Blockchain::check_block(block.clone()).expect("valid alone");
-            store_orphan(&pool, &block_seen, checked, from).await;
+            store_orphan(&pool, &block_seen, checked, from, 0).await;
         }
         assert_eq!(pool.orphan_count().await, 4);
 
@@ -7788,11 +7806,32 @@ mod peer_block_check_tests {
         for block in &blocks {
             block_seen.write().await.insert(block.hash, Instant::now());
             let checked = CheckedBlock::assume_checked(block.clone());
-            store_orphan(&pool, &block_seen, checked, from).await;
+            store_orphan(&pool, &block_seen, checked, from, 0).await;
         }
         let seen = block_seen.read().await;
         assert!(!seen.contains_key(&blocks[0].hash));
         assert!(seen.contains_key(&blocks[1].hash) && seen.contains_key(&blocks[2].hash));
+    }
+
+    /// N-5: an orphan far ahead of the local tip is not stored and asks for no
+    /// parents; the same block near the tip is.
+    #[tokio::test]
+    async fn orphans_far_from_the_tip_are_not_stored() {
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let pool = sync::OrphanPool::new(1000);
+        let block_seen = RwLock::new(HashMap::new());
+        let from = SocketAddr::from(([10, 0, 0, 1], 9000));
+        let block = mined_block(&miner, StreamType::StreamA, 2_000);
+        let checked = CheckedBlock::assume_checked(block.clone());
+        assert!(store_orphan(&pool, &block_seen, checked, from, 0)
+            .await
+            .is_empty());
+        assert_eq!(pool.orphan_count().await, 0);
+
+        let checked = CheckedBlock::assume_checked(block.clone());
+        let parents = store_orphan(&pool, &block_seen, checked, from, 1_500).await;
+        assert_eq!(parents, block.header.parent_hashes);
+        assert!(pool.is_orphan(&block.hash).await);
     }
 
     /// Relayed blocks travel as compact blocks. Rebuilt, a block must keep its
