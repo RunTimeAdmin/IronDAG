@@ -194,6 +194,25 @@ Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 
     - Red blocks in the best tip's past by k: 4 gives 206 (0.87%), 6 gives 64, 8 gives 51, 12 gives 47, 16 gives 42 (0.18%), 32 gives 0. Above k = 8 the reds are the partition and restart blocks.
     - **Reading (reasoned):** steady-state traffic needs k of about 8 on 2 or 3 nodes; partitions and restarts drive the tail. Under Fork 2 a rejoining minority loses its excess blocks' subsidy but not their transactions, which is the intended cost of a partition, so k should cover steady state with a margin, not the partition tail. The deepest check, 26, is far below `MERGE_DEPTH` (200), so a depth bound of 200 leaves wide room.
     - **Provisional:** k = 16, depth bound 200. Final values wait for the 24-hour 3-node run, which should include a third node on a slower or more distant link, since anticones grow with latency. This data was mined with every block blue and miners naming at most 4 parents, which also shapes anticones.
+  - **Second reading (2026-12-08, 2 nodes, measured, roadmap 2.1a).** Same method on node B (stopped 14 s), testnet12, main `9dc9d3f`. Full output of both readings, with the k and depth histograms by stream: `docs/fork2-shadow/`.
+    - Data: 33,440 blocks (A 11,069, B 22,371) over 31.2 h, a superset of the first reading. The best tip's past merges 9,856 blocks.
+    - k needed: p50 2, p90 3, p99 7, p99.9 31, max 32. Check depth: p50 1, p90 3, p99 6, p99.9 26, max 26 (A 26, B 26). Unchanged from the first reading.
+    - New tail since the first reading, matched by time:
+
+      | When (UTC) | Blocks | Max k | Max depth | Event |
+      |---|---|---|---|---|
+      | 12-07 20:30 | 27 | 28 | 26 | testnet8 switch (both nodes restarted) |
+      | 12-07 22:30 | 5 | 9 | 7 | testnet10 switch |
+      | 12-08 00:00 | 4 | 8 | 8 | testnet11 switch and a second node A restart |
+      | 12-08 00:40 | 1 | 8 | 4 | None found: the one steady-state block above 7 |
+
+    - Outside restarts and partitions, the highest k any merged block needed is 8: three blocks during the 3-node run and the one at 00:40. 99.0% of merged blocks need 7 or less.
+    - Red blocks in the best tip's past by k: 4 gives 279 (0.84%), 8 gives 72 (0.22%), 16 gives 61 (0.18%), 24 gives 43, 32 gives 0. Every block needing more than k = 8 falls in a restart or partition window in the two tables.
+    - Stream B is 67% of all blocks but 90% of merged blocks, since it comes twice as often and so runs parallel more often. It is 86% of the blocks needing k above 3, slightly below its merged share. k is driven by block count, as the caveat in section 4 of D3C_FORK2_BUILD.md expected, not by a Stream B anomaly.
+  - **Proposed values (from both readings).**
+    - **k = 16.** Twice the steady-state maximum (8), and 2.3 times the p99 (7). The margin covers the withholding effect in D3C_FORK2_BUILD.md section 4 (an attacker who widens honest anticones) and some growth in latency. It does not try to cover restarts: blocks mined while nodes were apart lose their subsidy, not their transactions, which is the intended cost.
+    - **Check-depth bound D = 200** (`MERGE_DEPTH`). The rule in D3C_FORK2_BUILD.md section 4 gives max(2 x 26, 200) = 200. The deepest check ever measured, 26, came from the 12-07 freeze and the testnet8 restart; p99 is 6.
+    - **Re-check triggers:** a third node on a slower or distant link (the 24-hour 3-node run is still open), more than about 5 miners, GPU or ASIC miners on either stream, a change to the 4-parent limit, or a measured p99 above 8. Rerun the tool on a stopped copy and compare with `docs/fork2-shadow/`.
     - Rerun: `cargo run --release --example ghostdag_shadow -- <copy of a stopped node's data dir>`. Copy the sled files only (`conf`, `db`, `blobs`, `snap.*`), not the node keys.
 - **Cost:** the classification walk must stay bounded per block. It is not yet shown that the merge-depth floor bounds the anticone check, since a blue block a little below the floor can still sit in a candidate's anticone (open question 5). Until that is proven, use a reachability index or refuse the block. A walk cap that silently skips blocks would change the rule.
 - **Tests to add:**
