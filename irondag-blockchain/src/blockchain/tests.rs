@@ -1768,8 +1768,8 @@ mod tests {
 
             let state = |chain: &Blockchain| {
                 (
-                    chain.dag.best_tip(),
-                    chain.dag.len(),
+                    chain.dag().best_tip(),
+                    chain.dag().len(),
                     chain.sync_tip(),
                     chain.applied_blocks().to_vec(),
                     chain.get_blocks().len(),
@@ -1802,7 +1802,7 @@ mod tests {
                         ),
                     }
                     assert!(!chain.has_block_hash(&wrong.hash));
-                    assert!(!chain.dag.contains(&wrong.hash));
+                    assert!(!chain.dag().contains(&wrong.hash));
                     assert_eq!(state(&chain), before);
                 }
             }
@@ -1814,7 +1814,7 @@ mod tests {
             } else {
                 block_on(chain.add_block(right.clone())).unwrap();
             }
-            assert_eq!(chain.dag.work(&right.hash), Some(expected));
+            assert_eq!(chain.dag().work(&right.hash), Some(expected));
             assert_eq!(chain.sync_tip(), Some((right.hash, expected)));
         }
     }
@@ -1885,7 +1885,7 @@ mod tests {
         let chain = chain.read().await;
         for block in chain.get_blocks() {
             assert_eq!(
-                chain.dag.work(&block.hash),
+                chain.dag().work(&block.hash),
                 Some(block.header.cumulative_work),
                 "block {} of stream {:?}",
                 block.header.block_number,

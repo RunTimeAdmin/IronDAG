@@ -12,7 +12,8 @@
 //!   merge set, plus its own (Fork 1, `cumulative_work`). Every block counts until
 //!   there is a k-cluster rule (Fork 2), so a block's work is the total own work of
 //!   the block and its whole past, each block counted once. Its score is the
-//!   highest parent score plus one. `GhostDAG` ranks by the same function.
+//!   highest parent score plus one. `GhostDAG` holds the node's one
+//!   `CanonicalDag` and answers from it.
 //! - The order of a block is the order of its selected parent, then its merge set
 //!   sorted by work and then hash, then the block itself. A block's work is its
 //!   selected parent's work, the most among its parents, plus at least 1, so a
@@ -23,8 +24,7 @@
 //!
 //! Extending the best tip only appends to the order. A side block that arrives late
 //! joins the merge set of a later block; it never reorders what came before.
-//! Parents outside the given blocks (pruned, or not yet received) are ignored, as
-//! `GhostDAG` ignores parents outside its retained window.
+//! Parents outside the given blocks (not yet received) are ignored.
 //!
 //! The node applies state in this order (D3b-3). `AppliedOrder` is the order its
 //! state was built in, and `CanonicalDag::transition` says which blocks to undo and
@@ -101,7 +101,7 @@ impl DagNode {
 pub(crate) type ForkChoiceKey = (u128, u64, Reverse<u64>, Reverse<Hash>);
 
 /// A set of blocks with their work and score, as the work rule reads it.
-/// `CanonicalDag` and `GhostDAG` each hold one, so both rank by one rule.
+/// `CanonicalDag` is one; the trait keeps the rule apart from its storage.
 pub(crate) trait WorkSet {
     /// The fork-choice key of a block in the set, `None` for a block outside it.
     fn fork_choice_key(&self, hash: &Hash) -> Option<ForkChoiceKey>;
@@ -198,8 +198,8 @@ fn merge_set_within<S: WorkSet>(
 /// work already holds its whole past, and the merge set is the rest of the
 /// block's past, so each block in the past counts once.
 ///
-/// The one implementation of the work rule: `CanonicalDag::insert` and `GhostDAG`
-/// both call it.
+/// The one implementation of the work rule: `CanonicalDag::insert` and
+/// `CanonicalDag::work_for` call it.
 ///
 /// Cost: one merge set walk (`merge_set_within`) with no bounds. The accept path
 /// checks the merge bounds before a block gets here, so for an accepted block the
@@ -377,6 +377,41 @@ impl CanonicalDag {
         tips.sort_by_key(|h| Reverse(self.key(h)));
         tips.truncate(max);
         tips
+    }
+
+    /// Every block, best first by fork choice. A child has more work than each of
+    /// its parents, so all of a block's children rank above it: the walk starts at
+    /// the tips and reaches each block through a child, always taking the best block
+    /// found so far. Taking the first `n` costs about `n` heap steps.
+    pub fn ranked(&self) -> impl Iterator<Item = Hash> + '_ {
+        let mut seen: HashSet<Hash> = self.tips.clone();
+        let mut frontier: BinaryHeap<ForkChoiceKey> =
+            self.tips.iter().map(|h| self.key(h)).collect();
+        std::iter::from_fn(move || {
+            let Reverse(hash) = frontier.pop()?.3;
+            for parent in self.in_set_parents(&self.nodes[&hash]) {
+                if seen.insert(*parent) {
+                    frontier.push(self.key(parent));
+                }
+            }
+            Some(hash)
+        })
+    }
+
+    /// Whether a block in the set is blue. Every block is blue until the k-cluster
+    /// rule (Fork 2) colours them.
+    pub fn is_blue(&self, hash: &Hash) -> bool {
+        self.nodes.contains_key(hash)
+    }
+
+    /// Number of blue blocks in the set.
+    pub fn blue_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The blocks of the set, to build it again (`new`).
+    pub fn into_nodes(self) -> impl Iterator<Item = (Hash, DagNode)> {
+        self.nodes.into_iter()
     }
 
     /// Selected parents from `tip` back to a block with none, oldest first.
@@ -1300,6 +1335,71 @@ mod tests {
 
         for seed in 0..20 {
             rebuilt_matches(&random_dag(seed, 60), &format!("seed {seed}"));
+        }
+    }
+
+    /// One DAG (2.1b): GhostDAG answers from the DAG it holds by the rules its own
+    /// blue set used to follow. Every block is blue; the ordering is every block
+    /// sorted by fork choice (work, score, older timestamp, lower hash); the
+    /// finalized block has 100 blocks ranked above it; the tips are the blocks no
+    /// block names as parent, best first, up to `max_parents`. The reference here
+    /// sorts and scans the whole DAG. The DAGs are longer than the 200 blocks
+    /// GhostDAG used to keep, and blocks arrive parents first or children first.
+    #[test]
+    fn ghostdag_answers_from_the_dag_by_its_old_rules() {
+        for seed in 0..6 {
+            let blocks = random_dag(seed, 260);
+            let dag = dag_of(&blocks);
+            let key = |h: &Hash| {
+                (
+                    dag.work(h).unwrap(),
+                    dag.score(h).unwrap(),
+                    Reverse(dag.nodes[h].timestamp),
+                    Reverse(*h),
+                )
+            };
+            let mut sorted: Vec<Hash> = blocks.iter().map(|b| b.hash).collect();
+            sorted.sort_by_key(|h| Reverse(key(h)));
+            let named: HashSet<Hash> = blocks
+                .iter()
+                .flat_map(|b| b.header.parent_hashes.iter().copied())
+                .collect();
+            let mut tips: Vec<Hash> = sorted
+                .iter()
+                .copied()
+                .filter(|h| !named.contains(h))
+                .collect();
+
+            let mut rng = StdRng::seed_from_u64(seed + 9_000);
+            let children_first: Vec<&Block> = blocks.iter().rev().collect();
+            for arrival in [random_arrival(&blocks, &mut rng), children_first] {
+                let mut ghostdag = GhostDAG::new();
+                for b in arrival {
+                    ghostdag.add_block(b).unwrap();
+                }
+                for b in &blocks {
+                    assert!(ghostdag.is_blue(&b.hash), "seed {seed}");
+                    assert_eq!(ghostdag.get_blue_work(&b.hash), dag.work(&b.hash));
+                    assert_eq!(ghostdag.get_blue_score(&b.hash), dag.score(&b.hash));
+                }
+                let stats = ghostdag.get_stats();
+                assert_eq!((stats.blue_blocks, stats.red_blocks), (blocks.len(), 0));
+
+                let ordered: Vec<Hash> = ghostdag
+                    .get_ordered_blocks()
+                    .unwrap()
+                    .iter()
+                    .map(|b| b.hash)
+                    .collect();
+                assert_eq!(ordered, sorted, "seed {seed}");
+                assert_eq!(
+                    ghostdag.get_finalized_block_hash().unwrap(),
+                    Some(sorted[100]),
+                    "seed {seed}"
+                );
+                tips.truncate(ghostdag.max_parents());
+                assert_eq!(ghostdag.get_tips(), tips, "seed {seed}");
+            }
         }
     }
 
