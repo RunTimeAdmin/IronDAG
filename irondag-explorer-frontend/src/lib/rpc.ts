@@ -129,20 +129,19 @@ export async function getLiveSnapshot(perStream = 10, signal?: AbortSignal): Pro
 /** Blocks the node returns per stream at most (irondag_getBlocksByStream). */
 export const STREAM_LIST_MAX = 100
 
-// The newest blocks of all three streams and the tip height, in one request.
+// The newest blocks of both streams and the tip height, in one request.
 export async function getStreams(perStream: number, signal?: AbortSignal): Promise<{ height: number; blocks: RpcBlock[] }> {
   const n = Math.min(perStream, STREAM_LIST_MAX)
-  const [height, a, b, c] = await batch([
+  const [height, a, b] = await batch([
     { method: 'eth_blockNumber' },
     { method: 'irondag_getBlocksByStream', params: ['A', n] },
     { method: 'irondag_getBlocksByStream', params: ['B', n] },
-    { method: 'irondag_getBlocksByStream', params: ['C', n] },
   ], signal)
   const heightHex = value<string | null>(height, null)
   if (heightHex === null) throw new Error(height.error?.message ?? 'No block height')
   return {
     height: parseInt(heightHex, 16),
-    blocks: [...value<RpcBlock[]>(a, []), ...value<RpcBlock[]>(b, []), ...value<RpcBlock[]>(c, [])],
+    blocks: [...value<RpcBlock[]>(a, []), ...value<RpcBlock[]>(b, [])],
   }
 }
 

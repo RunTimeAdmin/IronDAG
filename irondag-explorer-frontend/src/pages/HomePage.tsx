@@ -78,7 +78,7 @@ export function HomePage() {
               Two mining streams, one block&nbsp;DAG
             </h1>
             <p className="mt-3 text-sm leading-relaxed text-gray-400">
-              Stream A mines with Blake3 every 10&nbsp;s, Stream B with B3MemHash every 5&nbsp;s. Each block links to
+              Stream A mines with Blake3 every 10&nbsp;s, Stream B with Argon2d (64&nbsp;MiB per hash) every 5&nbsp;s. Each block links to
               the blocks it builds on in either stream, so the chain is a graph.
             </p>
           </div>
@@ -151,7 +151,7 @@ export function HomePage() {
 
       <div className="grid sm:grid-cols-2 gap-3">
         <StreamHealthCard stream="A" name="Blake3 PoW" target={10} blocks={live.data?.streamA} />
-        <StreamHealthCard stream="B" name="B3MemHash PoW" target={5} blocks={live.data?.streamB} />
+        <StreamHealthCard stream="B" name="Argon2d PoW" target={5} blocks={live.data?.streamB} />
       </div>
 
       {/* min-w-0: a long hash must truncate, not set the column width. */}

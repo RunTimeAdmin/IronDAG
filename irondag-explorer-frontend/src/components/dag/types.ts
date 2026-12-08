@@ -2,10 +2,11 @@
 // functions that use them run in Node for tests too.
 
 export type Stream = 'A' | 'B' | 'C'
-export const STREAMS: readonly Stream[] = ['A', 'B', 'C']
+// Stream C is removed from the chain (its blocks are refused), so only A and B are shown.
+export const STREAMS: readonly Stream[] = ['A', 'B']
 
 export const STREAM_COLOR: Record<Stream, string> = { A: '#60A5FA', B: '#B48CF8', C: '#34D399' }
-export const STREAM_NAME: Record<Stream, string> = { A: 'Blake3', B: 'B3MemHash', C: 'Stream C' }
+export const STREAM_NAME: Record<Stream, string> = { A: 'Blake3', B: 'Argon2d', C: 'Stream C' }
 
 /** A block as the DAG view needs it, normalised from the RPC shape. */
 export interface DagBlock {
