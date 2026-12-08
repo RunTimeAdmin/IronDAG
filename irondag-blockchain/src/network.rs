@@ -7765,9 +7765,9 @@ mod peer_block_check_tests {
             .expected_cumulative_work(&[], stream, header.difficulty)
             .expect("no parents");
         let genesis = Block::new(header, vec![]);
-        builder.add_block(genesis.clone()).await.unwrap();
+        builder.add_block_unchecked(genesis.clone()).await.unwrap();
         let mut target = Blockchain::new();
-        target.add_block(genesis.clone()).await.unwrap();
+        target.add_block_unchecked(genesis.clone()).await.unwrap();
 
         // genesis <- b1 <- b2 <- b3 <- x1 <- x2, and `bad`, a child of b1 that
         // commits the wrong work.

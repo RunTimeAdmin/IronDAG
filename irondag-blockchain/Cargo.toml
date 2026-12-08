@@ -106,6 +106,8 @@ tonic-build = "0.12"
 [features]
 privacy = ["ark-groth16", "ark-bn254", "ark-ff", "ark-relations", "ark-serialize", "ark-std", "ark-snark", "ark-ec", "ark-poly"]
 gpu = ["ocl"]
+# Test-only entry points (Blockchain::add_block_unchecked). Never in a node build.
+test-support = []
 
 [[bin]]
 name = "irondagd"
@@ -137,6 +139,8 @@ tokio-test = "0.4"
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
 proptest = "1.4"
+# Integration tests get the test-support entry points; node builds do not (resolver 2).
+irondag = { path = ".", features = ["test-support"] }
 
 # Argon2d is slow unoptimised, and tests hash Stream B blocks often.
 [profile.dev.package.argon2]

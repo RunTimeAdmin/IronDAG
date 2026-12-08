@@ -24,7 +24,10 @@ async fn test_blockchain_consensus_integration() {
     let genesis_hash = genesis.hash;
 
     // Add to blockchain
-    blockchain.add_block(genesis.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(genesis.clone())
+        .await
+        .unwrap();
 
     // Add to consensus
     consensus.add_block(&genesis).unwrap();
@@ -40,7 +43,10 @@ async fn test_blockchain_consensus_integration() {
     let block1_hash = block1.hash;
 
     // Add to blockchain
-    blockchain.add_block(block1.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(block1.clone())
+        .await
+        .unwrap();
 
     // Add to consensus
     consensus.add_block(&block1).unwrap();
@@ -61,7 +67,10 @@ async fn test_parallel_blocks_consensus() {
     let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis = Block::new(genesis_header, vec![]);
     let genesis_hash = genesis.hash;
-    blockchain.add_block(genesis.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(genesis.clone())
+        .await
+        .unwrap();
     consensus.add_block(&genesis).unwrap();
 
     // Create two parallel blocks (both reference genesis)
@@ -76,8 +85,14 @@ async fn test_parallel_blocks_consensus() {
     let block2_hash = block2.hash;
 
     // Add both blocks
-    blockchain.add_block(block1.clone()).await.unwrap();
-    blockchain.add_block(block2.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(block1.clone())
+        .await
+        .unwrap();
+    blockchain
+        .add_block_unchecked(block2.clone())
+        .await
+        .unwrap();
 
     consensus.add_block(&block1).unwrap();
     consensus.add_block(&block2).unwrap();
@@ -100,21 +115,30 @@ async fn test_blue_score_calculation() {
     let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis = Block::new(genesis_header, vec![]);
     let genesis_hash = genesis.hash;
-    blockchain.add_block(genesis.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(genesis.clone())
+        .await
+        .unwrap();
     consensus.add_block(&genesis).unwrap();
 
     let block1_header =
         BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
     let block1 = Block::new(with_work(&blockchain, block1_header), vec![]);
     let block1_hash = block1.hash;
-    blockchain.add_block(block1.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(block1.clone())
+        .await
+        .unwrap();
     consensus.add_block(&block1).unwrap();
 
     let block2_header =
         BlockHeader::new(vec![block1_hash], 2, StreamType::StreamA, 4, 1_000_000_000);
     let block2 = Block::new(with_work(&blockchain, block2_header), vec![]);
     let block2_hash = block2.hash;
-    blockchain.add_block(block2.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(block2.clone())
+        .await
+        .unwrap();
     consensus.add_block(&block2).unwrap();
 
     // Verify ordering

@@ -66,7 +66,7 @@ async fn sec_001_invalid_signature_rejected() {
     let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis = Block::new(genesis_header, vec![]);
     let genesis_hash = genesis.hash;
-    blockchain.add_block(genesis).await.unwrap();
+    blockchain.add_block_unchecked(genesis).await.unwrap();
 
     // Create a transaction with a garbage/invalid signature
     let from = [0x01u8; 20];
@@ -83,7 +83,7 @@ async fn sec_001_invalid_signature_rejected() {
     let block = Block::new(with_work(&blockchain, header), vec![tx]);
 
     // Attempt to add the block - should fail due to invalid signature
-    let result = blockchain.add_block(block).await;
+    let result = blockchain.add_block_unchecked(block).await;
 
     // Assert that validation returns an error (not Ok)
     assert!(
@@ -123,7 +123,7 @@ async fn sec_003_empty_signature_returns_error() {
     let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis = Block::new(genesis_header, vec![]);
     let genesis_hash = genesis.hash;
-    blockchain.add_block(genesis).await.unwrap();
+    blockchain.add_block_unchecked(genesis).await.unwrap();
 
     // Create a transaction with an empty signature
     let from = Address([0x01u8; 20]);
@@ -139,7 +139,7 @@ async fn sec_003_empty_signature_returns_error() {
     let block = Block::new(with_work(&blockchain, header), vec![tx]);
 
     // Attempt to add the block - should fail due to empty signature
-    let result = blockchain.add_block(block).await;
+    let result = blockchain.add_block_unchecked(block).await;
 
     // Assert that validation returns an error
     assert!(
@@ -154,7 +154,7 @@ async fn sec_003_empty_signature_returns_error() {
     let genesis_header2 = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis2 = Block::new(genesis_header2, vec![]);
     let genesis2_hash = genesis2.hash;
-    blockchain2.add_block(genesis2).await.unwrap();
+    blockchain2.add_block_unchecked(genesis2).await.unwrap();
 
     let mut tx2 = Transaction::new(from, to, 1000, 100, 1);
     tx2.signature = vec![0u8; 64]; // 64 zeros
@@ -169,7 +169,7 @@ async fn sec_003_empty_signature_returns_error() {
     );
     let block2 = Block::new(with_work(&blockchain2, header2), vec![tx2]);
 
-    let result2 = blockchain2.add_block(block2).await;
+    let result2 = blockchain2.add_block_unchecked(block2).await;
     assert!(
         result2.is_err(),
         "Transaction with zero-filled signature should be rejected (SEC-003)"

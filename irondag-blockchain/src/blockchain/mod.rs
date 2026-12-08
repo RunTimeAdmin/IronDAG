@@ -148,6 +148,18 @@ static BLOCK_PROCESSING_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const
 #[derive(Debug, Clone)]
 pub struct CheckedBlock(Block);
 
+/// What the local add-block path checks (L-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalCheck {
+    /// Every check a peer block gets.
+    Full,
+    /// Every check a peer block gets, except those `precheck_block` already ran.
+    Prechecked,
+    /// Tests' hand-built blocks: see `add_block_unchecked`.
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    Unchecked,
+}
+
 impl CheckedBlock {
     pub fn block(&self) -> &Block {
         &self.0
@@ -865,25 +877,38 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Add a locally-mined block whose PoW hash was already verified outside the write lock.
-    /// Call this from process_blocks after pre-verifying the hash via spawn_blocking to avoid
-    /// holding the blockchain write lock during the Stream B (Argon2d) hash.
+    /// Add a locally mined block that passed `check_block` off the chain lock, like a
+    /// peer block: the hash is not recomputed and the signature not verified again,
+    /// so the lock is not held during the Stream B (Argon2d) hash (H-2).
     pub async fn add_block_pre_verified(
+        &mut self,
+        block: CheckedBlock,
+    ) -> crate::error::BlockchainResult<()> {
+        self.add_block_impl(block.0, LocalCheck::Prechecked).await
+    }
+
+    /// Add a block with every check a peer block gets (L-1), so a node never accepts a
+    /// block of its own that its peers refuse. Genesis (number 0) is exempt: each
+    /// node builds its own, and only into an empty chain.
+    pub async fn add_block(&mut self, block: Block) -> crate::error::BlockchainResult<()> {
+        self.add_block_impl(block, LocalCheck::Full).await
+    }
+
+    /// For tests that build blocks by hand: no difficulty, base fee, block number,
+    /// timestamp or miner signature rules, only the hash recompute and the checks
+    /// that `accept_block` runs. Never compiled into the node.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn add_block_unchecked(
         &mut self,
         block: Block,
     ) -> crate::error::BlockchainResult<()> {
-        self.add_block_impl(block, true).await
-    }
-
-    /// Add a block to the blockchain with full validation and transaction processing
-    pub async fn add_block(&mut self, block: Block) -> crate::error::BlockchainResult<()> {
-        self.add_block_impl(block, false).await
+        self.add_block_impl(block, LocalCheck::Unchecked).await
     }
 
     async fn add_block_impl(
         &mut self,
         block: Block,
-        skip_pow_verify: bool,
+        check: LocalCheck,
     ) -> crate::error::BlockchainResult<()> {
         // ARC-003/ARC-004: Acquire block processing lock to prevent TOCTOU race condition.
         // This serializes the entire block processing pipeline (validate → process → persist → commit)
@@ -914,8 +939,15 @@ impl Blockchain {
             ));
         }
 
-        // 2. Validate block hash (SKIP for genesis block or when pre-verified outside the lock)
-        if block.header.block_number > 0 && !skip_pow_verify {
+        // 2. The checks a peer block gets (L-1). Genesis is exempt (see `add_block`).
+        let peer_checked = block.header.block_number > 0 && check != LocalCheck::Unchecked;
+        if peer_checked {
+            self.validate_peer_block(&block, check == LocalCheck::Prechecked)
+                .map_err(|e| crate::error::BlockchainError::Validation(e.to_string()))?;
+        }
+
+        // Tests' hand-built blocks: only the hash is recomputed.
+        if block.header.block_number > 0 && check == LocalCheck::Unchecked {
             // CRITICAL FIX: Use the correct hashing algorithm based on stream type
             // Stream A uses Blake3, Stream B uses Argon2d, Stream C uses Keccak256
             let calculated_hash = match block.header.stream_type {
@@ -1030,9 +1062,12 @@ impl Blockchain {
 
         // 4. Validate parent hashes (for DAG support)
         self.validate_parent_hashes(&block)?;
-        // Not before the median time past of the block's ancestors (D8)
-        self.check_median_time_past(&block)
-            .map_err(|e| crate::error::BlockchainError::Validation(e.to_string()))?;
+        // Not before the median time past of the block's ancestors (D8). The peer
+        // checks above already ran it.
+        if !peer_checked {
+            self.check_median_time_past(&block)
+                .map_err(|e| crate::error::BlockchainError::Validation(e.to_string()))?;
+        }
 
         // 5. Store the block and bring state to the best tip's order: the same
         // function the sync path runs.

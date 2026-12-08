@@ -83,7 +83,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
 
-        assert!(futures::executor::block_on(blockchain.add_block(genesis)).is_ok());
+        assert!(futures::executor::block_on(blockchain.add_block_unchecked(genesis)).is_ok());
         assert_eq!(blockchain.get_blocks().len(), 1);
         assert_eq!(blockchain.latest_block_number(), 0);
     }
@@ -96,7 +96,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Set up sender with balance
         let sender_secret = [1u8; 32];
@@ -116,7 +116,7 @@ mod tests {
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
-        assert!(futures::executor::block_on(blockchain.add_block(block)).is_ok());
+        assert!(futures::executor::block_on(blockchain.add_block_unchecked(block)).is_ok());
         assert_eq!(blockchain.get_balance(sender), 900); // 1000 + MIN_FEE - 100 - MIN_FEE
         assert_eq!(blockchain.get_balance(receiver), 100);
         assert_eq!(blockchain.get_nonce(sender), 1);
@@ -129,7 +129,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         let sender = [1u8; 20];
         let receiver = [2u8; 20];
@@ -140,7 +140,7 @@ mod tests {
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
-        assert!(futures::executor::block_on(blockchain.add_block(block)).is_err());
+        assert!(futures::executor::block_on(blockchain.add_block_unchecked(block)).is_err());
     }
 
     #[test]
@@ -150,7 +150,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         let sender_secret = [1u8; 32];
         let sender = Transaction::derive_address_from_public_key(
@@ -166,7 +166,7 @@ mod tests {
         let block1_header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block1 = with_work(&blockchain, Block::new(block1_header, vec![tx1]));
-        futures::executor::block_on(blockchain.add_block(block1)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(block1)).unwrap();
 
         // Second transaction with nonce 0: it does not apply. Since D3b-1 it is
         // skipped and the block is kept.
@@ -175,7 +175,7 @@ mod tests {
             BlockHeader::new(vec![genesis_hash], 2, StreamType::StreamA, 4, 1_000_000_000);
         let block2 = with_work(&blockchain, Block::new(block2_header, vec![tx2]));
         let block2_hash = block2.hash;
-        futures::executor::block_on(blockchain.add_block(block2)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(block2)).unwrap();
         assert!(blockchain.has_block_hash(&block2_hash));
         assert_eq!(blockchain.get_nonce(sender), 1);
         assert_eq!(blockchain.get_balance(Address(receiver)), 100);
@@ -190,10 +190,10 @@ mod tests {
         let genesis = Block::new(genesis_header, vec![]);
         let _genesis_hash = genesis.hash;
 
-        futures::executor::block_on(blockchain.add_block(genesis.clone())).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis.clone())).unwrap();
 
         // Try to add same block again
-        assert!(futures::executor::block_on(blockchain.add_block(genesis)).is_err());
+        assert!(futures::executor::block_on(blockchain.add_block_unchecked(genesis)).is_err());
     }
 
     #[test]
@@ -308,7 +308,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Set up sender with balance
         let sender_secret = [1u8; 32];
@@ -333,7 +333,7 @@ mod tests {
         assert!(futures::executor::block_on(blockchain.add_block_for_sync(block)).is_ok());
     }
 
-    /// Block added through the local path with a chosen timestamp (no PoW needed there).
+    /// Block added through the unchecked test path with a chosen timestamp (no PoW needed there).
     fn local_block(
         chain: &mut Blockchain,
         parents: Vec<crate::types::Hash>,
@@ -351,8 +351,94 @@ mod tests {
         header.timestamp = timestamp;
         let block = with_work(chain, Block::new(header, vec![]));
         let hash = block.hash;
-        futures::executor::block_on(chain.add_block(block)).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(block)).unwrap();
         hash
+    }
+
+    /// L-1: the local path refuses every block the peer path refuses. A node used
+    /// to accept a block of its own (stale difficulty, say) that every peer refused,
+    /// and so forked itself off the network.
+    #[test]
+    fn test_local_path_refuses_what_the_peer_path_refuses() {
+        use crate::error::BlockchainError;
+
+        let mut chain = Blockchain::new();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let mut genesis_header =
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 512, 1_000_000_000);
+        genesis_header.timestamp = now - 100;
+        let genesis = Block::new(genesis_header, vec![]);
+        let g = genesis.hash;
+        // Genesis needs no work or signature: each node builds its own.
+        futures::executor::block_on(chain.add_block(genesis)).unwrap();
+
+        // A Stream A block on `parent` with the base fee its ancestry sets.
+        fn child(chain: &Blockchain, parent: crate::types::Hash, number: u64) -> Block {
+            let base_fee = chain
+                .expected_base_fee(&[parent], StreamType::StreamA)
+                .expect("parent known");
+            Block::new(
+                BlockHeader::new(vec![parent], number, StreamType::StreamA, 0, base_fee),
+                vec![],
+            )
+        }
+        let floor = crate::pow::initial_difficulty(StreamType::StreamA);
+
+        // Each block is valid except for one field, with work and a signature for it.
+        let mut wrong_difficulty = child(&chain, g, 1);
+        wrong_difficulty.header.difficulty = floor * 2;
+        let wrong_difficulty = mine_and_sign(with_work(&chain, wrong_difficulty));
+
+        let mut unsigned = seal(&chain, child(&chain, g, 1));
+        unsigned.header.pq_signature = None;
+
+        let wrong_number = seal(&chain, child(&chain, g, 5));
+
+        let mut wrong_base_fee = child(&chain, g, 1);
+        wrong_base_fee.header.base_fee_per_gas += 1;
+        let wrong_base_fee = seal(&chain, wrong_base_fee);
+
+        type Expect = fn(&BlockValidationError) -> bool;
+        let cases: [(&str, Block, Expect); 4] = [
+            ("difficulty", wrong_difficulty, |e| {
+                matches!(e, BlockValidationError::UnexpectedDifficulty { .. })
+            }),
+            ("miner signature", unsigned, |e| {
+                matches!(e, BlockValidationError::InvalidMinerSignature(_))
+            }),
+            ("block number", wrong_number, |e| {
+                matches!(e, BlockValidationError::InvalidBlockNumber { .. })
+            }),
+            ("base fee", wrong_base_fee, |e| {
+                matches!(e, BlockValidationError::UnexpectedBaseFee { .. })
+            }),
+        ];
+        for (what, block, expected) in cases {
+            let peer_error = chain.validate_block_enhanced(&block).expect_err(what);
+            assert!(expected(&peer_error), "{what}: {peer_error:?}");
+            let peer_error = peer_error.to_string();
+            match futures::executor::block_on(chain.add_block(block.clone())) {
+                Err(BlockchainError::Validation(local_error)) => {
+                    assert_eq!(local_error, peer_error, "{what}")
+                }
+                other => panic!("{what}: the local path returned {other:?}"),
+            }
+            assert!(
+                futures::executor::block_on(chain.add_block_for_sync(block)).is_err(),
+                "{what}"
+            );
+        }
+        assert_eq!(chain.latest_block_number(), 0);
+
+        // A valid block goes in by either local entry: full checks, or the miner's
+        // pre-check off the lock followed by the rest under it.
+        let a1 = seal(&chain, child(&chain, g, 1));
+        let a1_hash = a1.hash;
+        futures::executor::block_on(chain.add_block(a1)).unwrap();
+        let a2 = seal(&chain, child(&chain, a1_hash, 2));
+        let checked = Blockchain::check_block(a2).expect("valid block");
+        futures::executor::block_on(chain.add_block_pre_verified(checked)).unwrap();
+        assert_eq!(chain.latest_block_number(), 2);
     }
 
     #[test]
@@ -543,7 +629,7 @@ mod tests {
             Block::new(header, vec![])
         };
         let early = with_work(&blockchain, child(base + 49));
-        assert!(futures::executor::block_on(blockchain.add_block(early)).is_err());
+        assert!(futures::executor::block_on(blockchain.add_block_unchecked(early)).is_err());
 
         // Peer path reports the typed error.
         let early = seal(&blockchain, child(base + 49));
@@ -557,7 +643,7 @@ mod tests {
         let on_time = seal(&blockchain, child(base + 50));
         assert!(blockchain.validate_block_enhanced(&on_time).is_ok());
         let on_time = with_work(&blockchain, child(base + 50));
-        assert!(futures::executor::block_on(blockchain.add_block(on_time)).is_ok());
+        assert!(futures::executor::block_on(blockchain.add_block_unchecked(on_time)).is_ok());
     }
 
     #[test]
@@ -598,7 +684,7 @@ mod tests {
         let mut miner_node = classical_test_chain();
         let mut peer_node = classical_test_chain();
         for chain in [&mut miner_node, &mut peer_node] {
-            futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+            futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
             chain.set_balance(sender, funds).unwrap();
         }
 
@@ -608,7 +694,7 @@ mod tests {
         let block = seal(&miner_node, Block::new(header, vec![tx]));
 
         // The node that mined it (local path) and a peer (sync path) pay the same.
-        futures::executor::block_on(miner_node.add_block(block.clone())).unwrap();
+        futures::executor::block_on(miner_node.add_block_unchecked(block.clone())).unwrap();
         futures::executor::block_on(peer_node.add_block_for_sync(block)).unwrap();
         for chain in [&miner_node, &peer_node] {
             assert_eq!(chain.get_balance(coinbase), expected);
@@ -740,7 +826,7 @@ mod tests {
             vec![],
         );
         let mut chain = classical_test_chain();
-        futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
         let balance = 100_000_000_000_000_000u128;
         chain.set_balance(sender, balance).unwrap();
         let block = |txs| {
@@ -756,7 +842,7 @@ mod tests {
             &chain,
             block(vec![with_gas(0, half), with_gas(1, half + 1)]),
         );
-        match futures::executor::block_on(chain.add_block(over)) {
+        match futures::executor::block_on(chain.add_block_unchecked(over)) {
             Err(BlockchainError::InvalidBlock(msg)) => assert!(msg.contains("block limit")),
             other => panic!(
                 "expected the block gas limit to refuse the block, got {:?}",
@@ -767,7 +853,7 @@ mod tests {
 
         // Exactly at the limit: accepted and executed.
         let at = with_work(&chain, block(vec![with_gas(0, half), with_gas(1, half)]));
-        futures::executor::block_on(chain.add_block(at)).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(at)).unwrap();
         assert_eq!(chain.get_balance(sender), balance - 2 * (1 + fee(half)));
     }
 
@@ -784,7 +870,7 @@ mod tests {
             vec![],
         );
         let mut chain = classical_test_chain();
-        futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
         chain.set_balance(tx.from, 1_000_000 * MIN_FEE).unwrap();
 
         let err = chain.precheck_transaction(&tx).unwrap_err();
@@ -799,7 +885,7 @@ mod tests {
                 vec![tx],
             ),
         );
-        assert!(futures::executor::block_on(chain.add_block(block)).is_err());
+        assert!(futures::executor::block_on(chain.add_block_unchecked(block)).is_err());
     }
 
     /// The privacy pool has no working withdrawal, so a transaction to it is refused
@@ -817,7 +903,7 @@ mod tests {
             vec![],
         );
         let mut chain = classical_test_chain();
-        futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
         let balance = 1_000_000 * MIN_FEE;
         chain.set_balance(deposit.from, balance).unwrap();
 
@@ -834,7 +920,7 @@ mod tests {
             ),
         );
         let sender = block.transactions[0].from;
-        let err = futures::executor::block_on(chain.add_block(block)).unwrap_err();
+        let err = futures::executor::block_on(chain.add_block_unchecked(block)).unwrap_err();
         assert!(err.to_string().contains("privacy pool is closed"), "{err}");
         assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
         assert_eq!(chain.get_balance(sender), balance);
@@ -861,7 +947,7 @@ mod tests {
             BlockHeader::new(vec![], 0, StreamType::StreamA, 4, MIN_BASE_FEE_PER_GAS),
             vec![],
         );
-        futures::executor::block_on(chain.add_block(genesis.clone())).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
         chain
             .set_balance(sender, 100_000_000_000_000_000u128)
             .unwrap();
@@ -888,7 +974,7 @@ mod tests {
                 vec![paying(0, half, half_fee), paying(1, half, half_fee)],
             ),
         );
-        futures::executor::block_on(chain.add_block(full.clone())).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(full.clone())).unwrap();
         let raised = 1_125_000_000u128;
         assert_eq!(
             chain.expected_base_fee(&[full.hash], StreamType::StreamA),
@@ -922,14 +1008,14 @@ mod tests {
         // that amount is accepted.
         let required = raised * 21_000;
         let short = with_work(&chain, next(raised, vec![paying(2, 21_000, required - 1)]));
-        match futures::executor::block_on(chain.add_block(short)) {
+        match futures::executor::block_on(chain.add_block_unchecked(short)) {
             Err(BlockchainError::TransactionFailed { reason, .. }) => {
                 assert!(reason.to_string().contains("does not cover base fee"))
             }
             other => panic!("expected the fee rule to refuse the block, got {:?}", other),
         }
         let exact = with_work(&chain, next(raised, vec![paying(2, 21_000, required)]));
-        futures::executor::block_on(chain.add_block(exact)).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(exact)).unwrap();
         assert_eq!(chain.get_nonce(sender), 3);
     }
 
@@ -941,7 +1027,7 @@ mod tests {
             vec![],
         );
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         let mut header =
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
@@ -979,13 +1065,14 @@ mod tests {
             vec![],
         );
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         let block = Block::new(
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamC, 4, 1_000_000_000),
             vec![],
         );
-        let err = futures::executor::block_on(blockchain.add_block(block.clone())).unwrap_err();
+        let err =
+            futures::executor::block_on(blockchain.add_block_unchecked(block.clone())).unwrap_err();
         assert!(err.to_string().contains("Stream C"), "{}", err);
         assert!(!blockchain.has_block_hash(&block.hash));
     }
@@ -998,7 +1085,7 @@ mod tests {
             vec![],
         );
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = seal(&blockchain, Block::new(header, vec![]));
@@ -1033,7 +1120,7 @@ mod tests {
             vec![],
         );
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = seal(&blockchain, Block::new(header, vec![]));
@@ -1060,7 +1147,7 @@ mod tests {
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
-        futures::executor::block_on(blockchain.add_block(genesis.clone())).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis.clone())).unwrap();
 
         // A peer may send our own genesis back
         assert!(blockchain.validate_block_enhanced(&genesis).is_ok());
@@ -1116,7 +1203,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Set up sender with balance
         let sender_secret = [1u8; 32];
@@ -1151,7 +1238,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Create a block with timestamp too far in the future
         let current_time = std::time::SystemTime::now()
@@ -1183,7 +1270,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Create a block with timestamp before 2020
         let mut block_header =
@@ -1206,7 +1293,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Create many dummy transactions (unsigned, just for size test)
         let mut txs = vec![];
@@ -1268,7 +1355,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Create a valid block
         let block_header =
@@ -1374,7 +1461,7 @@ mod tests {
         // Create genesis
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Create a block with no parents (invalid)
         let block_header = BlockHeader::new(vec![], 1, StreamType::StreamA, 4, 1_000_000_000);
@@ -1395,7 +1482,7 @@ mod tests {
         let genesis_hash = genesis.hash;
 
         // Nodes build genesis locally; peers never supply it to an empty chain
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Try to add the same block again
         let _genesis_header2 = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1439,7 +1526,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Set up sender with balance
         let sender_secret = [1u8; 32];
@@ -1462,7 +1549,7 @@ mod tests {
         let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         // Should be accepted
-        assert!(futures::executor::block_on(blockchain.add_block(block)).is_ok());
+        assert!(futures::executor::block_on(blockchain.add_block_unchecked(block)).is_ok());
         assert_eq!(blockchain.get_balance(receiver), 100);
     }
 
@@ -1474,7 +1561,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Set up sender with balance
         let sender_secret = [1u8; 32];
@@ -1497,7 +1584,7 @@ mod tests {
         let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         // Should be rejected due to chain ID mismatch
-        let result = futures::executor::block_on(blockchain.add_block(block));
+        let result = futures::executor::block_on(blockchain.add_block_unchecked(block));
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(
@@ -1515,7 +1602,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Set up sender with balance
         let sender_secret = [1u8; 32];
@@ -1538,7 +1625,7 @@ mod tests {
         let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
         // Should be rejected due to chain ID mismatch (expected 11567, got 0)
-        let result = futures::executor::block_on(blockchain.add_block(block));
+        let result = futures::executor::block_on(blockchain.add_block_unchecked(block));
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(
@@ -1556,7 +1643,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash = genesis.hash;
-        futures::executor::block_on(blockchain.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
 
         // Set up sender with balance
         let sender_secret = [1u8; 32];
@@ -1577,7 +1664,7 @@ mod tests {
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
-        let result = futures::executor::block_on(blockchain.add_block(block));
+        let result = futures::executor::block_on(blockchain.add_block_unchecked(block));
         assert!(result.is_err());
         assert!(format!("{}", result.unwrap_err()).contains("chain ID"));
     }
@@ -1592,7 +1679,7 @@ mod tests {
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
         let genesis_hash_11567 = genesis.hash;
-        futures::executor::block_on(blockchain_11567.add_block(genesis)).unwrap();
+        futures::executor::block_on(blockchain_11567.add_block_unchecked(genesis)).unwrap();
 
         // Set up sender with balance on chain 11567
         let sender_secret = [1u8; 32];
@@ -1623,7 +1710,7 @@ mod tests {
             &blockchain_11567,
             Block::new(block_header, vec![tx.clone()]),
         );
-        assert!(futures::executor::block_on(blockchain_11567.add_block(block)).is_ok());
+        assert!(futures::executor::block_on(blockchain_11567.add_block_unchecked(block)).is_ok());
 
         // Now try to replay the same transaction on a different chain (e.g., chain 1337)
         // Note: We can't easily create a blockchain with a different chain_id using Blockchain::new()
@@ -1787,7 +1874,7 @@ mod tests {
 
                 for local in [false, true] {
                     let result = if local {
-                        block_on(chain.add_block(wrong.clone()))
+                        block_on(chain.add_block_unchecked(wrong.clone()))
                     } else {
                         block_on(chain.add_block_for_sync(wrong.clone())).map(|_| ())
                     };
@@ -1812,7 +1899,7 @@ mod tests {
             if stream == StreamType::StreamA {
                 assert!(block_on(chain.add_block_for_sync(right.clone())).unwrap());
             } else {
-                block_on(chain.add_block(right.clone())).unwrap();
+                block_on(chain.add_block_unchecked(right.clone())).unwrap();
             }
             assert_eq!(chain.dag().work(&right.hash), Some(expected));
             assert_eq!(chain.sync_tip(), Some((right.hash, expected)));
@@ -1827,8 +1914,10 @@ mod tests {
         let mut header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         assert_eq!(header.cumulative_work, 4);
         header.cumulative_work = 5;
-        let err = futures::executor::block_on(chain.add_block(Block::new(header.clone(), vec![])))
-            .unwrap_err();
+        let err = futures::executor::block_on(
+            chain.add_block_unchecked(Block::new(header.clone(), vec![])),
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1843,7 +1932,7 @@ mod tests {
         assert!(chain.get_blocks().is_empty());
 
         header.cumulative_work = 4;
-        futures::executor::block_on(chain.add_block(Block::new(header, vec![]))).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(Block::new(header, vec![]))).unwrap();
         assert_eq!(chain.get_blocks().len(), 1);
     }
 
@@ -1857,7 +1946,7 @@ mod tests {
             BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
             vec![],
         );
-        chain.add_block(genesis).await.unwrap();
+        chain.add_block_unchecked(genesis).await.unwrap();
         chain.set_ready();
         let chain = std::sync::Arc::new(tokio::sync::RwLock::new(chain));
         let mut manager = crate::mining::MiningManager::new(chain.clone(), Address([9u8; 20]));
@@ -1974,7 +2063,7 @@ mod tests {
             };
             chain.evm_enabled = true;
             chain.set_allow_classical_signatures(true);
-            block_on(chain.add_block(genesis.clone())).unwrap();
+            block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
             chain
         }
 
@@ -2100,7 +2189,7 @@ mod tests {
                     let result = block_on(chain.add_block_for_sync(block.clone())).map(|_| ());
                     (block, result)
                 } else {
-                    let result = block_on(chain.add_block(block.clone()));
+                    let result = block_on(chain.add_block_unchecked(block.clone()));
                     (block, result)
                 }
             };
@@ -2200,7 +2289,7 @@ mod tests {
                 assert!(block_on(chain.add_block_for_sync(block.clone())).unwrap());
                 block
             } else {
-                block_on(chain.add_block(block.clone())).unwrap();
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
                 block
             };
 
@@ -2363,7 +2452,7 @@ mod tests {
                 let mut chain = test_chain(Some(dir.path()), &genesis);
                 chain.set_balance(alice, 10 * FEE).unwrap();
                 for block in arrival {
-                    block_on(chain.add_block((*block).clone())).unwrap();
+                    block_on(chain.add_block_unchecked((*block).clone())).unwrap();
                     if block.hash == b2.hash && arrival[0].hash == a1.hash {
                         // a1 was applied, then b2 made the b-branch best.
                         assert_eq!(chain.applied_blocks(), &[genesis.hash, b1.hash, b2.hash]);
@@ -2466,13 +2555,13 @@ mod tests {
             for number in 1..=(crate::blockchain::MAX_REORG_UNDO as u64 + 1) {
                 let block = block_with_work(vec![parent], number, 1, vec![]);
                 parent = block.hash;
-                block_on(chain.add_block(block)).unwrap();
+                block_on(chain.add_block_unchecked(block)).unwrap();
             }
             let applied = chain.applied_blocks().to_vec();
             let coinbase = chain.get_balance(COINBASE);
 
             let heavy = block_with_work(vec![genesis.hash], 1, 1_000_000, vec![]);
-            let err = block_on(chain.add_block(heavy.clone())).unwrap_err();
+            let err = block_on(chain.add_block_unchecked(heavy.clone())).unwrap_err();
             // Its own error kind, so the network layer does not penalise the sender.
             assert!(matches!(err, BlockchainError::ReorgRefused(_)), "{:?}", err);
             assert!(err.to_string().contains("would undo more than"), "{}", err);
@@ -2482,7 +2571,7 @@ mod tests {
 
             // A block extending the current tip is still accepted.
             let next = block_with_work(vec![parent], applied.len() as u64, 1, vec![]);
-            block_on(chain.add_block(next.clone())).unwrap();
+            block_on(chain.add_block_unchecked(next.clone())).unwrap();
             assert!(chain.is_block_applied(&next.hash));
         }
 
@@ -2510,7 +2599,7 @@ mod tests {
                 }
                 offset += blocks.len();
                 for block in blocks {
-                    match block_on(client.add_block(block)) {
+                    match block_on(client.add_block_unchecked(block)) {
                         Ok(()) => {}
                         Err(e) if e.to_string().contains("already exists") => {}
                         Err(e) => panic!("sync refused a block: {}", e),
@@ -2529,7 +2618,7 @@ mod tests {
             for number in 1..=40 {
                 let block = block_with_work(vec![*hashes.last().unwrap()], number, 1, vec![]);
                 hashes.push(block.hash);
-                block_on(chain.add_block(block)).unwrap();
+                block_on(chain.add_block_unchecked(block)).unwrap();
             }
             let locator = chain.sync_locator();
             let newest_first: Vec<Hash> = hashes.iter().rev().copied().collect();
@@ -2561,7 +2650,7 @@ mod tests {
                 };
                 let block = block_with_work(vec![parent], number, 1, txs);
                 parent = block.hash;
-                block_on(server.add_block(block)).unwrap();
+                block_on(server.add_block_unchecked(block)).unwrap();
             }
             let mut client = test_chain(None, &genesis);
             client.set_balance(alice, 10 * FEE).unwrap();
@@ -2586,10 +2675,10 @@ mod tests {
 
             let mut server = test_chain(None, &genesis);
             for block in [&b1, &b2, &a1, &merge] {
-                block_on(server.add_block(block.clone())).unwrap();
+                block_on(server.add_block_unchecked(block.clone())).unwrap();
             }
             let mut client = test_chain(None, &genesis);
-            block_on(client.add_block(a1.clone())).unwrap();
+            block_on(client.add_block_unchecked(a1.clone())).unwrap();
             assert_eq!(client.applied_blocks(), &[genesis.hash, a1.hash]);
             // The peer's tip is unknown here and claims more work.
             let (peer_tip, peer_work) = server.sync_tip().unwrap();
@@ -2622,7 +2711,7 @@ mod tests {
             {
                 let mut chain = test_chain(Some(dir.path()), &genesis);
                 chain.set_balance(alice, 10 * FEE).unwrap();
-                block_on(chain.add_block(a1.clone())).unwrap();
+                block_on(chain.add_block_unchecked(a1.clone())).unwrap();
                 // The crash: a2 is stored, its state never applied.
                 BlockStore::new(&chain.database().unwrap())
                     .put(&a2)
@@ -2659,8 +2748,8 @@ mod tests {
             let (applied, balance) = {
                 let mut chain = test_chain(Some(dir.path()), &genesis);
                 chain.set_balance(alice, 10 * FEE).unwrap();
-                block_on(chain.add_block(a1.clone())).unwrap();
-                block_on(chain.add_block(side.clone())).unwrap();
+                block_on(chain.add_block_unchecked(a1.clone())).unwrap();
+                block_on(chain.add_block_unchecked(side.clone())).unwrap();
                 (chain.applied_blocks().to_vec(), chain.get_balance(RECEIVER))
             };
             assert_eq!(applied, vec![genesis.hash, a1.hash]);
@@ -2675,7 +2764,7 @@ mod tests {
 
             // A heavier block on the side block: a1 is undone from its stored record.
             let heavy = block_with_work(vec![side.hash], 2, 100, vec![]);
-            block_on(chain.add_block(heavy.clone())).unwrap();
+            block_on(chain.add_block_unchecked(heavy.clone())).unwrap();
             assert_eq!(
                 chain.applied_blocks(),
                 &[genesis.hash, side.hash, heavy.hash]
@@ -2704,8 +2793,8 @@ mod tests {
             {
                 let mut chain = test_chain(Some(dir.path()), &genesis);
                 chain.set_balance(alice, 10 * FEE).unwrap();
-                block_on(chain.add_block(a1.clone())).unwrap();
-                block_on(chain.add_block(side.clone())).unwrap();
+                block_on(chain.add_block_unchecked(a1.clone())).unwrap();
+                block_on(chain.add_block_unchecked(side.clone())).unwrap();
                 assert!(chain.has_blocks_in_storage());
                 assert_eq!(chain.transaction_count(), 1);
                 let db = chain.database().unwrap();
@@ -2734,7 +2823,7 @@ mod tests {
             chain.set_ghostdag(Arc::new(tokio::sync::RwLock::new(ghostdag)));
 
             let a1 = block_on_top(genesis.hash, 1, vec![]);
-            block_on(chain.add_block(a1.clone())).unwrap();
+            block_on(chain.add_block_unchecked(a1.clone())).unwrap();
             let db = chain.database().unwrap();
             let store = BlockStore::new(&db);
             assert!(store.get(&a1.hash).unwrap().is_some());
@@ -2758,7 +2847,7 @@ mod tests {
                 creation_code(&STORE_THEN_REVERT),
             );
             let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
-            block_on(chain.add_block(block1.clone())).unwrap();
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
             let receipt = chain.get_tx_receipt(&deploy.hash).unwrap();
             assert!(receipt.success);
             let contract = Address(receipt.contract_address.unwrap());
@@ -2771,7 +2860,7 @@ mod tests {
             // The call sends 5 along and reverts after writing to storage.
             let call = evm_transaction(&ALICE, contract, 5, 1, vec![0u8; 4]);
             let block2 = block_on_top(block1.hash, 2, vec![call.clone()]);
-            block_on(chain.add_block(block2.clone())).unwrap();
+            block_on(chain.add_block_unchecked(block2.clone())).unwrap();
 
             let receipt = chain.get_tx_receipt(&call.hash).unwrap();
             assert!(!receipt.success);
@@ -2786,7 +2875,7 @@ mod tests {
             // The chain goes on: the next nonce is accepted.
             let next = transfer(&ALICE, RECEIVER, 100, 2);
             let block3 = block_on_top(block2.hash, 3, vec![next]);
-            block_on(chain.add_block(block3)).unwrap();
+            block_on(chain.add_block_unchecked(block3)).unwrap();
             assert_eq!(chain.get_balance(RECEIVER), 100);
         }
 
@@ -2806,7 +2895,7 @@ mod tests {
 
             let deploy = evm_transaction(&ALICE, Address::zero(), 0, 0, creation_code(&COUNTER));
             let block1 = block_on_top(genesis.hash, 1, vec![deploy]);
-            block_on(chain.add_block(block1.clone())).unwrap();
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
             let balance_before = chain.get_balance(alice);
 
             // Enough gas to start the call, not enough to read and write the slot.
@@ -2814,7 +2903,7 @@ mod tests {
                 .with_chain_id(11567)
                 .sign(&ALICE);
             let block2 = block_on_top(block1.hash, 2, vec![call.clone()]);
-            block_on(chain.add_block(block2)).unwrap();
+            block_on(chain.add_block_unchecked(block2)).unwrap();
 
             let receipt = chain.get_tx_receipt(&call.hash).unwrap();
             assert!(!receipt.success);
@@ -2852,7 +2941,7 @@ mod tests {
                 transfer(&CAROL, RECEIVER, 5, 1),
             ];
             let block = block_on_top(genesis.hash, 1, txs.clone());
-            block_on(chain.add_block(block)).unwrap();
+            block_on(chain.add_block_unchecked(block)).unwrap();
 
             for tx in &txs {
                 assert!(chain.get_tx_receipt(&tx.hash).unwrap().success);
@@ -2888,7 +2977,7 @@ mod tests {
                 evm_transaction(&ALICE, counter, 3, 2, vec![0u8; 4]),
             ];
             let block = block_on_top(genesis.hash, 1, txs.clone());
-            block_on(chain.add_block(block.clone())).unwrap();
+            block_on(chain.add_block_unchecked(block.clone())).unwrap();
             let after = snapshot(&chain, &watched);
             assert_ne!(after, before);
             assert_eq!(slot_0(&chain, counter), Some(word(1)));
@@ -2931,7 +3020,7 @@ mod tests {
             // Blocks are undone newest first: once a later block has written over
             // this block's values, undoing it is refused and changes nothing.
             let later = block_on_top(block.hash, 2, vec![transfer(&ALICE, RECEIVER, 1, 3)]);
-            block_on(chain.add_block(later.clone())).unwrap();
+            block_on(chain.add_block_unchecked(later.clone())).unwrap();
             let with_later = snapshot(&chain, &watched);
             assert!(block_on(chain.undo_block(&block.hash)).is_err());
             assert_eq!(snapshot(&chain, &watched), with_later);
@@ -2973,7 +3062,7 @@ mod tests {
                 evm_transaction(&ALICE, counter, 0, 2, vec![0u8; 4]),
             ];
             let block = seal(&miner_node, block_on_top(genesis.hash, 1, txs.clone()));
-            block_on(miner_node.add_block(block.clone())).unwrap();
+            block_on(miner_node.add_block_unchecked(block.clone())).unwrap();
             assert!(block_on(peer_node.add_block_for_sync(block.clone())).unwrap());
 
             let watched = [alice, RECEIVER, COINBASE, counter];
@@ -3032,7 +3121,7 @@ mod tests {
                     1,
                 );
 
-            block_on(chain.add_block(block_on_top(genesis.hash, 1, vec![]))).unwrap();
+            block_on(chain.add_block_unchecked(block_on_top(genesis.hash, 1, vec![]))).unwrap();
 
             assert_eq!(chain.get_balance(bob), 1_000);
             assert_eq!(chain.get_nonce(bob), 0);
@@ -3179,7 +3268,7 @@ mod tests {
             let commitment = Hash([0xc1u8; 32]);
 
             let empty = block_on_top(genesis.hash, 1, vec![]);
-            block_on(chain.add_block(empty.clone())).unwrap();
+            block_on(chain.add_block_unchecked(empty.clone())).unwrap();
             let block = block_on_top(empty.hash, 2, vec![pool_deposit(&ALICE, commitment, 0)]);
             let undo = accept_block(&mut chain, &block);
 

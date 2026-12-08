@@ -2977,65 +2977,52 @@ async fn process_blocks(
             );
         }
 
-        // Finding 5: Verify PoW hash BEFORE acquiring the blockchain write lock.
-        // Argon2d (Stream B) and Blake3 run in a blocking thread with no locks held,
-        // so Stream A/sync can proceed concurrently. The write lock is then held only
-        // for state-mutation (~1-2ms), not the full ~10ms it held before.
-        let pow_hash_valid = if block.header.block_number > 0 {
-            let verify_block = block.clone();
-            // A Stream B block waits for a pool permit here, not in a blocked thread.
-            let permit = match block.header.stream_type {
-                StreamType::StreamB => Some(pow::stream_b_pool().permit().await),
-                _ => None,
-            };
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let tx_hashes: Vec<Hash> =
-                    verify_block.transactions.iter().map(|tx| tx.hash).collect();
-                let transactions_root = pow::calculate_transactions_root(&tx_hashes);
-                let calculated_hash = match verify_block.header.stream_type {
-                    StreamType::StreamA => {
-                        pow::hash_blake3(&verify_block.header, &transactions_root)
-                    }
-                    StreamType::StreamB => {
-                        pow::hash_argon2d(&verify_block.header, &transactions_root)
-                    }
-                    _ => verify_block.calculate_hash(),
-                };
-                verify_block.hash == calculated_hash
-            })
-            .await
-            .unwrap_or(false)
-        } else {
-            true // Genesis block — skip hash check
+        // Finding 5 + L-1: run the peer pre-check (limits, difficulty floor, miner
+        // signature, transaction hashes, block hash) BEFORE taking the blockchain write
+        // lock, in a blocking thread, so Stream A and sync go on meanwhile. The lock is
+        // then held only for the checks that need the parents and for state changes.
+        let verify_block = block.clone();
+        // A Stream B block waits for a pool permit here, not in a blocked thread.
+        let permit = match block.header.stream_type {
+            StreamType::StreamB => Some(pow::stream_b_pool().permit().await),
+            _ => None,
         };
+        let checked = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Blockchain::check_block(verify_block).map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
 
-        if !pow_hash_valid {
-            error!(
-                "MiningManager: Block #{} stream {:?} failed PoW hash verification — discarding",
-                block_number, stream_type
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(reason) => {
+                error!(
+                "MiningManager: Block #{} stream {:?} failed the block pre-check ({}), discarding",
+                block_number, stream_type, reason
             );
-            return_to_pool(
-                block.transactions.iter(),
-                stream_type,
-                &shard_manager,
-                &stream_pools,
-                &pool_tx_hashes,
-            )
-            .await;
-            {
-                let mut in_flight = in_flight_txs.write().await;
-                for tx in &block.transactions {
-                    in_flight.remove(&tx.hash);
+                return_to_pool(
+                    block.transactions.iter(),
+                    stream_type,
+                    &shard_manager,
+                    &stream_pools,
+                    &pool_tx_hashes,
+                )
+                .await;
+                {
+                    let mut in_flight = in_flight_txs.write().await;
+                    for tx in &block.transactions {
+                        in_flight.remove(&tx.hash);
+                    }
                 }
+                continue;
             }
-            continue;
-        }
+        };
 
         // Add block to blockchain - CRITICAL: minimize lock hold time
         let block_added = {
             let mut blockchain = blockchain.write().await;
-            let add_result = blockchain.add_block_pre_verified(block.clone()).await;
+            let add_result = blockchain.add_block_pre_verified(checked).await;
 
             if add_result.is_ok() {
                 true
@@ -3568,7 +3555,7 @@ mod block_processor_tests {
         );
         let genesis_hash = genesis.hash;
         let mut chain = Blockchain::new();
-        chain.add_block(genesis).await.unwrap();
+        chain.add_block_unchecked(genesis).await.unwrap();
         for (account, balance) in balances {
             chain.set_balance(account.address(), *balance).unwrap();
         }
@@ -3614,23 +3601,46 @@ mod block_processor_tests {
         txs
     }
 
-    /// Hand a Stream A block to the block processor the way a stream loop does. The
-    /// parent must be in the chain: the header commits the work that follows from it.
+    /// Hand a Stream A block to the block processor the way a stream loop does: the
+    /// consensus difficulty and base fee for its parent, the work that follows, a
+    /// nonce that meets the difficulty and the manager's signature. The processor
+    /// runs the peer checks on it (L-1). The parent must be in the chain.
     async fn submit(
         manager: &MiningManager,
         parent: Hash,
         number: u64,
         txs: Vec<Transaction>,
     ) -> Block {
-        let mut header =
-            BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, 1_000_000_000);
-        header.cumulative_work = manager
-            .blockchain
-            .read()
-            .await
-            .expected_cumulative_work(&[parent], StreamType::StreamA, 4)
-            .expect("parent known");
-        let block = Block::new(header, txs);
+        let stream = StreamType::StreamA;
+        let mut header = {
+            let chain = manager.blockchain.read().await;
+            let difficulty = chain
+                .expected_difficulty(&[parent], stream)
+                .expect("parent known");
+            let base_fee = chain
+                .expected_base_fee(&[parent], stream)
+                .expect("parent known");
+            let mut header = BlockHeader::new(vec![parent], number, stream, difficulty, base_fee);
+            header.cumulative_work = chain
+                .expected_cumulative_work(&[parent], stream, difficulty)
+                .expect("parent known");
+            header
+        };
+        let keypair = manager
+            .dilithium_keypair
+            .as_ref()
+            .expect("the manager signs its blocks");
+        header.miner_key_hash = BlockHeader::miner_key_hash_for(keypair.public_key());
+        let mut block = Block::new(header, txs);
+        while !pow::meets_difficulty(&block.hash, block.header.difficulty) {
+            block.header.nonce += 1;
+            block.hash = block.calculate_hash();
+        }
+        block.header.pq_signature = Some(
+            keypair
+                .sign(&block.header.calculate_signing_hash())
+                .expect("ML-DSA signing"),
+        );
         manager
             .block_sender
             .send(BlockSubmission {
@@ -3737,12 +3747,12 @@ mod block_processor_tests {
         {
             let mut chain = blockchain.write().await;
             let a1 = block(&chain, vec![genesis], 1, 10, vec![tx.clone()]);
-            chain.add_block(a1).await.unwrap();
+            chain.add_block_unchecked(a1).await.unwrap();
             let b1 = block(&chain, vec![genesis], 1, 5, vec![]);
             let b1_hash = b1.hash;
-            chain.add_block(b1).await.unwrap();
+            chain.add_block_unchecked(b1).await.unwrap();
             let b2 = block(&chain, vec![b1_hash], 2, 20, vec![]);
-            chain.add_block(b2).await.unwrap();
+            chain.add_block_unchecked(b2).await.unwrap();
             // The heavier b-branch replaced a1: the transfer is undone.
             assert_eq!(chain.get_nonce(sender.address()), 0);
         }
