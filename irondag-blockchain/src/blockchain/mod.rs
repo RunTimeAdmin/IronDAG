@@ -2112,7 +2112,7 @@ impl Blockchain {
 
     /// Verify transaction root (Merkle root) of the block
     /// Ensures transactions haven't been tampered with
-    fn verify_tx_root(&self, block: &Block) -> Result<(), BlockValidationError> {
+    fn verify_tx_root(block: &Block) -> Result<(), BlockValidationError> {
         // Compute the transaction root from the block's transactions
         let tx_hashes: Vec<crate::types::Hash> =
             block.transactions.iter().map(|tx| tx.hash).collect();
@@ -2259,7 +2259,7 @@ impl Blockchain {
     }
 
     /// Validate block size and transaction count limits
-    fn validate_block_limits(&self, block: &Block) -> Result<(), BlockValidationError> {
+    fn validate_block_limits(block: &Block) -> Result<(), BlockValidationError> {
         // Check transaction count
         if block.transactions.len() > MAX_TRANSACTIONS_PER_BLOCK {
             warn!(
@@ -2303,11 +2303,49 @@ impl Blockchain {
         Ok(())
     }
 
+    /// The checks a block from a peer must pass before it is stored as an orphan
+    /// (H-1). None of them needs the block's parents: limits, a known stream, a
+    /// difficulty at or above the stream's floor, the declared hash recomputed, that
+    /// hash meeting the declared difficulty, and the miner's signature. Cheapest
+    /// first. Recomputing a Stream B hash takes about 10 ms, so callers run this on
+    /// a blocking thread, not while holding the chain.
+    pub fn precheck_orphan(block: &Block) -> Result<(), BlockValidationError> {
+        // An orphan has parents by definition; genesis is never one.
+        if block.header.parent_hashes.is_empty() {
+            return Err(BlockValidationError::NoParents);
+        }
+        if block.header.parent_hashes.len() > MAX_PARENT_HASHES {
+            return Err(BlockValidationError::TooManyParentHashes {
+                count: block.header.parent_hashes.len(),
+                max: MAX_PARENT_HASHES,
+            });
+        }
+        if block.header.stream_type == StreamType::StreamC {
+            return Err(BlockValidationError::UnsupportedStream);
+        }
+        Self::validate_block_limits(block)?;
+        // The consensus difficulty is never below the floor, whatever the ancestry.
+        let floor = crate::pow::initial_difficulty(block.header.stream_type);
+        if block.header.difficulty < floor {
+            return Err(BlockValidationError::UnexpectedDifficulty {
+                declared: block.header.difficulty,
+                expected: floor,
+            });
+        }
+        Self::verify_tx_root(block)?;
+        if !crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
+            return Err(BlockValidationError::InsufficientProofOfWork {
+                difficulty: block.header.difficulty,
+            });
+        }
+        Self::validate_pq_signature(block)
+    }
+
     /// Run all enhanced validations on a block
     /// This is called for blocks received from P2P (not self-mined)
     fn validate_block_enhanced(&self, block: &Block) -> Result<(), BlockValidationError> {
         // 1. Validate block limits (size, tx count)
-        self.validate_block_limits(block)?;
+        Self::validate_block_limits(block)?;
 
         // 2. Validate timestamp
         self.validate_block_timestamp(block)?;
@@ -2325,7 +2363,7 @@ impl Blockchain {
         self.check_duplicate_transactions(block)?;
 
         // 6. Verify transaction root (via block hash recomputation)
-        self.verify_tx_root(block)?;
+        Self::verify_tx_root(block)?;
 
         // 7. Proof of work on the (now verified) block hash
         self.validate_proof_of_work(block)?;
@@ -2350,7 +2388,7 @@ impl Blockchain {
         }
 
         // 8. Miner's post-quantum signature over the header (mandatory)
-        self.validate_pq_signature(block)?;
+        Self::validate_pq_signature(block)?;
 
         Ok(())
     }
@@ -2634,7 +2672,7 @@ impl Blockchain {
     /// verify, and its key must hash to the `miner_key_hash` the header commits to.
     /// Other schemes are refused by name, so a scheme added for transactions is never
     /// accepted in headers by accident.
-    fn validate_pq_signature(&self, block: &Block) -> Result<(), BlockValidationError> {
+    fn validate_pq_signature(block: &Block) -> Result<(), BlockValidationError> {
         if block.header.block_number == 0 {
             return Ok(());
         }
