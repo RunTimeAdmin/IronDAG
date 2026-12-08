@@ -70,7 +70,7 @@ Two independent proof-of-work streams reference each other's blocks as parents, 
 
 Since Fork 1 (6 December 2026), a node follows the branch with the most total work behind it, counting the whole past, not just the selected chain.
 
-- A block's own work is its difficulty times its stream's weight: 1 for Stream A, 22,000 for Stream B. On a CPU one Argon2d hash costs about 110,000 Blake3 hashes; the weight divides that by 5, the high end of published GPU gains on Argon2, so it reflects what a well-equipped attacker pays rather than an honest CPU.
+- A block's own work is its difficulty times its stream's weight: 1 for Stream A, 1,000,000 for Stream B. On a CPU one Argon2d hash costs about 110,000 Blake3 hashes. GPUs gain far more on Blake3 than on Argon2d, so on the hardware an attacker would use one Argon2d hash costs about 0.8 to 5 million Blake3 hashes; the weight is set from that, not from the honest CPU.
 - Each block header commits to its cumulative work. Every node recomputes it before accepting the block and refuses a mismatch.
 - A merge set is limited to 100 blocks and a merge depth of 200 block numbers.
 - Design, measurements and open questions: [docs/D3C_FORK_CHOICE_REVIEW.md](docs/D3C_FORK_CHOICE_REVIEW.md).
