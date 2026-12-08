@@ -3576,12 +3576,17 @@ impl RpcServer {
         self.rpc_errors_total.load(Ordering::Relaxed)
     }
 
-    /// Start BraidCore mining via RPC
+    /// Start BraidCore mining via RPC, with the streams the node mined before (a
+    /// single-stream node stays on Stream A). Does nothing while mining runs.
     async fn irondag_start_mining(&self, _params: Option<Value>) -> Result<Value, JsonRpcError> {
         if let Some(mining_mgr) = &self.mining_manager {
-            mining_mgr.start_mining().await;
+            let status = if mining_mgr.resume_mining().await {
+                "started"
+            } else {
+                "already_running"
+            };
             Ok(json!({
-                "status": "started",
+                "status": status,
             }))
         } else {
             Err(JsonRpcError {
@@ -10257,6 +10262,31 @@ mod tests {
         // When no auth is configured, verification should pass
         assert!(server.verify_api_key(&request, None));
         assert!(server.verify_api_key(&request, Some("any_key")));
+    }
+
+    /// irondag_startMining on a node that is already mining keeps its one set of
+    /// mining loops and its streams (a single-stream node gets no Stream B).
+    #[tokio::test]
+    async fn test_start_mining_while_mining_is_a_no_op() {
+        use crate::mining::mining_start_tests::{idle_manager, wait_for_tasks};
+        let manager = Arc::new(idle_manager());
+        manager.start_mining_single_stream().await;
+        let mut server = RpcServer::without_auth(create_test_blockchain());
+        server.set_mining_manager(manager.clone());
+
+        let reply = server.irondag_start_mining(None).await.unwrap();
+        assert_eq!(reply["status"], "already_running");
+        // Stream A and its pruner only.
+        assert_eq!(manager.running_mining_tasks(), 2);
+
+        server.irondag_stop_mining(None).await.unwrap();
+        wait_for_tasks(&manager, 0).await;
+        let reply = server.irondag_start_mining(None).await.unwrap();
+        assert_eq!(reply["status"], "started");
+        assert_eq!(manager.running_mining_tasks(), 2);
+
+        manager.stop_mining().await;
+        wait_for_tasks(&manager, 0).await;
     }
 
     /// D3b-4: state is derived from executing blocks, so a snapshot is not written

@@ -511,6 +511,22 @@ impl Default for ParentHashCoordinator {
 /// then failed, so the node does not mine its own branch before the retry.
 pub const SYNC_RETRY_HOLD: Duration = Duration::from_secs(30);
 
+/// Counts a mining loop as running from its spawn until the guard is dropped.
+struct MiningTaskGuard(Arc<AtomicUsize>);
+
+impl MiningTaskGuard {
+    fn new(tasks: &Arc<AtomicUsize>) -> Self {
+        tasks.fetch_add(1, Ordering::AcqRel);
+        Self(tasks.clone())
+    }
+}
+
+impl Drop for MiningTaskGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// How long a node with configured peers waits before mining, to connect and
 /// find out whether it is behind. Short, so a dead peer barely delays mining.
 pub const STARTUP_SYNC_HOLD: Duration = Duration::from_secs(10);
@@ -596,6 +612,12 @@ pub struct MiningManager {
     parent_coordinator: Arc<ParentHashCoordinator>,
     miner_address: Address, // Address that receives block rewards
     is_mining: Arc<RwLock<bool>>,
+    // Bumped by every start that goes ahead. Its loops keep the value they were
+    // started with and exit once it changes, so a stop followed by a start leaves
+    // one set of loops, not the old set running beside the new one.
+    mining_generation: Arc<AtomicU64>,
+    // Mining loops (stream and pruning tasks) running now.
+    mining_tasks: Arc<AtomicUsize>,
     shard_manager: Option<Arc<ShardManager>>, // Optional shard manager
     local_shard_id: Option<usize>, // Shard ID this node is assigned to (when sharding enabled)
     fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>, // Fairness metrics
@@ -748,6 +770,8 @@ impl MiningManager {
             parent_coordinator,
             miner_address,
             is_mining: Arc::new(RwLock::new(false)),
+            mining_generation: Arc::new(AtomicU64::new(0)),
+            mining_tasks: Arc::new(AtomicUsize::new(0)),
             shard_manager: None,
             local_shard_id: None, // No sharding
             fairness_analyzer: Arc::new(
@@ -903,6 +927,8 @@ impl MiningManager {
             parent_coordinator,
             miner_address,
             is_mining: Arc::new(RwLock::new(false)),
+            mining_generation: Arc::new(AtomicU64::new(0)),
+            mining_tasks: Arc::new(AtomicUsize::new(0)),
             shard_manager: None,
             local_shard_id: None, // No sharding
             fairness_analyzer: Arc::new(
@@ -1047,6 +1073,8 @@ impl MiningManager {
             parent_coordinator,
             miner_address,
             is_mining: Arc::new(RwLock::new(false)),
+            mining_generation: Arc::new(AtomicU64::new(0)),
+            mining_tasks: Arc::new(AtomicUsize::new(0)),
             shard_manager: Some(shard_manager),
             local_shard_id: Some(local_shard_id),
             fairness_analyzer: Arc::new(
@@ -1157,6 +1185,8 @@ impl MiningManager {
             parent_coordinator: self.parent_coordinator.clone(),
             miner_address: self.miner_address,
             is_mining: self.is_mining.clone(),
+            mining_generation: self.mining_generation.clone(),
+            mining_tasks: self.mining_tasks.clone(),
             shard_manager: self.shard_manager.clone(),
             local_shard_id: self.local_shard_id,
             fairness_analyzer: self.fairness_analyzer.clone(),
@@ -1826,17 +1856,41 @@ impl MiningManager {
     pub async fn start_mining_single_stream(&self) {
         info!("Starting single-stream mining (Stream A only)");
         info!("This mode reduces CPU usage by ~66%");
-        // Task 50: Enable single-stream mode for TX distribution
-        self.single_stream_mode.store(true, Ordering::Release);
-        self.start_mining_streams(true, false).await;
+        // Task 50: Enable single-stream mode for TX distribution. Only when this
+        // start goes ahead: a node already mining both streams keeps routing to both.
+        if self.start_mining_streams(true, false).await {
+            self.single_stream_mode.store(true, Ordering::Release);
+        }
+    }
+
+    /// Start mining again after `stop_mining`, with the streams this node mined
+    /// before: a single-stream node stays on Stream A. A node that never mined
+    /// starts both streams. Does nothing while mining runs.
+    pub async fn resume_mining(&self) -> bool {
+        let streams = self.mining_streams.load(Ordering::Acquire);
+        self.start_mining_streams(streams & 0b01 != 0, streams & 0b10 != 0)
+            .await
     }
 
     /// Start mining specific streams
     /// stream_a: ASIC mining (Blake3, 10s blocks, 50 IDAG reward)
     /// stream_b: CPU mining (Argon2d, 5s blocks, 25 IDAG reward); GPU planned
     /// New transactions go only to the pools of the streams started here.
-    pub async fn start_mining_streams(&self, stream_a: bool, stream_b: bool) {
-        *self.is_mining.write().await = true;
+    ///
+    /// One set of mining loops runs at a time: while mining is on this does
+    /// nothing and returns false. It returns true when it started the loops.
+    pub async fn start_mining_streams(&self, stream_a: bool, stream_b: bool) -> bool {
+        // Checked and set under one lock, so two starts at once cannot both go ahead.
+        let generation = {
+            let mut is_mining = self.is_mining.write().await;
+            if *is_mining {
+                info!("Mining is already running; start ignored");
+                return false;
+            }
+            *is_mining = true;
+            // Loops of an earlier start that have not yet seen its stop exit on this.
+            self.mining_generation.fetch_add(1, Ordering::AcqRel) + 1
+        };
         self.mining_streams.store(
             u8::from(stream_a) | (u8::from(stream_b) << 1),
             Ordering::Release,
@@ -1845,8 +1899,10 @@ impl MiningManager {
         // Clone the MiningManager for each enabled stream
         if stream_a {
             let self_a = self.clone_for_mining();
+            let running = MiningTaskGuard::new(&self.mining_tasks);
             tokio::spawn(async move {
-                self_a.mine_stream_a().await;
+                let _running = running;
+                self_a.mine_stream_a(generation).await;
             });
         } else {
             warn!("Stream A disabled");
@@ -1854,8 +1910,10 @@ impl MiningManager {
 
         if stream_b {
             let self_b = self.clone_for_mining();
+            let running = MiningTaskGuard::new(&self.mining_tasks);
             tokio::spawn(async move {
-                self_b.mine_stream_b().await;
+                let _running = running;
+                self_b.mine_stream_b(generation).await;
             });
         } else {
             warn!("Stream B disabled");
@@ -1864,19 +1922,24 @@ impl MiningManager {
         // Spawn background pruning task
         let blockchain_prune = self.blockchain.clone();
         let is_mining_prune = self.is_mining.clone();
+        let generation_prune = self.mining_generation.clone();
         let prune_interval = self.prune_interval_secs;
         let keep_red = self.keep_red_blocks;
         let batch_size = self.prune_batch_size;
+        let running = MiningTaskGuard::new(&self.mining_tasks);
 
         tokio::spawn(async move {
+            let _running = running;
             let mut interval = tokio::time::interval(Duration::from_secs(prune_interval));
             let mut last_pruned_height: u64 = 0;
 
             loop {
                 interval.tick().await;
 
-                // Check if mining is still active
-                if !*is_mining_prune.read().await {
+                // Check if mining is still active, and still this start's
+                if !*is_mining_prune.read().await
+                    || generation_prune.load(Ordering::Acquire) != generation
+                {
                     break;
                 }
 
@@ -1979,6 +2042,19 @@ impl MiningManager {
             "Background pruning task started (interval: {}s, keep_red_blocks: {}, batch_size: {})",
             prune_interval, keep_red, batch_size
         );
+        true
+    }
+
+    /// Whether the loops of start `generation` should keep running: mining is on
+    /// and no later start has replaced them.
+    async fn still_mining(&self, generation: u64) -> bool {
+        *self.is_mining.read().await && self.mining_generation.load(Ordering::Acquire) == generation
+    }
+
+    /// Mining loops (stream and pruning tasks) running now.
+    #[cfg(test)]
+    pub(crate) fn running_mining_tasks(&self) -> usize {
+        self.mining_tasks.load(Ordering::Acquire)
     }
 
     /// Stop mining
@@ -2035,12 +2111,12 @@ impl MiningManager {
 
     /// Mine Stream A blocks (ASIC, 10s blocks, 10,000 txs, 50 IDAG reward)
     /// ACTUAL PROOF-OF-WORK IMPLEMENTATION (not timer-based)
-    async fn mine_stream_a(&self) {
+    async fn mine_stream_a(&self, generation: u64) {
         debug!("Stream A: Starting mining loop");
         // Stagger startup to avoid lock contention
         sleep(Duration::from_millis(100)).await;
 
-        while *self.is_mining.read().await {
+        while self.still_mining(generation).await {
             // BPR-004: Check for shutdown signal
             if self.shutdown_token.load(Ordering::Relaxed) {
                 info!("Mining stream A shutting down gracefully");
@@ -2479,12 +2555,12 @@ impl MiningManager {
 
     /// Mine Stream B blocks (CPU, 1s blocks, 5,000 txs, 25 IDAG reward) — GPU via OpenCL planned
     /// ACTUAL PROOF-OF-WORK IMPLEMENTATION (not timer-based)
-    async fn mine_stream_b(&self) {
+    async fn mine_stream_b(&self, generation: u64) {
         debug!("Stream B: Starting mining loop");
         // Stagger startup to avoid lock contention
         sleep(Duration::from_millis(200)).await;
 
-        while *self.is_mining.read().await {
+        while self.still_mining(generation).await {
             // BPR-004: Check for shutdown signal
             if self.shutdown_token.load(Ordering::Relaxed) {
                 info!("Mining stream B shutting down gracefully");
@@ -4161,5 +4237,85 @@ mod fee_order_tests {
         let mut left: Vec<u128> = pool.iter().map(|p| p.tx.fee).collect();
         left.sort_unstable();
         assert_eq!(left, vec![1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mining_start_tests {
+    use super::*;
+
+    /// A manager whose chain is not ready, so its mining loops wait without mining.
+    pub(crate) fn idle_manager() -> MiningManager {
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        let mut manager = MiningManager::new(chain, Address([7u8; 20]));
+        // A pruner sees a stop on its next tick; a short interval makes that soon.
+        manager.set_pruning_config(1, true, 100);
+        manager
+    }
+
+    /// Waits up to 10 s for the running mining loops to settle at `expected`.
+    pub(crate) async fn wait_for_tasks(manager: &MiningManager, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.running_mining_tasks() != expected && Instant::now() < deadline {
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(manager.running_mining_tasks(), expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_starts_at_once_run_one_set_of_loops() {
+        let manager = Arc::new(idle_manager());
+        let start = |m: Arc<MiningManager>| tokio::spawn(async move { m.start_mining().await });
+        let (one, two) = tokio::join!(start(manager.clone()), start(manager.clone()));
+        one.unwrap();
+        two.unwrap();
+        // Stream A, Stream B and the pruner, once.
+        assert_eq!(manager.running_mining_tasks(), 3);
+
+        manager.stop_mining().await;
+        wait_for_tasks(&manager, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_start_while_mining_does_nothing() {
+        let manager = idle_manager();
+        assert!(manager.start_mining_streams(true, false).await);
+        assert!(!manager.start_mining_streams(true, true).await);
+        // Stream A and the pruner: no second set, and Stream B stays off.
+        assert_eq!(manager.running_mining_tasks(), 2);
+        assert_eq!(manager.mining_streams.load(Ordering::Acquire), 0b01);
+
+        manager.stop_mining().await;
+        wait_for_tasks(&manager, 0).await;
+    }
+
+    #[tokio::test]
+    async fn stop_then_start_leaves_one_set_of_loops() {
+        let manager = idle_manager();
+        assert!(manager.start_mining_streams(true, true).await);
+        manager.stop_mining().await;
+        // At once, before the first loops have looked at the flag again. They used
+        // to see mining on and keep running beside the new set.
+        assert!(manager.start_mining_streams(true, true).await);
+        wait_for_tasks(&manager, 3).await;
+        // Longer than the loops take to check again: still one set.
+        sleep(Duration::from_millis(1500)).await;
+        assert_eq!(manager.running_mining_tasks(), 3);
+
+        manager.stop_mining().await;
+        wait_for_tasks(&manager, 0).await;
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_a_single_stream_node_on_stream_a() {
+        let manager = idle_manager();
+        manager.start_mining_single_stream().await;
+        manager.stop_mining().await;
+        assert!(manager.resume_mining().await);
+        assert_eq!(manager.mining_streams.load(Ordering::Acquire), 0b01);
+        wait_for_tasks(&manager, 2).await;
+
+        manager.stop_mining().await;
+        wait_for_tasks(&manager, 0).await;
     }
 }
