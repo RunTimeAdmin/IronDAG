@@ -4245,6 +4245,38 @@ async fn process_message_with_arc(
 }
 
 /// Process incoming network message
+/// Store a block whose parents are missing, if it passes the checks that need no
+/// parent (H-1, `Blockchain::precheck_orphan`, run on a blocking thread). Returns
+/// the parents to request, or None if the block was refused. A refused block's
+/// sender is penalized and its declared hash is forgotten, so the genuine block
+/// with that hash is still accepted later (L-4).
+async fn admit_orphan(
+    block: &Block,
+    from_addr: SocketAddr,
+    orphan_pool: &sync::OrphanPool,
+    block_seen: &RwLock<HashMap<Hash, Instant>>,
+    peer_scores: &RwLock<HashMap<SocketAddr, PeerScore>>,
+) -> Option<Vec<Hash>> {
+    let candidate = block.clone();
+    let checked = tokio::task::spawn_blocking(move || Blockchain::precheck_orphan(&candidate))
+        .await
+        .unwrap_or(Err(crate::error::BlockValidationError::UnsupportedStream));
+    if let Err(e) = checked {
+        warn!(
+            "Orphan block #{} from {} refused: {}",
+            block.header.block_number, from_addr, e
+        );
+        block_seen.write().await.remove(&block.hash);
+        penalize_peer(
+            &mut *peer_scores.write().await,
+            &from_addr,
+            PenaltyReason::InvalidBlock,
+        );
+        return None;
+    }
+    Some(orphan_pool.add_orphan(block.clone(), from_addr).await)
+}
+
 async fn process_message(
     message: NetworkMessage,
     blockchain: &Arc<RwLock<Blockchain>>,
@@ -4382,7 +4414,11 @@ async fn process_message(
                 // Not while holding the chain: the reply below waits on the
                 // peer's flow control, and a stalled peer would stall this node.
                 drop(bc);
-                let missing_parents = orphan_pool.add_orphan(block.clone()).await;
+                let Some(missing_parents) =
+                    admit_orphan(&block, from_addr, orphan_pool, block_seen, peer_scores).await
+                else {
+                    return Ok(());
+                };
                 if !missing_parents.is_empty() {
                     let request = NetworkMessage::RequestMissingParents {
                         hashes: missing_parents,
@@ -4445,7 +4481,7 @@ async fn process_message(
                         // New block added - check if this unblocks any orphans
                         let orphan_hashes = orphan_pool.get_orphan_hashes().await;
                         for orphan_hash in orphan_hashes {
-                            if let Some(orphan_block) =
+                            if let Some((orphan_block, _)) =
                                 orphan_pool.try_process_orphan(&orphan_hash).await
                             {
                                 let _ = bc.add_block_for_sync(orphan_block).await;
@@ -4559,7 +4595,12 @@ async fn process_message(
                     if is_orphan {
                         // Not while holding the chain (see the full-block case).
                         drop(bc);
-                        let missing_parents = orphan_pool.add_orphan(block.clone()).await;
+                        let Some(missing_parents) =
+                            admit_orphan(&block, from_addr, orphan_pool, block_seen, peer_scores)
+                                .await
+                        else {
+                            return Ok(());
+                        };
                         if !missing_parents.is_empty() {
                             let request = NetworkMessage::RequestMissingParents {
                                 hashes: missing_parents,
@@ -4597,7 +4638,7 @@ async fn process_message(
                                 // Check if this unblocks any orphans
                                 let orphan_hashes = orphan_pool.get_orphan_hashes().await;
                                 for orphan_hash in orphan_hashes {
-                                    if let Some(orphan_block) =
+                                    if let Some((orphan_block, _)) =
                                         orphan_pool.try_process_orphan(&orphan_hash).await
                                     {
                                         let _ = bc.add_block_for_sync(orphan_block).await;
@@ -4882,8 +4923,14 @@ async fn process_message(
                     }
                     Ok(Some(false)) => { /* duplicate */ }
                     Ok(None) => {
-                        orphan_pool.add_orphan(block.clone()).await;
-                        blocks_orphaned += 1;
+                        if admit_orphan(&block, from_addr, orphan_pool, block_seen, peer_scores)
+                            .await
+                            .is_some()
+                        {
+                            blocks_orphaned += 1;
+                        } else {
+                            blocks_failed += 1;
+                        }
                     }
                     Err(e) => {
                         warn!("Failed to add block #{}: {}", block.header.block_number, e);
@@ -4942,7 +4989,7 @@ async fn process_message(
 
                     let mut processed_any = false;
                     for orphan_hash in orphan_hashes {
-                        if let Some(orphan_block) =
+                        if let Some((orphan_block, orphan_peer)) =
                             orphan_pool.try_process_orphan(&orphan_hash).await
                         {
                             // Acquire lock only for this orphan block
@@ -4968,7 +5015,7 @@ async fn process_message(
                                 }
                                 Ok(Some(false)) | Ok(None) => { /* duplicate or no-op */ }
                                 Err(_) => {
-                                    orphan_pool.add_orphan(orphan_block).await;
+                                    orphan_pool.add_orphan(orphan_block, orphan_peer).await;
                                 }
                             }
 
@@ -7170,5 +7217,50 @@ mod tests {
             REQUIRED_CAPABILITIES,
             "LOCAL_CAPABILITIES must include all REQUIRED_CAPABILITIES"
         );
+    }
+}
+
+#[cfg(test)]
+mod orphan_admission_tests {
+    use super::*;
+    use crate::blockchain::BlockHeader;
+    use crate::types::StreamType;
+
+    /// H-1 roadmap check: 1,000 orphans that are oversized, carry no proof of work or
+    /// declare a hash they do not have are all refused. None is stored, none asks for
+    /// parents, each one's hash is forgotten and the sender is penalized.
+    #[tokio::test]
+    async fn invalid_orphans_are_not_stored() {
+        let pool = sync::OrphanPool::new(1000);
+        let block_seen = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(HashMap::new());
+        let from = SocketAddr::from(([10, 0, 0, 1], 9000));
+
+        for n in 0..1000u64 {
+            let difficulty = if n % 3 == 1 { 1 << 40 } else { 512 };
+            let header = BlockHeader::new(
+                vec![[7u8; 32].into()],
+                n + 1,
+                StreamType::StreamA,
+                difficulty,
+                1_000_000_000,
+            );
+            let mut tx = Transaction::new([1u8; 20], [2u8; 20], 1, 1, n);
+            if n % 3 == 0 {
+                tx.data = vec![0u8; crate::blockchain::MAX_BLOCK_SIZE];
+            }
+            let mut block = Block::new(header, vec![tx]);
+            if n % 3 == 2 {
+                block.hash.0[0] ^= 0xff;
+            }
+            block_seen.write().await.insert(block.hash, Instant::now());
+
+            let admitted = admit_orphan(&block, from, &pool, &block_seen, &peer_scores).await;
+            assert!(admitted.is_none(), "orphan {n} was admitted");
+            assert!(!block_seen.read().await.contains_key(&block.hash));
+        }
+        assert_eq!(pool.orphan_count().await, 0);
+        assert_eq!(pool.stored_bytes().await, 0);
+        assert!(peer_scores.read().await.contains_key(&from));
     }
 }

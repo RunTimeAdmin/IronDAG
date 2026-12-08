@@ -1234,7 +1234,6 @@ mod tests {
     /// MAX_BLOCK_SIZE bytes passes and one byte more is refused.
     #[test]
     fn test_block_size_limit_uses_the_serialized_size() {
-        let blockchain = Blockchain::new();
         let header = BlockHeader::new(
             vec![[1u8; 32].into()],
             1,
@@ -1249,11 +1248,11 @@ mod tests {
         tx.data = vec![0u8; MAX_BLOCK_SIZE - base];
         let at_limit = Block::new(header.clone(), vec![tx.clone()]);
         assert_eq!(bincode::serialize(&at_limit).unwrap().len(), MAX_BLOCK_SIZE);
-        assert!(blockchain.validate_block_limits(&at_limit).is_ok());
+        assert!(Blockchain::validate_block_limits(&at_limit).is_ok());
 
         tx.data.push(0);
         let over = Block::new(header, vec![tx]);
-        match blockchain.validate_block_limits(&over) {
+        match Blockchain::validate_block_limits(&over) {
             Err(BlockValidationError::BlockSizeExceeded { size, max }) => {
                 assert_eq!((size, max), (MAX_BLOCK_SIZE + 1, MAX_BLOCK_SIZE));
             }
@@ -1289,6 +1288,83 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(matches!(err, BlockValidationError::InvalidBlockHash { .. }));
+    }
+
+    /// H-1: a block is checked without its parents before it is stored as an orphan.
+    /// A mined and signed block passes; each broken field is refused by its check.
+    #[test]
+    fn test_precheck_orphan_refuses_blocks_that_fail_parentless_checks() {
+        let floor = crate::pow::initial_difficulty(StreamType::StreamA);
+        let header = |parents: Vec<crate::types::Hash>, stream, difficulty| {
+            BlockHeader::new(parents, 5, stream, difficulty, 1_000_000_000)
+        };
+        let parent: crate::types::Hash = [7u8; 32].into();
+        let good = mine_and_sign(Block::new(
+            header(vec![parent], StreamType::StreamA, floor),
+            vec![],
+        ));
+        assert_eq!(Blockchain::precheck_orphan(&good), Ok(()));
+
+        let check = |block: &Block| Blockchain::precheck_orphan(block).unwrap_err();
+
+        let mut bad_hash = good.clone();
+        bad_hash.hash.0[31] ^= 1;
+        assert!(matches!(
+            check(&bad_hash),
+            BlockValidationError::InvalidBlockHash { .. }
+        ));
+
+        let mut unsigned = good.clone();
+        unsigned.header.pq_signature = None;
+        assert!(matches!(
+            check(&unsigned),
+            BlockValidationError::InvalidMinerSignature(_)
+        ));
+
+        // Declared far above the floor but not mined: the hash cannot meet it.
+        let no_pow = Block::new(header(vec![parent], StreamType::StreamA, 1 << 40), vec![]);
+        assert!(matches!(
+            check(&no_pow),
+            BlockValidationError::InsufficientProofOfWork { .. }
+        ));
+
+        let below_floor = mine_and_sign(Block::new(
+            header(vec![parent], StreamType::StreamA, floor - 1),
+            vec![],
+        ));
+        assert!(matches!(
+            check(&below_floor),
+            BlockValidationError::UnexpectedDifficulty { .. }
+        ));
+
+        let stream_c = Block::new(header(vec![parent], StreamType::StreamC, floor), vec![]);
+        assert_eq!(check(&stream_c), BlockValidationError::UnsupportedStream);
+
+        let no_parents = Block::new(header(vec![], StreamType::StreamA, floor), vec![]);
+        assert_eq!(check(&no_parents), BlockValidationError::NoParents);
+
+        let many_parents = Block::new(
+            header(
+                (0..=crate::blockchain::MAX_PARENT_HASHES as u8)
+                    .map(|i| [i; 32].into())
+                    .collect(),
+                StreamType::StreamA,
+                floor,
+            ),
+            vec![],
+        );
+        assert!(matches!(
+            check(&many_parents),
+            BlockValidationError::TooManyParentHashes { .. }
+        ));
+
+        let mut tx = Transaction::new([1u8; 20], [2u8; 20], 1, 1, 0);
+        tx.data = vec![0u8; crate::blockchain::MAX_BLOCK_SIZE];
+        let oversized = Block::new(header(vec![parent], StreamType::StreamA, floor), vec![tx]);
+        assert!(matches!(
+            check(&oversized),
+            BlockValidationError::BlockSizeExceeded { .. }
+        ));
     }
 
     #[test]

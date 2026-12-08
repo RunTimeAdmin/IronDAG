@@ -162,14 +162,48 @@ pub fn find_transactions_by_short_ids(
     result
 }
 
+/// Most serialized bytes the orphan pool holds (H-1). A block may be 4 MiB, so a
+/// count limit alone would let 1,000 orphans take about 4 GiB.
+pub const MAX_ORPHAN_BYTES: usize = 64 * 1024 * 1024;
+/// Most orphans one peer may have in the pool. A peer over it loses its own
+/// oldest orphan, not another peer's.
+pub const MAX_ORPHANS_PER_PEER: usize = 200;
+
+/// An orphan, its serialized size and the peer that sent it.
+struct OrphanEntry {
+    block: Block,
+    size: usize,
+    peer: std::net::SocketAddr,
+}
+
 /// Combined state for orphan blocks
 ///
 /// Consolidated into a single struct to prevent deadlock from dual write locks.
 struct OrphanState {
     /// Orphan blocks waiting for parents (block_hash -> block)
-    orphans: HashMap<Hash, Block>,
+    orphans: HashMap<Hash, OrphanEntry>,
     /// Orphan blocks in FIFO order (for proper eviction)
     queue: VecDeque<Hash>,
+    /// Sum of the stored orphans' sizes
+    bytes: usize,
+    /// Orphans stored per sending peer
+    per_peer: HashMap<std::net::SocketAddr, usize>,
+}
+
+impl OrphanState {
+    /// Remove an orphan from the map and the counters. The caller keeps `queue`
+    /// consistent (FIFO eviction has already popped the hash).
+    fn take(&mut self, hash: &Hash) -> Option<OrphanEntry> {
+        let entry = self.orphans.remove(hash)?;
+        self.bytes -= entry.size;
+        if let Some(count) = self.per_peer.get_mut(&entry.peer) {
+            *count -= 1;
+            if *count == 0 {
+                self.per_peer.remove(&entry.peer);
+            }
+        }
+        Some(entry)
+    }
 }
 
 /// Orphan pool for out-of-order BlockDAG blocks
@@ -183,24 +217,42 @@ pub struct OrphanPool {
     requested: Arc<RwLock<HashMap<Hash, Vec<std::net::SocketAddr>>>>,
     /// Maximum orphan pool size (DoS protection)
     max_orphans: usize,
+    /// Maximum stored bytes (`MAX_ORPHAN_BYTES`)
+    max_bytes: usize,
+    /// Maximum orphans per peer (`MAX_ORPHANS_PER_PEER`)
+    max_per_peer: usize,
 }
 
 impl OrphanPool {
     pub fn new(max_orphans: usize) -> Self {
+        Self::with_limits(max_orphans, MAX_ORPHAN_BYTES, MAX_ORPHANS_PER_PEER)
+    }
+
+    /// A pool with explicit count, byte and per-peer limits.
+    pub fn with_limits(max_orphans: usize, max_bytes: usize, max_per_peer: usize) -> Self {
         Self {
             orphan_state: Arc::new(RwLock::new(OrphanState {
                 orphans: HashMap::with_capacity(max_orphans),
                 queue: VecDeque::with_capacity(max_orphans),
+                bytes: 0,
+                per_peer: HashMap::new(),
             })),
             requested: Arc::new(RwLock::new(HashMap::with_capacity(max_orphans / 2))),
             max_orphans,
+            max_bytes,
+            max_per_peer,
         }
     }
 
-    /// Add orphan block (missing parents) - proper FIFO eviction
-    pub async fn add_orphan(&self, block: Block) -> Vec<Hash> {
+    /// Add an orphan block (missing parents) sent by `peer`, evicting oldest first.
+    /// The block must already have passed `Blockchain::precheck_orphan`.
+    pub async fn add_orphan(&self, block: Block, peer: std::net::SocketAddr) -> Vec<Hash> {
         let hash = block.hash;
         let parent_hashes = block.header.parent_hashes.clone();
+        let size = match bincode::serialized_size(&block) {
+            Ok(size) if (size as usize) <= self.max_bytes => size as usize,
+            _ => return Vec::new(),
+        };
 
         let mut state = self.orphan_state.write().await;
 
@@ -209,20 +261,42 @@ impl OrphanPool {
             return parent_hashes;
         }
 
-        // Enforce size limit with proper FIFO eviction
-        while state.orphans.len() >= self.max_orphans {
-            if let Some(oldest_hash) = state.queue.pop_front() {
-                state.orphans.remove(&oldest_hash);
-            } else {
-                break;
+        // A peer at its limit gives up its own oldest orphan.
+        if state.per_peer.get(&peer).copied().unwrap_or(0) >= self.max_per_peer {
+            if let Some(pos) = state
+                .queue
+                .iter()
+                .position(|h| state.orphans.get(h).is_some_and(|e| e.peer == peer))
+            {
+                if let Some(oldest) = state.queue.remove(pos) {
+                    state.take(&oldest);
+                }
             }
         }
 
-        // Add to both map and queue
-        state.orphans.insert(hash, block);
+        // Count and byte limits, oldest first
+        while state.orphans.len() >= self.max_orphans || state.bytes + size > self.max_bytes {
+            match state.queue.pop_front() {
+                Some(oldest_hash) => {
+                    state.take(&oldest_hash);
+                }
+                None => break,
+            }
+        }
+
+        state.bytes += size;
+        *state.per_peer.entry(peer).or_insert(0) += 1;
+        state
+            .orphans
+            .insert(hash, OrphanEntry { block, size, peer });
         state.queue.push_back(hash);
 
         parent_hashes
+    }
+
+    /// Serialized bytes held by the pool
+    pub async fn stored_bytes(&self) -> usize {
+        self.orphan_state.read().await.bytes
     }
 
     /// Check if block is an orphan
@@ -231,19 +305,16 @@ impl OrphanPool {
         state.orphans.contains_key(hash)
     }
 
-    /// Try to process orphan (if parents are now available)
+    /// Take an orphan out of the pool to try it again.
     ///
-    /// Returns the block if it can be processed, None if still orphaned
-    pub async fn try_process_orphan(&self, hash: &Hash) -> Option<Block> {
+    /// Returns the block and the peer that sent it, or None if it is not in the pool.
+    pub async fn try_process_orphan(&self, hash: &Hash) -> Option<(Block, std::net::SocketAddr)> {
         let mut state = self.orphan_state.write().await;
 
-        if let Some(block) = state.orphans.remove(hash) {
-            // Remove from queue (maintain consistency)
-            state.queue.retain(|h| h != hash);
-            Some(block)
-        } else {
-            None
-        }
+        let entry = state.take(hash)?;
+        // Remove from queue (maintain consistency)
+        state.queue.retain(|h| h != hash);
+        Some((entry.block, entry.peer))
     }
 
     /// Get all orphan hashes (for requesting missing parents)
@@ -743,5 +814,79 @@ mod short_id_lookup_tests {
         assert_eq!(found[&id(&txs[1])].hash, txs[1].hash);
         assert_eq!(found[&id(&txs[3])].hash, txs[3].hash);
         assert!(find_transactions_by_short_ids(&mempool, &[], nonce).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod orphan_pool_tests {
+    use super::*;
+    use crate::blockchain::Transaction;
+    use crate::types::{Address, StreamType};
+    use std::net::SocketAddr;
+
+    /// An orphan with `data_len` bytes of transaction data, distinct per `number`.
+    fn orphan(number: u64, data_len: usize) -> Block {
+        let header = BlockHeader::new(
+            vec![[7u8; 32].into()],
+            number,
+            StreamType::StreamA,
+            512,
+            1_000_000_000,
+        );
+        let mut tx = Transaction::new(Address([1; 20]), Address([2; 20]), 1, 1, number);
+        tx.data = vec![0u8; data_len];
+        Block::new(header, vec![tx])
+    }
+
+    fn peer(n: u8) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, n], 9000))
+    }
+
+    /// H-1: the pool holds at most its byte limit, dropping the oldest orphans.
+    #[tokio::test]
+    async fn stored_bytes_stay_under_the_byte_limit() {
+        let limit = 1024 * 1024;
+        let pool = OrphanPool::with_limits(1000, limit, 1000);
+        let blocks: Vec<Block> = (1..=10).map(|n| orphan(n, 200 * 1024)).collect();
+        for (i, block) in blocks.iter().enumerate() {
+            pool.add_orphan(block.clone(), peer(i as u8)).await;
+            assert!(pool.stored_bytes().await <= limit);
+        }
+        assert!(pool.orphan_count().await < 10);
+        assert!(pool.is_orphan(&blocks[9].hash).await);
+        assert!(!pool.is_orphan(&blocks[0].hash).await);
+
+        // A block bigger than the whole pool is not stored and requests nothing.
+        assert!(pool.add_orphan(orphan(11, limit), peer(1)).await.is_empty());
+        assert!(pool.stored_bytes().await <= limit);
+
+        // Taking orphans out gives their bytes back.
+        for block in &blocks {
+            pool.try_process_orphan(&block.hash).await;
+        }
+        assert_eq!(pool.stored_bytes().await, 0);
+    }
+
+    /// A peer over its limit loses its own oldest orphan, not another peer's.
+    #[tokio::test]
+    async fn a_peer_over_its_limit_evicts_its_own_orphans() {
+        let pool = OrphanPool::with_limits(1000, MAX_ORPHAN_BYTES, 3);
+        let other = orphan(100, 0);
+        pool.add_orphan(other.clone(), peer(2)).await;
+        let flood: Vec<Block> = (1..=5).map(|n| orphan(n, 0)).collect();
+        for block in &flood {
+            pool.add_orphan(block.clone(), peer(1)).await;
+        }
+        assert_eq!(pool.orphan_count().await, 4);
+        assert!(pool.is_orphan(&other.hash).await);
+        assert!(!pool.is_orphan(&flood[0].hash).await);
+        assert!(!pool.is_orphan(&flood[1].hash).await);
+        assert!(pool.is_orphan(&flood[4].hash).await);
+        assert_eq!(
+            pool.try_process_orphan(&flood[4].hash)
+                .await
+                .map(|(_, p)| p),
+            Some(peer(1))
+        );
     }
 }
