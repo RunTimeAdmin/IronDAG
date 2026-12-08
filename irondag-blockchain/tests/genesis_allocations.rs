@@ -4,7 +4,7 @@
 use irondag::pqc::PqAccount;
 use irondag::types::{GenesisAllocation, GenesisConfig};
 
-const CHAIN: u64 = 11567;
+const CHAIN: u64 = irondag::types::DEFAULT_CHAIN_ID;
 const IDAG: u128 = 1_000_000_000_000_000_000;
 
 fn account(byte: u8) -> PqAccount {

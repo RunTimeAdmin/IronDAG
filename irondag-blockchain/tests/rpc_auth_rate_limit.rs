@@ -86,7 +86,8 @@ async fn test_rpc_no_auth_when_disabled() {
 #[tokio::test]
 async fn test_rpc_per_ip_rate_limit() {
     let blockchain = Arc::new(RwLock::new(Blockchain::new()));
-    let mut rpc_server = RpcServer::without_auth_with_chain_id(blockchain.clone(), 11567);
+    let mut rpc_server =
+        RpcServer::without_auth_with_chain_id(blockchain.clone(), irondag::types::DEFAULT_CHAIN_ID);
 
     // 5 tokens, 1 refill per second - burst of 5 then limit
     let limiter = Arc::new(PerIpRateLimiter::new(5, 1.0));
@@ -119,7 +120,8 @@ async fn test_rpc_per_ip_rate_limit() {
 #[tokio::test]
 async fn test_rpc_different_ips_separate_buckets() {
     let blockchain = Arc::new(RwLock::new(Blockchain::new()));
-    let mut rpc_server = RpcServer::without_auth_with_chain_id(blockchain.clone(), 11567);
+    let mut rpc_server =
+        RpcServer::without_auth_with_chain_id(blockchain.clone(), irondag::types::DEFAULT_CHAIN_ID);
     rpc_server.set_per_ip_rate_limiter(Arc::new(PerIpRateLimiter::new(2, 1.0)));
 
     let ip1: IpAddr = "192.168.1.1".parse().unwrap();
@@ -190,7 +192,8 @@ async fn test_rpc_batch_within_limit_keeps_ids() {
 #[tokio::test]
 async fn test_rpc_tx_submission_rate_limited_per_ip() {
     let blockchain = Arc::new(RwLock::new(Blockchain::new()));
-    let mut rpc_server = RpcServer::without_auth_with_chain_id(blockchain, 11567);
+    let mut rpc_server =
+        RpcServer::without_auth_with_chain_id(blockchain, irondag::types::DEFAULT_CHAIN_ID);
     rpc_server.set_tx_submission_rate_limiter(Arc::new(PerIpRateLimiter::new(2, 0.0)));
 
     let ip: IpAddr = "203.0.113.7".parse().unwrap();

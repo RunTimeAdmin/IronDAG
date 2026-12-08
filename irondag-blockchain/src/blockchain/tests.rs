@@ -21,7 +21,7 @@ mod tests {
         let from =
             Transaction::derive_address_from_public_key(&signing_key.verifying_key().to_bytes());
         Transaction::new(from, to, value, fee, nonce)
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign(secret_key)
     }
 
@@ -850,8 +850,8 @@ mod tests {
         );
         let fee = |gas: u64| BASE_FEE * u128::from(gas);
         let with_gas = |nonce: u64, gas: u64| {
-            let mut tx =
-                Transaction::new(sender, [2u8; 20], 1, fee(gas), nonce).with_chain_id(11567);
+            let mut tx = Transaction::new(sender, [2u8; 20], 1, fee(gas), nonce)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID);
             tx.gas_limit = gas;
             tx.hash = tx.calculate_hash();
             tx.sign(&secret)
@@ -973,7 +973,8 @@ mod tests {
             &SigningKey::from_bytes(&secret).verifying_key().to_bytes(),
         );
         let paying = |nonce: u64, gas: u64, fee: u128| {
-            let mut tx = Transaction::new(sender, [2u8; 20], 1, fee, nonce).with_chain_id(11567);
+            let mut tx = Transaction::new(sender, [2u8; 20], 1, fee, nonce)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID);
             tx.gas_limit = gas;
             tx.hash = tx.calculate_hash();
             tx.sign(&secret)
@@ -1571,7 +1572,7 @@ mod tests {
 
     #[test]
     fn test_transaction_with_correct_chain_id_accepted() {
-        // Create blockchain with default chain ID (11567)
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
         let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1589,9 +1590,9 @@ mod tests {
         let receiver = [2u8; 20];
         blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
-        // Create transaction with correct chain ID (11567)
+        // Create transaction with correct chain ID (DEFAULT_CHAIN_ID)
         let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0)
-            .with_chain_id(11567) // Correct chain ID
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID) // Correct chain ID
             .sign(&sender_secret);
 
         // Create block with transaction
@@ -1606,7 +1607,7 @@ mod tests {
 
     #[test]
     fn test_transaction_with_wrong_chain_id_rejected() {
-        // Create blockchain with default chain ID (11567)
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
         let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1647,7 +1648,7 @@ mod tests {
 
     #[test]
     fn test_transaction_with_zero_chain_id_rejected() {
-        // Create blockchain with default chain ID (11567)
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
         let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1675,7 +1676,7 @@ mod tests {
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
-        // Should be rejected due to chain ID mismatch (expected 11567, got 0)
+        // Should be rejected due to chain ID mismatch (expected DEFAULT_CHAIN_ID, got 0)
         let result = futures::executor::block_on(blockchain.add_block_unchecked(block));
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
@@ -1688,7 +1689,7 @@ mod tests {
 
     #[test]
     fn test_transaction_without_chain_id_rejected() {
-        // Create blockchain with default chain ID (11567)
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
         let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1725,14 +1726,14 @@ mod tests {
         // This test simulates a replay attack where a transaction signed for one chain
         // is submitted to a different chain
 
-        // Create blockchain with default chain ID (11567)
-        let mut blockchain_11567 = classical_test_chain();
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
+        let mut blockchain_default = classical_test_chain();
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
-        let genesis_hash_11567 = genesis.hash;
-        futures::executor::block_on(blockchain_11567.add_block_unchecked(genesis)).unwrap();
+        let genesis_hash_default = genesis.hash;
+        futures::executor::block_on(blockchain_default.add_block_unchecked(genesis)).unwrap();
 
-        // Set up sender with balance on chain 11567
+        // Set up sender with balance on the default chain
         let sender_secret = [1u8; 32];
         let sender = Transaction::derive_address_from_public_key(
             &SigningKey::from_bytes(&sender_secret)
@@ -1740,28 +1741,28 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain_11567
+        blockchain_default
             .set_balance(sender, 1000 + MIN_FEE)
             .unwrap();
 
-        // Create transaction signed for chain 11567
+        // Create transaction signed for the default chain
         let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0)
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign(&sender_secret);
 
-        // Transaction is accepted on chain 11567
+        // Transaction is accepted on the default chain
         let block_header = BlockHeader::new(
-            vec![genesis_hash_11567],
+            vec![genesis_hash_default],
             1,
             StreamType::StreamA,
             4,
             1_000_000_000,
         );
         let block = with_work(
-            &blockchain_11567,
+            &blockchain_default,
             Block::new(block_header, vec![tx.clone()]),
         );
-        assert!(futures::executor::block_on(blockchain_11567.add_block_unchecked(block)).is_ok());
+        assert!(futures::executor::block_on(blockchain_default.add_block_unchecked(block)).is_ok());
 
         // Now try to replay the same transaction on a different chain (e.g., chain 1337)
         // Note: We can't easily create a blockchain with a different chain_id using Blockchain::new()
@@ -1769,10 +1770,10 @@ mod tests {
         // which checks tx.chain_id against self.chain_id.
 
         // For this test, we verify that the transaction has chain_id set
-        assert_eq!(tx.chain_id, Some(11567));
+        assert_eq!(tx.chain_id, Some(crate::types::DEFAULT_CHAIN_ID));
 
         // The key protection is that if this tx were submitted to a chain with chain_id 1337,
-        // it would be rejected because tx.chain_id (11567) != blockchain.chain_id (1337)
+        // it would be rejected because tx.chain_id (DEFAULT_CHAIN_ID) != blockchain.chain_id (1337)
     }
 
     // ============================================================================
@@ -2141,7 +2142,7 @@ mod tests {
             data: Vec<u8>,
         ) -> Transaction {
             Transaction::with_data(address_of(secret), to, value, FEE, nonce, data, 200_000)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
                 .sign(secret)
         }
 
@@ -2249,7 +2250,7 @@ mod tests {
             ];
             let bad = Transaction::new(bob, RECEIVER, 10, FEE, 0)
                 .with_execute_at_block(100)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
                 .sign(&BOB);
             let watched = [alice, bob, RECEIVER, COINBASE];
             let before = snapshot(&chain, &watched);
@@ -3011,7 +3012,7 @@ mod tests {
 
             // Enough gas to start the call, not enough to read and write the slot.
             let call = Transaction::with_data(alice, counter, 0, FEE, 1, vec![0u8; 4], 21_500)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
                 .sign(&ALICE);
             let block2 = block_on_top(block1.hash, 2, vec![call.clone()]);
             block_on(chain.add_block_unchecked(block2)).unwrap();
@@ -3460,7 +3461,7 @@ mod tests {
         fn sponsored(secret: &[u8; 32], sponsor: Address) -> Transaction {
             Transaction::new(address_of(secret), RECEIVER, 100, FEE, 0)
                 .with_sponsor(sponsor)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
         }
 
         /// A sponsor's daily cap counts what earlier transactions of the same block
@@ -3553,7 +3554,7 @@ mod tests {
                 commitment.0.to_vec(),
                 21_000,
             )
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign(secret)
         }
 

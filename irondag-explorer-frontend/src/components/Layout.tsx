@@ -122,7 +122,7 @@ export function Layout() {
             state={link}
             label={link === 'live' ? `Testnet live${head.data != null ? ` · block ${head.data.toLocaleString()}` : ''}` : link === 'down' ? 'Node unreachable' : 'Connecting'}
           />
-          <span className="font-mono">Chain ID 11567</span>
+          <span className="font-mono">Chain ID 11568</span>
           <span>Post-quantum signatures only</span>
           <span className="ml-auto flex gap-4">
             <a href="https://irondag.io" className="hover:text-white">irondag.io</a>

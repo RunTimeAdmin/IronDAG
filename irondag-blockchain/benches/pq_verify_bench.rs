@@ -23,7 +23,7 @@ use irondag::types::Address;
 use rayon::prelude::*;
 use std::time::Duration;
 
-const CHAIN_ID: u64 = 11567;
+const CHAIN_ID: u64 = irondag::types::DEFAULT_CHAIN_ID;
 
 fn signed_tx(account: &PqAccount) -> Transaction {
     Transaction::new(account.address(), Address([0x42; 20]), 1, 1, 0)

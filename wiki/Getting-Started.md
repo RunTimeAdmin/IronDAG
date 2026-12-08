@@ -159,7 +159,7 @@ The default genesis pre-funds no one. To pre-fund accounts, pass `--genesis-file
 Create an entry with the `genesis_alloc` tool. It reads the account's 32-byte ML-DSA-65 seed as hex on stdin and prints the allocation as JSON:
 
 ```bash
-cargo run --release --bin genesis_alloc -- 1000000000000000000000 --chain-id 11567 < seed.hex
+cargo run --release --bin genesis_alloc -- 1000000000000000000000 --chain-id 11568 < seed.hex
 ```
 
 Balances are in base units (1 IDAG = 10^18) and are written as strings, since they exceed JSON and TOML integer limits.
@@ -188,7 +188,7 @@ curl -X POST http://localhost:8546 \
 
 Expected response:
 ```json
-{"jsonrpc":"2.0","result":"0x2d2f","id":1}
+{"jsonrpc":"2.0","result":"0x2d30","id":1}
 ```
 
 ### Check Block Height
@@ -222,7 +222,7 @@ IronDAG accepts only post-quantum transaction signatures (ML-DSA-65 or SLH-DSA).
 |---------|-------|
 | Network Name | IronDAG Local |
 | RPC URL | http://localhost:8546 |
-| Chain ID | 11567 |
+| Chain ID | 11568 |
 | Currency Symbol | IDAG |
 
 4. Click "Save"

@@ -80,7 +80,7 @@ export function DevToolsPage() {
         <div className="grid sm:grid-cols-2 gap-3 text-sm">
           {[
             ['Network Name', 'IronDAG Testnet'],
-            ['Chain ID',     '11567'],
+            ['Chain ID',     '11568'],
             ['Symbol',       'IDAG'],
             ['RPC URL',      'https://explorer.irondag.io/rpc'],
           ].map(([k, v]) => (

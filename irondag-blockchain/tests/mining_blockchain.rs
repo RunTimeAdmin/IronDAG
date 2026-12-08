@@ -30,7 +30,10 @@ async fn test_mining_blockchain_integration() {
     tx.max_fee_per_gas = Some(1_000_000_000);
     tx.max_priority_fee_per_gas = Some(1_000_000_000);
     // with_chain_id recomputes the hash after the fee fields changed
-    let tx = tx.with_chain_id(11567).sign_pq(&sender_key).unwrap();
+    let tx = tx
+        .with_chain_id(irondag::types::DEFAULT_CHAIN_ID)
+        .sign_pq(&sender_key)
+        .unwrap();
 
     // Add transaction to mining mempool
     let mining_manager = MiningManager::new(blockchain.clone(), miner);
@@ -82,7 +85,10 @@ async fn test_transaction_inclusion() {
         // EIP-1559: Set max_fee_per_gas >= base_fee (1 gwei)
         tx.max_fee_per_gas = Some(1_000_000_000);
         tx.max_priority_fee_per_gas = Some(1_000_000_000);
-        let tx = tx.with_chain_id(11567).sign_pq(&sender_key).unwrap();
+        let tx = tx
+            .with_chain_id(irondag::types::DEFAULT_CHAIN_ID)
+            .sign_pq(&sender_key)
+            .unwrap();
         mining_manager.add_transaction(tx).await.unwrap();
     }
 
