@@ -34,10 +34,16 @@ use scopeguard;
 pub struct CompactBlock {
     /// Full block header
     pub header: BlockHeader,
-    /// Short transaction IDs (6 bytes each, instead of 32-byte hashes)
+    /// The block's proof-of-work hash, the ID peers know it by. The receiver can
+    /// only recompute it once it has every transaction; the check after rebuilding
+    /// does, and refuses the block if it differs.
+    pub hash: Hash,
+    /// Short transaction IDs (6 bytes each, instead of 32-byte hashes), in block
+    /// order, for the transactions not prefilled
     pub short_ids: Vec<[u8; 6]>,
-    /// Full transactions that are NOT in mempool (prefilled)
-    pub prefilled_txs: Vec<crate::blockchain::Transaction>,
+    /// Full transactions the sender's mempool did not have, each with its position
+    /// in the block, in increasing order. The transaction root depends on the order.
+    pub prefilled_txs: Vec<(u32, crate::blockchain::Transaction)>,
     /// Nonce for SipHash short ID generation (prevents collision attacks)
     pub nonce: u64,
 }
@@ -66,18 +72,19 @@ impl CompactBlock {
         let mut prefilled_txs = Vec::new();
         let nonce: u64 = rand::thread_rng().gen();
 
-        for tx in &block.transactions {
+        for (position, tx) in block.transactions.iter().enumerate() {
             if mempool_hashes.contains(&tx.hash) {
                 // Transaction is in mempool - use short ID
                 short_ids.push(generate_short_id(&tx.hash, nonce));
             } else {
                 // Transaction not in mempool - include full transaction
-                prefilled_txs.push(tx.clone());
+                prefilled_txs.push((position as u32, tx.clone()));
             }
         }
 
         Self {
             header: block.header.clone(),
+            hash: block.hash,
             short_ids,
             prefilled_txs,
             nonce,
@@ -88,7 +95,11 @@ impl CompactBlock {
     ///
     /// Requires mempool to match short IDs to full transactions
     /// Returns (Option<Block>, missing_short_ids) where missing_short_ids contains
-    /// the short IDs that couldn't be matched to mempool transactions
+    /// the short IDs that couldn't be matched to mempool transactions. None with no
+    /// missing IDs means the prefilled positions are malformed.
+    ///
+    /// The block keeps the declared `hash` and is not hashed here: the caller's
+    /// check recomputes it.
     pub fn to_block(
         &self,
         mempool: &HashMap<Hash, crate::blockchain::Transaction>,
@@ -99,20 +110,32 @@ impl CompactBlock {
             .map(|(hash, tx)| (generate_short_id(hash, self.nonce), tx))
             .collect();
 
-        let mut transactions = Vec::with_capacity(self.prefilled_txs.len() + self.short_ids.len());
+        let total = self.prefilled_txs.len() + self.short_ids.len();
+        let mut transactions = Vec::with_capacity(total);
         let mut missing_short_ids = Vec::new();
 
-        // Add prefilled transactions
-        transactions.extend(self.prefilled_txs.clone());
-
-        // Match short IDs to mempool transactions (O(1) lookup per ID)
-        for short_id in &self.short_ids {
+        // Walk the block's positions: a prefilled transaction where its position
+        // says, otherwise the next short ID, matched to the mempool (O(1) lookup).
+        let mut prefilled = self.prefilled_txs.iter().peekable();
+        let mut short_ids = self.short_ids.iter();
+        for position in 0..total {
+            if let Some((_, tx)) = prefilled.next_if(|(p, _)| *p as usize == position) {
+                transactions.push(tx.clone());
+                continue;
+            }
+            let Some(short_id) = short_ids.next() else {
+                // Positions out of order, repeated or past the end.
+                return (None, Vec::new());
+            };
             if let Some(tx) = short_id_map.get(short_id) {
                 transactions.push((*tx).clone());
             } else {
                 // Short ID not found in mempool - track for GetMissingTransactions
                 missing_short_ids.push(*short_id);
             }
+        }
+        if prefilled.next().is_some() {
+            return (None, Vec::new());
         }
 
         // If we have missing transactions, return None with the missing short IDs
@@ -122,14 +145,18 @@ impl CompactBlock {
 
         // Reconstruct block
         (
-            Some(Block::new(self.header.clone(), transactions)),
+            Some(Block::with_hash(
+                self.header.clone(),
+                transactions,
+                self.hash,
+            )),
             Vec::new(),
         )
     }
 
-    /// Get the block hash for this compact block
+    /// The block's ID: its declared proof-of-work hash
     pub fn block_hash(&self) -> Hash {
-        self.header.calculate_header_hash()
+        self.hash
     }
 }
 

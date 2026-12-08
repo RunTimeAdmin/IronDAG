@@ -4611,7 +4611,9 @@ async fn process_message(
             }
 
             // Calculate the block hash from the header
-            let block_hash = compact_block.header.calculate_header_hash();
+            // The declared proof-of-work hash, as for a full block. The check after
+            // rebuilding recomputes it and refuses the block if it differs.
+            let block_hash = compact_block.block_hash();
 
             // Check if we've already seen this block (deduplication)
             {
@@ -4650,10 +4652,7 @@ async fn process_message(
                 // Try to reconstruct block from compact format
                 let (block_opt, missing_short_ids) = compact_block.to_block(&mempool);
 
-                if let Some(mut block) = block_opt {
-                    // Set the block hash (to_block doesn't set it)
-                    block.hash = block_hash;
-
+                if let Some(block) = block_opt {
                     // Checked off the chain lock, as for a full block (H-2).
                     let Some(checked) =
                         check_peer_block(&block, from_addr, block_seen, peer_scores).await
@@ -7452,6 +7451,95 @@ mod peer_block_check_tests {
         // Every hashed block was a bad proof of work: its sender is banned.
         let scores = peer_scores.read().await;
         assert!(scores.values().any(|s| s.banned_until.is_some()));
+    }
+
+    /// A block mined at its stream's floor difficulty and signed, as a miner sends it.
+    fn mined_block(miner: &crate::pqc::PqAccount, stream: StreamType, n: u64) -> Block {
+        let mut header = BlockHeader::new(
+            vec![[7u8; 32].into()],
+            n + 1,
+            stream,
+            crate::pow::initial_difficulty(stream),
+            1_000_000_000,
+        );
+        header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
+        let txs = vec![
+            Transaction::new([1u8; 20], [2u8; 20], 1, 1, n),
+            Transaction::new([3u8; 20], [4u8; 20], 1, 1, n),
+        ];
+        let mut block = Block::new(header, txs);
+        while !crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
+            block.header.nonce += 1;
+            block.hash = block.calculate_hash();
+        }
+        block.header.pq_signature = Some(
+            miner
+                .sign(&block.header.calculate_signing_hash())
+                .expect("ML-DSA signing"),
+        );
+        block
+    }
+
+    /// Relayed blocks travel as compact blocks. Rebuilt, a block must keep its
+    /// proof-of-work hash, the ID peers know it by, and its transaction order, and
+    /// pass the same check as the full block. A header hash in place of the ID, or
+    /// a reordering, fails the check and bans the relay. Here the first
+    /// transaction comes from the mempool and the second is prefilled.
+    #[tokio::test]
+    async fn relayed_compact_block_keeps_its_proof_of_work_hash() {
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let block_seen = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(HashMap::new());
+        let from = SocketAddr::from(([10, 0, 0, 9], 9000));
+
+        for (n, stream) in [StreamType::StreamA, StreamType::StreamB]
+            .into_iter()
+            .enumerate()
+        {
+            let block = mined_block(&miner, stream, n as u64);
+            let first = block.transactions[0].clone();
+            let mempool_hashes = HashSet::from([first.hash]);
+            let mempool = HashMap::from([(first.hash, first)]);
+            let message = NetworkMessage::NewCompactBlock {
+                compact_block: sync::CompactBlock::from_block(&block, &mempool_hashes),
+            };
+            let NetworkMessage::NewCompactBlock { compact_block } =
+                bincode::deserialize(&bincode::serialize(&message).unwrap()).unwrap()
+            else {
+                panic!("decoded another message");
+            };
+            assert_eq!(compact_block.block_hash(), block.hash, "{stream:?} ID");
+
+            assert_eq!(compact_block.short_ids.len(), 1);
+
+            // Without the mempool transaction, its short ID is reported missing.
+            let (none, missing) = compact_block.to_block(&Default::default());
+            assert!(none.is_none() && missing == compact_block.short_ids);
+
+            // A prefilled position past the end is malformed: nothing rebuilt.
+            let mut bad = compact_block.clone();
+            bad.prefilled_txs[0].0 = 5;
+            let (none, missing) = bad.to_block(&mempool);
+            assert!(none.is_none() && missing.is_empty());
+
+            let (rebuilt, missing) = compact_block.to_block(&mempool);
+            assert!(missing.is_empty());
+            let rebuilt = rebuilt.expect("every transaction is known");
+            assert_eq!(rebuilt.hash, block.hash, "{stream:?} rebuilt hash");
+            let order = |b: &Block| b.transactions.iter().map(|tx| tx.hash).collect::<Vec<_>>();
+            assert_eq!(order(&rebuilt), order(&block), "{stream:?} order");
+            assert!(
+                check_peer_block(&rebuilt, from, &block_seen, &peer_scores)
+                    .await
+                    .is_some(),
+                "{stream:?} rebuilt block refused"
+            );
+        }
+        assert!(peer_scores
+            .read()
+            .await
+            .get(&from)
+            .is_none_or(|s| s.banned_until.is_none()));
     }
 
     #[test]
