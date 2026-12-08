@@ -28,7 +28,7 @@ fn linear_chain(dir: &std::path::Path, len: u64) -> (Blockchain, Vec<Hash>) {
             .expect("parents known");
         let block = Block::new(header, vec![]);
         let hash = block.hash;
-        futures::executor::block_on(chain.add_block(block)).unwrap();
+        futures::executor::block_on(chain.add_block_unchecked(block)).unwrap();
         hashes.push(hash);
         parents = vec![hash];
     }

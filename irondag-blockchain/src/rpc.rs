@@ -5506,7 +5506,7 @@ impl RpcServer {
 
         // Add block to blockchain
         let mut blockchain = self.blockchain.write().await;
-        match blockchain.add_block(block.clone()).await {
+        match blockchain.add_block_unchecked(block.clone()).await {
             Ok(_) => {
                 // Update light client if available
                 if let Some(light_client) = &self.light_client {

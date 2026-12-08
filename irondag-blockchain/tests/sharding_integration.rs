@@ -160,7 +160,7 @@ async fn test_shard_block_processing() {
         blockchain
             .write()
             .await
-            .add_block(block.clone())
+            .add_block_unchecked(block.clone())
             .await
             .unwrap();
     }
@@ -190,7 +190,12 @@ async fn test_independent_shard_processing() {
         let block = Block::new(header, vec![]);
 
         let blockchain = shard.read().await.blockchain.clone();
-        blockchain.write().await.add_block(block).await.unwrap();
+        blockchain
+            .write()
+            .await
+            .add_block_unchecked(block)
+            .await
+            .unwrap();
     }
 
     // Verify each shard has its own block

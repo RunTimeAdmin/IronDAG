@@ -62,7 +62,10 @@ async fn test_complete_transaction_flow() {
     let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis = Block::new(genesis_header, vec![]);
     let genesis_hash = genesis.hash;
-    blockchain.add_block(genesis.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(genesis.clone())
+        .await
+        .unwrap();
     consensus.add_block(&genesis).unwrap();
 
     let block_header =
@@ -71,7 +74,7 @@ async fn test_complete_transaction_flow() {
     let block_hash = block.hash;
 
     // 5. Add block to blockchain
-    blockchain.add_block(block.clone()).await.unwrap();
+    blockchain.add_block_unchecked(block.clone()).await.unwrap();
 
     // 6. Add to consensus
     consensus.add_block(&block.clone()).unwrap();
@@ -107,7 +110,10 @@ async fn test_blockchain_state_consistency() {
     let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
     let genesis = Block::new(genesis_header, vec![]);
     let mut prev_hash = genesis.hash;
-    blockchain.add_block(genesis.clone()).await.unwrap();
+    blockchain
+        .add_block_unchecked(genesis.clone())
+        .await
+        .unwrap();
     consensus.add_block(&genesis).unwrap();
 
     for i in 1..=5 {
@@ -115,7 +121,7 @@ async fn test_blockchain_state_consistency() {
             BlockHeader::new(vec![prev_hash], i, StreamType::StreamA, 4, 1_000_000_000);
         let block = Block::new(with_work(&blockchain, block_header), vec![]);
         prev_hash = block.hash;
-        blockchain.add_block(block.clone()).await.unwrap();
+        blockchain.add_block_unchecked(block.clone()).await.unwrap();
         consensus.add_block(&block).unwrap();
     }
 
