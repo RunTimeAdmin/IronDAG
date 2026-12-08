@@ -196,6 +196,58 @@ pub const MAX_ORPHAN_BYTES: usize = 64 * 1024 * 1024;
 /// connections from one address buy no more room (N-4). A peer over it loses its
 /// own oldest orphan, not another peer's.
 pub const MAX_ORPHANS_PER_PEER: usize = 200;
+/// Most orphans the peers of one subnet may have in the pool together, so more
+/// addresses in one network buy little more room (N-5). Two peers' worth, so two
+/// honest nodes behind one /16 keep their full share.
+pub const MAX_ORPHANS_PER_SUBNET: usize = 2 * MAX_ORPHANS_PER_PEER;
+/// How far below the local tip an orphan's block number may be (N-5).
+pub const ORPHAN_BLOCKS_BEHIND: u64 = 100;
+/// How far above the local tip an orphan's block number may be. A peer further
+/// ahead is synced from instead.
+pub const ORPHAN_BLOCKS_AHEAD: u64 = 1_000;
+
+/// Whether an orphan is worth holding (N-5): its block number within the window
+/// around the local `tip`, and its timestamp no further past `now` (Unix seconds)
+/// than a block on the chain may be.
+pub fn orphan_in_window(block: &Block, tip: u64, now: u64) -> bool {
+    let number = block.header.block_number;
+    number >= tip.saturating_sub(ORPHAN_BLOCKS_BEHIND)
+        && number <= tip.saturating_add(ORPHAN_BLOCKS_AHEAD)
+        && block.header.timestamp <= now.saturating_add(crate::blockchain::MAX_TIMESTAMP_DRIFT)
+}
+
+/// The network an orphan's sender counts against: its /16 for IPv4 (IPv4-mapped
+/// IPv6 included), its /32 for IPv6, about one provider's allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Subnet {
+    V4([u8; 2]),
+    V6([u8; 4]),
+}
+
+impl Subnet {
+    fn of(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Subnet::V4([o[0], o[1]])
+            }
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Self::of(IpAddr::V4(v4)),
+                None => {
+                    let o = v6.octets();
+                    Subnet::V6([o[0], o[1], o[2], o[3]])
+                }
+            },
+        }
+    }
+}
+
+/// Orphans and their bytes held for one subnet.
+#[derive(Default)]
+struct Share {
+    count: usize,
+    bytes: usize,
+}
 
 /// An orphan, its serialized size and the peer that sent it.
 struct OrphanEntry {
@@ -216,11 +268,13 @@ struct OrphanState {
     bytes: usize,
     /// Orphans stored per sending peer's IP address
     per_peer: HashMap<std::net::IpAddr, usize>,
+    /// Orphans and bytes stored per sending peer's subnet
+    per_subnet: HashMap<Subnet, Share>,
 }
 
 impl OrphanState {
     /// Remove an orphan from the map and the counters. The caller keeps `queue`
-    /// consistent (FIFO eviction has already popped the hash).
+    /// consistent.
     fn take(&mut self, hash: &Hash) -> Option<OrphanEntry> {
         let entry = self.orphans.remove(hash)?;
         self.bytes -= entry.size;
@@ -230,7 +284,41 @@ impl OrphanState {
                 self.per_peer.remove(&entry.peer.ip());
             }
         }
+        let subnet = Subnet::of(entry.peer.ip());
+        if let Some(share) = self.per_subnet.get_mut(&subnet) {
+            share.count -= 1;
+            share.bytes -= entry.size;
+            if share.count == 0 {
+                self.per_subnet.remove(&subnet);
+            }
+        }
         Some(entry)
+    }
+
+    /// Queue position of the oldest orphan for which `pred` holds.
+    fn oldest_position(&self, pred: impl Fn(&OrphanEntry) -> bool) -> Option<usize> {
+        self.queue
+            .iter()
+            .position(|h| self.orphans.get(h).is_some_and(&pred))
+    }
+
+    /// Take out the orphan at queue position `pos`, returning its hash.
+    fn evict_at(&mut self, pos: usize) -> Option<Hash> {
+        let hash = self.queue.remove(pos)?;
+        self.take(&hash);
+        Some(hash)
+    }
+
+    /// Take out the oldest orphan of the subnet holding the most orphans, or the
+    /// most bytes when `by_bytes` (N-5). A subnet is only pushed out once no other
+    /// holds more, so a flood from a few networks evicts its own orphans first.
+    fn evict_from_largest(&mut self, by_bytes: bool) -> Option<Hash> {
+        let size = |s: &Share| if by_bytes { s.bytes } else { s.count };
+        let most = self.per_subnet.values().map(size).max()?;
+        let pos = self.oldest_position(|e| {
+            self.per_subnet.get(&Subnet::of(e.peer.ip())).map(size) == Some(most)
+        })?;
+        self.evict_at(pos)
     }
 }
 
@@ -259,31 +347,46 @@ pub struct OrphanPool {
     max_bytes: usize,
     /// Maximum orphans per peer (`MAX_ORPHANS_PER_PEER`)
     max_per_peer: usize,
+    /// Maximum orphans per subnet (`MAX_ORPHANS_PER_SUBNET`)
+    max_per_subnet: usize,
 }
 
 impl OrphanPool {
     pub fn new(max_orphans: usize) -> Self {
-        Self::with_limits(max_orphans, MAX_ORPHAN_BYTES, MAX_ORPHANS_PER_PEER)
+        Self::with_limits(
+            max_orphans,
+            MAX_ORPHAN_BYTES,
+            MAX_ORPHANS_PER_PEER,
+            MAX_ORPHANS_PER_SUBNET,
+        )
     }
 
-    /// A pool with explicit count, byte and per-peer limits.
-    pub fn with_limits(max_orphans: usize, max_bytes: usize, max_per_peer: usize) -> Self {
+    /// A pool with explicit count, byte, per-peer and per-subnet limits.
+    pub fn with_limits(
+        max_orphans: usize,
+        max_bytes: usize,
+        max_per_peer: usize,
+        max_per_subnet: usize,
+    ) -> Self {
         Self {
             orphan_state: Arc::new(RwLock::new(OrphanState {
                 orphans: HashMap::with_capacity(max_orphans),
                 queue: VecDeque::with_capacity(max_orphans),
                 bytes: 0,
                 per_peer: HashMap::new(),
+                per_subnet: HashMap::new(),
             })),
             requested: Arc::new(RwLock::new(HashMap::with_capacity(max_orphans / 2))),
             max_orphans,
             max_bytes,
             max_per_peer,
+            max_per_subnet,
         }
     }
 
-    /// Add an orphan block (missing parents) sent by `peer`, evicting oldest first.
-    /// Only checked blocks enter (`Blockchain::check_block`).
+    /// Add an orphan block (missing parents) sent by `peer`. A peer or subnet at its
+    /// limit loses its own oldest orphan; a full pool loses the oldest orphan of the
+    /// largest subnet. Only checked blocks enter (`Blockchain::check_block`).
     pub async fn add_orphan(&self, block: CheckedBlock, peer: std::net::SocketAddr) -> OrphanAdded {
         let hash = block.block().hash;
         let parent_hashes = block.block().header.parent_hashes.clone();
@@ -303,35 +406,35 @@ impl OrphanPool {
         }
 
         let mut evicted = Vec::new();
+        let ip = peer.ip();
+        let subnet = Subnet::of(ip);
 
-        // A peer at its limit gives up its own oldest orphan.
-        if state.per_peer.get(&peer.ip()).copied().unwrap_or(0) >= self.max_per_peer {
-            if let Some(pos) = state.queue.iter().position(|h| {
-                state
-                    .orphans
-                    .get(h)
-                    .is_some_and(|e| e.peer.ip() == peer.ip())
-            }) {
-                if let Some(oldest) = state.queue.remove(pos) {
-                    state.take(&oldest);
-                    evicted.push(oldest);
-                }
-            }
+        // A peer, or a subnet, at its limit gives up its own oldest orphan.
+        let own = if state.per_peer.get(&ip).copied().unwrap_or(0) >= self.max_per_peer {
+            state.oldest_position(|e| e.peer.ip() == ip)
+        } else if state.per_subnet.get(&subnet).map_or(0, |s| s.count) >= self.max_per_subnet {
+            state.oldest_position(|e| Subnet::of(e.peer.ip()) == subnet)
+        } else {
+            None
+        };
+        if let Some(hash) = own.and_then(|pos| state.evict_at(pos)) {
+            evicted.push(hash);
         }
 
-        // Count and byte limits, oldest first
+        // Count and byte limits: the largest subnet gives up its oldest (N-5).
         while state.orphans.len() >= self.max_orphans || state.bytes + size > self.max_bytes {
-            match state.queue.pop_front() {
-                Some(oldest_hash) => {
-                    state.take(&oldest_hash);
-                    evicted.push(oldest_hash);
-                }
+            let by_bytes = state.orphans.len() < self.max_orphans;
+            match state.evict_from_largest(by_bytes) {
+                Some(hash) => evicted.push(hash),
                 None => break,
             }
         }
 
         state.bytes += size;
-        *state.per_peer.entry(peer.ip()).or_insert(0) += 1;
+        *state.per_peer.entry(ip).or_insert(0) += 1;
+        let share = state.per_subnet.entry(subnet).or_default();
+        share.count += 1;
+        share.bytes += size;
         state
             .orphans
             .insert(hash, OrphanEntry { block, size, peer });
@@ -934,7 +1037,7 @@ mod orphan_pool_tests {
     #[tokio::test]
     async fn stored_bytes_stay_under_the_byte_limit() {
         let limit = 1024 * 1024;
-        let pool = OrphanPool::with_limits(1000, limit, 1000);
+        let pool = OrphanPool::with_limits(1000, limit, 1000, 1000);
         let blocks: Vec<CheckedBlock> = (1..=10).map(|n| orphan(n, 200 * 1024)).collect();
         for (i, block) in blocks.iter().enumerate() {
             pool.add_orphan(block.clone(), peer(i as u8)).await;
@@ -957,7 +1060,7 @@ mod orphan_pool_tests {
     /// A peer over its limit loses its own oldest orphan, not another peer's.
     #[tokio::test]
     async fn a_peer_over_its_limit_evicts_its_own_orphans() {
-        let pool = OrphanPool::with_limits(1000, MAX_ORPHAN_BYTES, 3);
+        let pool = OrphanPool::with_limits(1000, MAX_ORPHAN_BYTES, 3, 1000);
         let other = orphan(100, 0);
         pool.add_orphan(other.clone(), peer(2)).await;
         let flood: Vec<CheckedBlock> = (1..=5).map(|n| orphan(n, 0)).collect();
@@ -1022,5 +1125,123 @@ mod orphan_pool_tests {
         }
         assert_eq!(pool.orphan_count().await, MAX_ORPHANS_PER_PEER + 1);
         assert!(pool.is_orphan(&other.block().hash).await);
+    }
+
+    /// N-5: five addresses in one /16, each sending 200 orphans, hold at most the
+    /// subnet's share. An address in another /16 keeps its orphan.
+    #[tokio::test]
+    async fn addresses_in_one_subnet_cannot_fill_the_pool() {
+        let pool = OrphanPool::new(1000);
+        let other = orphan(0, 0);
+        pool.add_orphan(other.clone(), SocketAddr::from(([10, 1, 0, 1], 9000)))
+            .await;
+        let mut number = 1;
+        for host in 1..=5 {
+            for _ in 0..200 {
+                pool.add_orphan(orphan(number, 0), peer(host)).await;
+                number += 1;
+            }
+        }
+        assert_eq!(pool.orphan_count().await, MAX_ORPHANS_PER_SUBNET + 1);
+        assert!(pool.is_orphan(&other.block().hash).await);
+    }
+
+    /// N-5: a full pool pushes out the oldest orphan of the subnet holding the
+    /// most, not the oldest orphan overall.
+    #[tokio::test]
+    async fn a_full_pool_evicts_from_the_largest_subnet() {
+        let pool = OrphanPool::with_limits(4, MAX_ORPHAN_BYTES, 1000, 1000);
+        let honest = orphan(0, 0);
+        pool.add_orphan(honest.clone(), SocketAddr::from(([10, 1, 0, 1], 9000)))
+            .await;
+        let flood: Vec<CheckedBlock> = (1..=4).map(|n| orphan(n, 0)).collect();
+        let mut evicted = Vec::new();
+        for block in &flood {
+            evicted.extend(pool.add_orphan(block.clone(), peer(1)).await.evicted);
+        }
+        assert_eq!(pool.orphan_count().await, 4);
+        assert!(pool.is_orphan(&honest.block().hash).await);
+        assert_eq!(evicted, [flood[0].block().hash]);
+    }
+
+    /// N-5: a pool over its byte limit pushes out the subnet holding the most
+    /// bytes, even if it holds fewer orphans.
+    #[tokio::test]
+    async fn a_pool_over_its_byte_limit_evicts_the_subnet_with_most_bytes() {
+        let limit = 1024 * 1024;
+        let pool = OrphanPool::with_limits(1000, limit, 1000, 1000);
+        let big = orphan(0, 600 * 1024);
+        pool.add_orphan(big.clone(), SocketAddr::from(([10, 1, 0, 1], 9000)))
+            .await;
+        let small: Vec<CheckedBlock> = (1..=3).map(|n| orphan(n, 150 * 1024)).collect();
+        for block in &small {
+            pool.add_orphan(block.clone(), peer(1)).await;
+        }
+        assert!(!pool.is_orphan(&big.block().hash).await);
+        for block in &small {
+            assert!(pool.is_orphan(&block.block().hash).await);
+        }
+        assert!(pool.stored_bytes().await <= limit);
+    }
+
+    /// N-5: orphans are held only near the local tip and not dated past the
+    /// allowed drift.
+    #[test]
+    fn orphans_outside_the_window_are_not_worth_holding() {
+        let now = 2_000_000_000;
+        let at = |number: u64, timestamp: u64| {
+            let mut header = BlockHeader::new(
+                vec![[7u8; 32].into()],
+                number,
+                StreamType::StreamA,
+                512,
+                1_000_000_000,
+            );
+            header.timestamp = timestamp;
+            Block::new(header, Vec::new())
+        };
+        let tip = 5_000;
+        assert!(orphan_in_window(
+            &at(tip - ORPHAN_BLOCKS_BEHIND, now),
+            tip,
+            now
+        ));
+        assert!(!orphan_in_window(
+            &at(tip - ORPHAN_BLOCKS_BEHIND - 1, now),
+            tip,
+            now
+        ));
+        assert!(orphan_in_window(
+            &at(tip + ORPHAN_BLOCKS_AHEAD, now),
+            tip,
+            now
+        ));
+        assert!(!orphan_in_window(
+            &at(tip + ORPHAN_BLOCKS_AHEAD + 1, now),
+            tip,
+            now
+        ));
+        let drift = crate::blockchain::MAX_TIMESTAMP_DRIFT;
+        assert!(orphan_in_window(&at(tip, now + drift), tip, now));
+        assert!(!orphan_in_window(&at(tip, now + drift + 1), tip, now));
+        // Near genesis the window starts at block 0.
+        assert!(orphan_in_window(&at(0, now), 50, now));
+    }
+
+    /// IPv4 subnets are /16 (mapped IPv6 included); IPv6 subnets are /32.
+    #[test]
+    fn subnets_group_addresses_by_network() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(Subnet::of(ip("10.0.1.1")), Subnet::of(ip("10.0.200.7")));
+        assert_ne!(Subnet::of(ip("10.0.1.1")), Subnet::of(ip("10.1.1.1")));
+        assert_eq!(
+            Subnet::of(ip("::ffff:10.0.1.1")),
+            Subnet::of(ip("10.0.9.9"))
+        );
+        assert_eq!(
+            Subnet::of(ip("2001:db8:1::1")),
+            Subnet::of(ip("2001:db8:ffff::2"))
+        );
+        assert_ne!(Subnet::of(ip("2001:db8::1")), Subnet::of(ip("2001:db9::1")));
     }
 }
