@@ -301,9 +301,6 @@ pub struct PeerScore {
     // Clock drift tracking
     pub clock_drift_penalties: f64, // Accumulated reputation penalty from timestamp drift
     pub last_clock_drift_check: Option<Instant>, // Last time clock drift penalty was applied (rate-limited)
-    // Stream B pre-checks this peer may still cause (H-2), and when it was last refilled
-    pub verify_budget: f64,
-    pub verify_budget_at: Instant,
 }
 
 impl Default for PeerScore {
@@ -337,9 +334,131 @@ impl Default for PeerScore {
             last_bandwidth_reset: Instant::now(),
             clock_drift_penalties: 0.0,
             last_clock_drift_check: None,
+        }
+    }
+}
+
+/// Peer scores by connection (`ip:port`), and the abuse limits that must outlast a
+/// connection, by IP address. A connection's score is dropped when it closes, and
+/// a peer can reconnect from any source port, so the ban, its offense count and
+/// the Stream B verify budget are kept per IP (N-4). Derefs to the map of
+/// per-connection scores.
+#[derive(Debug, Default)]
+pub struct PeerScores {
+    by_addr: HashMap<SocketAddr, PeerScore>,
+    by_ip: HashMap<IpAddr, IpLimits>,
+}
+
+impl std::ops::Deref for PeerScores {
+    type Target = HashMap<SocketAddr, PeerScore>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.by_addr
+    }
+}
+
+impl std::ops::DerefMut for PeerScores {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.by_addr
+    }
+}
+
+/// The abuse limits of one IP address (`PeerScores`).
+#[derive(Debug, Clone)]
+struct IpLimits {
+    banned_until: Option<Instant>,
+    /// Bans so far, which set the length of the next (`ban_duration_for_offense`)
+    offense_count: u32,
+    /// Stream B pre-checks the address may still cause (H-2), and when it was
+    /// last refilled
+    verify_budget: f64,
+    verify_budget_at: Instant,
+}
+
+impl Default for IpLimits {
+    fn default() -> Self {
+        Self {
+            banned_until: None,
+            offense_count: 0,
             verify_budget: VERIFY_BUDGET_MAX,
             verify_budget_at: Instant::now(),
         }
+    }
+}
+
+impl IpLimits {
+    /// The budget at `now`, refilled at `VERIFY_BUDGET_PER_SEC` up to
+    /// `VERIFY_BUDGET_MAX`.
+    fn budget_at(&self, now: Instant) -> f64 {
+        let refill = now
+            .saturating_duration_since(self.verify_budget_at)
+            .as_secs_f64()
+            * VERIFY_BUDGET_PER_SEC;
+        (self.verify_budget + refill).min(VERIFY_BUDGET_MAX)
+    }
+
+    /// Spend one Stream B pre-check from the budget. False if it is empty.
+    fn spend_verify_budget(&mut self, now: Instant) -> bool {
+        self.verify_budget = self.budget_at(now);
+        self.verify_budget_at = now;
+        if self.verify_budget < 1.0 {
+            return false;
+        }
+        self.verify_budget -= 1.0;
+        true
+    }
+
+    /// Whether there is still something to remember: a ban, an offense count
+    /// within `OFFENSE_MEMORY` of the last ban's end, or a budget not yet full.
+    fn worth_keeping(&self, now: Instant) -> bool {
+        self.banned_until
+            .is_some_and(|until| now < until + OFFENSE_MEMORY)
+            || self.budget_at(now) < VERIFY_BUDGET_MAX
+    }
+}
+
+impl PeerScores {
+    /// Whether the connection or its IP address is banned.
+    fn is_banned(&self, addr: &SocketAddr) -> bool {
+        let now = Instant::now();
+        self.by_ip
+            .get(&addr.ip())
+            .is_some_and(|limits| limits.banned_until.is_some_and(|until| until > now))
+            || self.by_addr.get(addr).is_some_and(PeerScore::is_banned)
+    }
+
+    /// Ban the connection and its IP address, for longer with each offense of the
+    /// address. Returns the ban's length and the offense number.
+    fn ban(
+        &mut self,
+        addr: &SocketAddr,
+        reason: String,
+        now: Instant,
+    ) -> (std::time::Duration, u32) {
+        let limits = self.by_ip.entry(addr.ip()).or_default();
+        limits.offense_count = limits.offense_count.saturating_add(1);
+        let duration = ban_duration_for_offense(limits.offense_count);
+        limits.banned_until = Some(now + duration);
+        let offense = limits.offense_count;
+        let score = self.by_addr.entry(*addr).or_default();
+        score.offense_count = offense;
+        score.banned_until = Some(now + duration);
+        score.ban_reason = Some(reason);
+        (duration, offense)
+    }
+
+    /// Spend one Stream B pre-check from the budget of the peer's IP address.
+    /// False if it is empty.
+    fn spend_verify_budget(&mut self, addr: &SocketAddr, now: Instant) -> bool {
+        self.by_ip
+            .entry(addr.ip())
+            .or_default()
+            .spend_verify_budget(now)
+    }
+
+    /// Forget IP addresses with nothing left to remember.
+    fn prune_ips(&mut self, now: Instant) {
+        self.by_ip.retain(|_, limits| limits.worth_keeping(now));
     }
 }
 
@@ -352,6 +471,9 @@ const MAX_INVALID_BLOCKS: u64 = 3; // ban after 3 invalid blocks
 /// makes one Stream B block every 5 s, so an honest peer stays far below this.
 const VERIFY_BUDGET_MAX: f64 = 64.0;
 const VERIFY_BUDGET_PER_SEC: f64 = 1.0;
+/// How long an IP address's offense count is kept after its last ban ends, so a
+/// repeat offender gets a longer ban (`ban_duration_for_offense`).
+const OFFENSE_MEMORY: std::time::Duration = std::time::Duration::from_secs(86_400);
 const MAX_INVALID_TXS: u64 = 50; // ban after 50 invalid txs
 const RATE_WINDOW_SECS: u64 = 60; // 1-minute rate window
 const PONG_RATE_LIMIT_SECS: u64 = 1; // minimum seconds between pongs
@@ -391,22 +513,6 @@ const FRESHNESS_MIN_SAMPLE_SIZE: u32 = 10; // Minimum blocks before applying fre
 const NOVELTY_MIN_SAMPLE_SIZE: u32 = 10; // Minimum blocks before applying novelty adjustment
 
 impl PeerScore {
-    /// Spend one Stream B pre-check from this peer's budget, refilled at
-    /// `VERIFY_BUDGET_PER_SEC` up to `VERIFY_BUDGET_MAX` (H-2). False if it is empty.
-    fn spend_verify_budget(&mut self, now: Instant) -> bool {
-        let refill = now
-            .saturating_duration_since(self.verify_budget_at)
-            .as_secs_f64()
-            * VERIFY_BUDGET_PER_SEC;
-        self.verify_budget = (self.verify_budget + refill).min(VERIFY_BUDGET_MAX);
-        self.verify_budget_at = now;
-        if self.verify_budget < 1.0 {
-            return false;
-        }
-        self.verify_budget -= 1.0;
-        true
-    }
-
     /// Composite score for ordering (higher = better). Evict lowest first.
     fn eviction_score(&self) -> i64 {
         let success = self.success_count as i64;
@@ -594,7 +700,7 @@ impl PeerScore {
 async fn evict_lowest_peer(
     peers: &Arc<RwLock<HashSet<SocketAddr>>>,
     gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
-    peer_scores: &Arc<RwLock<HashMap<SocketAddr, PeerScore>>>,
+    peer_scores: &Arc<RwLock<PeerScores>>,
     peer_count_atomic: &Arc<AtomicUsize>,
     connection_types: &Arc<RwLock<HashMap<SocketAddr, ConnectionType>>>,
     subnet_peer_counts: &Arc<RwLock<HashMap<[u8; 2], usize>>>,
@@ -658,19 +764,16 @@ async fn evict_lowest_peer(
 
 /// Check peer rate limit. Returns true if message is allowed, false if rate-limited.
 /// Updates message count and bans peers that exceed the rate limit.
-fn check_peer_rate_limit(
-    peer_scores: &mut HashMap<SocketAddr, PeerScore>,
-    addr: &SocketAddr,
-) -> bool {
+fn check_peer_rate_limit(peer_scores: &mut PeerScores, addr: &SocketAddr) -> bool {
     let now = Instant::now();
     let window_duration = std::time::Duration::from_secs(RATE_WINDOW_SECS);
 
-    let score = peer_scores.entry(*addr).or_insert_with(PeerScore::default);
-
-    // Check if peer is currently banned
-    if score.is_banned() {
+    // Check if the peer or its IP address is currently banned
+    if peer_scores.is_banned(addr) {
         return false;
     }
+
+    let score = peer_scores.entry(*addr).or_insert_with(PeerScore::default);
 
     // Reset window if expired
     if now.duration_since(score.window_start) >= window_duration {
@@ -683,19 +786,18 @@ fn check_peer_rate_limit(
 
     // Check if rate limit exceeded
     if score.messages_this_window > MAX_MESSAGES_PER_MINUTE {
-        score.offense_count = score.offense_count.saturating_add(1);
-        let ban_duration = ban_duration_for_offense(score.offense_count);
-        score.banned_until = Some(now + ban_duration);
-        score.ban_reason = Some(format!(
-            "rate limit exceeded ({} msgs/min)",
-            score.messages_this_window
-        ));
+        let messages = score.messages_this_window;
+        let (ban_duration, offense) = peer_scores.ban(
+            addr,
+            format!("rate limit exceeded ({} msgs/min)", messages),
+            now,
+        );
         warn!(
             "Banned peer {} for {} (offense #{}): rate limit exceeded ({} msgs/min)",
             addr,
             format_duration(ban_duration),
-            score.offense_count,
-            score.messages_this_window
+            offense,
+            messages
         );
         return false;
     }
@@ -704,12 +806,8 @@ fn check_peer_rate_limit(
 }
 
 /// Check if a peer is currently banned (for use before accepting connections)
-fn is_peer_banned(peer_scores: &HashMap<SocketAddr, PeerScore>, addr: &SocketAddr) -> bool {
-    if let Some(score) = peer_scores.get(addr) {
-        score.is_banned()
-    } else {
-        false
-    }
+fn is_peer_banned(peer_scores: &PeerScores, addr: &SocketAddr) -> bool {
+    peer_scores.is_banned(addr)
 }
 
 /// Reason for penalizing a peer
@@ -744,39 +842,21 @@ impl PenaltyReason {
 }
 
 /// Penalize a peer for sending invalid data. May result in temporary ban.
-fn penalize_peer(
-    peer_scores: &mut HashMap<SocketAddr, PeerScore>,
-    addr: &SocketAddr,
-    reason: PenaltyReason,
-) {
+fn penalize_peer(peer_scores: &mut PeerScores, addr: &SocketAddr, reason: PenaltyReason) {
     let now = Instant::now();
     let score = peer_scores.entry(*addr).or_insert_with(PeerScore::default);
 
-    // Increment the appropriate counter based on reason
+    // Increment the appropriate counter based on reason; a full counter bans the
+    // connection and its IP address (`PeerScores::ban`)
     let reason_str = reason.as_str();
-    match reason {
+    let (detail, ban) = match reason {
         PenaltyReason::InvalidMessage | PenaltyReason::MalformedMessage => {
             // Invalid message (timestamp out of range, malformed, etc.)
             score.invalid_messages = score.invalid_messages.saturating_add(1);
-            if score.invalid_messages >= MAX_INVALID_MESSAGES {
-                score.offense_count = score.offense_count.saturating_add(1);
-                let ban_duration = ban_duration_for_offense(score.offense_count);
-                score.banned_until = Some(now + ban_duration);
-                score.ban_reason = Some(format!("{} invalid messages", score.invalid_messages));
-                warn!(
-                    "Banned peer {} for {} (offense #{}): {} ({} invalid messages)",
-                    addr,
-                    format_duration(ban_duration),
-                    score.offense_count,
-                    reason_str,
-                    score.invalid_messages
-                );
-            } else {
-                warn!(
-                    "Peer {} penalized for: {} ({} invalid messages)",
-                    addr, reason_str, score.invalid_messages
-                );
-            }
+            (
+                Some(format!("{} invalid messages", score.invalid_messages)),
+                score.invalid_messages >= MAX_INVALID_MESSAGES,
+            )
         }
         PenaltyReason::InvalidBlock | PenaltyReason::InvalidProofOfWork => {
             score.invalid_blocks += if matches!(reason, PenaltyReason::InvalidProofOfWork) {
@@ -784,53 +864,40 @@ fn penalize_peer(
             } else {
                 1
             };
-            if score.invalid_blocks >= MAX_INVALID_BLOCKS {
-                score.offense_count = score.offense_count.saturating_add(1);
-                let ban_duration = ban_duration_for_offense(score.offense_count);
-                score.banned_until = Some(now + ban_duration);
-                score.ban_reason = Some(format!("{} invalid blocks", score.invalid_blocks));
-                warn!(
-                    "Banned peer {} for {} (offense #{}): {} ({} invalid blocks)",
-                    addr,
-                    format_duration(ban_duration),
-                    score.offense_count,
-                    reason_str,
-                    score.invalid_blocks
-                );
-            } else {
-                warn!(
-                    "Peer {} penalized for: {} ({} invalid blocks)",
-                    addr, reason_str, score.invalid_blocks
-                );
-            }
+            (
+                Some(format!("{} invalid blocks", score.invalid_blocks)),
+                score.invalid_blocks >= MAX_INVALID_BLOCKS,
+            )
         }
         PenaltyReason::InvalidTransaction => {
             score.invalid_txs += 1;
-            if score.invalid_txs >= MAX_INVALID_TXS {
-                score.offense_count = score.offense_count.saturating_add(1);
-                let ban_duration = ban_duration_for_offense(score.offense_count);
-                score.banned_until = Some(now + ban_duration);
-                score.ban_reason = Some(format!("{} invalid transactions", score.invalid_txs));
-                warn!(
-                    "Banned peer {} for {} (offense #{}): {} ({} invalid transactions)",
-                    addr,
-                    format_duration(ban_duration),
-                    score.offense_count,
-                    reason_str,
-                    score.invalid_txs
-                );
-            } else {
-                warn!(
-                    "Peer {} penalized for: {} ({} invalid transactions)",
-                    addr, reason_str, score.invalid_txs
-                );
-            }
+            (
+                Some(format!("{} invalid transactions", score.invalid_txs)),
+                score.invalid_txs >= MAX_INVALID_TXS,
+            )
         }
         _ => {
             // Generic penalty - increment failure count
             score.failure_count = score.failure_count.saturating_add(1);
-            warn!("Peer {} penalized for: {}", addr, reason_str);
+            (None, false)
         }
+    };
+    match (detail, ban) {
+        (Some(detail), true) => {
+            let (ban_duration, offense) = peer_scores.ban(addr, detail.clone(), now);
+            warn!(
+                "Banned peer {} for {} (offense #{}): {} ({})",
+                addr,
+                format_duration(ban_duration),
+                offense,
+                reason_str,
+                detail
+            );
+        }
+        (Some(detail), false) => {
+            warn!("Peer {} penalized for: {} ({})", addr, reason_str, detail);
+        }
+        (None, _) => warn!("Peer {} penalized for: {}", addr, reason_str),
     }
 }
 
@@ -967,7 +1034,7 @@ pub struct NetworkContext {
     /// Channel to request peer connections
     pub peer_connect_tx: Option<mpsc::Sender<SocketAddr>>,
     /// Per-peer quality scores
-    pub peer_scores: Arc<RwLock<HashMap<SocketAddr, PeerScore>>>,
+    pub peer_scores: Arc<RwLock<PeerScores>>,
     /// Shard manager for shard-aware propagation
     pub shard_manager: Option<Arc<crate::sharding::ShardManager>>,
     /// Max peers limit
@@ -1041,7 +1108,7 @@ pub struct NetworkManager {
     /// Channel to request peer connections (peer exchange). Node receives and calls connect_peer.
     peer_connect_tx: Option<mpsc::Sender<SocketAddr>>,
     /// Per-peer quality (last_seen, success/failure counts). Used to evict lowest-scoring peer when at max.
-    peer_scores: Arc<RwLock<HashMap<SocketAddr, PeerScore>>>,
+    peer_scores: Arc<RwLock<PeerScores>>,
     /// Peers we've sent RequestPeers to recently (for deduplication)
     recent_request_peers: Arc<RwLock<HashSet<SocketAddr>>>,
     /// Peer advertised listen addresses (from Handshake) - maps connection addr to advertised addr
@@ -1190,7 +1257,7 @@ impl NetworkManager {
         let peer_quic_connections = Arc::new(Mutex::new(HashMap::new()));
         let peer_gossip_streams = Arc::new(Mutex::new(HashMap::new()));
         let orphan_pool = Arc::new(sync::OrphanPool::new(1000));
-        let peer_scores = Arc::new(RwLock::new(HashMap::new()));
+        let peer_scores = Arc::new(RwLock::new(PeerScores::default()));
         let recent_request_peers = Arc::new(RwLock::new(HashSet::new()));
         let peer_advertised_addrs = Arc::new(RwLock::new(HashMap::new()));
         let peer_request_peers_time = Arc::new(RwLock::new(HashMap::new()));
@@ -1727,6 +1794,8 @@ impl NetworkManager {
                         }
                         true // Keep all entries
                     });
+                    // IP addresses keep their limits only while they matter
+                    scores.prune_ips(now);
                 }
 
                 // Log peer reputation scores periodically with freshness and novelty stats
@@ -3936,7 +4005,7 @@ async fn connection_replaced(
 /// Returns true if the peer was present and cleaned up, false otherwise
 async fn cleanup_peer_state_on_error(
     peers: &Arc<RwLock<HashSet<SocketAddr>>>,
-    peer_scores: &Arc<RwLock<HashMap<SocketAddr, PeerScore>>>,
+    peer_scores: &Arc<RwLock<PeerScores>>,
     peer_count_atomic: &Arc<AtomicUsize>,
     connection_types: &Arc<RwLock<HashMap<SocketAddr, ConnectionType>>>,
     subnet_peer_counts: &Arc<RwLock<HashMap<[u8; 2], usize>>>,
@@ -4234,7 +4303,7 @@ async fn process_message_with_arc(
     max_peers: Option<u32>,
     tx_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
-    peer_scores: &Arc<RwLock<HashMap<SocketAddr, PeerScore>>>,
+    peer_scores: &Arc<RwLock<PeerScores>>,
     // Partition detection fields
     partition_detected: &Arc<AtomicBool>,
     partition_start: &Arc<RwLock<Option<Instant>>>,
@@ -4305,7 +4374,7 @@ async fn resolve_orphans(
     blockchain: &RwLock<Blockchain>,
     orphan_pool: &sync::OrphanPool,
     block_seen: &RwLock<HashMap<Hash, Instant>>,
-    peer_scores: &RwLock<HashMap<SocketAddr, PeerScore>>,
+    peer_scores: &RwLock<PeerScores>,
 ) -> usize {
     let mut added = 0;
     loop {
@@ -4355,16 +4424,14 @@ async fn check_peer_block(
     block: &Block,
     from_addr: SocketAddr,
     block_seen: &RwLock<HashMap<Hash, Instant>>,
-    peer_scores: &RwLock<HashMap<SocketAddr, PeerScore>>,
+    peer_scores: &RwLock<PeerScores>,
 ) -> Option<CheckedBlock> {
     let mut permit = None;
     if block.header.stream_type == crate::types::StreamType::StreamB {
         let within_budget = peer_scores
             .write()
             .await
-            .entry(from_addr)
-            .or_default()
-            .spend_verify_budget(Instant::now());
+            .spend_verify_budget(&from_addr, Instant::now());
         if !within_budget {
             debug!(
                 "Dropping Stream B block #{} from {}: verification budget spent",
@@ -4428,7 +4495,7 @@ async fn process_message(
     max_peers: Option<u32>,
     tx_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
-    peer_scores: &Arc<RwLock<HashMap<SocketAddr, PeerScore>>>,
+    peer_scores: &Arc<RwLock<PeerScores>>,
     // Partition detection fields
     partition_detected: &Arc<AtomicBool>,
     partition_start: &Arc<RwLock<Option<Instant>>>,
@@ -7361,7 +7428,7 @@ mod peer_block_check_tests {
     #[tokio::test]
     async fn invalid_blocks_are_refused_before_the_chain() {
         let block_seen = RwLock::new(HashMap::new());
-        let peer_scores = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(PeerScores::default());
         let from = SocketAddr::from(([10, 0, 0, 1], 9000));
 
         for n in 0..1000u64 {
@@ -7380,7 +7447,7 @@ mod peer_block_check_tests {
     #[tokio::test]
     async fn stream_b_flood_is_capped_by_the_verify_budget() {
         let block_seen = RwLock::new(HashMap::new());
-        let peer_scores = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(PeerScores::default());
         let from = SocketAddr::from(([10, 0, 0, 2], 9000));
 
         for n in 0..100u64 {
@@ -7389,16 +7456,11 @@ mod peer_block_check_tests {
                 .await
                 .is_none());
         }
-        let scores = peer_scores.read().await;
-        assert!(scores[&from].verify_budget < 1.0);
-        // Another peer keeps its own budget.
-        let other = SocketAddr::from(([10, 0, 0, 3], 9000));
-        drop(scores);
         let mut scores = peer_scores.write().await;
-        assert!(scores
-            .entry(other)
-            .or_default()
-            .spend_verify_budget(Instant::now()));
+        assert!(scores.by_ip[&from.ip()].budget_at(Instant::now()) < 1.0);
+        // Another address keeps its own budget.
+        let other = SocketAddr::from(([10, 0, 0, 3], 9000));
+        assert!(scores.spend_verify_budget(&other, Instant::now()));
     }
 
     /// A Stream B block that passes every cheap check (floor difficulty, a declared
@@ -7429,7 +7491,7 @@ mod peer_block_check_tests {
         let pool = crate::pow::stream_b_pool();
         let miner = crate::pqc::PqAccount::new_dilithium3();
         let block_seen = Arc::new(RwLock::new(HashMap::new()));
-        let peer_scores = Arc::new(RwLock::new(HashMap::new()));
+        let peer_scores = Arc::new(RwLock::new(PeerScores::default()));
         let jobs_before = pool.stats().jobs;
 
         let mut peers = tokio::task::JoinSet::new();
@@ -7569,7 +7631,7 @@ mod peer_block_check_tests {
         let blockchain = RwLock::new(target);
         let pool = sync::OrphanPool::new(1000);
         let block_seen = RwLock::new(HashMap::new());
-        let peer_scores = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(PeerScores::default());
         let honest = SocketAddr::from(([10, 0, 0, 1], 9000));
         let liar = SocketAddr::from(([10, 0, 0, 2], 9000));
 
@@ -7644,7 +7706,7 @@ mod peer_block_check_tests {
     async fn relayed_compact_block_keeps_its_proof_of_work_hash() {
         let miner = crate::pqc::PqAccount::new_dilithium3();
         let block_seen = RwLock::new(HashMap::new());
-        let peer_scores = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(PeerScores::default());
         let from = SocketAddr::from(([10, 0, 0, 9], 9000));
 
         for (n, stream) in [StreamType::StreamA, StreamType::StreamB]
@@ -7699,15 +7761,96 @@ mod peer_block_check_tests {
 
     #[test]
     fn verify_budget_refills_over_time() {
-        let mut score = PeerScore::default();
-        let start = score.verify_budget_at;
+        let mut limits = IpLimits::default();
+        let start = limits.verify_budget_at;
         for _ in 0..VERIFY_BUDGET_MAX as usize {
-            assert!(score.spend_verify_budget(start));
+            assert!(limits.spend_verify_budget(start));
         }
-        assert!(!score.spend_verify_budget(start));
+        assert!(!limits.spend_verify_budget(start));
         let later = start + std::time::Duration::from_secs_f64(2.0 / VERIFY_BUDGET_PER_SEC);
-        assert!(score.spend_verify_budget(later));
-        assert!(score.spend_verify_budget(later));
-        assert!(!score.spend_verify_budget(later));
+        assert!(limits.spend_verify_budget(later));
+        assert!(limits.spend_verify_budget(later));
+        assert!(!limits.spend_verify_budget(later));
+    }
+
+    /// N-4: a ban outlasts the connection. Closing a connection drops its score,
+    /// yet the same address is still refused, from its old port or a new one, and
+    /// its messages are dropped. Another address is not affected.
+    #[test]
+    fn ban_outlasts_the_connection_and_its_port() {
+        let mut scores = PeerScores::default();
+        let first = SocketAddr::from(([10, 0, 0, 9], 9000));
+        penalize_peer(&mut scores, &first, PenaltyReason::InvalidProofOfWork);
+        assert!(is_peer_banned(&scores, &first));
+
+        // What closing the connection does (`cleanup_peer_state_on_error`).
+        scores.remove(&first);
+        let new_port = SocketAddr::from(([10, 0, 0, 9], 9001));
+        assert!(is_peer_banned(&scores, &first));
+        assert!(is_peer_banned(&scores, &new_port));
+        assert!(!check_peer_rate_limit(&mut scores, &new_port));
+
+        let other = SocketAddr::from(([10, 0, 0, 10], 9000));
+        assert!(!is_peer_banned(&scores, &other));
+        assert!(check_peer_rate_limit(&mut scores, &other));
+    }
+
+    /// N-4: the offense count belongs to the address, so a repeat offender on a
+    /// new port gets the next, longer ban instead of a first one.
+    #[test]
+    fn repeat_offender_on_a_new_port_gets_a_longer_ban() {
+        let mut scores = PeerScores::default();
+        let first = SocketAddr::from(([10, 0, 0, 11], 9000));
+        penalize_peer(&mut scores, &first, PenaltyReason::InvalidProofOfWork);
+        scores.remove(&first);
+
+        let second = SocketAddr::from(([10, 0, 0, 11], 9001));
+        let before = Instant::now();
+        penalize_peer(&mut scores, &second, PenaltyReason::InvalidProofOfWork);
+        let score = &scores[&second];
+        assert_eq!(score.offense_count, 2);
+        assert!(score.banned_until.unwrap() >= before + ban_duration_for_offense(2));
+    }
+
+    /// N-4: connections from one address share its Stream B budget, so opening
+    /// more of them buys no more hashing.
+    #[test]
+    fn connections_from_one_address_share_the_verify_budget() {
+        let mut scores = PeerScores::default();
+        let now = Instant::now();
+        let first = SocketAddr::from(([10, 0, 0, 12], 9000));
+        for _ in 0..VERIFY_BUDGET_MAX as usize {
+            assert!(scores.spend_verify_budget(&first, now));
+        }
+        for port in 9001..9010 {
+            let next = SocketAddr::from(([10, 0, 0, 12], port));
+            assert!(!scores.spend_verify_budget(&next, now));
+        }
+    }
+
+    /// Per-address limits are dropped once there is nothing to remember: no ban,
+    /// no recent ban, and a full budget.
+    #[test]
+    fn ip_limits_are_forgotten_when_nothing_is_left() {
+        let mut scores = PeerScores::default();
+        let now = Instant::now();
+        let banned = SocketAddr::from(([10, 0, 0, 13], 9000));
+        let spender = SocketAddr::from(([10, 0, 0, 14], 9000));
+        scores.ban(&banned, "test".to_string(), now);
+        assert!(scores.spend_verify_budget(&spender, now));
+
+        scores.prune_ips(now);
+        assert_eq!(scores.by_ip.len(), 2);
+
+        // The budget is full again after a second; the offense count is kept for
+        // `OFFENSE_MEMORY` after the ban ends.
+        let refilled = now + std::time::Duration::from_secs(2);
+        scores.prune_ips(refilled);
+        assert!(scores.by_ip.contains_key(&banned.ip()));
+        assert!(!scores.by_ip.contains_key(&spender.ip()));
+
+        let forgotten = now + ban_duration_for_offense(1) + OFFENSE_MEMORY;
+        scores.prune_ips(forgotten);
+        assert!(scores.by_ip.is_empty());
     }
 }

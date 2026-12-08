@@ -192,8 +192,9 @@ pub fn find_transactions_by_short_ids(
 /// Most serialized bytes the orphan pool holds (H-1). A block may be 4 MiB, so a
 /// count limit alone would let 1,000 orphans take about 4 GiB.
 pub const MAX_ORPHAN_BYTES: usize = 64 * 1024 * 1024;
-/// Most orphans one peer may have in the pool. A peer over it loses its own
-/// oldest orphan, not another peer's.
+/// Most orphans one peer may have in the pool, counted by IP address so that more
+/// connections from one address buy no more room (N-4). A peer over it loses its
+/// own oldest orphan, not another peer's.
 pub const MAX_ORPHANS_PER_PEER: usize = 200;
 
 /// An orphan, its serialized size and the peer that sent it.
@@ -213,8 +214,8 @@ struct OrphanState {
     queue: VecDeque<Hash>,
     /// Sum of the stored orphans' sizes
     bytes: usize,
-    /// Orphans stored per sending peer
-    per_peer: HashMap<std::net::SocketAddr, usize>,
+    /// Orphans stored per sending peer's IP address
+    per_peer: HashMap<std::net::IpAddr, usize>,
 }
 
 impl OrphanState {
@@ -223,10 +224,10 @@ impl OrphanState {
     fn take(&mut self, hash: &Hash) -> Option<OrphanEntry> {
         let entry = self.orphans.remove(hash)?;
         self.bytes -= entry.size;
-        if let Some(count) = self.per_peer.get_mut(&entry.peer) {
+        if let Some(count) = self.per_peer.get_mut(&entry.peer.ip()) {
             *count -= 1;
             if *count == 0 {
-                self.per_peer.remove(&entry.peer);
+                self.per_peer.remove(&entry.peer.ip());
             }
         }
         Some(entry)
@@ -304,12 +305,13 @@ impl OrphanPool {
         let mut evicted = Vec::new();
 
         // A peer at its limit gives up its own oldest orphan.
-        if state.per_peer.get(&peer).copied().unwrap_or(0) >= self.max_per_peer {
-            if let Some(pos) = state
-                .queue
-                .iter()
-                .position(|h| state.orphans.get(h).is_some_and(|e| e.peer == peer))
-            {
+        if state.per_peer.get(&peer.ip()).copied().unwrap_or(0) >= self.max_per_peer {
+            if let Some(pos) = state.queue.iter().position(|h| {
+                state
+                    .orphans
+                    .get(h)
+                    .is_some_and(|e| e.peer.ip() == peer.ip())
+            }) {
                 if let Some(oldest) = state.queue.remove(pos) {
                     state.take(&oldest);
                     evicted.push(oldest);
@@ -329,7 +331,7 @@ impl OrphanPool {
         }
 
         state.bytes += size;
-        *state.per_peer.entry(peer).or_insert(0) += 1;
+        *state.per_peer.entry(peer.ip()).or_insert(0) += 1;
         state
             .orphans
             .insert(hash, OrphanEntry { block, size, peer });
@@ -1001,5 +1003,24 @@ mod orphan_pool_tests {
         assert_eq!(pool.orphan_count().await, 1);
         assert!(pool.is_orphan(&waiting.block().hash).await);
         assert!(pool.take_ready(|h| *h == parent).await.is_empty());
+    }
+
+    /// N-4: five connections from one address, each sending 200 orphans, hold at
+    /// most one peer's share of a 1,000-orphan pool. Another address's orphans stay.
+    #[tokio::test]
+    async fn connections_from_one_address_cannot_fill_the_pool() {
+        let pool = OrphanPool::new(1000);
+        let other = orphan(0, 0);
+        pool.add_orphan(other.clone(), peer(2)).await;
+        let mut number = 1;
+        for port in 9000..9005 {
+            let from = SocketAddr::from(([10, 0, 0, 1], port));
+            for _ in 0..200 {
+                pool.add_orphan(orphan(number, 0), from).await;
+                number += 1;
+            }
+        }
+        assert_eq!(pool.orphan_count().await, MAX_ORPHANS_PER_PEER + 1);
+        assert!(pool.is_orphan(&other.block().hash).await);
     }
 }

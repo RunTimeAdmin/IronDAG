@@ -200,8 +200,6 @@ pub struct Blockchain {
     /// `None` outside block execution.
     block_overlay: overlay::OverlaySlot,
 
-    /// Headers of every stored block, for the canonical order (D3b).
-    dag: crate::consensus::order::CanonicalDag,
     /// The blocks whose state is applied, in the order applied. It mirrors the
     /// applied-block log in sled and ends at the tip it was built for (D3b-3).
     applied: crate::consensus::order::AppliedOrder,
@@ -383,7 +381,6 @@ impl Blockchain {
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
             verkle_state: None,
             block_overlay: overlay::OverlaySlot::default(),
-            dag: Default::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
             reorged_transactions: Vec::new(),
@@ -433,7 +430,6 @@ impl Blockchain {
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
             verkle_state: Some(crate::verkle::VerkleState::new()),
             block_overlay: overlay::OverlaySlot::default(),
-            dag: Default::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
             reorged_transactions: Vec::new(),
@@ -504,7 +500,6 @@ impl Blockchain {
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
             verkle_state: None,
             block_overlay: overlay::OverlaySlot::default(),
-            dag: Default::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
             reorged_transactions: Vec::new(),
@@ -575,7 +570,6 @@ impl Blockchain {
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
             verkle_state: Some(crate::verkle::VerkleState::new()),
             block_overlay: overlay::OverlaySlot::default(),
-            dag: Default::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
             reorged_transactions: Vec::new(),
@@ -677,6 +671,52 @@ impl Blockchain {
         Some(f(&mut ghostdag.blocking_write()))
     }
 
+    /// Helper for ghostdag read lock - handles both sync and async contexts
+    fn with_ghostdag_read<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&crate::consensus::GhostDAG) -> R,
+    {
+        let ghostdag = self.ghostdag.as_ref()?;
+        if let Ok(guard) = ghostdag.try_read() {
+            return Some(f(&guard));
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ) {
+                return Some(tokio::task::block_in_place(|| f(&ghostdag.blocking_read())));
+            }
+        }
+        Some(f(&ghostdag.blocking_read()))
+    }
+
+    /// Read the block DAG (D3b), which GhostDAG holds: the node's one copy of
+    /// colour, work, score and tips. Never call it while holding the GhostDAG lock.
+    fn with_dag<R>(&self, f: impl FnOnce(&crate::consensus::order::CanonicalDag) -> R) -> R {
+        self.with_ghostdag_read(|g| f(g.dag()))
+            .expect("every chain has a GhostDAG")
+    }
+
+    /// The block DAG, for tests to inspect.
+    #[cfg(test)]
+    fn dag(&self) -> tokio::sync::RwLockReadGuard<'_, crate::consensus::order::CanonicalDag> {
+        let ghostdag = self.ghostdag.as_ref().expect("every chain has a GhostDAG");
+        let guard = ghostdag
+            .try_read()
+            .expect("GhostDAG is not locked in tests");
+        tokio::sync::RwLockReadGuard::map(guard, |g| g.dag())
+    }
+
+    /// Change the block DAG. Never call it while holding the GhostDAG lock.
+    fn with_dag_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::consensus::order::CanonicalDag) -> R,
+    ) -> R {
+        self.with_ghostdag_write(|g| f(g.dag_mut()))
+            .expect("every chain has a GhostDAG")
+    }
+
     /// Read from the overlay of the block being executed: the open transaction's
     /// writes first, then the block's. `None` when no block is executing or the
     /// overlay has no entry.
@@ -737,13 +777,21 @@ impl Blockchain {
 
                 // The canonical order's view of the DAG, and the order the stored
                 // state was built in (D3b-3). Only transactions that applied are
-                // indexed, from each applied block's undo record.
-                self.dag = crate::consensus::order::CanonicalDag::new(
-                    blocks_data
-                        .blocks
-                        .iter()
-                        .map(crate::consensus::order::DagNode::of),
-                );
+                // indexed, from each applied block's undo record. GhostDAG built
+                // the DAG from the same database; if it holds other blocks (it
+                // could not read them, or uses another database), the DAG is
+                // built here from the chain's blocks.
+                let stored = blocks_data.blocks.len();
+                if self.with_dag(|dag| dag.len()) != stored {
+                    let dag = crate::consensus::order::CanonicalDag::new(
+                        blocks_data
+                            .blocks
+                            .iter()
+                            .map(crate::consensus::order::DagNode::of),
+                    );
+                    self.with_ghostdag_write(|g| g.set_dag(dag))
+                        .expect("every chain has a GhostDAG");
+                }
                 let prefix = make_key(crate::storage::key_prefix::APPLIED_BLOCK, &[]);
                 let mut applied = Vec::new();
                 for (seq, (key, value)) in db.scan_prefix_collect(&prefix).into_iter().enumerate() {
@@ -796,7 +844,8 @@ impl Blockchain {
                 // A crash part way through a transition leaves an applied order that
                 // is not the order of its last block; the next block repairs it.
                 let last = self.applied.last().expect("not empty");
-                self.needs_resync = self.dag.order(&last) != self.applied.as_slice();
+                self.needs_resync =
+                    self.with_dag(|dag| dag.order(&last)) != self.applied.as_slice();
 
                 // Update atomic caches with values from storage
                 self.cached_latest_block_number
@@ -1014,39 +1063,37 @@ impl Blockchain {
     /// stored, a block is accepted even if following the transition fails part way;
     /// the next block then repairs state against the whole order (`needs_resync`).
     async fn accept_block(&mut self, block: Block) -> crate::error::BlockchainResult<()> {
-        self.dag
-            .check_merge_bounds(&block.header.parent_hashes, MERGE_DEPTH, MERGE_SET_LIMIT)
-            .map_err(|e| {
-                crate::error::BlockchainError::InvalidBlock(format!("merge bounds: {}", e))
-            })?;
         // Fork 1: the header commits the block's work. The DAG holds the block's
         // whole past (every parent is known and no block is ever dropped), so the
         // work is recomputed and compared before the block joins the DAG.
         let (hash, node) = crate::consensus::order::DagNode::of(&block);
-        let expected = self.dag.work_for(&node);
-        if block.header.cumulative_work != expected {
-            return Err(crate::error::BlockchainError::UnexpectedCumulativeWork {
-                declared: block.header.cumulative_work,
-                expected,
-            });
-        }
+        self.with_dag(|dag| {
+            dag.check_merge_bounds(&block.header.parent_hashes, MERGE_DEPTH, MERGE_SET_LIMIT)
+                .map_err(|e| {
+                    crate::error::BlockchainError::InvalidBlock(format!("merge bounds: {}", e))
+                })?;
+            let expected = dag.work_for(&node);
+            if block.header.cumulative_work != expected {
+                return Err(crate::error::BlockchainError::UnexpectedCumulativeWork {
+                    declared: block.header.cumulative_work,
+                    expected,
+                });
+            }
+            Ok(())
+        })?;
         self.check_block_transactions(&block)?;
 
-        self.dag.insert(hash, node);
-        let transition = if self.needs_resync {
-            self.dag.resync(&self.applied)
-        } else {
-            match self.dag.transition(&self.applied, MAX_REORG_UNDO) {
-                Ok(transition) => transition,
-                Err(e) => {
-                    self.dag.remove_tip(&hash);
-                    return Err(crate::error::BlockchainError::ReorgRefused(format!(
-                        "block {}: {}",
-                        hash, e
-                    )));
-                }
+        let (needs_resync, applied) = (self.needs_resync, &self.applied);
+        let transition = self.with_dag_mut(|dag| {
+            dag.insert(hash, node);
+            if needs_resync {
+                return Ok(dag.resync(applied));
             }
-        };
+            dag.transition(applied, MAX_REORG_UNDO).map_err(|e| {
+                dag.remove_tip(&hash);
+                crate::error::BlockchainError::ReorgRefused(format!("block {}: {}", hash, e))
+            })
+        })?;
 
         // PERF (PER-003): Pass &Block reference instead of cloning.
         // GhostDAG's storage writes the block to sled when it shares our
@@ -1055,11 +1102,11 @@ impl Blockchain {
         let stored = match self.with_ghostdag_write(|g| {
             g.add_block(&block)
                 .map(|()| database.as_ref().is_some_and(|db| g.stores_blocks_in(db)))
+                .inspect_err(|_| {
+                    g.dag_mut().remove_tip(&hash);
+                })
         }) {
-            Some(Err(e)) => {
-                self.dag.remove_tip(&hash);
-                return Err(e);
-            }
+            Some(Err(e)) => return Err(e),
             Some(Ok(stored)) => stored,
             None => false,
         };
@@ -1112,10 +1159,9 @@ impl Blockchain {
         let _processing_guard = BLOCK_PROCESSING_LOCK.lock().await;
         self.rebuild_block_hash_ring();
         let transition = if self.needs_resync {
-            self.dag.resync(&self.applied)
+            self.with_dag(|dag| dag.resync(&self.applied))
         } else {
-            self.dag
-                .transition(&self.applied, MAX_REORG_UNDO)
+            self.with_dag(|dag| dag.transition(&self.applied, MAX_REORG_UNDO))
                 .map_err(|e| {
                     crate::error::BlockchainError::Consensus(format!(
                         "Cannot reach the best tip at startup: {}",
@@ -1181,7 +1227,10 @@ impl Blockchain {
                     now - header.timestamp as i64,
                 ))
             };
-            let (old_tip, new_tip) = (tip(self.applied.last()), tip(self.dag.best_tip()));
+            let (old_tip, new_tip) = (
+                tip(self.applied.last()),
+                tip(self.with_dag(|dag| dag.best_tip())),
+            );
             warn!(
                 undo = transition.undo.len(),
                 apply = transition.apply.len(),
@@ -1546,7 +1595,7 @@ impl Blockchain {
     /// whether to sync from this node (D3b-5). `None` before genesis.
     pub fn sync_tip(&self) -> Option<(crate::types::Hash, u128)> {
         let tip = self.applied.last()?;
-        Some((tip, self.dag.work(&tip).unwrap_or(0)))
+        Some((tip, self.with_dag(|dag| dag.work(&tip)).unwrap_or(0)))
     }
 
     /// Hashes along this node's selected chain, newest first, for a peer to find
@@ -1558,7 +1607,7 @@ impl Blockchain {
             return locator;
         };
         let mut step = 1usize;
-        loop {
+        self.with_dag(|dag| loop {
             locator.push(cursor);
             if locator.len() >= 10 {
                 step = step.saturating_mul(2);
@@ -1566,7 +1615,7 @@ impl Blockchain {
             let mut next = cursor;
             let mut at_root = false;
             for _ in 0..step {
-                match self.dag.selected_parent(&next) {
+                match dag.selected_parent(&next) {
                     Some(parent) => next = parent,
                     None => {
                         at_root = true;
@@ -1581,7 +1630,7 @@ impl Blockchain {
                 return locator;
             }
             cursor = next;
-        }
+        })
     }
 
     /// Blocks of this node's applied order after the newest `locator` hash on its
@@ -1600,11 +1649,17 @@ impl Blockchain {
         let Some(mut cursor) = self.applied.last() else {
             return Vec::new();
         };
-        while !wanted.contains(&cursor) {
-            match self.dag.selected_parent(&cursor) {
-                Some(parent) => cursor = parent,
-                None => return Vec::new(),
+        let on_chain = self.with_dag(|dag| {
+            while !wanted.contains(&cursor) {
+                match dag.selected_parent(&cursor) {
+                    Some(parent) => cursor = parent,
+                    None => return false,
+                }
             }
+            true
+        });
+        if !on_chain {
+            return Vec::new();
         }
         let Some(fork) = self.applied.position(&cursor) else {
             return Vec::new();
@@ -2550,14 +2605,13 @@ impl Blockchain {
     /// The candidates a new block can name as parents without breaking the merge
     /// bounds (`MERGE_DEPTH`, `MERGE_SET_LIMIT`): the best by fork choice first.
     pub fn mergeable_parents(&self, candidates: &[crate::types::Hash]) -> Vec<crate::types::Hash> {
-        self.dag
-            .mergeable_parents(candidates, MERGE_DEPTH, MERGE_SET_LIMIT)
+        self.with_dag(|dag| dag.mergeable_parents(candidates, MERGE_DEPTH, MERGE_SET_LIMIT))
     }
 
     /// Up to `max` tips of the block DAG, best first by fork choice: the parents a
     /// miner names. Costs the number of tips, not the number of blocks.
     pub fn ranked_tips(&self, max: usize) -> Vec<crate::types::Hash> {
-        self.dag.ranked_tips(max)
+        self.with_dag(|dag| dag.ranked_tips(max))
     }
 
     /// Cumulative work a new block of `stream_type` and `difficulty` with these
@@ -2574,16 +2628,18 @@ impl Blockchain {
         stream_type: crate::types::StreamType,
         difficulty: u64,
     ) -> Option<u128> {
-        if !parent_hashes.iter().all(|p| self.dag.contains(p)) {
-            return None;
-        }
-        Some(self.dag.work_for(&crate::consensus::order::DagNode {
-            parents: parent_hashes.to_vec(),
-            stream: stream_type,
-            difficulty,
-            // The work rule does not read the new block's own timestamp.
-            timestamp: 0,
-        }))
+        self.with_dag(|dag| {
+            if !parent_hashes.iter().all(|p| dag.contains(p)) {
+                return None;
+            }
+            Some(dag.work_for(&crate::consensus::order::DagNode {
+                parents: parent_hashes.to_vec(),
+                stream: stream_type,
+                difficulty,
+                // The work rule does not read the new block's own timestamp.
+                timestamp: 0,
+            }))
+        })
     }
 
     /// Number for a new block with these parents: the highest parent number plus one.
@@ -4220,8 +4276,7 @@ impl Blockchain {
     /// in-memory chain (`blocks`), not GhostDAG's hot cache (~1000 blocks). Otherwise
     /// `irondag_getDagStats` appears frozen once the hot cache is full.
     ///
-    /// **Blue / red** counts still reflect GhostDAG's current consensus state (may be
-    /// windowed after checkpoint pruning; they need not sum to `total_blocks`).
+    /// **Blue / red** counts cover the whole block DAG GhostDAG holds.
     pub fn get_dag_stats(&self) -> crate::consensus::DAGStats {
         // O(1): read cached atomics instead of iterating all blocks.
         // cached_total_tx_count is updated on every block push.
