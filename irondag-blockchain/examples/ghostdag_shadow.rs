@@ -171,6 +171,19 @@ fn main() {
             deepest('A'),
             deepest('B')
         );
+        let mut depth_histogram: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        for c in &merged {
+            let entry = depth_histogram.entry(c.depth).or_default();
+            if stream[&c.hash] == 'A' {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+        println!("  check depth: merged blocks (Stream A / B)");
+        for (d, (a, b)) in &depth_histogram {
+            println!("  {d:>8}: {:>7} ({a} / {b})", a + b);
+        }
 
         // When the tail was mined: bursts point at a partition or restart, not at
         // steady-state latency, and should not set k on their own.

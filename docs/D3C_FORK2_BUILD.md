@@ -101,7 +101,7 @@ The miner's "actual reward" log line (`mining.rs:2959`) assumes the block is pai
 
 ## 4. Choosing k and D
 
-The shadow tool exists but has no data behind it. Steps:
+Steps 1 and 2 are done: two readings from node B (2026-12-07 and 2026-12-08, roadmap 2.1a) are in `docs/fork2-shadow/`, and the proposed values (k = 16, D = 200) are in D3C section 6. Step 3 is still open. Steps:
 
 1. **Extend `examples/ghostdag_shadow.rs`** to also print, per merged block, how deep the check walked (chain blocks and scores below SP). That measures D alongside k.
 2. **First reading, now.** Stop one testnet node for a few minutes, copy its data dir, restart it, and run the tool on the copy. About a day of 2-node data. This is cheap and shows whether the numbers are in the range the design assumes. Needs your OK (a node restart).
