@@ -6,7 +6,7 @@
 
 > **Status note (December 2026).** Parts of this whitepaper describe plans, not the code on the public testnet. Where it differs from the [README](README.md) status table, the README is current. Not true today:
 > - **GhostDAG:** ordering is GhostDAG-style (selected chain by work). There is no k-cluster rule yet, so every block is blue and late blocks are still paid. k-cluster colouring and no reward for red blocks are planned for Fork 3.
-> - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BASEFEE, COINBASE, PREVRANDAO and BLOCKHASH differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
+> - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BLOCKHASH reads the selected-parent chain and PREVRANDAO is derived from the selected parent's hash, so both differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
 > - **Signatures:** consensus accepts only ML-DSA-65 and SLH-DSA-SHA2-192s. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
 > - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
 > - **Sharding:** off by default and not enabled in `irondagd`. The TPS figures below are not measured on the testnet.

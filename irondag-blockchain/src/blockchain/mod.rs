@@ -112,11 +112,16 @@ fn multisig_unsupported() -> crate::error::BlockchainError {
     )
 }
 
-/// Whether `tx.fee` pays `base_fee` for every unit of gas it declares (consensus rule).
+/// Gas a native transfer is charged (or its whole gas limit, if lower).
+pub const NATIVE_TRANSFER_GAS: u64 = 21_000;
+
+/// Whether `tx.fee` pays `base_fee` for every unit of gas it declares, and an
+/// EIP-1559 `max_fee_per_gas`, when set, is at least `base_fee` (consensus rule).
 pub fn covers_base_fee(tx: &Transaction, base_fee: u128) -> bool {
     base_fee
         .checked_mul(u128::from(tx.gas_limit))
         .is_some_and(|required| tx.fee >= required)
+        && tx.max_fee_per_gas.is_none_or(|max_fee| max_fee >= base_fee)
 }
 
 /// Most applied blocks a switch to another branch may undo. A block whose
@@ -130,9 +135,19 @@ pub const MAX_REORG_UNDO: usize = 200;
 pub struct TxReceipt {
     pub success: bool,
     pub gas_used: u64,
+    /// Price per unit of gas the payer was charged: `gas_used` times this is the fee.
+    pub effective_gas_price: u128,
     pub logs: Vec<crate::evm::EvmLog>,
     /// Set for contract deployments (tx.to is zero address).
     pub contract_address: Option<[u8; 20]>,
+}
+
+/// What an applied transaction paid (roadmap 1.7): `gas_used` times its effective
+/// gas price. The rest of `tx.fee` stays with the payer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FeeCharge {
+    pub charged: u128,
+    pub gas_used: u64,
 }
 
 /// ARC-003/ARC-004: Global block processing lock to prevent TOCTOU race condition.
@@ -1148,34 +1163,14 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Set the EVM's BLOCKHASH ring to the last 256 applied blocks, the entries a
-    /// node that applied the same blocks in order holds.
-    fn rebuild_block_hash_ring(&self) {
-        let Some(ref executor) = self.evm_executor else {
-            return;
-        };
-        let blocks_data = self.blocks_read();
-        let applied = self.applied.as_slice();
-        executor.set_block_hashes(
-            applied[applied.len().saturating_sub(256)..]
-                .iter()
-                .filter_map(|hash| {
-                    let &idx = blocks_data.block_by_hash.get(hash)?;
-                    Some((blocks_data.blocks[idx].header.block_number, hash.0))
-                }),
-        );
-    }
-
     /// Bring a chain loaded from storage up to date (D3b-4). Call once, after the
     /// EVM executor is attached and before blocks arrive.
     ///
-    /// The BLOCKHASH ring is filled from the applied order (it starts empty), and
-    /// state moves to the best tip's order: stored blocks can be ahead of it after
+    /// State moves to the best tip's order: stored blocks can be ahead of it after
     /// a crash between storing a block and applying it, and a transition can have
     /// been interrupted between two blocks.
     pub async fn resume(&mut self) -> crate::error::BlockchainResult<()> {
         let _processing_guard = BLOCK_PROCESSING_LOCK.lock().await;
-        self.rebuild_block_hash_ring();
         let transition = if self.needs_resync {
             self.with_dag(|dag| dag.resync(&self.applied))
         } else {
@@ -1292,17 +1287,11 @@ impl Blockchain {
 
     /// Execute a stored block on the current state and commit it: state, receipts,
     /// undo record and applied-block log entry in one batch, then the in-memory side
-    /// effects (sponsor spend, privacy pool deposits) and the EVM's BLOCKHASH ring.
+    /// effects (sponsor spend, privacy pool deposits).
     async fn apply_block(&mut self, block: &Block) -> crate::error::BlockchainResult<()> {
         let overlay = self.execute_block(block).await?;
         let (_undo, effects) = self.commit_block_state(block, overlay).await?;
         self.apply_block_effects(block, effects);
-
-        let block_number = block.header.block_number;
-        // SEC-013: Update EVM block hash ring buffer for BLOCKHASH opcode
-        if let Some(ref executor) = self.evm_executor {
-            executor.update_block_hash(block_number, block.hash.0);
-        }
         Ok(())
     }
 
@@ -1870,9 +1859,6 @@ impl Blockchain {
         }
         self.cached_total_tx_count
             .fetch_sub(undo.tx_hashes.len() as u64, Ordering::Relaxed);
-        // Rebuild the BLOCKHASH ring without this block, so it matches a node that
-        // never applied it.
-        self.rebuild_block_hash_ring();
         if effects_applied {
             if let Some(pool) = privacy_pool.as_mut() {
                 for commitment in &undo.pool_deposits {
@@ -2856,12 +2842,12 @@ impl Blockchain {
     ) -> crate::error::BlockchainResult<()> {
         let mut applied = Vec::with_capacity(block.transactions.len());
         for (index, tx) in block.transactions.iter().enumerate() {
-            if self
+            if let Some(charge) = self
                 .execute_transaction_in_block(tx, block)
                 .await
                 .map_err(|e| Self::transaction_failed(index, tx, e))?
             {
-                applied.push(tx);
+                applied.push(charge);
             }
         }
 
@@ -2924,8 +2910,8 @@ impl Blockchain {
                 } else if number > 0 && !covers_base_fee(tx, base_fee) {
                     // SEC-01: declared gas is paid for at the block's base fee.
                     Err(crate::error::BlockchainError::InvalidTransaction(format!(
-                        "fee {} does not cover base fee {} times gas limit {}",
-                        tx.fee, base_fee, tx.gas_limit
+                        "fee {} does not cover base fee {} times gas limit {}, or max fee per gas {:?} is below the base fee",
+                        tx.fee, base_fee, tx.gas_limit, tx.max_fee_per_gas
                     )))
                 } else {
                     Self::verify_tx_stateless(tx, chain_id, evm_enabled, number, allow_classical)
@@ -2948,12 +2934,13 @@ impl Blockchain {
     }
 
     /// Validate one transaction of `block` against the state left by the ones before
-    /// it, then execute it into the block overlay. Returns whether it applied.
+    /// it, then execute it into the block overlay. Returns what it paid, or `None`
+    /// if it was skipped.
     async fn execute_transaction_in_block(
         &mut self,
         tx: &Transaction,
         block: &Block,
-    ) -> crate::error::BlockchainResult<bool> {
+    ) -> crate::error::BlockchainResult<Option<FeeCharge>> {
         let current_block = block.header.block_number;
         let current_timestamp = block.header.timestamp;
 
@@ -2982,14 +2969,17 @@ impl Blockchain {
             }
         };
 
-        if is_special {
+        let charge = if is_special {
             self.validate_transaction(tx, current_block, current_timestamp)
                 .await?;
-            self.process_transaction(tx, block).await?;
+            self.process_transaction(tx, block).await?
         } else {
             self.with_block_overlay(|o| o.begin_tx());
             match self.apply_regular_transaction(tx, block).await {
-                Ok(()) => self.with_block_overlay(|o| o.apply_tx()),
+                Ok(charge) => {
+                    self.with_block_overlay(|o| o.apply_tx());
+                    charge
+                }
                 Err(reason) => {
                     self.with_block_overlay(|o| o.discard_tx());
                     debug!(
@@ -2998,17 +2988,17 @@ impl Blockchain {
                         %reason,
                         "Transaction skipped: it does not apply to the state"
                     );
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
-        }
+        };
 
         // The sponsor's rolling spend window is updated when the block commits.
         if let Some(sponsor) = tx.sponsor {
-            self.with_overlay(|o| o.sponsor_spends.push((sponsor, tx.fee)));
+            self.with_overlay(|o| o.sponsor_spends.push((sponsor, charge.charged)));
         }
 
-        Ok(true)
+        Ok(Some(charge))
     }
 
     /// Check a regular transaction against the current state and execute it. Its
@@ -3017,7 +3007,7 @@ impl Blockchain {
         &mut self,
         tx: &Transaction,
         block: &Block,
-    ) -> crate::error::BlockchainResult<()> {
+    ) -> crate::error::BlockchainResult<FeeCharge> {
         self.validate_tx_stateful_only(tx, block.header.block_number)
             .await?;
         self.process_transaction(tx, block).await
@@ -3026,16 +3016,20 @@ impl Blockchain {
     /// Pay the block reward and the coinbase share of fees to `header.coinbase`, and
     /// count the rest of the fees as burned (D2). Every node does this while executing
     /// the block, so balances agree across nodes. Genesis pays nothing.
-    /// Only `applied` transactions count: a skipped one paid no fee.
-    fn credit_coinbase(&self, block: &Block, applied: &[&Transaction]) {
+    /// Only `applied` transactions count, each by what it was charged: a skipped one
+    /// paid no fee.
+    fn credit_coinbase(&self, block: &Block, applied: &[FeeCharge]) {
         let header = &block.header;
         if header.block_number == 0 {
             return;
         }
         let (mut coinbase_fees, mut burned) = (0u128, 0u128);
-        for tx in applied {
-            let (share, burn) =
-                crate::mining::split_transaction_fee(tx.fee, header.base_fee_per_gas, tx.gas_limit);
+        for charge in applied {
+            let (share, burn) = crate::mining::split_transaction_fee(
+                charge.charged,
+                header.base_fee_per_gas,
+                charge.gas_used,
+            );
             coinbase_fees = coinbase_fees.saturating_add(share);
             burned = burned.saturating_add(burn);
         }
@@ -3471,12 +3465,14 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Process a transaction of `block` and write its effects to the block overlay
+    /// Process a transaction of `block` and write its effects to the block overlay.
+    /// The payer is charged gas used times the effective gas price, not `tx.fee`
+    /// (roadmap 1.7); the charge is returned for the coinbase credit.
     async fn process_transaction(
         &mut self,
         tx: &Transaction,
         block: &Block,
-    ) -> crate::error::BlockchainResult<()> {
+    ) -> crate::error::BlockchainResult<FeeCharge> {
         // Replay protection is the nonce: a transaction applies only at its sender's
         // current nonce, which then advances, and its hash commits to the chain ID.
 
@@ -3484,7 +3480,11 @@ impl Blockchain {
         #[cfg(feature = "privacy")]
         {
             if let Some(ref privacy_tx) = tx.privacy_data {
-                return self.process_privacy_transaction(tx, privacy_tx).await;
+                // Privacy transactions pay no fee.
+                return self
+                    .process_privacy_transaction(tx, privacy_tx)
+                    .await
+                    .map(|()| FeeCharge::default());
             }
         }
 
@@ -3494,13 +3494,9 @@ impl Blockchain {
                 debug!("EVM data detected - executing transaction");
                 // The EVM reads and writes state through the block overlay, so it sees
                 // what earlier transactions in this block did (D3a).
+                let env = self.evm_block_env(&block.header);
                 let result = executor
-                    .execute_in_block(
-                        tx,
-                        block.header.block_number,
-                        block.header.timestamp,
-                        &BlockView(&*self),
-                    )
+                    .execute_in_block(tx, &env, &BlockView(&*self))
                     .map_err(|e| {
                         debug!("EVM execution error: {}", e);
                         crate::error::BlockchainError::Evm(format!("EVM execution error: {}", e))
@@ -3510,15 +3506,23 @@ impl Blockchain {
                     result.success, result.gas_used
                 );
 
-                // The sender pays the fee whether the call succeeded or failed.
+                // The sender pays for the gas used, after refunds, whether the call
+                // succeeded or failed. The rest of `tx.fee` is never taken.
+                let price = crate::mining::effective_gas_price(tx, block.header.base_fee_per_gas);
+                let charge = FeeCharge {
+                    charged: price.saturating_mul(u128::from(result.gas_used)),
+                    gas_used: result.gas_used,
+                };
                 let sender_balance = self.get_balance(tx.from);
-                if sender_balance < tx.fee {
+                if sender_balance < charge.charged {
                     return Err(crate::error::BlockchainError::InvalidTransaction(
                         "Insufficient balance for transaction fee after EVM execution".to_string(),
                     ));
                 }
-                if tx.fee > 0 {
-                    self.with_overlay(|o| o.balances.insert(tx.from, sender_balance - tx.fee));
+                if charge.charged > 0 {
+                    self.with_overlay(|o| {
+                        o.balances.insert(tx.from, sender_balance - charge.charged)
+                    });
                 }
 
                 // A successful call had its value transfer, nonce increment and storage
@@ -3541,20 +3545,28 @@ impl Blockchain {
                 let receipt = TxReceipt {
                     success: result.success,
                     gas_used: result.gas_used,
+                    effective_gas_price: price,
                     logs: result.logs,
                     contract_address,
                 };
                 self.with_overlay(|o| o.receipts.push((tx.hash, receipt)));
 
                 // Note: tx hash recording and spent output tracking happen at block level
-                return Ok(());
+                return Ok(charge);
             }
             debug!("EVM executor is None!");
         }
 
         // Native transfer. The sender pays the value; the sponsor (gasless) or the
-        // sender pays the fee.
+        // sender pays 21,000 gas (or the whole gas limit, if lower) at the effective
+        // gas price.
         let new_nonce = self.get_nonce(tx.from).saturating_add(1);
+        let price = crate::mining::effective_gas_price(tx, block.header.base_fee_per_gas);
+        let gas_used = NATIVE_TRANSFER_GAS.min(tx.gas_limit);
+        let charge = FeeCharge {
+            charged: price.saturating_mul(u128::from(gas_used)),
+            gas_used,
+        };
 
         let from_balance = self.get_balance(tx.from);
         if from_balance < tx.value {
@@ -3567,20 +3579,20 @@ impl Blockchain {
         if let Some(sponsor) = tx.sponsor {
             // Gasless transaction: sponsor pays fee
             let sponsor_balance = self.get_balance(sponsor);
-            if sponsor_balance < tx.fee {
+            if sponsor_balance < charge.charged {
                 return Err(crate::error::BlockchainError::InvalidTransaction(
                     "Insufficient sponsor balance for transaction fee".to_string(),
                 ));
             }
-            self.with_overlay(|o| o.balances.insert(sponsor, sponsor_balance - tx.fee));
+            self.with_overlay(|o| o.balances.insert(sponsor, sponsor_balance - charge.charged));
         } else {
             // Regular transaction: sender also pays fee
-            if new_from_balance < tx.fee {
+            if new_from_balance < charge.charged {
                 return Err(crate::error::BlockchainError::InvalidTransaction(
                     "Insufficient balance for transaction fee".to_string(),
                 ));
             }
-            new_from_balance -= tx.fee;
+            new_from_balance -= charge.charged;
         }
         self.with_overlay(|o| o.balances.insert(tx.from, new_from_balance));
 
@@ -3603,16 +3615,76 @@ impl Blockchain {
         // Update nonce (transaction was already validated to have correct nonce)
         self.with_overlay(|o| o.nonces.insert(tx.from, new_nonce));
 
-        // Receipt for native transfer (21,000 gas, no logs)
+        // Receipt for native transfer (no logs)
         let receipt = TxReceipt {
             success: true,
-            gas_used: 21_000,
+            gas_used,
+            effective_gas_price: price,
             logs: vec![],
             contract_address: None,
         };
         self.with_overlay(|o| o.receipts.push((tx.hash, receipt)));
 
-        Ok(())
+        Ok(charge)
+    }
+
+    /// The block context the EVM sees while executing `header`'s transactions
+    /// (roadmap 1.7). BLOCKHASH answers from the selected-parent chain, which is
+    /// found from the header's parents, so a miner building the block gets the same
+    /// answers as every node that executes it later. Each step back lowers the
+    /// number by at least one, so `BLOCKHASH_WINDOW` steps cover the window.
+    /// PREVRANDAO is derived from the selected parent's hash.
+    fn evm_block_env(&self, header: &BlockHeader) -> crate::evm::BlockEnv {
+        let window = crate::evm::BLOCKHASH_WINDOW as usize;
+        let chain: Vec<crate::types::Hash> = self.with_dag(|dag| {
+            let mut chain = Vec::with_capacity(window);
+            let mut cursor = dag.best_parent(&header.parent_hashes);
+            while let Some(hash) = cursor {
+                if chain.len() == window {
+                    break;
+                }
+                chain.push(hash);
+                cursor = dag.selected_parent(&hash);
+            }
+            chain
+        });
+        let block_hashes = chain
+            .iter()
+            .filter_map(|hash| Some((self.block_number_of(hash)?, hash.0)))
+            .collect();
+        crate::evm::BlockEnv {
+            number: header.block_number,
+            timestamp: header.timestamp,
+            coinbase: header.coinbase,
+            base_fee_per_gas: header.base_fee_per_gas,
+            prevrandao: chain.first().map_or([0u8; 32], crate::evm::prevrandao_for),
+            block_hashes: std::sync::Arc::new(block_hashes),
+        }
+    }
+
+    /// The block context the newest block executed with, for calls that simulate
+    /// against the current state (eth_call, eth_estimateGas). `None` before genesis.
+    pub fn latest_evm_block_env(&self) -> Option<crate::evm::BlockEnv> {
+        self.get_latest_block()
+            .map(|block| self.evm_block_env(&block.header))
+    }
+
+    /// Number of a stored block, from memory or the block store.
+    fn block_number_of(&self, hash: &crate::types::Hash) -> Option<u64> {
+        {
+            let data = self.blocks_read();
+            if let Some(&idx) = data.block_by_hash.get(hash) {
+                return Some(data.blocks[idx].header.block_number);
+            }
+        }
+        let db = self.database.as_ref()?;
+        Some(
+            crate::storage::BlockStore::new(db)
+                .get(hash)
+                .ok()??
+                .header
+                .block_number,
+        )
     }
 
     /// Process privacy transaction

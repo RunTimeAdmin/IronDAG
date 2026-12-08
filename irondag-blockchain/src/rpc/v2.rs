@@ -497,7 +497,11 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
 
             // Simulate only: the caller names `from` and `value` without a signature,
             // so nothing this call does may be committed.
-            match executor.execute_readonly(&tx, block_number, timestamp) {
+            match executor.execute_readonly(
+                &tx,
+                &bc.latest_evm_block_env()
+                    .unwrap_or_else(|| crate::evm::BlockEnv::at(block_number, timestamp)),
+            ) {
                 Ok(result) => Ok(Response::new(CallResponse {
                     result: result.output,
                     success: result.success,
