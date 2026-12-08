@@ -4349,6 +4349,63 @@ async fn process_message_with_arc(
 }
 
 /// Process incoming network message
+/// Most blocks one `ShardBlocks` message may carry. A larger message is refused
+/// whole and its sender penalized (N-1).
+const MAX_SHARD_BLOCKS_PER_MESSAGE: usize = 500;
+
+/// Add a peer's `ShardBlocks` to the shard's chain, or to the main chain when
+/// sharding is off. Each block passes `check_peer_block` first, as on every other
+/// path, so it spends the sender's verify budget and a bad one bans (N-1). Once the
+/// sender is banned, the rest of the message is dropped.
+async fn add_shard_blocks(
+    shard_id: usize,
+    blocks: Vec<Block>,
+    from_addr: SocketAddr,
+    blockchain: &RwLock<Blockchain>,
+    shard_manager: Option<&crate::sharding::ShardManager>,
+    block_seen: &RwLock<HashMap<Hash, Instant>>,
+    peer_scores: &RwLock<PeerScores>,
+) {
+    if blocks.len() > MAX_SHARD_BLOCKS_PER_MESSAGE {
+        warn!(
+            "Ignoring {} shard blocks from {} (max {})",
+            blocks.len(),
+            from_addr,
+            MAX_SHARD_BLOCKS_PER_MESSAGE
+        );
+        penalize_peer(
+            &mut *peer_scores.write().await,
+            &from_addr,
+            PenaltyReason::ProtocolViolation,
+        );
+        return;
+    }
+    // One block at a time, so the chain lock is never held for the whole message.
+    for block in blocks {
+        if is_peer_banned(&*peer_scores.read().await, &from_addr) {
+            break;
+        }
+        let Some(checked) = check_peer_block(&block, from_addr, block_seen, peer_scores).await
+        else {
+            continue;
+        };
+        match shard_manager {
+            Some(sm) => {
+                if let Err(e) = sm.add_block_to_shard(shard_id, checked).await {
+                    warn!("Failed to add block to shard {}: {}", shard_id, e);
+                }
+            }
+            None => {
+                if let Err(e) = blockchain.write().await.add_checked_block(checked).await {
+                    warn!("Failed to add shard block: {}", e);
+                }
+            }
+        }
+        // Yield to allow mining to run
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Check a block from a peer before it takes the chain lock or enters the orphan
 /// pool (H-1, H-2). `Blockchain::check_block` runs on a blocking thread, so an
 /// invalid block never holds the chain. A Stream B block first spends one unit of
@@ -5203,29 +5260,16 @@ async fn process_message(
                 shard_id,
                 from_addr
             );
-            // CRITICAL FIX: Process shard blocks one at a time to avoid lock starvation
-            for block in blocks {
-                // Route to shard-specific blockchain if available
-                if let Some(ref sm) = shard_manager {
-                    // Route to shard-specific blockchain
-                    if let Err(e) = sm.add_block_to_shard(shard_id, block.clone()).await {
-                        warn!("Failed to add block to shard {}: {}", shard_id, e);
-                    }
-                } else {
-                    // Fallback: add to main chain
-                    let result = match check_peer_block(&block, from_addr, block_seen, peer_scores)
-                        .await
-                    {
-                        Some(checked) => blockchain.write().await.add_checked_block(checked).await,
-                        None => Ok(false),
-                    };
-                    if let Err(e) = result {
-                        warn!("Failed to add shard block: {}", e);
-                    }
-                }
-                // Yield to allow mining to run
-                tokio::task::yield_now().await;
-            }
+            add_shard_blocks(
+                shard_id,
+                blocks,
+                from_addr,
+                blockchain,
+                shard_manager.map(|sm| sm.as_ref()),
+                block_seen,
+                peer_scores,
+            )
+            .await;
         }
         NetworkMessage::Ping { nonce } => {
             // Respond with authenticated Pong echoing the nonce back
@@ -7457,6 +7501,60 @@ mod peer_block_check_tests {
         // Another address keeps its own budget.
         let other = SocketAddr::from(([10, 0, 0, 3], 9000));
         assert!(scores.spend_verify_budget(&other, Instant::now()));
+    }
+
+    /// N-1: shard blocks pass the same check as any peer block. Of 100 forged
+    /// Stream B blocks in one message, the first one hashed bans the sender and the
+    /// rest of the message is dropped, so the verify budget is not used up. A
+    /// message over the block cap is refused before anything is hashed.
+    #[tokio::test]
+    async fn shard_blocks_are_checked_like_any_peer_block() {
+        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let sm = crate::sharding::ShardManager::new(crate::sharding::ShardConfig {
+            shard_count: 1,
+            ..Default::default()
+        });
+        let blockchain = RwLock::new(Blockchain::new());
+        let block_seen = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(PeerScores::default());
+        let from = SocketAddr::from(([10, 0, 0, 4], 9000));
+
+        let blocks: Vec<Block> = (0..100).map(|n| forged_stream_b_block(&miner, n)).collect();
+        add_shard_blocks(
+            0,
+            blocks,
+            from,
+            &blockchain,
+            Some(&sm),
+            &block_seen,
+            &peer_scores,
+        )
+        .await;
+        {
+            let scores = peer_scores.read().await;
+            assert!(scores.is_banned(&from));
+            assert!(scores.by_ip[&from.ip()].budget_at(Instant::now()) >= 1.0);
+        }
+
+        let other = SocketAddr::from(([10, 0, 0, 5], 9000));
+        let forged = forged_stream_b_block(&miner, 0);
+        let too_many = vec![forged; MAX_SHARD_BLOCKS_PER_MESSAGE + 1];
+        add_shard_blocks(
+            0,
+            too_many,
+            other,
+            &blockchain,
+            Some(&sm),
+            &block_seen,
+            &peer_scores,
+        )
+        .await;
+        let scores = peer_scores.read().await;
+        assert_eq!(scores[&other].failure_count, 1);
+        assert!(scores
+            .by_ip
+            .get(&other.ip())
+            .is_none_or(|limits| limits.budget_at(Instant::now()) >= VERIFY_BUDGET_MAX));
     }
 
     /// A Stream B block that passes every cheap check (floor difficulty, a declared

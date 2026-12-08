@@ -1911,7 +1911,11 @@ impl Blockchain {
     /// - Parent hash chain validation
     /// - Duplicate transaction detection
     /// - Block timestamp, number, and size validation
-    pub async fn add_block_for_sync(
+    ///
+    /// Tests only: it recomputes the hash under the chain lock. Peer blocks go
+    /// through `check_block` and `add_checked_block` (H-2, N-1).
+    #[cfg(test)]
+    pub(crate) async fn add_block_for_sync(
         &mut self,
         block: Block,
     ) -> crate::error::BlockchainResult<bool> {

@@ -675,7 +675,7 @@ impl SyncClient {
     /// node lacks the tip and the peer claims more work, it sends a locator (hashes
     /// along its own selected chain) and pages through the peer's applied order
     /// after the newest block both selected chains share, adding each block
-    /// through `add_block_for_sync`. That covers catching up and a heavier branch
+    /// through `add_checked_block`. That covers catching up and a heavier branch
     /// at heights this node already holds; the branch switch itself is
     /// `Blockchain::accept_block`'s. Only QUIC supports it.
     async fn full_sync_impl(

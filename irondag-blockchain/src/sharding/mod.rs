@@ -854,18 +854,19 @@ impl ShardManager {
         Some(bc.blocks_from_number(from_block, count))
     }
 
-    /// Add a block to a specific shard's blockchain (for network sync)
+    /// Add a peer block to a specific shard's blockchain (for network sync). Only a
+    /// block that passed `Blockchain::check_block` off the lock comes in (N-1).
     pub async fn add_block_to_shard(
         &self,
         shard_id: usize,
-        block: crate::blockchain::Block,
+        block: crate::blockchain::CheckedBlock,
     ) -> Result<(), String> {
         if shard_id >= self.shards.len() {
             return Err(format!("Invalid shard_id: {}", shard_id));
         }
         let shard = self.shards[shard_id].read().await;
         let mut bc = shard.blockchain.write().await;
-        bc.add_block_for_sync(block)
+        bc.add_checked_block(block)
             .await
             .map(|_| ())
             .map_err(|e| format!("{}", e))
