@@ -2213,6 +2213,22 @@ impl Blockchain {
     /// Verify transaction root (Merkle root) of the block
     /// Ensures transactions haven't been tampered with
     fn verify_tx_root(block: &Block) -> Result<(), BlockValidationError> {
+        // The root and the signatures cover each transaction's declared hash, not its
+        // body. A copy with the bodies changed and the hashes kept carries the real
+        // block's hash, so recompute each one first (N-6). Every block that can be
+        // accepted passes this (`verify_tx_stateless` checks the same), and it costs
+        // one Keccak pass over the bytes received, far less than the PoW recompute.
+        for (index, tx) in block.transactions.iter().enumerate() {
+            let computed = tx.calculate_hash();
+            if tx.hash != computed {
+                return Err(BlockValidationError::InvalidTransactionHash {
+                    index,
+                    declared: hex::encode(tx.hash),
+                    computed: hex::encode(computed),
+                });
+            }
+        }
+
         // Compute the transaction root from the block's transactions
         let tx_hashes: Vec<crate::types::Hash> =
             block.transactions.iter().map(|tx| tx.hash).collect();
@@ -2406,8 +2422,8 @@ impl Blockchain {
     /// The checks a block from a peer must pass before it touches the chain or the
     /// orphan pool (H-1, H-2). None of them needs the block's parents: limits, a
     /// known stream, a difficulty at or above the stream's floor, the declared hash
-    /// meeting the declared difficulty, the miner's signature, and the hash
-    /// recomputed. Cheapest first. Recomputing a Stream B hash takes about 10 ms, so
+    /// meeting the declared difficulty, the miner's signature, each transaction's
+    /// hash recomputed from its body, and the block hash recomputed. Cheapest first. Recomputing a Stream B hash takes about 10 ms, so
     /// callers run this on a blocking thread, not while holding the chain.
     pub fn precheck_block(block: &Block) -> Result<(), BlockValidationError> {
         // Peers never send genesis: each node builds its own, and sync starts after it.
