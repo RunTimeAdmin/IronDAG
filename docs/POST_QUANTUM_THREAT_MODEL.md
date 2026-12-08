@@ -198,7 +198,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 
 **D9. Address size (T7).** Accepted for now: 20-byte addresses are required for EVM compatibility, and the attack needs the attacker to own both colliding keys (it matters for counterfactual addresses such as CREATE2). Revisit if quantum collision search becomes practical.
 
-**D10. ECDSA inside contracts (T11).** No `ecrecover` precompile is registered, so on-chain ECDSA verification needs hand-written Solidity. Document that such contracts are not quantum resistant.
+**D10. ECDSA inside contracts (T11).** Accepted for EVM compatibility. The `ecrecover` precompile (0x01) works as on Ethereum, so contracts that check ECDSA signatures (permit, multisig wallets, meta-transactions) run unchanged. Those checks are not quantum resistant: a quantum attacker who recovers a secp256k1 key can forge any authorization that contract accepts, even though IronDAG transactions themselves need a post-quantum signature. Contract authors who need PQ security must not rely on `ecrecover`. Before roadmap 1.3, 0x01 to 0x09 were not registered and a call returned success with no output, so `ecrecover` gave address 0; that silent failure was worse than either working or refusing. 0x0a (KZG point evaluation) is Cancun and is left unregistered: a call to it acts like a call to an empty account, as on Shanghai Ethereum.
 
 ## 4. Did we do a good job?
 

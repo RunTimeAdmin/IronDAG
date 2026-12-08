@@ -8,7 +8,7 @@
 
 [![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL--1.1-lightgrey.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.90+-orange.svg)](https://www.rust-lang.org/)
-[![EVM](https://img.shields.io/badge/EVM-SputnikVM%2C_no_precompiles_yet-blue.svg)](#other-features)
+[![EVM](https://img.shields.io/badge/EVM-SputnikVM%2C_Shanghai-blue.svg)](#other-features)
 [![Chain ID](https://img.shields.io/badge/Chain%20ID-11567-purple.svg)](https://irondag.io)
 [![Status](https://img.shields.io/badge/Status-Public_testnet_(alpha)-orange.svg)](https://explorer.irondag.io)
 
@@ -18,7 +18,7 @@
 
 ---
 
-IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum transaction signatures. It orders its BlockDAG GhostDAG-style (selected chain by work, with k-cluster blue/red colouring planned for Fork 2), mines it with BraidCore, two proof-of-work streams side by side, and runs an EVM that has no precompiles yet.
+IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum transaction signatures. It orders its BlockDAG GhostDAG-style (selected chain by work, with k-cluster blue/red colouring planned for Fork 2), mines it with BraidCore, two proof-of-work streams side by side, and runs a Shanghai-rules EVM with precompiles 0x01 to 0x09.
 
 > **Testnet only.** There is no mainnet and no $IDAG to buy, and testnet coins have no value. This is alpha software and has not had an external security audit.
 
@@ -31,7 +31,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (B3MemHash), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default) or SLH-DSA-SHA2-192s (FIPS 205) |
 | **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
-| **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); no precompiles yet; block-context opcodes (BASEFEE, COINBASE, PREVRANDAO, BLOCKHASH) differ from Ethereum |
+| **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); block-context opcodes (BASEFEE, COINBASE, PREVRANDAO, BLOCKHASH) differ from Ethereum |
 | **Supply** | $IDAG, hard cap 10,000,000,000 in code; see [Tokenomics](#tokenomics) |
 
 ---
@@ -88,7 +88,7 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 
 ### Other features
 
-- **EVM:** deploy and call Solidity contracts, with multi-threaded execution, conflict detection and automatic retry. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. No precompiles are registered yet, so a call to 0x01 to 0x09 (ecrecover, sha256 and the rest) returns empty output instead of a result. BASEFEE returns 1, COINBASE returns the zero address, PREVRANDAO returns 0, and BLOCKHASH looks up a DAG block number.
+- **EVM:** deploy and call Solidity contracts, with multi-threaded execution, conflict detection and automatic retry. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE returns 1, COINBASE returns the zero address, PREVRANDAO returns 0, and BLOCKHASH looks up a DAG block number.
 - **Native account abstraction (not ERC-4337):** smart contract wallets with multisig, social recovery and batched transactions. Gas sponsorship is disabled pending a consensus-level redesign.
 - **Gossip:** seen-set deduplication, random fanout relay, compact blocks, latency-aware routing.
 - **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-65 (default) or SLH-DSA.
@@ -195,7 +195,7 @@ Run `irondagd --help` for the full reference.
 | Stream B mining (B3MemHash) | ✅ 5 s target; not memory-hard, no ASIC resistance (D7) |
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
 | Fork choice | ✅ Fork 1: whole-past work, Stream B weighted, committed in the header. Next: k-cluster blue set and no reward for red blocks (Fork 2) |
-| EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution; no precompiles; block-context opcodes differ from Ethereum |
+| EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
 | P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid key exchange (D5-3) and ML-DSA-65 peer authentication (D5-2), no Ed25519 left on the wire (D5-5); peer pinning is open (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet, sponsor-policy registration and server-side key generation disabled |
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |

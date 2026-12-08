@@ -36,6 +36,11 @@ chrono = { version = "0.4", features = ["serde"] }
 prometheus = "0.14"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 k256 = { version = "0.13", features = ["ecdsa", "ecdsa-core"] }
+# EVM precompiles 0x02, 0x03, 0x05, 0x06-0x08 (roadmap 1.3, H-3)
+sha2 = "0.10"
+ripemd = "0.1"
+aurora-engine-modexp = "1.2"
+bn = { package = "substrate-bn", version = "0.6" }
 # RLP encoding for EIP-155/Ethereum transaction compatibility (alloy-rlp replaces unmaintained rlp 0.5)
 alloy-rlp = { version = "0.3", features = ["derive"] }
 rand = "0.8"

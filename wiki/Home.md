@@ -60,7 +60,7 @@ irondag-blockchain/
 - **Horizontal Sharding**: Multiple shards and cross-shard transactions (off by default)
 
 ### Smart Contracts
-- **EVM**: Deploy Solidity contracts via SputnikVM (evm 0.41, Shanghai opcodes); no precompiles yet
+- **EVM**: Deploy Solidity contracts via SputnikVM (evm 0.41, Shanghai opcodes, precompiles 0x01 to 0x09)
 - **MetaMask Read-Only**: Standard JSON-RPC reads work, but transactions need a post-quantum signature, so MetaMask cannot send
 
 ### Advanced Features

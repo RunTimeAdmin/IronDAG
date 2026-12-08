@@ -712,8 +712,9 @@ impl EvmTransactionExecutor {
         // Create memory stack state
         let state = MemoryStackState::new(metadata, &mut backend);
 
-        // Create the executor with empty precompiles
-        let mut executor = StackExecutor::new_with_precompiles(state, &config, &());
+        // Ethereum precompiles 0x01-0x09 (H-3); before this the set was empty.
+        let precompiles = precompiles::IronDagPrecompiles;
+        let mut executor = StackExecutor::new_with_precompiles(state, &config, &precompiles);
 
         // Execute based on transaction type
         let (exit_reason, output) = if tx.to == Address::zero() && !tx.data.is_empty() {
@@ -1220,6 +1221,9 @@ pub struct ExecutionResult {
 
 // Parallel EVM module
 pub mod parallel;
+
+// Ethereum precompiled contracts 0x01-0x09
+pub mod precompiles;
 
 #[cfg(test)]
 mod tests {
