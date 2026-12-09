@@ -16,6 +16,7 @@
 
 use crate::blockchain::{Block, BlockHeader, CheckedBlock};
 use crate::types::Hash;
+use futures::StreamExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -807,6 +808,23 @@ pub fn decode_blocks_after(locator_len: u32, rest: &[u8]) -> Result<(Vec<Hash>, 
 /// - Size limits on responses
 pub struct SyncClient;
 
+/// A sync peer sent a block that fails the checks that need no chain state
+/// (`Blockchain::check_block`). The caller penalises the peer as gossip does
+/// (`NetworkManager::penalize_sync_peer`, N-7).
+#[derive(Debug)]
+pub struct SyncBlockRefused {
+    pub block: Hash,
+    pub error: crate::error::BlockValidationError,
+}
+
+impl std::fmt::Display for SyncBlockRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "block {} refused: {}", self.block, self.error)
+    }
+}
+
+impl std::error::Error for SyncBlockRefused {}
+
 impl SyncClient {
     /// Transport-agnostic sync with one peer (D3b-5).
     ///
@@ -897,7 +915,10 @@ impl SyncClient {
                 break;
             }
             offset += blocks.len() as u64;
-            for block in blocks {
+            // N-7: up to one check per Stream B worker runs at once, and blocks are
+            // added in the page's order as their checks finish.
+            let workers = crate::pow::stream_b_pool().size();
+            let mut checks = futures::stream::iter(blocks.into_iter().map(|block| async move {
                 let hash = block.hash;
                 // A Stream B block waits for a pool permit here, in this task, not
                 // in a blocked thread.
@@ -913,9 +934,24 @@ impl SyncClient {
                     crate::blockchain::Blockchain::check_block(block)
                 })
                 .await;
+                (hash, checked)
+            }))
+            .buffered(workers);
+            while let Some((hash, checked)) = checks.next().await {
                 let result = match checked {
                     Ok(Ok(checked)) => blockchain.write().await.add_checked_block(checked).await,
-                    Ok(Err(e)) => Err(crate::error::BlockchainError::Validation(e.to_string())),
+                    Ok(Err(error)) => {
+                        // The block fails checks that need no chain state, so the
+                        // peer sent it knowing it was bad. The caller penalises it.
+                        warn!(
+                            peer = %peer_desc,
+                            block = %hash,
+                            error = %error,
+                            "Sync stopped: peer sent a block that fails its checks"
+                        );
+                        guard.1 = false;
+                        return Err(Box::new(SyncBlockRefused { block: hash, error }));
+                    }
                     Err(e) => Err(crate::error::BlockchainError::Validation(e.to_string())),
                 };
                 match result {
@@ -1243,5 +1279,103 @@ mod orphan_pool_tests {
             Subnet::of(ip("2001:db8:ffff::2"))
         );
         assert_ne!(Subnet::of(ip("2001:db8::1")), Subnet::of(ip("2001:db9::1")));
+    }
+}
+
+#[cfg(test)]
+mod sync_penalty_tests {
+    use super::*;
+    use crate::blockchain::{Blockchain, Transaction};
+    use crate::error::BlockValidationError;
+    use crate::types::StreamType;
+
+    /// A peer that claims a heavier tip and serves one page of blocks.
+    struct OnePage(Vec<Block>);
+
+    #[async_trait]
+    impl SyncTransportOps for OnePage {
+        async fn get_peer_tip(
+            &self,
+        ) -> Result<Option<(Hash, u128)>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(Some((Hash([9u8; 32]), u128::MAX)))
+        }
+
+        async fn download_blocks_after(
+            &self,
+            _locator: &[Hash],
+            offset: u64,
+            _max: u32,
+        ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(if offset == 0 { self.0.clone() } else { vec![] })
+        }
+
+        fn peer_description(&self) -> String {
+            "test peer".to_string()
+        }
+
+        fn peer_ip(&self) -> IpAddr {
+            IpAddr::from([127, 0, 0, 1])
+        }
+    }
+
+    /// A Stream B block that is oversized, or that declares a hash it does not have.
+    fn bad_stream_b_block(oversized: bool) -> Block {
+        let header = BlockHeader::new(
+            vec![[7u8; 32].into()],
+            1,
+            StreamType::StreamB,
+            crate::pow::initial_difficulty(StreamType::StreamB),
+            1_000_000_000,
+        );
+        let mut tx = Transaction::new([1u8; 20], [2u8; 20], 1, 1, 0);
+        if oversized {
+            tx.data = vec![0u8; crate::blockchain::MAX_BLOCK_SIZE];
+        }
+        let mut block = Block::new(header, vec![tx]);
+        if !oversized {
+            block.hash.0[0] ^= 0xff;
+        }
+        block
+    }
+
+    async fn sync_page(blocks: Vec<Block>) -> Box<dyn std::error::Error + Send + Sync> {
+        let chain = Blockchain::new();
+        chain.set_ready();
+        let chain = Arc::new(RwLock::new(chain));
+        SyncClient::full_sync_impl(&OnePage(blocks), chain, None)
+            .await
+            .expect_err("a bad block must stop sync with an error")
+    }
+
+    /// N-7: a sync peer's block with a hash it does not have stops sync with a
+    /// `SyncBlockRefused` naming it, so the caller can penalise the peer.
+    #[tokio::test]
+    async fn a_bad_sync_block_is_reported_for_a_penalty() {
+        let bad = bad_stream_b_block(false);
+        let error = sync_page(vec![bad.clone()]).await;
+        let refused = error
+            .downcast_ref::<SyncBlockRefused>()
+            .expect("a SyncBlockRefused");
+        assert_eq!(refused.block, bad.hash);
+        assert!(matches!(
+            refused.error,
+            BlockValidationError::InvalidBlockHash { .. }
+        ));
+    }
+
+    /// N-7: checks run side by side, but the first bad block in the page's order
+    /// is the one reported, even when a later one fails first.
+    #[tokio::test]
+    async fn the_first_bad_block_in_page_order_is_reported() {
+        let oversized = bad_stream_b_block(true);
+        let error = sync_page(vec![oversized.clone(), bad_stream_b_block(false)]).await;
+        let refused = error
+            .downcast_ref::<SyncBlockRefused>()
+            .expect("a SyncBlockRefused");
+        assert_eq!(refused.block, oversized.hash);
+        assert!(matches!(
+            refused.error,
+            BlockValidationError::BlockSizeExceeded { .. }
+        ));
     }
 }

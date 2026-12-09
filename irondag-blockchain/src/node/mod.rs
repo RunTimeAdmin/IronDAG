@@ -1361,7 +1361,21 @@ async fn sync_with_peer(
     {
         Ok(0) => {}
         Ok(added) => info!("Synced {} blocks from {}", added, addr),
-        Err(e) => warn!("Sync with {} failed: {}", addr, e),
+        Err(e) => match e.downcast_ref::<crate::network::sync::SyncBlockRefused>() {
+            // N-7: a peer that sends a bad block during sync is penalised, as on gossip.
+            Some(refused) => {
+                let banned = network_manager
+                    .penalize_sync_peer(addr, &refused.error)
+                    .await;
+                warn!(
+                    "Sync with {} stopped: {}{}",
+                    addr,
+                    refused,
+                    if banned { "; peer banned" } else { "" }
+                );
+            }
+            None => warn!("Sync with {} failed: {}", addr, e),
+        },
     }
 }
 
