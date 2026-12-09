@@ -139,6 +139,10 @@ harness = false
 name = "pq_verify_bench"
 harness = false
 
+[[bench]]
+name = "consensus_bench"
+harness = false
+
 [dev-dependencies]
 tokio-test = "0.4"
 criterion = { version = "0.5", features = ["html_reports"] }
