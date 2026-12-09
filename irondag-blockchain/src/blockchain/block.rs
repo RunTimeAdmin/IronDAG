@@ -187,15 +187,17 @@ impl BlockHeader {
     }
 }
 
-/// Transaction signature (64 bytes for Ed25519)
+/// Classical transaction signature (64 bytes for Ed25519). Consensus refuses
+/// transactions authorized only by it; see `Transaction::verify_signature_for_consensus`.
 /// Using Vec<u8> for serde compatibility
 pub type TransactionSignature = Vec<u8>;
 
-/// Public key (32 bytes for Ed25519)
+/// Classical public key (32 bytes for Ed25519).
 /// Using Vec<u8> for serde compatibility
 pub type PublicKey = Vec<u8>;
 
-/// ECDSA signature components (for Ethereum/Metamask compatibility)
+/// ECDSA signature components. Consensus refuses transactions authorized only by
+/// ECDSA; the code remains for tests and tooling.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EcdsaSignature {
     /// r component (32 bytes)
@@ -226,22 +228,17 @@ pub struct Transaction {
     /// EIP-1559: Maximum priority fee per gas (tip to miner)
     /// If None, this is a legacy transaction
     pub max_priority_fee_per_gas: Option<u128>,
-    /// Ed25519 signature (64 bytes) - CRITICAL for security
-    /// OR ECDSA signature (65 bytes: r[32] + s[32] + v[1]) for Ethereum compatibility
-    /// If empty, transaction is unsigned (only allowed for genesis/system transactions)
-    /// For PQ accounts, this field is empty and pq_signature is used instead
+    /// Classical signature: Ed25519 (64 bytes) or ECDSA (65 bytes: r[32] + s[32] + v[1]).
+    /// Consensus refuses a transaction that has only this (test builds can allow it).
+    /// Empty for PQ transactions; all zero for the unsigned genesis system transaction.
     pub signature: TransactionSignature,
-    /// Ed25519 public key (32 bytes) - required for Ed25519 signature verification
-    /// OR ECDSA public key (64 bytes uncompressed, or 33 bytes compressed) for ECDSA signatures
-    /// If empty, transaction is unsigned (only allowed for genesis/system transactions)
-    /// For PQ accounts, this field is empty and pq_signature is used instead
-    /// For ECDSA, public key can be recovered from signature (r, s, v)
+    /// Classical public key: Ed25519 (32 bytes) or ECDSA (64 bytes uncompressed, or
+    /// 33 compressed). Empty for PQ transactions and the unsigned genesis transaction.
     pub public_key: PublicKey,
-    /// Post-Quantum signature (optional, for PQ accounts)
-    /// If present, this is used instead of Ed25519 signature
+    /// Post-quantum signature (ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III).
+    /// Consensus requires it on every signed transaction.
     pub pq_signature: Option<crate::pqc::PqSignature>,
-    /// ECDSA signature components (for Ethereum/Metamask compatibility)
-    /// If present, this transaction uses ECDSA/secp256k1 signature instead of Ed25519
+    /// ECDSA/secp256k1 signature components. Refused by consensus like `signature`.
     pub ecdsa_signature: Option<EcdsaSignature>,
     /// EIP-155 Chain ID (for replay protection)
     /// If Some, this transaction is protected by EIP-155 replay protection
@@ -451,11 +448,12 @@ impl Transaction {
     /// # Returns
     /// `true` if signature is valid, `false` otherwise
     ///
-    /// This implementation supports:
-    /// 1. PQ signatures (post-quantum)
-    /// 2. ECDSA signatures (Ethereum/Metamask compatibility)
-    /// 3. Ed25519 signatures (native IronDAG)
-    /// 4. Unsigned transactions (only for system/genesis at block 0, from = zero address)
+    /// Consensus accepts:
+    /// 1. Post-quantum signatures (ML-DSA-65, SLH-DSA-SHA2-192s, SQIsign level III)
+    /// 2. The unsigned system transaction at genesis (block 0, from = zero address)
+    ///
+    /// ECDSA and Ed25519 signatures are refused unless `allow_classical` is true,
+    /// which only test builds can set (`Blockchain::set_allow_classical_signatures`).
     pub fn verify_signature_for_consensus(
         &self,
         block_height: u64,

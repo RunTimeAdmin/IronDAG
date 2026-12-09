@@ -3761,13 +3761,16 @@ impl Blockchain {
         self.chain_id
     }
 
-    /// Whether ECDSA/Ed25519 transaction signatures are accepted (test and dev chains only).
+    /// Whether ECDSA/Ed25519 transaction signatures are accepted. Always false in a
+    /// node build: only test builds can turn it on.
     pub fn allow_classical_signatures(&self) -> bool {
         self.allow_classical_signatures
     }
 
-    /// Accept ECDSA/Ed25519 signatures. Never enable on a public network: those
-    /// schemes are not quantum resistant.
+    /// Accept ECDSA/Ed25519 signatures, for tests that sign with them. Those schemes
+    /// are not quantum resistant, so node builds do not have this switch: it exists
+    /// only under `cfg(test)` and the `test-support` feature.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_allow_classical_signatures(&mut self, allow: bool) {
         self.allow_classical_signatures = allow;
     }

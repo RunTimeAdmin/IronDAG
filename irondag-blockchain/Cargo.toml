@@ -110,7 +110,8 @@ tonic-build = "0.12"
 [features]
 privacy = ["ark-groth16", "ark-bn254", "ark-ff", "ark-relations", "ark-serialize", "ark-std", "ark-snark", "ark-ec", "ark-poly"]
 gpu = ["ocl"]
-# Test-only entry points (Blockchain::add_block_unchecked). Never in a node build.
+# Test-only entry points (Blockchain::add_block_unchecked and
+# set_allow_classical_signatures). Never in a node build.
 test-support = []
 
 [[bin]]
