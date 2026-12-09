@@ -179,6 +179,24 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
               Create Hash-Based Wallet
             </button>
             <button
+              onClick={() => createNewKey("sqisign-iii")}
+              disabled={keystoreLoading}
+              aria-label="Create compact SQIsign wallet"
+              title="SQIsign level III: about 435 bytes per transaction instead of about 5 KB. Experimental: not a NIST standard yet and not audited. Each send costs more gas (811,000 for a transfer) and signing takes a moment."
+              style={{
+                padding: "0.65rem 1.5rem",
+                borderRadius: 8,
+                border: "1px solid rgba(16, 185, 129, 0.6)",
+                background: "transparent",
+                color: "#10b981",
+                cursor: keystoreLoading ? "not-allowed" : "pointer",
+                fontWeight: "600",
+                fontSize: "0.95rem",
+              }}
+            >
+              Create Compact Wallet (Experimental)
+            </button>
+            <button
               onClick={loadWalletAddress}
               disabled={keystoreLoading}
               aria-label="Load existing wallet"

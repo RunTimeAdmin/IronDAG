@@ -886,6 +886,77 @@ impl Transaction {
         Hash(Keccak256::digest(self.hash_input()).into())
     }
 
+    /// Hash of the transaction's witness: every byte the transaction hash leaves out.
+    /// Blocks commit to it through `pow::transactions_commitment` (Fork 3).
+    ///
+    /// Each variable field has its length in front and each optional one a presence
+    /// byte, so two different witnesses never share an input. Integers are
+    /// little-endian.
+    ///
+    /// ```text
+    /// "IronDAG-witness-v1" || len u32 || signature || len u32 || public_key
+    ///   || 0 | 1 || [account type u8 || len u32 || signature || len u32 || public key]
+    ///   || 0 | 1 || [r 32 || s 32 || v u64]                               (ECDSA)
+    ///   || 0 | 1 || [count u32 || (signer 20 || len u32 || sig || len u32 || key)*]
+    ///   || 0 | 1 || [len u32 || bincode(privacy data)]    (with feature `privacy`)
+    /// ```
+    pub fn witness_hash(&self) -> Hash {
+        fn bytes(hasher: &mut Keccak256, data: &[u8]) {
+            // Every field is far below 4 GiB: transactions are size-capped long before.
+            hasher.update((data.len() as u32).to_le_bytes());
+            hasher.update(data);
+        }
+        let mut hasher = Keccak256::new();
+        hasher.update(b"IronDAG-witness-v1");
+        bytes(&mut hasher, &self.signature);
+        bytes(&mut hasher, &self.public_key);
+        match &self.pq_signature {
+            Some(pq) => {
+                let account_type = match pq.account_type {
+                    crate::pqc::PqAccountType::Dilithium3 => 0u8,
+                    crate::pqc::PqAccountType::SphincsPlus => 1,
+                    crate::pqc::PqAccountType::Ed25519 => 2,
+                    crate::pqc::PqAccountType::SqiSign3 => 3,
+                };
+                hasher.update([1u8, account_type]);
+                bytes(&mut hasher, &pq.signature);
+                bytes(&mut hasher, &pq.public_key);
+            }
+            None => hasher.update([0u8]),
+        }
+        match &self.ecdsa_signature {
+            Some(sig) => {
+                hasher.update([1u8]);
+                hasher.update(sig.r);
+                hasher.update(sig.s);
+                hasher.update(sig.v.to_le_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match &self.multisig_signatures {
+            Some(signers) => {
+                hasher.update([1u8]);
+                hasher.update((signers.len() as u32).to_le_bytes());
+                for (signer, sig, key) in signers {
+                    hasher.update(signer.0);
+                    bytes(&mut hasher, sig);
+                    bytes(&mut hasher, key);
+                }
+            }
+            None => hasher.update([0u8]),
+        }
+        #[cfg(feature = "privacy")]
+        match &self.privacy_data {
+            Some(data) => {
+                hasher.update([1u8]);
+                // bincode's encoding of a fixed struct is deterministic.
+                bytes(&mut hasher, &bincode::serialize(data).unwrap_or_default());
+            }
+            None => hasher.update([0u8]),
+        }
+        Hash(hasher.finalize().into())
+    }
+
     /// Derive address from public key (Ethereum-style: Keccak256(public_key)[12:32])
     pub fn derive_address_from_public_key(public_key: &[u8; 32]) -> Address {
         derive_eth_address(public_key)
@@ -1596,20 +1667,19 @@ impl Block {
     pub fn calculate_hash(&self) -> Hash {
         match self.header.stream_type {
             StreamType::StreamA => {
-                let tx_hashes: Vec<Hash> = self.transactions.iter().map(|tx| tx.hash).collect();
-                let transactions_root = crate::pow::calculate_transactions_root(&tx_hashes);
-                crate::pow::hash_blake3(&self.header, &transactions_root)
+                let commitment = crate::pow::transactions_commitment(&self.transactions);
+                crate::pow::hash_blake3(&self.header, &commitment)
             }
             StreamType::StreamB => {
-                let tx_hashes: Vec<Hash> = self.transactions.iter().map(|tx| tx.hash).collect();
-                let transactions_root = crate::pow::calculate_transactions_root(&tx_hashes);
-                crate::pow::hash_argon2d(&self.header, &transactions_root)
+                let commitment = crate::pow::transactions_commitment(&self.transactions);
+                crate::pow::hash_argon2d(&self.header, &commitment)
             }
             _ => {
                 let mut hasher = Keccak256::new();
                 hasher.update(&self.header.calculate_header_hash());
                 for tx in &self.transactions {
                     hasher.update(&tx.hash);
+                    hasher.update(tx.witness_hash());
                 }
                 let result = hasher.finalize();
                 let mut hash = [0u8; 32];

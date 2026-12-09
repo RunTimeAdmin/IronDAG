@@ -4,8 +4,15 @@
 //! - ML-DSA-65 (FIPS 204), lattice based, the default account type
 //! - SLH-DSA-SHA2-192s (FIPS 205), hash based, for accounts that want security
 //!   resting only on hash functions
+//! - SQIsign level III (NIST additional signatures, round 3), isogeny based, opt-in:
+//!   435 bytes of key and signature per transaction instead of about 5 KB, for about
+//!   80 times the verification work. Not a NIST standard yet, and its implementation
+//!   is not audited. Its signatures are malleable (not strongly unforgeable): anyone
+//!   can turn one valid signature into another. Transaction hashes leave signatures
+//!   out, and blocks commit to every signature byte through the witness root
+//!   (`Transaction::witness_hash`), so this changes no identifier and no stored block.
 //!
-//! Both are NIST security category 3.
+//! All three are NIST security category 3.
 
 use crate::types::{Address, Hash};
 use ml_dsa::{MlDsa65, SigningKey as MlDsaSigningKey};
@@ -17,7 +24,8 @@ use tracing::warn;
 use zeroize::Zeroize;
 
 /// What a signature is for. Each purpose signs under its own FIPS 204 / FIPS 205
-/// context string, for ML-DSA and SLH-DSA alike, so a signature made for one purpose
+/// context string, for ML-DSA and SLH-DSA alike (SQIsign, which has no context
+/// argument, signs it in front of the message), so a signature made for one purpose
 /// (or for another protocol with the same key) never verifies for another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignaturePurpose {
@@ -63,6 +71,12 @@ const ML_DSA_65_PK: usize = 1952;
 const ML_DSA_65_SEED: usize = 32;
 const ML_DSA_65_SIG: usize = 3309;
 
+/// SQIsign level III sizes (round-3 specification, version 3.0). The secret key is the
+/// reference encoding, which carries the public key.
+const SQISIGN_3_PK: usize = 129;
+const SQISIGN_3_SK: usize = 417;
+const SQISIGN_3_SIG: usize = 306;
+
 /// PQ account type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PqAccountType {
@@ -72,6 +86,10 @@ pub enum PqAccountType {
     SphincsPlus,
     /// Not post-quantum. Never valid as a PQ signature.
     Ed25519,
+    /// SQIsign level III, specification v3.0 (round 3). Opt-in; see the module
+    /// documentation. Its parameters and encodings are fixed for good: a later SQIsign
+    /// revision becomes a new variant, so existing accounts keep verifying.
+    SqiSign3,
 }
 
 impl PqAccountType {
@@ -81,6 +99,7 @@ impl PqAccountType {
             PqAccountType::Dilithium3 => ML_DSA_65_SIG + 32,
             PqAccountType::SphincsPlus => SLH_DSA_192S_SIG,
             PqAccountType::Ed25519 => 64,
+            PqAccountType::SqiSign3 => SQISIGN_3_SIG,
         }
     }
 
@@ -90,6 +109,7 @@ impl PqAccountType {
             PqAccountType::Dilithium3 => ML_DSA_65_PK,
             PqAccountType::SphincsPlus => SLH_DSA_192S_PK,
             PqAccountType::Ed25519 => 32,
+            PqAccountType::SqiSign3 => SQISIGN_3_PK,
         }
     }
 
@@ -99,8 +119,42 @@ impl PqAccountType {
             PqAccountType::Dilithium3 => ML_DSA_65_SEED,
             PqAccountType::SphincsPlus => SLH_DSA_192S_SK,
             PqAccountType::Ed25519 => 32,
+            PqAccountType::SqiSign3 => SQISIGN_3_SK,
         }
     }
+
+    /// Gas for one verification of this scheme's signature. Part of consensus.
+    ///
+    /// Priced at 60 gas per microsecond of verification, measured on one core of the
+    /// reference machine (an Intel i5-6600K): ML-DSA-65 0.16 ms, SLH-DSA-SHA2-192s
+    /// 1.06 ms, SQIsign level III 12 to 14 ms. The transaction base of 21,000 gas
+    /// already pays for one ML-DSA-65 verification (`SIGNATURE_GAS_IN_BASE`); a
+    /// scheme pays only what it costs above that
+    /// (`crate::blockchain::signature_surcharge`).
+    pub fn verification_gas(&self) -> u64 {
+        match self {
+            PqAccountType::Dilithium3 => 10_000,
+            PqAccountType::SphincsPlus => 64_000,
+            // Never valid as a PQ signature, so never verified.
+            PqAccountType::Ed25519 => 0,
+            PqAccountType::SqiSign3 => 800_000,
+        }
+    }
+}
+
+/// The verification gas the 21,000-gas transaction base already includes: one
+/// ML-DSA-65 verification, the default account type's.
+pub const SIGNATURE_GAS_IN_BASE: u64 = 10_000;
+
+/// The message SQIsign signs for `purpose`. SQIsign takes no context string, so the
+/// context goes in front of the hash, with its length first, as FIPS 204 and 205 do it.
+fn sqisign_message(purpose: SignaturePurpose, message_hash: &Hash) -> Vec<u8> {
+    let context = purpose.context();
+    let mut message = Vec::with_capacity(1 + context.len() + 32);
+    message.push(context.len() as u8);
+    message.extend_from_slice(context);
+    message.extend_from_slice(message_hash.as_ref());
+    message
 }
 
 /// PQ signature wrapper
@@ -204,6 +258,27 @@ impl PqAccount {
         })
     }
 
+    /// Generate a new SQIsign level III account (isogeny based, opt-in)
+    pub fn new_sqisign3() -> Self {
+        let (pk, sk) = sqisign_rs::generate::<sqisign_rs::Level3>(&mut rand::rngs::OsRng);
+        Self::from_sqisign3_key(&sk, pk.to_bytes().to_vec())
+    }
+
+    /// SQIsign level III account from a signing key and its encoded public key.
+    pub fn from_sqisign3_key(
+        key: &sqisign_rs::SigningKey<sqisign_rs::Level3>,
+        public_key: Vec<u8>,
+    ) -> Self {
+        let address = Self::derive_address(&public_key, PqAccountType::SqiSign3);
+        Self {
+            account_type: PqAccountType::SqiSign3,
+            secret_key: key.to_bytes().to_vec(),
+            public_key,
+            address,
+            ml_dsa_key: None,
+        }
+    }
+
     /// Create account from existing keypair
     pub fn from_keypair(
         account_type: PqAccountType,
@@ -236,6 +311,14 @@ impl PqAccount {
                 return Err("ML-DSA-65 secret key does not match the public key".to_string());
             }
             ml_dsa_key = Some(Arc::new(key));
+        }
+        if account_type == PqAccountType::SqiSign3 {
+            // The reference encoding carries the public key; it must be this one.
+            let key = sqisign_rs::SigningKey::<sqisign_rs::Level3>::from_bytes(&secret_key)
+                .map_err(|_| "Invalid SQIsign level III secret key".to_string())?;
+            if key.public_key().to_bytes().as_slice() != public_key.as_slice() {
+                return Err("SQIsign secret key does not match the public key".to_string());
+            }
         }
 
         let address = Self::derive_address(&public_key, account_type);
@@ -297,6 +380,23 @@ impl PqAccount {
                     self.public_key.clone(),
                 ))
             }
+            PqAccountType::SqiSign3 => {
+                let sk = sqisign_rs::SigningKey::<sqisign_rs::Level3>::from_bytes(&self.secret_key)
+                    .map_err(|_| "Invalid or corrupted SQIsign secret key".to_string())?;
+                // SQIsign signing is randomized; it takes fresh randomness each time.
+                let sig = sk
+                    .sign(
+                        &sqisign_message(purpose, message_hash),
+                        &mut rand::rngs::OsRng,
+                    )
+                    .map_err(|_| "SQIsign signing failed".to_string())?;
+
+                Ok(PqSignature::new(
+                    self.account_type,
+                    sig.to_bytes().to_vec(),
+                    self.public_key.clone(),
+                ))
+            }
             PqAccountType::Ed25519 => {
                 Err("Ed25519 is not post-quantum. Use ML-DSA-65 or SLH-DSA accounts.".to_string())
             }
@@ -351,6 +451,22 @@ impl PqAccount {
                 vk.try_verify_with_context(message_hash.as_ref(), context, &sig)
                     .is_ok()
             }
+            PqAccountType::SqiSign3 => {
+                // The decoders are strict (fixed length, canonical field elements);
+                // random bytes are refused here, before any isogeny is computed.
+                let Ok(pk) = sqisign_verify::PublicKey::<sqisign_verify::Level3>::from_bytes(
+                    &signature.public_key,
+                ) else {
+                    return false;
+                };
+                let Ok(sig) = sqisign_verify::Signature::<sqisign_verify::Level3>::from_bytes(
+                    &signature.signature,
+                ) else {
+                    return false;
+                };
+                pk.verify(&sqisign_message(purpose, message_hash), &sig)
+                    .is_ok()
+            }
             PqAccountType::Ed25519 => {
                 warn!("Ed25519 is not a post-quantum signature type");
                 false
@@ -370,6 +486,7 @@ impl PqAccount {
             PqAccountType::Dilithium3 => hasher.update(b"ML-DSA-65"),
             PqAccountType::SphincsPlus => hasher.update(b"SLH-DSA-SHA2-192s"),
             PqAccountType::Ed25519 => hasher.update(b"ED25519"),
+            PqAccountType::SqiSign3 => hasher.update(b"SQIsign-III"),
         };
         hasher.update(public_key);
         let hash = hasher.finalize();
@@ -547,6 +664,200 @@ mod tests {
             &message_hash,
             &relabeled
         ));
+    }
+
+    #[test]
+    fn test_sqisign3_account() {
+        let account = PqAccount::new_sqisign3();
+        assert_eq!(account.account_type(), PqAccountType::SqiSign3);
+        assert_eq!(account.public_key().len(), SQISIGN_3_PK);
+        assert_eq!(account.secret_key().len(), SQISIGN_3_SK);
+
+        let message_hash = Hash([3u8; 32]);
+        let signature = account
+            .sign(SignaturePurpose::Transaction, &message_hash)
+            .expect("SQIsign signing");
+        assert_eq!(signature.signature.len(), SQISIGN_3_SIG);
+        assert!(signature.verify_size());
+        assert!(PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &signature
+        ));
+        assert_eq!(signature.signer_address(), account.address());
+
+        // Wrong message, wrong purpose, another scheme's label: all refused.
+        assert!(!PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &Hash([4u8; 32]),
+            &signature
+        ));
+        for purpose in SignaturePurpose::ALL {
+            if purpose != SignaturePurpose::Transaction {
+                assert!(!PqAccount::verify_signature(
+                    purpose,
+                    &message_hash,
+                    &signature
+                ));
+            }
+        }
+        let mut relabeled = signature.clone();
+        relabeled.account_type = PqAccountType::SphincsPlus;
+        assert!(!PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &relabeled
+        ));
+
+        // The address is domain-separated from the other schemes'.
+        assert_ne!(
+            PqAccount::derive_address(account.public_key(), PqAccountType::SqiSign3),
+            PqAccount::derive_address(account.public_key(), PqAccountType::SphincsPlus)
+        );
+
+        // A stored key loads back, and signs.
+        let loaded = PqAccount::from_keypair(
+            PqAccountType::SqiSign3,
+            account.secret_key().to_vec(),
+            account.public_key().to_vec(),
+        )
+        .expect("stored SQIsign key loads");
+        assert_eq!(loaded.address(), account.address());
+        let again = loaded
+            .sign(SignaturePurpose::Transaction, &message_hash)
+            .expect("SQIsign signing");
+        assert!(PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &message_hash,
+            &again
+        ));
+    }
+
+    /// Known-answer vectors from the SQIsign reference implementation
+    /// (github.com/SQIsign/the-sqisign, `KAT/PQCsignKAT_417_SQIsign_p500_27.rsp`, commit
+    /// 6d017708db, Apache-2.0): the first 10 of its 100 level III vectors. Each
+    /// reference signature must verify on our path, and each reference key must load.
+    #[test]
+    fn test_sqisign3_reference_known_answers() {
+        // Line endings depend on the checkout.
+        let kat = include_str!("testdata/sqisign_lvl3_kat.rsp").replace("\r\n", "\n");
+        let mut checked = 0;
+        for block in kat.split("\n\n") {
+            let field = |name: &str| {
+                block
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix(name)?.strip_prefix(" = "))
+                    .map(|v| hex::decode(v.trim()).expect("hex"))
+            };
+            let (Some(pk), Some(sk), Some(msg), Some(sm)) =
+                (field("pk"), field("sk"), field("msg"), field("sm"))
+            else {
+                continue;
+            };
+            // `sm` is the signature followed by the message.
+            assert_eq!(sm.len(), SQISIGN_3_SIG + msg.len());
+            let sig = &sm[..SQISIGN_3_SIG];
+            assert_eq!(&sm[SQISIGN_3_SIG..], msg.as_slice());
+
+            let vk = sqisign_verify::PublicKey::<sqisign_verify::Level3>::from_bytes(&pk)
+                .expect("reference public key decodes");
+            let signature = sqisign_verify::Signature::<sqisign_verify::Level3>::from_bytes(sig)
+                .expect("reference signature decodes");
+            assert!(vk.verify(&msg, &signature).is_ok(), "vector {checked}");
+            let mut other = msg.clone();
+            other[0] ^= 1;
+            assert!(vk.verify(&other, &signature).is_err(), "vector {checked}");
+
+            // Reference keys load as accounts; the secret key carries the public key.
+            let account = PqAccount::from_keypair(PqAccountType::SqiSign3, sk, pk.clone())
+                .expect("reference key loads");
+            assert_eq!(account.public_key(), pk.as_slice());
+            checked += 1;
+        }
+        assert_eq!(checked, kat.matches("count = ").count());
+        assert!(checked >= 10, "only {checked} vectors found");
+
+        // A reference key also signs on our path.
+        let block = kat.split("\n\n").find(|b| b.contains("sk = ")).unwrap();
+        let hex_of = |name: &str| {
+            let line = block.lines().find(|l| l.starts_with(name)).unwrap();
+            hex::decode(line.split(" = ").nth(1).unwrap().trim()).unwrap()
+        };
+        let account =
+            PqAccount::from_keypair(PqAccountType::SqiSign3, hex_of("sk"), hex_of("pk")).unwrap();
+        let hash = Hash([9u8; 32]);
+        let signature = account.sign(SignaturePurpose::Transaction, &hash).unwrap();
+        assert!(PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &hash,
+            &signature
+        ));
+    }
+
+    #[test]
+    fn test_sqisign3_from_keypair_checks_the_public_key() {
+        let a = PqAccount::new_sqisign3();
+        let b = PqAccount::new_sqisign3();
+        assert!(PqAccount::from_keypair(
+            PqAccountType::SqiSign3,
+            a.secret_key().to_vec(),
+            b.public_key().to_vec(),
+        )
+        .is_err());
+        assert!(PqAccount::from_keypair(
+            PqAccountType::SqiSign3,
+            vec![0u8; SQISIGN_3_SK],
+            a.public_key().to_vec(),
+        )
+        .is_err());
+    }
+
+    /// Malformed SQIsign keys and signatures are refused by the decoders, and the
+    /// known malleability (a valid signature with one bit flipped is still valid) is
+    /// pinned, so a crate upgrade that changes either shows up here. The witness
+    /// commitment in the block hash is what makes the malleability harmless.
+    #[test]
+    fn test_sqisign3_malformed_and_malleable_signatures() {
+        let account = PqAccount::new_sqisign3();
+        let message_hash = Hash([5u8; 32]);
+        let signature = account
+            .sign(SignaturePurpose::Transaction, &message_hash)
+            .expect("SQIsign signing");
+        let verifies = |sig: &PqSignature| {
+            PqAccount::verify_signature(SignaturePurpose::Transaction, &message_hash, sig)
+        };
+
+        for fill in [0x00u8, 0xFF] {
+            let mut bad = signature.clone();
+            bad.signature = vec![fill; SQISIGN_3_SIG];
+            assert!(!verifies(&bad));
+            let mut bad_key = signature.clone();
+            bad_key.public_key = vec![fill; SQISIGN_3_PK];
+            assert!(!verifies(&bad_key));
+        }
+        let mut short = signature.clone();
+        short.signature.pop();
+        assert!(!verifies(&short));
+
+        let mut flipped = signature.clone();
+        flipped.signature[203] ^= 0x80;
+        assert_ne!(flipped.signature, signature.signature);
+        assert!(
+            verifies(&flipped),
+            "sqisign 0.6.1 accepts this second encoding; if it no longer does, update \
+             the module documentation"
+        );
+    }
+
+    #[test]
+    fn test_verification_gas_per_scheme() {
+        assert_eq!(
+            PqAccountType::Dilithium3.verification_gas(),
+            SIGNATURE_GAS_IN_BASE
+        );
+        assert_eq!(PqAccountType::SphincsPlus.verification_gas(), 64_000);
+        assert_eq!(PqAccountType::SqiSign3.verification_gas(), 800_000);
+        assert_eq!(PqAccountType::Ed25519.verification_gas(), 0);
     }
 
     #[test]

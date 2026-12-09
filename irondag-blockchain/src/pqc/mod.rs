@@ -6,7 +6,9 @@
 
 pub mod accounts;
 
-pub use accounts::{PqAccount, PqAccountType, PqSignature, SignaturePurpose};
+pub use accounts::{
+    PqAccount, PqAccountType, PqSignature, SignaturePurpose, SIGNATURE_GAS_IN_BASE,
+};
 
 /// Bridge rand 0.8 OsRng to the rand_core 0.10 CryptoRng that slh-dsa expects.
 pub(crate) struct OsRngCompat;

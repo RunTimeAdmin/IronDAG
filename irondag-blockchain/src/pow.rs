@@ -688,6 +688,26 @@ pub fn calculate_transactions_root(transaction_hashes: &[Hash]) -> Hash {
     Hash(result)
 }
 
+/// What a block's proof of work commits to about its transactions (Fork 3): the
+/// Merkle root of their hashes and the Merkle root of their witnesses
+/// (`Transaction::witness_hash`, everything the hash leaves out: signatures, public
+/// keys, multisig and privacy data), as
+/// `Keccak256("IronDAG-block-txs-v1" || transactions root || witness root)`.
+///
+/// Transaction hashes stay free of signatures, so identifiers are stable even for
+/// SQIsign, whose signatures anyone can rewrite into other valid ones. The witness
+/// root makes the block fix those bytes: a relayer that rewrites a signature
+/// invalidates the block's proof of work instead of making two valid copies of it.
+pub fn transactions_commitment(transactions: &[crate::blockchain::Transaction]) -> Hash {
+    let tx_hashes: Vec<Hash> = transactions.iter().map(|tx| tx.hash).collect();
+    let witness_hashes: Vec<Hash> = transactions.iter().map(|tx| tx.witness_hash()).collect();
+    let mut hasher = Keccak256::new();
+    hasher.update(b"IronDAG-block-txs-v1");
+    hasher.update(calculate_transactions_root(&tx_hashes));
+    hasher.update(calculate_transactions_root(&witness_hashes));
+    Hash(hasher.finalize().into())
+}
+
 /// Mining backend abstraction for runtime-switchable CPU/GPU mining (GPU not yet implemented)
 pub trait MiningBackend: Send + Sync {
     /// Mine a block by searching for a valid nonce

@@ -3785,4 +3785,163 @@ mod tests {
             }
         }
     }
+
+    // ============================================================================
+    // SQISIGN: WITNESS COMMITMENT AND SIGNATURE GAS (Fork 3)
+    // ============================================================================
+
+    /// A SQIsign-signed transfer of `value` to `to` that declares `gas_limit` and pays
+    /// the minimum base fee for all of it.
+    fn sqisign_transfer(
+        account: &crate::pqc::PqAccount,
+        to: [u8; 20],
+        value: u128,
+        gas_limit: u64,
+        nonce: u64,
+    ) -> Transaction {
+        let fee = u128::from(gas_limit) * crate::blockchain::MIN_BASE_FEE_PER_GAS;
+        Transaction::with_data(account.address(), to, value, fee, nonce, vec![], gas_limit)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(account)
+            .expect("SQIsign signing")
+    }
+
+    #[test]
+    fn test_sqisign_transaction_must_pay_for_its_signature() {
+        let blockchain = Blockchain::new();
+        let account = crate::pqc::PqAccount::new_sqisign3();
+        let needed = crate::blockchain::NATIVE_TRANSFER_GAS + 790_000;
+
+        let cheap = sqisign_transfer(&account, [2u8; 20], 1, 21_000, 0);
+        assert_eq!(crate::blockchain::signature_surcharge(&cheap), 790_000);
+        let err = blockchain.precheck_transaction(&cheap).unwrap_err();
+        assert!(err.to_string().contains(&needed.to_string()), "{}", err);
+
+        let paid = sqisign_transfer(&account, [2u8; 20], 1, needed, 0);
+        assert!(blockchain.precheck_transaction(&paid).is_ok());
+
+        // ML-DSA-65 pays nothing above the base.
+        let ml_dsa = crate::pqc::PqAccount::new_dilithium3();
+        let tx = Transaction::new(ml_dsa.address(), [2u8; 20], 1, MIN_FEE, 0)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(&ml_dsa)
+            .expect("ML-DSA signing");
+        assert_eq!(crate::blockchain::signature_surcharge(&tx), 0);
+        assert!(blockchain.precheck_transaction(&tx).is_ok());
+    }
+
+    #[test]
+    fn test_sqisign_transfer_is_charged_the_surcharge() {
+        let mut blockchain = Blockchain::new();
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let genesis_hash = genesis.hash;
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
+
+        let account = crate::pqc::PqAccount::new_sqisign3();
+        // Declares more than it needs; it is charged 21,000 + 790,000 only.
+        let tx = sqisign_transfer(&account, [2u8; 20], 100, 1_000_000, 0);
+        let charged = 811_000 * crate::blockchain::MIN_BASE_FEE_PER_GAS;
+        blockchain
+            .set_balance(account.address(), 1000 + tx.fee)
+            .unwrap();
+
+        let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
+        let block = with_work(&blockchain, Block::new(header, vec![tx.clone()]));
+        futures::executor::block_on(blockchain.add_block_unchecked(block)).unwrap();
+
+        assert_eq!(
+            blockchain.get_balance(account.address()),
+            1000 + tx.fee - 100 - charged
+        );
+        assert_eq!(blockchain.get_balance([2u8; 20]), 100);
+    }
+
+    /// SQIsign signatures are malleable: anyone can turn one into another valid one.
+    /// The transaction hash leaves signatures out, so it does not change; the block
+    /// hash covers the witness, so the rewritten block no longer carries its work.
+    #[test]
+    fn test_rewritten_signature_breaks_the_block_hash() {
+        let mut blockchain = Blockchain::new();
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let genesis_hash = genesis.hash;
+        futures::executor::block_on(blockchain.add_block_unchecked(genesis)).unwrap();
+
+        let account = crate::pqc::PqAccount::new_sqisign3();
+        let tx = sqisign_transfer(&account, [2u8; 20], 1, 811_000, 0);
+        let header = BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
+        let block = seal(&blockchain, Block::new(header, vec![tx]));
+        assert!(blockchain.validate_block_enhanced(&block).is_ok());
+
+        let mut rewritten = block.clone();
+        let tx = &mut rewritten.transactions[0];
+        tx.pq_signature.as_mut().unwrap().signature[203] ^= 0x80;
+        assert!(crate::pqc::PqAccount::verify_signature(
+            crate::pqc::SignaturePurpose::Transaction,
+            &tx.hash,
+            tx.pq_signature.as_ref().unwrap()
+        ));
+        assert_eq!(tx.calculate_hash(), block.transactions[0].hash);
+        assert_ne!(tx.witness_hash(), block.transactions[0].witness_hash());
+        assert_ne!(rewritten.calculate_hash(), block.hash);
+        assert!(matches!(
+            blockchain.validate_block_enhanced(&rewritten),
+            Err(BlockValidationError::InvalidBlockHash { .. })
+        ));
+    }
+
+    /// Each witness field moves the witness hash, and moving bytes between two
+    /// variable fields does too.
+    #[test]
+    fn test_witness_hash_covers_every_witness_field() {
+        let account = crate::pqc::PqAccount::new_dilithium3();
+        let tx = Transaction::new(account.address(), [2u8; 20], 1, MIN_FEE, 0)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(&account)
+            .expect("ML-DSA signing");
+        let base = tx.witness_hash();
+
+        let mut a = tx.clone();
+        a.pq_signature.as_mut().unwrap().signature[0] ^= 1;
+        let mut b = tx.clone();
+        b.pq_signature.as_mut().unwrap().public_key[0] ^= 1;
+        let mut c = tx.clone();
+        c.pq_signature.as_mut().unwrap().account_type = crate::pqc::PqAccountType::SqiSign3;
+        let mut d = tx.clone();
+        d.pq_signature = None;
+        let mut e = tx.clone();
+        e.signature = vec![1];
+        let mut f = tx.clone();
+        f.public_key = vec![1];
+        let mut g = tx.clone();
+        g.ecdsa_signature = Some(crate::blockchain::EcdsaSignature {
+            r: [0u8; 32],
+            s: [0u8; 32],
+            v: 0,
+        });
+        let hashes = [
+            base,
+            a.witness_hash(),
+            b.witness_hash(),
+            c.witness_hash(),
+            d.witness_hash(),
+            e.witness_hash(),
+            f.witness_hash(),
+            g.witness_hash(),
+        ];
+        for (i, x) in hashes.iter().enumerate() {
+            for y in &hashes[i + 1..] {
+                assert_ne!(x, y);
+            }
+        }
+        // The transaction hash leaves all of it out.
+        for t in [&a, &b, &c, &d, &e, &f, &g] {
+            assert_eq!(t.calculate_hash(), tx.hash);
+        }
+    }
 }

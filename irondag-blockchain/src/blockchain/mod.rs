@@ -112,8 +112,27 @@ fn multisig_unsupported() -> crate::error::BlockchainError {
     )
 }
 
-/// Gas a native transfer is charged (or its whole gas limit, if lower).
+/// Gas a native transfer is charged (or its whole gas limit, if lower), plus the
+/// transaction's `signature_surcharge`.
 pub const NATIVE_TRANSFER_GAS: u64 = 21_000;
+
+/// Gas a transaction pays for its signature check on top of the 21,000 base, which
+/// already includes one ML-DSA-65 verification (`pqc::SIGNATURE_GAS_IN_BASE`): the
+/// scheme's `PqAccountType::verification_gas` above that. Zero for ML-DSA-65 and for
+/// transactions without a PQ signature; 54,000 for SLH-DSA-SHA2-192s and 790,000
+/// for SQIsign level III (consensus).
+///
+/// A transaction with a surcharge must declare at least `NATIVE_TRANSFER_GAS` plus
+/// it, and is charged it on top of what it uses, on the native and the EVM path
+/// alike. Gas is priced from verification time, so `MAX_BLOCK_GAS` bounds the
+/// signature work of a block too.
+pub fn signature_surcharge(tx: &Transaction) -> u64 {
+    tx.pq_signature.as_ref().map_or(0, |sig| {
+        sig.account_type
+            .verification_gas()
+            .saturating_sub(crate::pqc::SIGNATURE_GAS_IN_BASE)
+    })
+}
 
 /// Whether `tx.fee` pays `base_fee` for every unit of gas it declares, and an
 /// EIP-1559 `max_fee_per_gas`, when set, is at least `base_fee` (consensus rule).
@@ -946,25 +965,9 @@ impl Blockchain {
 
         // Tests' hand-built blocks: only the hash is recomputed.
         if block.header.block_number > 0 && check == LocalCheck::Unchecked {
-            // CRITICAL FIX: Use the correct hashing algorithm based on stream type
-            // Stream A uses Blake3, Stream B uses Argon2d, Stream C uses Keccak256
-            let calculated_hash = match block.header.stream_type {
-                StreamType::StreamA => {
-                    let tx_hashes: Vec<crate::types::Hash> =
-                        block.transactions.iter().map(|tx| tx.hash).collect();
-                    let transactions_root: crate::types::Hash =
-                        crate::pow::calculate_transactions_root(&tx_hashes);
-                    crate::pow::hash_blake3(&block.header, &transactions_root)
-                }
-                StreamType::StreamB => {
-                    let tx_hashes: Vec<crate::types::Hash> =
-                        block.transactions.iter().map(|tx| tx.hash).collect();
-                    let transactions_root: crate::types::Hash =
-                        crate::pow::calculate_transactions_root(&tx_hashes);
-                    crate::pow::hash_argon2d(&block.header, &transactions_root)
-                }
-                _ => block.calculate_hash(), // Stream C and others use default Keccak256
-            };
+            // Stream A uses Blake3, Stream B uses Argon2d, Stream C uses Keccak256, each
+            // over the header and the transactions commitment.
+            let calculated_hash = block.calculate_hash();
 
             if block.hash != calculated_hash {
                 return Err(crate::error::BlockchainError::InvalidBlock(format!(
@@ -2199,30 +2202,10 @@ impl Blockchain {
             }
         }
 
-        // Compute the transaction root from the block's transactions
-        let tx_hashes: Vec<crate::types::Hash> =
-            block.transactions.iter().map(|tx| tx.hash).collect();
-        let computed_root = crate::pow::calculate_transactions_root(&tx_hashes);
-
-        // Recompute the block hash to verify it matches
-        // The block hash includes the transaction root via the PoW functions
-        let expected_hash = match block.header.stream_type {
-            StreamType::StreamA => crate::pow::hash_blake3(&block.header, &computed_root),
-            StreamType::StreamB => crate::pow::hash_argon2d(&block.header, &computed_root),
-            _ => {
-                // For Stream C and others, compute using standard Keccak256
-                use sha3::{Digest, Keccak256};
-                let mut hasher = Keccak256::new();
-                hasher.update(&block.header.calculate_header_hash());
-                for tx in &block.transactions {
-                    hasher.update(tx.hash.as_ref());
-                }
-                let result = hasher.finalize();
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&result);
-                crate::types::Hash(hash)
-            }
-        };
+        // Recompute the block hash to verify it matches. It covers the transactions
+        // commitment (their hashes and their witnesses, Fork 3) via the PoW functions,
+        // so a relayer that rewrites a signature, even into another valid one, breaks it.
+        let expected_hash = block.calculate_hash();
 
         if block.hash != expected_hash {
             warn!(
@@ -3064,13 +3047,25 @@ impl Blockchain {
             ));
         }
 
+        // Also before the signature math: a transaction that cannot pay for its own
+        // signature check is refused without running it.
+        let surcharge = signature_surcharge(tx);
+        if surcharge > 0 && tx.gas_limit < NATIVE_TRANSFER_GAS + surcharge {
+            return Err(crate::error::BlockchainError::Validation(format!(
+                "Gas limit {} too low: this signature scheme needs at least {} gas",
+                tx.gas_limit,
+                NATIVE_TRANSFER_GAS + surcharge
+            )));
+        }
+
         if !tx
             .verify_signature_for_consensus(current_block, allow_classical)
             .unwrap_or(false)
         {
             return Err(crate::error::BlockchainError::InvalidTransaction(
                 if tx.pq_signature.is_none() && !allow_classical {
-                    "Only post-quantum (ML-DSA-65 or SLH-DSA) signatures are accepted".to_string()
+                    "Only post-quantum (ML-DSA-65, SLH-DSA or SQIsign) signatures are accepted"
+                        .to_string()
                 } else {
                     "Invalid transaction signature".to_string()
                 },
@@ -3495,8 +3490,19 @@ impl Blockchain {
                 // The EVM reads and writes state through the block overlay, so it sees
                 // what earlier transactions in this block did (D3a).
                 let env = self.evm_block_env(&block.header);
+                // The EVM runs on what the gas limit leaves after the signature check;
+                // validation made sure that is at least 21,000.
+                let surcharge = signature_surcharge(tx);
+                let evm_tx = if surcharge > 0 {
+                    std::borrow::Cow::Owned(Transaction {
+                        gas_limit: tx.gas_limit.saturating_sub(surcharge),
+                        ..tx.clone()
+                    })
+                } else {
+                    std::borrow::Cow::Borrowed(tx)
+                };
                 let result = executor
-                    .execute_in_block(tx, &env, &BlockView(&*self))
+                    .execute_in_block(&evm_tx, &env, &BlockView(&*self))
                     .map_err(|e| {
                         debug!("EVM execution error: {}", e);
                         crate::error::BlockchainError::Evm(format!("EVM execution error: {}", e))
@@ -3506,12 +3512,14 @@ impl Blockchain {
                     result.success, result.gas_used
                 );
 
-                // The sender pays for the gas used, after refunds, whether the call
-                // succeeded or failed. The rest of `tx.fee` is never taken.
+                // The sender pays for the gas used, after refunds, plus the signature
+                // surcharge, whether the call succeeded or failed. The rest of `tx.fee`
+                // is never taken.
                 let price = crate::mining::effective_gas_price(tx, block.header.base_fee_per_gas);
+                let gas_used = result.gas_used.saturating_add(surcharge);
                 let charge = FeeCharge {
-                    charged: price.saturating_mul(u128::from(result.gas_used)),
-                    gas_used: result.gas_used,
+                    charged: price.saturating_mul(u128::from(gas_used)),
+                    gas_used,
                 };
                 let sender_balance = self.get_balance(tx.from);
                 if sender_balance < charge.charged {
@@ -3544,7 +3552,7 @@ impl Blockchain {
                     };
                 let receipt = TxReceipt {
                     success: result.success,
-                    gas_used: result.gas_used,
+                    gas_used,
                     effective_gas_price: price,
                     logs: result.logs,
                     contract_address,
@@ -3558,11 +3566,14 @@ impl Blockchain {
         }
 
         // Native transfer. The sender pays the value; the sponsor (gasless) or the
-        // sender pays 21,000 gas (or the whole gas limit, if lower) at the effective
-        // gas price.
+        // sender pays 21,000 gas plus the signature surcharge (or the whole gas limit,
+        // if lower; validation keeps a surcharged one from being lower) at the
+        // effective gas price.
         let new_nonce = self.get_nonce(tx.from).saturating_add(1);
         let price = crate::mining::effective_gas_price(tx, block.header.base_fee_per_gas);
-        let gas_used = NATIVE_TRANSFER_GAS.min(tx.gas_limit);
+        let gas_used = NATIVE_TRANSFER_GAS
+            .saturating_add(signature_surcharge(tx))
+            .min(tx.gas_limit);
         let charge = FeeCharge {
             charged: price.saturating_mul(u128::from(gas_used)),
             gas_used,

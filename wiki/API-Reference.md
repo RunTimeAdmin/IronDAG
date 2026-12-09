@@ -210,7 +210,7 @@ Returns the nonce of an address.
 
 Accepts an RLP-encoded Ethereum transaction (legacy or EIP-1559) signed with ECDSA.
 
-**Not usable on IronDAG.** Consensus accepts only post-quantum signatures. An ECDSA-signed transaction that passes the node's nonce and balance checks is then rejected at mempool admission with error `-32603` "Failed to add transaction: Invalid transaction: Only post-quantum (ML-DSA-65 or SLH-DSA) signatures are accepted". Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction) instead.
+**Not usable on IronDAG.** Consensus accepts only post-quantum signatures. An ECDSA-signed transaction that passes the node's nonce and balance checks is then rejected at mempool admission with error `-32603` "Failed to add transaction: Invalid transaction: Only post-quantum (ML-DSA-65, SLH-DSA or SQIsign) signatures are accepted". Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction) instead.
 
 `eth_sendTransaction` is also not usable. Release builds reject unsigned requests with error `-32602`, and a request carrying `r`, `s`, `v` is ECDSA and is rejected the same way as above.
 
@@ -566,7 +566,7 @@ Returns the number of connected peers.
 
 ### irondag_sendRawTransaction
 
-Submits a transaction signed with ML-DSA-65 or SLH-DSA-SHA2-192s. Keys are generated and transactions are signed on the client (for example, the IronDAG desktop wallet). The node never holds account secrets.
+Submits a transaction signed with ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III. Keys are generated and transactions are signed on the client (for example, the IronDAG desktop wallet). The node never holds account secrets.
 
 **Parameters:**
 1. `transaction` - Signed transaction object
@@ -579,9 +579,11 @@ Submits a transaction signed with ML-DSA-65 or SLH-DSA-SHA2-192s. Keys are gener
 | `data` | Array of byte values |
 | `hash` | `0x`-prefixed 32-byte transaction hash that was signed |
 | `signature`, `public_key` | Empty arrays (classical signature fields, unused) |
-| `pq_signature` | `{"account_type": "Dilithium3" or "SphincsPlus", "signature": [...], "public_key": [...]}` |
+| `pq_signature` | `{"account_type": "Dilithium3", "SphincsPlus" or "SqiSign3", "signature": [...], "public_key": [...]}` |
 
-`Dilithium3` means ML-DSA-65 and `SphincsPlus` means SLH-DSA-SHA2-192s; the names are kept for wire compatibility.
+`Dilithium3` means ML-DSA-65 and `SphincsPlus` means SLH-DSA-SHA2-192s; the names are kept for wire compatibility. `SqiSign3` is SQIsign level III (round 3), opt-in, from Fork 3.
+
+**Signature gas:** the 21,000-gas base pays for one ML-DSA-65 check. Other schemes pay a surcharge on top of the gas they use, and `gas_limit` must be at least 21,000 plus it: SLH-DSA-SHA2-192s 54,000 (a plain transfer declares 75,000), SQIsign level III 790,000 (811,000). `fee` must still cover the base fee times `gas_limit`.
 
 **Transaction hash (v2):** `hash` is Keccak-256 of the bytes below, and the signature signs it. Integers are little-endian at the width shown. The flag byte sets bit 0 to 4 for each optional field present, and those fields follow in that order; a plain transfer has flag byte 0.
 

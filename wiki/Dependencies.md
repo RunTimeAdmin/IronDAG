@@ -44,12 +44,14 @@ Complete list of external crates and libraries used by IronDAG. "Requirement" is
 
 ### Post-Quantum Cryptography
 
-All pure Rust (RustCrypto). No `pqcrypto-*` crates remain.
+All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signatures (FIPS 204); replaced `pqcrypto-mldsa`. Same pin as the desktop wallet |
 | `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signatures (FIPS 205); replaced pre-standard SPHINCS+ `pqcrypto-sphincsplus` |
+| `sqisign-rs` | =0.6.1 | 0.6.1 | SQIsign round 3 key generation and signing (opt-in accounts, Fork 3). Apache-2.0 OR MIT, not audited |
+| `sqisign-verify` | =0.6.1 | 0.6.1 | SQIsign round 3 verification (`no_std`, no allocation). Apache-2.0 OR MIT, not audited |
 
 ### EVM Integration
 
@@ -180,6 +182,7 @@ All optional, enabled only by the `privacy` feature. Pairing-based, so not post-
 | `tauri-build` (build) | 2 | 2.8.0 | Tauri build script |
 | `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signing; pinned to match the node |
 | `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signing; pinned to match the node |
+| `sqisign-rs` | =0.6.1 | 0.6.1 | SQIsign level III key generation and signing; pinned to match the node |
 | `argon2` | 0.5 | 0.5.3 | Argon2id key derivation for the keystore |
 | `aes-gcm` | 0.10 | 0.10.3 | AES-256-GCM keystore encryption |
 | `reqwest` | 0.12 (`rustls-tls`) | 0.12.28 | RPC calls to the node |

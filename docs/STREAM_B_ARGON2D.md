@@ -15,7 +15,7 @@ Stream B blocks are hashed with Argon2d (RFC 9106):
 | Lanes (p) | 1 |
 | Output | 32 bytes |
 | Salt | `IronDAG Stream B PoW v1` |
-| Password | the block's PoW preimage (`pow_preimage`: header fields plus the transactions root) |
+| Password | the block's PoW preimage (`pow_preimage`: header fields plus the transactions commitment, `pow::transactions_commitment`, from Fork 3) |
 
 The 32-byte output is the block's ID, exactly as the B3MemHash output was. Stream A stays on Blake3.
 
