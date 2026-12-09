@@ -86,7 +86,9 @@ pub enum PqAccountType {
     SphincsPlus,
     /// Not post-quantum. Never valid as a PQ signature.
     Ed25519,
-    /// SQIsign level III (round 3). Opt-in; see the module documentation.
+    /// SQIsign level III, specification v3.0 (round 3). Opt-in; see the module
+    /// documentation. Its parameters and encodings are fixed for good: a later SQIsign
+    /// revision becomes a new variant, so existing accounts keep verifying.
     SqiSign3,
 }
 
@@ -728,6 +730,67 @@ mod tests {
             SignaturePurpose::Transaction,
             &message_hash,
             &again
+        ));
+    }
+
+    /// Known-answer vectors from the SQIsign reference implementation
+    /// (github.com/SQIsign/the-sqisign, `KAT/PQCsignKAT_417_SQIsign_p500_27.rsp`, commit
+    /// 6d017708db, Apache-2.0): the first 10 of its 100 level III vectors. Each
+    /// reference signature must verify on our path, and each reference key must load.
+    #[test]
+    fn test_sqisign3_reference_known_answers() {
+        // Line endings depend on the checkout.
+        let kat = include_str!("testdata/sqisign_lvl3_kat.rsp").replace("\r\n", "\n");
+        let mut checked = 0;
+        for block in kat.split("\n\n") {
+            let field = |name: &str| {
+                block
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix(name)?.strip_prefix(" = "))
+                    .map(|v| hex::decode(v.trim()).expect("hex"))
+            };
+            let (Some(pk), Some(sk), Some(msg), Some(sm)) =
+                (field("pk"), field("sk"), field("msg"), field("sm"))
+            else {
+                continue;
+            };
+            // `sm` is the signature followed by the message.
+            assert_eq!(sm.len(), SQISIGN_3_SIG + msg.len());
+            let sig = &sm[..SQISIGN_3_SIG];
+            assert_eq!(&sm[SQISIGN_3_SIG..], msg.as_slice());
+
+            let vk = sqisign_verify::PublicKey::<sqisign_verify::Level3>::from_bytes(&pk)
+                .expect("reference public key decodes");
+            let signature = sqisign_verify::Signature::<sqisign_verify::Level3>::from_bytes(sig)
+                .expect("reference signature decodes");
+            assert!(vk.verify(&msg, &signature).is_ok(), "vector {checked}");
+            let mut other = msg.clone();
+            other[0] ^= 1;
+            assert!(vk.verify(&other, &signature).is_err(), "vector {checked}");
+
+            // Reference keys load as accounts; the secret key carries the public key.
+            let account = PqAccount::from_keypair(PqAccountType::SqiSign3, sk, pk.clone())
+                .expect("reference key loads");
+            assert_eq!(account.public_key(), pk.as_slice());
+            checked += 1;
+        }
+        assert_eq!(checked, kat.matches("count = ").count());
+        assert!(checked >= 10, "only {checked} vectors found");
+
+        // A reference key also signs on our path.
+        let block = kat.split("\n\n").find(|b| b.contains("sk = ")).unwrap();
+        let hex_of = |name: &str| {
+            let line = block.lines().find(|l| l.starts_with(name)).unwrap();
+            hex::decode(line.split(" = ").nth(1).unwrap().trim()).unwrap()
+        };
+        let account =
+            PqAccount::from_keypair(PqAccountType::SqiSign3, hex_of("sk"), hex_of("pk")).unwrap();
+        let hash = Hash([9u8; 32]);
+        let signature = account.sign(SignaturePurpose::Transaction, &hash).unwrap();
+        assert!(PqAccount::verify_signature(
+            SignaturePurpose::Transaction,
+            &hash,
+            &signature
         ));
     }
 
