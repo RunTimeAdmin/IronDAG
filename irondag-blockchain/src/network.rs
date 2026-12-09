@@ -381,6 +381,10 @@ struct IpLimits {
     /// last refilled
     verify_budget: f64,
     verify_budget_at: Instant,
+    /// Gas of costly signature checks (`blockchain::signature_surcharge`) the
+    /// address's gossiped transactions may still cause, and when it was last refilled
+    signature_budget: f64,
+    signature_budget_at: Instant,
 }
 
 impl Default for IpLimits {
@@ -390,6 +394,8 @@ impl Default for IpLimits {
             offense_count: 0,
             verify_budget: VERIFY_BUDGET_MAX,
             verify_budget_at: Instant::now(),
+            signature_budget: SIGNATURE_BUDGET_MAX_GAS,
+            signature_budget_at: Instant::now(),
         }
     }
 }
@@ -416,12 +422,36 @@ impl IpLimits {
         true
     }
 
+    /// The signature budget at `now`, refilled at `SIGNATURE_BUDGET_GAS_PER_SEC` up
+    /// to `SIGNATURE_BUDGET_MAX_GAS`.
+    fn signature_budget_at(&self, now: Instant) -> f64 {
+        let refill = now
+            .saturating_duration_since(self.signature_budget_at)
+            .as_secs_f64()
+            * SIGNATURE_BUDGET_GAS_PER_SEC;
+        (self.signature_budget + refill).min(SIGNATURE_BUDGET_MAX_GAS)
+    }
+
+    /// Spend `gas` of signature checks from the budget. False if it does not hold
+    /// that much.
+    fn spend_signature_budget(&mut self, gas: u64, now: Instant) -> bool {
+        self.signature_budget = self.signature_budget_at(now);
+        self.signature_budget_at = now;
+        let gas = gas as f64;
+        if self.signature_budget < gas {
+            return false;
+        }
+        self.signature_budget -= gas;
+        true
+    }
+
     /// Whether there is still something to remember: a ban, an offense count
     /// within `OFFENSE_MEMORY` of the last ban's end, or a budget not yet full.
     fn worth_keeping(&self, now: Instant) -> bool {
         self.banned_until
             .is_some_and(|until| now < until + OFFENSE_MEMORY)
             || self.budget_at(now) < VERIFY_BUDGET_MAX
+            || self.signature_budget_at(now) < SIGNATURE_BUDGET_MAX_GAS
     }
 }
 
@@ -464,6 +494,15 @@ impl PeerScores {
             .spend_verify_budget(now)
     }
 
+    /// Spend `gas` of signature checks from the budget of the peer's IP address.
+    /// False if it does not hold that much.
+    fn spend_signature_budget(&mut self, addr: &SocketAddr, gas: u64, now: Instant) -> bool {
+        self.by_ip
+            .entry(addr.ip())
+            .or_default()
+            .spend_signature_budget(gas, now)
+    }
+
     /// Forget IP addresses with nothing left to remember.
     fn prune_ips(&mut self, now: Instant) {
         self.by_ip.retain(|_, limits| limits.worth_keeping(now));
@@ -479,6 +518,13 @@ const MAX_INVALID_BLOCKS: u64 = 3; // ban after 3 invalid blocks
 /// makes one Stream B block every 5 s, so an honest peer stays far below this.
 const VERIFY_BUDGET_MAX: f64 = 64.0;
 const VERIFY_BUDGET_PER_SEC: f64 = 1.0;
+/// Signature checks above the base (`blockchain::signature_surcharge`, in gas) the
+/// transactions gossiped from one IP address may cost before admission, and how much
+/// that regains per second. Gas is priced at 60 per microsecond of verification, so
+/// the refill is about 0.13 s of one core per second: ten SQIsign checks, or about
+/// 150 SLH-DSA ones. ML-DSA-65 transactions have no surcharge and spend nothing.
+const SIGNATURE_BUDGET_MAX_GAS: f64 = 40_000_000.0;
+const SIGNATURE_BUDGET_GAS_PER_SEC: f64 = 8_000_000.0;
 /// How long an IP address's offense count is kept after its last ban ends, so a
 /// repeat offender gets a longer ban (`ban_duration_for_offense`).
 const OFFENSE_MEMORY: std::time::Duration = std::time::Duration::from_secs(86_400);
@@ -5015,6 +5061,25 @@ async fn process_message(
             // Add transaction to mining pool if mining manager is available
             if let Some(mining_mgr) = mining_manager {
                 let claimed_hash = transaction.hash;
+                // A costly signature (SQIsign, SLH-DSA) is checked only within the
+                // sender's per-IP budget. Over budget is dropped without a penalty and
+                // forgotten, so the transaction can still arrive from another peer.
+                let surcharge = crate::blockchain::signature_surcharge(&transaction);
+                if surcharge > 0
+                    && !peer_scores.write().await.spend_signature_budget(
+                        &from_addr,
+                        surcharge,
+                        Instant::now(),
+                    )
+                {
+                    debug!(
+                        "Dropping transaction 0x{} from {}: signature budget spent",
+                        hex::encode(&claimed_hash.0[..8]),
+                        from_addr
+                    );
+                    tx_seen.write().await.remove(&claimed_hash);
+                    return Ok(());
+                }
                 if let Err(e) = mining_mgr.add_transaction(transaction).await {
                     warn!("Failed to add received transaction to pool: {}", e);
                     // The hash was claimed by the sender, not verified. Forget it so an
@@ -7976,6 +8041,26 @@ mod peer_block_check_tests {
         assert!(limits.spend_verify_budget(later));
         assert!(limits.spend_verify_budget(later));
         assert!(!limits.spend_verify_budget(later));
+    }
+
+    /// One address can have only so many SQIsign checks run for its gossip: the
+    /// budget holds 50 of them and refills about 10 a second.
+    #[test]
+    fn signature_budget_bounds_sqisign_checks() {
+        let sqisign = crate::pqc::PqAccountType::SqiSign3.verification_gas()
+            - crate::pqc::SIGNATURE_GAS_IN_BASE;
+        let mut limits = IpLimits::default();
+        let start = limits.signature_budget_at;
+        for _ in 0..50 {
+            assert!(limits.spend_signature_budget(sqisign, start));
+        }
+        assert!(!limits.spend_signature_budget(sqisign, start));
+        assert!(limits.worth_keeping(start));
+        let later = start + std::time::Duration::from_secs(1);
+        for _ in 0..10 {
+            assert!(limits.spend_signature_budget(sqisign, later));
+        }
+        assert!(!limits.spend_signature_budget(sqisign, later));
     }
 
     /// N-4: a ban outlasts the connection. Closing a connection drops its score,

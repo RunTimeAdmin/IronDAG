@@ -1952,7 +1952,7 @@ async fn send_transaction(
         fee,
         nonce,
         data: vec![],
-        gas_limit: 21_000,
+        gas_limit: key.scheme().transfer_gas(),
         chain_id,
         hash: [0; 32],
         pq_signature: None,
@@ -2266,10 +2266,11 @@ mod node_compat_tests {
             from,
             to: [2u8; 20],
             value: 1_000,
-            fee: 21_000_000_000_000,
+            // The minimum base fee (1 gwei) for every unit of gas declared
+            fee: u128::from(key.scheme().transfer_gas()) * 1_000_000_000,
             nonce: 0,
             data: vec![],
-            gas_limit: 21_000,
+            gas_limit: key.scheme().transfer_gas(),
             chain_id: 11568,
             hash: [0; 32],
             pq_signature: None,
@@ -2291,6 +2292,13 @@ mod node_compat_tests {
             let node_tx = to_node(&tx);
 
             assert_eq!(node_tx.calculate_hash().0, tx.hash, "{:?}: hash differs", scheme);
+            assert_eq!(
+                scheme.transfer_gas(),
+                irondag::blockchain::NATIVE_TRANSFER_GAS
+                    + irondag::blockchain::signature_surcharge(&node_tx),
+                "{:?}: gas differs from the node's",
+                scheme
+            );
             assert_eq!(
                 node_tx.verify_signature_for_consensus(1, false),
                 Ok(true),

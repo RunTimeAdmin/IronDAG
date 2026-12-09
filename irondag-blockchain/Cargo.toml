@@ -68,6 +68,10 @@ ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "z
 # SLH-DSA (FIPS 205), pure Rust. Replaces pqcrypto-sphincsplus, which is
 # pre-standard SPHINCS+ round 3.1 and not interoperable with FIPS 205.
 slh-dsa = "=0.2.0-rc.5"
+# SQIsign (NIST additional signatures, round 3, isogeny based), pure Rust. Not
+# audited; pinned exactly because key and signature encodings are consensus.
+sqisign-rs = "=0.6.1"
+sqisign-verify = "=0.6.1"
 # zk-SNARKs for Privacy Layer (optional, gated by privacy feature)
 ark-bn254 = { version = "0.5", optional = true }
 ark-groth16 = { version = "0.5", optional = true }
@@ -147,6 +151,14 @@ irondag = { path = ".", features = ["test-support"] }
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# SQIsign does its field and quaternion arithmetic in these crates; unoptimised,
+# one signature takes seconds.
+[profile.dev.package.sqisign-rs]
+opt-level = 3
+
+[profile.dev.package.sqisign-verify]
 opt-level = 3
 
 [profile.release]

@@ -29,6 +29,7 @@ Cryptographic inventory after this branch:
 |---|---|---|---|
 | Transaction signatures (default) | ML-DSA-65, FIPS 204 | Module-LWE / Module-SIS | No known quantum attack beyond generic speedups. NIST category 3. |
 | Transaction signatures (conservative) | SLH-DSA-SHA2-192s, FIPS 205 | Hash function security only | The most conservative choice known today. Category 3. |
+| Transaction signatures (compact, opt-in, Fork 3) | SQIsign level III, NIST additional signatures round 3 | Supersingular isogenies (endomorphism ring problem) | No known quantum attack, but a young assumption and not a standard; SIDH, a different isogeny problem, fell to a classical attack in 2022. Category 3. 435 bytes of key and signature instead of about 5 KB. |
 | Block header signatures | ML-DSA-65 (miner key) | as above | as above |
 | Transaction and block hashes | Keccak-256 | Preimage and collision | Grover gives about 2^128 preimage. Collision stays around 2^85 or more. |
 | Proof of work | Blake3, Argon2d | Preimage search | Grover gives quadratic mining speedup: a fairness issue, not a break |
@@ -55,6 +56,8 @@ Ranked by worst outcome.
 | T9 | **Funds locked at relaunch:** genesis allocations or user balances on classical addresses can never be spent under PQ-only rules | Genesis, wallets | Accidental (migration) |
 | T10 | **Replay across networks** of a signature made for another IronDAG chain | Tx authorization | Accidental |
 | T11 | **Contracts that verify ECDSA in Solidity** keep a classical trust root inside a PQ chain | EVM | Inherent to EVM compatibility |
+| T12 | **Tampering:** SQIsign signatures are malleable (not strongly unforgeable), so a relayer can turn a valid signature into another valid one and make two blocks with the same transaction hash but different bytes | Tx authorization, block identity | Inherent to the scheme |
+| T13 | **Denial of service:** a SQIsign check costs about 80 times an ML-DSA-65 one (12 to 14 ms on one core), so cheap transactions or gossip floods could buy expensive validation | Validation, mempool | Inherent to the scheme |
 
 ## 3. What are we going to do about it?
 
@@ -73,6 +76,9 @@ Ranked by worst outcome.
 | T10 | **Fix (I-1)** | Every ML-DSA-65 and SLH-DSA signature is made under the FIPS 204 / FIPS 205 context string for its purpose: `IronDAG-tx-v1` (transactions), `IronDAG-block-v1` (block headers), `IronDAG-peer-v1` (P2P auth) and `IronDAG-genesis-v1` (genesis allocations) (`pqc::SignaturePurpose`). A signature made for one purpose, or with the empty context, never verifies for another (`test_signature_verifies_only_for_its_purpose`). The hashes were already domain-tagged; the contexts add a second, independent separation. Consensus change: ships with a genesis restart. |
 | T5 | **Mitigate (D5-1, D5-2, D5-3, D5-5)** | Every node has a persistent ML-DSA-65 identity key (`node_pq_key`, a 32-byte seed); its node ID is the Keccak-256 of the public key. Every connection starts with an auth stream: each side signs a hash of a secret exported from this TLS session and its role, and nothing else is accepted until both proofs verify. A man in the middle holds two sessions with two different secrets, so it cannot pass. The TLS key exchange is the hybrid X25519MLKEM768 (D5-3), so the exporter secret, and with it the identity binding, also holds against a quantum attacker. The ALPN is now `irondag/5` (bumped for Fork 1, then for D5-5), so nodes without this fail the TLS handshake. **Open:** pinning (D5-4), cleanup (D5-5). |
 | SLH-DSA | **Fix** | Replaced pre-standard SPHINCS+ round 3.1 (`pqcrypto-sphincsplus`, never compiled in) with FIPS 205 SLH-DSA-SHA2-192s (`slh-dsa`, always compiled in). Corrected the ML-DSA-65 signature size. |
+| T12 | **Fix (Fork 3)** | Transaction hashes still leave signatures out, so identifiers do not change. The proof of work now commits to every transaction's witness (signatures, public keys, multisig and privacy data, `Transaction::witness_hash`) through `pow::transactions_commitment`, the hash of the transaction root and a witness root. Rewriting a signature breaks the block's work (`test_rewritten_signature_breaks_the_block_hash`). The known second encoding (bit 7 of byte 203 at level III) is pinned in a test, so a crate upgrade that changes it shows up. |
+| T13 | **Mitigate (Fork 3)** | Verification gas per scheme, priced at 60 gas per microsecond of measured verification: ML-DSA-65 10,000 (inside the 21,000 base), SLH-DSA-SHA2-192s 64,000, SQIsign level III 800,000. A transaction pays the amount above the base on top of what it uses, must declare it (checked before any signature math), and `MAX_BLOCK_GAS` therefore caps a block's signature work at about half a second of one core. Gossiped transactions with a surcharge spend a per-IP budget (about ten SQIsign checks a second, fifty at most at once) before they are checked; over budget they are dropped without a penalty. |
+| T8 | **Accept, contain (SQIsign)** | `sqisign-rs` and `sqisign-verify` pinned at `=0.6.1`, pure Rust, not audited and not constant time in signing; key generation and signing run only in wallets. Decoders are strict (fixed length, canonical field elements) and run before any isogeny work. SQIsign is opt-in and never used for block headers or peer authentication. |
 | ML-KEM | **Fix** | The separate ML-KEM layer (`kyber` feature) was replaced by the hybrid X25519MLKEM768 TLS key exchange in D5-3, so every build has ML-KEM-768 inside P2P TLS. |
 
 ### Design work before the relaunch (not done here)
@@ -207,6 +213,7 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
   - forged PQ sender rejected; owner accepted with both algorithms,
   - classical signatures rejected by the consensus rule,
   - SLH-DSA sizes and context separation, and algorithm relabeling rejected,
+  - SQIsign sizes, purpose separation, key checks, malformed input, the pinned second encoding, the witness commitment and the signature gas,
   - peer blocks needing real PoW and a valid miner signature,
   - foreign genesis rejected, missing chain ID rejected,
   - a P2P peer offering only a classical TLS key exchange refused (D5-3).
@@ -221,5 +228,6 @@ Impact if left: eclipse and censorship, not theft, since blocks and transactions
 - **Re-check triggers.**
   - Any NIST revision to FIPS 203/204/205.
   - `slh-dsa` leaving release-candidate status (move pin).
+  - A new SQIsign specification round, an attack on its isogeny problem, or a `sqisign-rs` release (re-run the spike benchmark and the malleability test before moving the pin).
   - Any change touching signature or validation paths.
   - Before mainnet: an external audit of consensus and the PQ integration.

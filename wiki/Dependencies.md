@@ -44,12 +44,14 @@ Complete list of external crates and libraries used by IronDAG. "Requirement" is
 
 ### Post-Quantum Cryptography
 
-All pure Rust (RustCrypto). No `pqcrypto-*` crates remain.
+All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signatures (FIPS 204); replaced `pqcrypto-mldsa`. Same pin as the desktop wallet |
 | `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signatures (FIPS 205); replaced pre-standard SPHINCS+ `pqcrypto-sphincsplus` |
+| `sqisign-rs` | =0.6.1 | 0.6.1 | SQIsign round 3 key generation and signing (opt-in accounts, Fork 3). Apache-2.0 OR MIT, not audited |
+| `sqisign-verify` | =0.6.1 | 0.6.1 | SQIsign round 3 verification (`no_std`, no allocation). Apache-2.0 OR MIT, not audited |
 
 ### EVM Integration
 

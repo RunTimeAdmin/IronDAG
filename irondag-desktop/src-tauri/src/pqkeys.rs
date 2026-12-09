@@ -53,6 +53,16 @@ impl Scheme {
         }
     }
 
+    /// Gas a plain transfer signed with this scheme must declare: the 21,000 base
+    /// plus the node's surcharge for checking the signature
+    /// (`irondag::blockchain::signature_surcharge`).
+    pub fn transfer_gas(&self) -> u64 {
+        match self {
+            Scheme::MlDsa65 => 21_000,
+            Scheme::SlhDsaSha2_192s => 75_000,
+        }
+    }
+
     fn address_tag(&self) -> &'static [u8] {
         match self {
             Scheme::MlDsa65 => b"ML-DSA-65",

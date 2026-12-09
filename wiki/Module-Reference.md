@@ -252,6 +252,7 @@ Proof of work hash functions, difficulty, and the transaction Merkle root.
 pub fn hash_blake3(header: &BlockHeader, transactions_root: &Hash) -> Hash      // Stream A
 pub fn hash_argon2d(header: &BlockHeader, transactions_root: &Hash) -> Hash     // Stream B, Argon2d 64 MiB, t=1, p=1
 pub fn calculate_transactions_root(transaction_hashes: &[Hash]) -> Hash        // Keccak256 Merkle root
+pub fn transactions_commitment(transactions: &[Transaction]) -> Hash           // what the PoW hashes take as transactions_root (Fork 3)
 ```
 
 The Merkle root is domain separated: interior nodes hash with prefix `0x01`, odd nodes are carried up unchanged, and the root hashes prefix `0x02` with the leaf count.
@@ -404,17 +405,18 @@ Quantum-resistant cryptographic operations, all pure Rust (RustCrypto crates).
 |-----------|--------------|-------|---------|
 | ML-DSA-65 | FIPS 204 | `ml-dsa` =0.1.2 | Block header signing, transaction auth, P2P auth. Secret keys are 32-byte seeds |
 | SLH-DSA-SHA2-192s | FIPS 205 | `slh-dsa` =0.2.0-rc.5 | Hash-based transaction signatures |
+| SQIsign level III | NIST additional signatures, round 3 (not a standard) | `sqisign-rs`, `sqisign-verify` =0.6.1 | Compact opt-in transaction signatures (Fork 3): 129-byte keys, 306-byte signatures, about 80 times ML-DSA-65's verification work, paid for in gas (`PqAccountType::verification_gas`). Malleable, so blocks commit to signature bytes (`Transaction::witness_hash`) |
 
-Both sign under a context string per purpose (`SignaturePurpose`): `IronDAG-tx-v1` (transactions), `IronDAG-block-v1` (block headers), `IronDAG-peer-v1` (P2P auth) and `IronDAG-genesis-v1` (genesis allocations).
+All sign under a context string per purpose (SQIsign, which takes no context argument, signs the length-prefixed context in front of the message hash) (`SignaturePurpose`): `IronDAG-tx-v1` (transactions), `IronDAG-block-v1` (block headers), `IronDAG-peer-v1` (P2P auth) and `IronDAG-genesis-v1` (genesis allocations).
 
-The enum variants keep their old names for wire compatibility: `PqAccountType::Dilithium3` is ML-DSA-65 and `PqAccountType::SphincsPlus` is SLH-DSA-SHA2-192s. `PqAccountType::Ed25519` is never a valid PQ signature.
+The enum variants keep their old names for wire compatibility: `PqAccountType::Dilithium3` is ML-DSA-65 and `PqAccountType::SphincsPlus` is SLH-DSA-SHA2-192s. `PqAccountType::Ed25519` is never a valid PQ signature. `PqAccountType::SqiSign3` is SQIsign level III.
 
 #### Key Types
 
 | Type | Description |
 |------|-------------|
-| `PqAccount` | Post-quantum account (ML-DSA-65 or SLH-DSA) |
-| `PqSignature` | ML-DSA-65 or SLH-DSA signature with public key |
+| `PqAccount` | Post-quantum account (ML-DSA-65, SLH-DSA or SQIsign level III) |
+| `PqSignature` | ML-DSA-65, SLH-DSA or SQIsign signature with public key |
 
 ---
 

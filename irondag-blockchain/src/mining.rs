@@ -2381,9 +2381,8 @@ impl MiningManager {
             txs = self
                 .trim_to_block_size(&header_template_clone, txs, StreamType::StreamA, "Stream A")
                 .await;
-            // Calculate hashes and root for trimmed transactions
-            let tx_hashes: Vec<Hash> = txs.iter().map(|tx| tx.hash).collect();
-            let transactions_root = pow::calculate_transactions_root(&tx_hashes);
+            // The proof of work commits to the trimmed transactions and their witnesses
+            let transactions_root = pow::transactions_commitment(&txs);
 
             // MINE THE BLOCK - ACTUAL PROOF-OF-WORK
             // Mine for at most STREAM_A_TEMPLATE_REFRESH, then rebuild the template so
@@ -2819,9 +2818,8 @@ impl MiningManager {
             txs = self
                 .trim_to_block_size(&header_template_clone, txs, StreamType::StreamB, "Stream B")
                 .await;
-            // Calculate hashes and root for trimmed transactions
-            let tx_hashes: Vec<Hash> = txs.iter().map(|tx| tx.hash).collect();
-            let transactions_root = pow::calculate_transactions_root(&tx_hashes);
+            // The proof of work commits to the trimmed transactions and their witnesses
+            let transactions_root = pow::transactions_commitment(&txs);
 
             // MINE THE BLOCK - ACTUAL PROOF-OF-WORK using configured mining backend
             // Mining stream logging disabled
