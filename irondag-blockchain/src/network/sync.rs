@@ -1347,7 +1347,7 @@ mod sync_penalty_tests {
             .expect_err("a bad block must stop sync with an error")
     }
 
-    /// N-7: a sync peer's block with a hash it does not have stops sync with a
+    /// N-7: a sync peer's block with a bad proof of work stops sync with a
     /// `SyncBlockRefused` naming it, so the caller can penalise the peer.
     #[tokio::test]
     async fn a_bad_sync_block_is_reported_for_a_penalty() {
@@ -1357,9 +1357,12 @@ mod sync_penalty_tests {
             .downcast_ref::<SyncBlockRefused>()
             .expect("a SyncBlockRefused");
         assert_eq!(refused.block, bad.hash);
+        // The declared hash misses its target, which is checked before the hash
+        // is recomputed. Either error is a bad proof of work, which bans.
         assert!(matches!(
             refused.error,
-            BlockValidationError::InvalidBlockHash { .. }
+            BlockValidationError::InsufficientProofOfWork { .. }
+                | BlockValidationError::InvalidBlockHash { .. }
         ));
     }
 
