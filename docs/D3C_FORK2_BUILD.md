@@ -116,7 +116,7 @@ One measurement caveat stays open from D3C: k counts blocks while weight counts 
 
 The genesis restart is the cheap moment for other breaking changes. Each stays its own PR:
 
-- **Binary encoding of `Hash` and `Address`.** They serialize as hex strings even in bincode. Branching on `is_human_readable()` keeps JSON as hex and stores each hash in 32 bytes instead of about 72, on disk and on the wire. Storage and wire break, so it rides the same DB version bump. Recommended.
+- **Binary encoding of `Hash` and `Address`.** They serialize as hex strings even in bincode. Branching on `is_human_readable()` keeps JSON as hex and stores each hash in 32 bytes instead of about 72, on disk and on the wire. Storage and wire break, so it rides the same DB version bump. Recommended. Built 2026-12-09 on branch `fork3/binary-encoding`; with no DB version bump (section 0), era 3 is what refuses older data and peers.
 - **D5-5** (drop per-message Ed25519 signatures on gossip and sync, the Ed25519 node key and the TOFU maps). Done ahead of Fork 3 with its own ALPN bump, `irondag/5`.
 
 ## 6. PR plan
