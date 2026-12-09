@@ -1283,16 +1283,22 @@ impl Blockchain {
             let block = self.get_block_by_hash(hash).ok_or_else(|| {
                 crate::error::BlockchainError::Storage(format!("Block {} is not stored", hash))
             })?;
-            self.apply_block(&block).await?;
+            self.apply_block(&block, !transition.red.contains(hash))
+                .await?;
         }
         Ok(())
     }
 
     /// Execute a stored block on the current state and commit it: state, receipts,
     /// undo record and applied-block log entry in one batch, then the in-memory side
-    /// effects (sponsor spend, privacy pool deposits).
-    async fn apply_block(&mut self, block: &Block) -> crate::error::BlockchainResult<()> {
-        let overlay = self.execute_block(block).await?;
+    /// effects (sponsor spend, privacy pool deposits). `blue` is the block's colour
+    /// in the order being applied (Fork 3): a red block mints nothing.
+    async fn apply_block(
+        &mut self,
+        block: &Block,
+        blue: bool,
+    ) -> crate::error::BlockchainResult<()> {
+        let overlay = self.execute_block(block, blue).await?;
         let (_undo, effects) = self.commit_block_state(block, overlay).await?;
         self.apply_block_effects(block, effects);
         Ok(())
@@ -1304,9 +1310,10 @@ impl Blockchain {
     async fn execute_block(
         &mut self,
         block: &Block,
+        blue: bool,
     ) -> crate::error::BlockchainResult<overlay::BlockOverlay> {
         let guard = overlay::OverlayGuard::begin(&self.block_overlay);
-        self.validate_and_process_transactions(block).await?;
+        self.validate_and_process_transactions(block, blue).await?;
         Ok(guard.finish())
     }
 
@@ -2822,6 +2829,7 @@ impl Blockchain {
     async fn validate_and_process_transactions(
         &mut self,
         block: &Block,
+        blue: bool,
     ) -> crate::error::BlockchainResult<()> {
         let mut applied = Vec::with_capacity(block.transactions.len());
         for (index, tx) in block.transactions.iter().enumerate() {
@@ -2834,7 +2842,7 @@ impl Blockchain {
             }
         }
 
-        self.credit_coinbase(block, &applied);
+        self.credit_coinbase(block, &applied, blue);
 
         Ok(())
     }
@@ -3001,7 +3009,12 @@ impl Blockchain {
     /// the block, so balances agree across nodes. Genesis pays nothing.
     /// Only `applied` transactions count, each by what it was charged: a skipped one
     /// paid no fee.
-    fn credit_coinbase(&self, block: &Block, applied: &[FeeCharge]) {
+    ///
+    /// A red block (Fork 3, `blue` false) mints nothing: no reward, and its coinbase
+    /// share of fees is burned with the rest. Its transactions still apply. Paying
+    /// the merging block instead, as Kaspa does, would pay miners to collect red
+    /// blocks, which is the emission path the k-cluster rule closes.
+    fn credit_coinbase(&self, block: &Block, applied: &[FeeCharge], blue: bool) {
         let header = &block.header;
         if header.block_number == 0 {
             return;
@@ -3016,8 +3029,16 @@ impl Blockchain {
             coinbase_fees = coinbase_fees.saturating_add(share);
             burned = burned.saturating_add(burn);
         }
-        let payout = crate::mining::get_block_reward(header.block_number, header.stream_type)
-            .saturating_add(coinbase_fees);
+        if !blue {
+            burned = burned.saturating_add(coinbase_fees);
+            coinbase_fees = 0;
+        }
+        let reward = if blue {
+            crate::mining::get_block_reward(header.block_number, header.stream_type)
+        } else {
+            0
+        };
+        let payout = reward.saturating_add(coinbase_fees);
         if payout > 0 {
             let balance = self.get_balance(header.coinbase);
             self.with_overlay(|o| {

@@ -9,7 +9,7 @@
 //!
 //!   cargo run --release --example ghostdag_shadow -- <data_dir> [k ...]
 
-use irondag::consensus::kcluster::{Candidate, KCluster, UNBOUNDED};
+use irondag::consensus::kcluster::{Candidate, KCluster, UNBOUNDED, UNBOUNDED_DEPTH};
 use irondag::consensus::order::DagNode;
 use irondag::storage::{BlockStore, Database};
 use irondag::types::{Hash, StreamType};
@@ -34,7 +34,7 @@ fn quantile(v: &[usize], q: f64) -> usize {
 }
 
 fn classify(nodes: &[(Hash, DagNode)], k: usize) -> (KCluster, HashMap<Hash, Vec<Candidate>>) {
-    let mut dag = KCluster::new(k);
+    let mut dag = KCluster::new(k, UNBOUNDED_DEPTH);
     let mut taken = HashMap::new();
     for (hash, node) in nodes {
         let candidates = dag.insert(*hash, node.clone());

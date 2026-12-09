@@ -1,6 +1,7 @@
-//! GHOSTDAG k-cluster classification (Fork 3). Not used by consensus yet: today it
-//! only replays stored DAGs to measure anticone sizes before k is chosen
-//! (`examples/ghostdag_shadow.rs`, shadow mode in `docs/D3C_FORK_CHOICE_REVIEW.md`).
+//! GHOSTDAG k-cluster classification (Fork 3). `CanonicalDag` keeps the node's blocks
+//! in a `KCluster` with k = `KCLUSTER_K` and the depth bound `KCLUSTER_DEPTH`; the
+//! shadow tool (`examples/ghostdag_shadow.rs`) replays stored DAGs through one with
+//! other values to measure anticone sizes.
 //!
 //! A block's selected parent is its parent with the most blue work. The blocks in its
 //! past outside the selected parent's past (the merge set) are taken parents first,
@@ -8,6 +9,10 @@
 //!
 //! 1. at most k blue blocks are in its anticone;
 //! 2. no blue block in its anticone already has k blue blocks in its own anticone.
+//!
+//! Red by depth: a candidate whose check has to read a block more than the depth
+//! bound below the selected parent's height is red. That keeps the check's cost
+//! bounded per block, and it is a function of the DAG alone, so every node agrees.
 //!
 //! Blue work is the selected parent's blue work, plus the own work of the blue
 //! merge-set blocks, plus the block's own work (Fork 1's `own_work`). Each block
@@ -21,6 +26,20 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// k with no bound: every block is blue, the classification only measures.
 pub const UNBOUNDED: usize = usize::MAX;
+
+/// Depth with no bound: the check reads as deep as it needs.
+pub const UNBOUNDED_DEPTH: u64 = u64::MAX;
+
+/// k of the consensus rule (Fork 3). Twice the highest k any merged block needed in
+/// steady state on the testnet (8), from two shadow readings
+/// (`docs/D3C_FORK_CHOICE_REVIEW.md` section 6, `docs/fork2-shadow/`). Changing it
+/// is a hard fork. Re-check it on the triggers listed there.
+pub const KCLUSTER_K: usize = 16;
+
+/// Depth bound of the consensus rule (Fork 3): a candidate whose check reads more
+/// than this many heights below the selected parent is red. Equal to `MERGE_DEPTH`;
+/// the deepest check measured on the testnet was 26. Changing it is a hard fork.
+pub const KCLUSTER_DEPTH: u64 = 200;
 
 /// The classification of one block.
 #[derive(Debug, Clone, Default)]
@@ -37,6 +56,10 @@ pub struct BlueData {
     pub blue_work: u128,
     /// Longest parent path (0 with no parent in the set), the same as the block number.
     pub height: u64,
+    /// Blue blocks in this block's past, counting the block itself.
+    pub blue_count: u64,
+    /// Red blocks in this block's past.
+    pub red_count: u64,
 }
 
 /// One merge-set block as classified, for shadow-mode statistics.
@@ -61,19 +84,41 @@ pub struct Candidate {
 #[derive(Debug, Clone)]
 pub struct KCluster {
     k: usize,
+    depth: u64,
     nodes: HashMap<Hash, DagNode>,
     data: HashMap<Hash, BlueData>,
-    has_child: HashSet<Hash>,
+    /// How many blocks in the set name each block as a parent.
+    child_count: HashMap<Hash, usize>,
+    /// Blocks that no block in the set names as a parent.
+    tips: HashSet<Hash>,
 }
 
 impl KCluster {
-    pub fn new(k: usize) -> Self {
+    /// An empty set classifying with `k` and the depth bound `depth`.
+    pub fn new(k: usize, depth: u64) -> Self {
         Self {
             k,
+            depth,
             nodes: HashMap::new(),
             data: HashMap::new(),
-            has_child: HashSet::new(),
+            child_count: HashMap::new(),
+            tips: HashSet::new(),
         }
+    }
+
+    /// Whether the block is in the set.
+    pub fn contains(&self, hash: &Hash) -> bool {
+        self.data.contains_key(hash)
+    }
+
+    /// The blocks no block in the set names as a parent.
+    pub fn tips(&self) -> &HashSet<Hash> {
+        &self.tips
+    }
+
+    /// The blocks of the set, to build it again.
+    pub fn into_nodes(self) -> impl Iterator<Item = (Hash, DagNode)> {
+        self.nodes.into_iter()
     }
 
     pub fn len(&self) -> usize {
@@ -103,7 +148,8 @@ impl KCluster {
         )
     }
 
-    fn parents<'a>(&'a self, hash: &Hash) -> impl Iterator<Item = &'a Hash> + 'a {
+    /// The parents of a block that are in the set.
+    pub fn parents<'a>(&'a self, hash: &Hash) -> impl Iterator<Item = &'a Hash> + 'a {
         self.nodes
             .get(hash)
             .map(|n| n.parents.as_slice())
@@ -113,7 +159,7 @@ impl KCluster {
     }
 
     /// Whether `a` is `b` or in its past. Walks `b`'s past only down to `a`'s height.
-    fn is_ancestor(&self, a: &Hash, b: &Hash) -> bool {
+    pub fn is_ancestor(&self, a: &Hash, b: &Hash) -> bool {
         if a == b {
             return true;
         }
@@ -137,11 +183,7 @@ impl KCluster {
 
     /// The tip ranked first by blue work.
     pub fn best_tip(&self) -> Option<Hash> {
-        self.data
-            .keys()
-            .filter(|h| !self.has_child.contains(*h))
-            .copied()
-            .max_by_key(|h| self.key(h))
+        self.tips.iter().copied().max_by_key(|h| self.key(h))
     }
 
     /// Selected parents from `tip` back to a block with none, newest first.
@@ -163,13 +205,46 @@ impl KCluster {
             .collect()
     }
 
-    /// Classify a block whose parents in the set are all classified. Parents outside
-    /// the set are ignored. Returns the merge-set blocks as they were taken. A block
-    /// already in the set is left as it is.
+    /// Classify a block whose parents in the set are all classified, and add it.
+    /// Parents outside the set are ignored. Returns the merge-set blocks as they were
+    /// taken. A block already in the set is left as it is.
     pub fn insert(&mut self, hash: Hash, node: DagNode) -> Vec<Candidate> {
         if self.data.contains_key(&hash) {
             return Vec::new();
         }
+        let (data, taken) = self.classify(&node);
+        for p in node.parents.iter().filter(|p| self.data.contains_key(*p)) {
+            *self.child_count.entry(*p).or_default() += 1;
+            self.tips.remove(p);
+        }
+        self.tips.insert(hash);
+        self.nodes.insert(hash, node);
+        self.data.insert(hash, data);
+        taken
+    }
+
+    /// Take a tip back out. Returns false, changing nothing, if the block is not a
+    /// tip. No other block's classification refers to a tip, so nothing else moves.
+    pub fn remove_tip(&mut self, hash: &Hash) -> bool {
+        if !self.tips.remove(hash) {
+            return false;
+        }
+        let node = self.nodes.remove(hash).expect("every tip is in the set");
+        self.data.remove(hash);
+        for parent in node.parents.iter().filter(|p| self.data.contains_key(*p)) {
+            let count = self.child_count.get_mut(parent).expect("counted on insert");
+            *count -= 1;
+            if *count == 0 {
+                self.child_count.remove(parent);
+                self.tips.insert(*parent);
+            }
+        }
+        true
+    }
+
+    /// The classification a block with this header would get, without adding it,
+    /// and its merge-set blocks as they were taken.
+    pub fn classify(&self, node: &DagNode) -> (BlueData, Vec<Candidate>) {
         let parents: Vec<Hash> = node
             .parents
             .iter()
@@ -178,15 +253,12 @@ impl KCluster {
             .collect();
         let own = node.own_work();
         let Some(sp) = parents.iter().copied().max_by_key(|p| self.key(p)) else {
-            self.nodes.insert(hash, node);
-            self.data.insert(
-                hash,
-                BlueData {
-                    blue_work: own,
-                    ..BlueData::default()
-                },
-            );
-            return Vec::new();
+            let data = BlueData {
+                blue_work: own,
+                blue_count: 1,
+                ..BlueData::default()
+            };
+            return (data, Vec::new());
         };
         let height = parents
             .iter()
@@ -205,9 +277,10 @@ impl KCluster {
         let mut taken = Vec::new();
         let mut work = self.data[&sp].blue_work;
         let sp_height = self.data[&sp].height;
+        let floor = sp_height.saturating_sub(self.depth);
         for candidate in self.merge_set(sp, &parents) {
             let mut lowest = sp_height;
-            let checked = self.check(&new, &candidate, &mut lowest);
+            let checked = self.check(&new, &candidate, floor, &mut lowest);
             let depth = sp_height - lowest;
             match checked {
                 Ok((size, sizes, needs_k)) => {
@@ -236,12 +309,10 @@ impl KCluster {
             }
         }
         new.blue_work = work.saturating_add(own);
-        for p in &parents {
-            self.has_child.insert(*p);
-        }
-        self.nodes.insert(hash, node);
-        self.data.insert(hash, new);
-        taken
+        let sp_data = &self.data[&sp];
+        new.blue_count = sp_data.blue_count + new.mergeset_blues.len() as u64;
+        new.red_count = sp_data.red_count + new.mergeset_reds.len() as u64;
+        (new, taken)
     }
 
     /// The merge set of a block with these parents and selected parent `sp`, parents
@@ -299,11 +370,17 @@ impl KCluster {
     /// blue: the candidate's blue anticone size, the sizes of the blue blocks in that
     /// anticone, and the k it needs. On red: the k it would have needed, as far as
     /// the check got. Either way `lowest` is lowered to the lowest height it read.
+    ///
+    /// Red by depth: a block below `floor` (the selected parent's height minus the
+    /// depth bound) that the check would have to read makes the candidate red.
+    /// Every ancestor walk then stays at or above `floor`, since `is_ancestor`
+    /// walks only down to the height of the block it looks for.
     #[allow(clippy::type_complexity)]
     fn check(
         &self,
         new: &BlueData,
         candidate: &Hash,
+        floor: u64,
         lowest: &mut u64,
     ) -> Result<(usize, HashMap<Hash, usize>, usize), usize> {
         let k = self.k;
@@ -324,7 +401,11 @@ impl KCluster {
             }
             for peer in &ctx.mergeset_blues {
                 // The ancestor walk reads the candidate's past down to here.
-                *lowest = (*lowest).min(self.data[peer].height);
+                let peer_height = self.data[peer].height;
+                *lowest = (*lowest).min(peer_height);
+                if peer_height < floor {
+                    return Err(needs_k);
+                }
                 if self.is_ancestor(peer, candidate) {
                     continue;
                 }
@@ -343,6 +424,9 @@ impl KCluster {
                     chain_block = Some(sp);
                     ctx = &self.data[&sp];
                     *lowest = (*lowest).min(ctx.height);
+                    if ctx.height < floor {
+                        return Err(needs_k);
+                    }
                 }
                 None => return Ok((size, sizes, needs_k)),
             }
@@ -389,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_chain_is_all_blue_and_counts_all_work() {
-        let mut dag = KCluster::new(2);
+        let mut dag = KCluster::new(2, UNBOUNDED_DEPTH);
         dag.insert(h(1), node(&[], 1));
         for n in 2..=20u8 {
             assert!(dag.insert(h(n), node(&[n - 1], u64::from(n))).is_empty());
@@ -405,7 +489,7 @@ mod tests {
     fn k_plus_two_parallel_blocks_make_one_red() {
         let k = 3;
         for siblings in [k + 1, k + 2] {
-            let mut dag = KCluster::new(k);
+            let mut dag = KCluster::new(k, UNBOUNDED_DEPTH);
             dag.insert(h(1), node(&[], 1));
             let ids: Vec<u8> = (10..10 + siblings as u8).collect();
             for id in &ids {
@@ -426,7 +510,7 @@ mod tests {
     #[test]
     fn a_blue_with_k_in_its_anticone_turns_the_candidate_red() {
         let (g, b0, b1, b2, b3, b4) = (1, 2, 3, 4, 5, 6);
-        let mut dag = KCluster::new(2);
+        let mut dag = KCluster::new(2, UNBOUNDED_DEPTH);
         dag.insert(h(g), node(&[], 1));
         dag.insert(h(b0), node(&[g], 2));
         dag.insert(h(b1), node(&[g], 3));
@@ -459,7 +543,7 @@ mod tests {
 
     #[test]
     fn unbounded_k_keeps_everything_blue_and_reports_the_k_needed() {
-        let mut dag = KCluster::new(UNBOUNDED);
+        let mut dag = KCluster::new(UNBOUNDED, UNBOUNDED_DEPTH);
         dag.insert(h(1), node(&[], 1));
         for id in 10..15u8 {
             dag.insert(h(id), node(&[1], u64::from(id)));
@@ -476,7 +560,7 @@ mod tests {
     /// The check walks the selected chain back to where the side branch left it.
     #[test]
     fn depth_reaches_the_block_the_side_branch_forked_from() {
-        let mut dag = KCluster::new(UNBOUNDED);
+        let mut dag = KCluster::new(UNBOUNDED, UNBOUNDED_DEPTH);
         dag.insert(h(1), node(&[], 1));
         for n in 2..=12u8 {
             dag.insert(h(n), node(&[n - 1], u64::from(n)));
@@ -514,7 +598,7 @@ mod tests {
                 ps.dedup();
                 blocks.push((i, ps));
             }
-            let mut dag = KCluster::new(k);
+            let mut dag = KCluster::new(k, UNBOUNDED_DEPTH);
             for (id, ps) in &blocks {
                 dag.insert(h(*id), node(ps, u64::from(*id)));
             }
@@ -525,5 +609,150 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Red by depth: the same side block is blue when the bound allows the depth
+    /// its check reads (9) and red one below it.
+    #[test]
+    fn a_check_reading_below_the_depth_bound_makes_the_candidate_red() {
+        for (depth, blue) in [(9, true), (8, false), (UNBOUNDED_DEPTH, true)] {
+            let mut dag = KCluster::new(16, depth);
+            dag.insert(h(1), node(&[], 1));
+            for n in 2..=12u8 {
+                dag.insert(h(n), node(&[n - 1], u64::from(n)));
+            }
+            dag.insert(h(50), node(&[3], 50));
+            let taken = dag.insert(h(99), node(&[12, 50], 99));
+            assert_eq!(taken.len(), 1);
+            assert_eq!(taken[0].blue, blue, "depth bound {depth}");
+            let data = dag.data(&h(99)).unwrap();
+            // A red block's work does not count; the chain is 12 blocks of 1.
+            assert_eq!(data.blue_work, if blue { 14 } else { 13 });
+            assert_eq!(
+                (data.blue_count, data.red_count),
+                if blue { (14, 0) } else { (13, 1) }
+            );
+        }
+    }
+
+    /// Blue and red counts follow the selected chain; removing a tip restores the
+    /// tip set and the classification of everything else.
+    #[test]
+    fn counts_and_tip_removal() {
+        let mut dag = KCluster::new(2, UNBOUNDED_DEPTH);
+        dag.insert(h(1), node(&[], 1));
+        for id in 10..14u8 {
+            dag.insert(h(id), node(&[1], u64::from(id)));
+        }
+        dag.insert(h(99), node(&[10, 11, 12, 13], 100));
+        let data = dag.data(&h(99)).unwrap();
+        // Genesis, the selected parent, two more blues and the block; one red.
+        assert_eq!((data.blue_count, data.red_count), (5, 1));
+        assert_eq!(dag.tips(), &HashSet::from([h(99)]));
+
+        assert!(!dag.remove_tip(&h(10)), "not a tip");
+        assert!(dag.remove_tip(&h(99)));
+        assert_eq!(dag.tips().len(), 4);
+        assert!(dag.data(&h(99)).is_none());
+        // Adding it again classifies it the same way.
+        dag.insert(h(99), node(&[10, 11, 12, 13], 100));
+        assert_eq!(
+            (
+                dag.data(&h(99)).unwrap().blue_count,
+                dag.data(&h(99)).unwrap().red_count
+            ),
+            (5, 1)
+        );
+    }
+
+    /// The classification agrees with one written from the definition, with
+    /// explicit past and anticone sets and no stored sizes, on random DAGs.
+    #[test]
+    fn classification_matches_the_definition() {
+        fn past(dag: &KCluster, x: &Hash) -> HashSet<Hash> {
+            let mut seen = HashSet::new();
+            let mut stack: Vec<Hash> = dag.parents(x).copied().collect();
+            while let Some(p) = stack.pop() {
+                if seen.insert(p) {
+                    stack.extend(dag.parents(&p).copied());
+                }
+            }
+            seen
+        }
+        // The blues and reds a block's merge set gets, from the definition.
+        fn reference(dag: &KCluster, block: &Hash, k: usize) -> (Vec<Hash>, Vec<Hash>) {
+            let pasts: HashMap<Hash, HashSet<Hash>> =
+                dag.data.keys().map(|x| (*x, past(dag, x))).collect();
+            let anticone =
+                |a: &Hash, b: &Hash| a != b && !pasts[a].contains(b) && !pasts[b].contains(a);
+            let sp = dag.data(block).unwrap().selected_parent.unwrap();
+            // The selected parent's blue set: its chain and their blue merge sets.
+            let mut blue: HashSet<Hash> = dag
+                .selected_chain(&sp)
+                .iter()
+                .flat_map(|c| {
+                    std::iter::once(*c).chain(dag.data(c).unwrap().mergeset_blues.clone())
+                })
+                .collect();
+            let mut merge: Vec<Hash> = pasts[block]
+                .iter()
+                .filter(|x| **x != sp && !pasts[&sp].contains(*x))
+                .copied()
+                .collect();
+            merge.sort_by_key(|x| (dag.data(x).unwrap().height, *x));
+            let (mut blues, mut reds) = (Vec::new(), Vec::new());
+            for c in merge {
+                let in_anticone: Vec<Hash> =
+                    blue.iter().filter(|b| anticone(b, &c)).copied().collect();
+                // Kaspa's cap: at most k + 1 merge-set blues, the selected parent
+                // included, so with the candidate 1 + blues + 1 <= k + 1.
+                let fits = blues.len() < k
+                    && in_anticone.len() <= k
+                    && in_anticone
+                        .iter()
+                        .all(|b| blue.iter().filter(|y| anticone(y, b)).count() < k);
+                if fits {
+                    blue.insert(c);
+                    blues.push(c);
+                } else {
+                    reds.push(c);
+                }
+            }
+            (blues, reds)
+        }
+
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        let mut reds_seen = 0;
+        for round in 0..120 {
+            let k = round % 7;
+            let n = 3 + next(30);
+            let mut dag = KCluster::new(k, UNBOUNDED_DEPTH);
+            dag.insert(h(0), node(&[], 0));
+            for i in 1..n as u8 {
+                let lo = i.saturating_sub(7);
+                let mut ps: Vec<u8> = (0..1 + next(4))
+                    .map(|_| lo + next((i - lo) as usize) as u8)
+                    .collect();
+                ps.sort_unstable();
+                ps.dedup();
+                dag.insert(h(i), node(&ps, u64::from(i)));
+                let data = dag.data(&h(i)).unwrap();
+                let (blues, reds) = reference(&dag, &h(i), k);
+                assert_eq!(
+                    &data.mergeset_blues[1..],
+                    &blues[..],
+                    "round {round}, k {k}, block {i}"
+                );
+                assert_eq!(data.mergeset_reds, reds, "round {round}, k {k}, block {i}");
+                reds_seen += reds.len();
+            }
+        }
+        assert!(reds_seen > 50, "the DAGs did make red blocks: {reds_seen}");
     }
 }

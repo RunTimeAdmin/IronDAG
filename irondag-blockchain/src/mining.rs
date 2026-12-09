@@ -3055,10 +3055,11 @@ async fn process_blocks(
             continue;
         }
 
+        // The reward if the block ends up blue. The reward and fee split are paid to
+        // block.header.coinbase by every node while executing the block (D2,
+        // Blockchain::credit_coinbase), not here, and a block the k-cluster rule
+        // makes red (Fork 3) is paid nothing.
         let actual_reward = get_block_reward(block_number, stream_type);
-
-        // The reward and fee split are paid to block.header.coinbase by every node
-        // while executing the block (D2, Blockchain::credit_coinbase), not here.
         let era = block_number / HALVING_INTERVAL;
         if era > 0 {
             info!(
@@ -3400,7 +3401,10 @@ async fn process_blocks(
         let reward_str = if fees > 0 {
             format!("fees: {} IDAG", fees / 1_000_000_000_000_000_000)
         } else {
-            format!("reward: {} IDAG", actual_reward / 1_000_000_000_000_000_000)
+            format!(
+                "reward if blue: {} IDAG",
+                actual_reward / 1_000_000_000_000_000_000
+            )
         };
 
         info!(
