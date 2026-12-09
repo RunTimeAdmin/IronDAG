@@ -162,8 +162,8 @@ impl GhostDAG {
                 self.storage.set_children(*parent_hash, existing_children);
             }
         }
-        // New block has no children yet; ensure get_children(hash) returns [] until someone uses us as parent
-        self.storage.set_children(hash, vec![]);
+        // The block's own children are left as stored: a late parent already has the
+        // children that arrived before it (D-4), and a new block has none.
 
         if late {
             let nodes = std::mem::take(&mut self.dag).into_nodes();
