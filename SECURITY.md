@@ -55,7 +55,7 @@ We plan to launch a bug bounty program after mainnet launch. Rewards will be bas
 
 ### NIST Post-Quantum Standards
 
-IronDAG uses the three finalized NIST post-quantum standards. Consensus accepts only ML-DSA-65 or SLH-DSA transaction signatures; ECDSA and Ed25519 are rejected. See [docs/POST_QUANTUM_THREAT_MODEL.md](docs/POST_QUANTUM_THREAT_MODEL.md) for open items.
+IronDAG uses the three finalized NIST post-quantum standards. Consensus accepts ML-DSA-65, SLH-DSA-SHA2-192s and, from Fork 3, the opt-in SQIsign level III for transaction signatures; ECDSA and Ed25519 are rejected. SQIsign (NIST additional signatures, round 3) is not a standard and has not been audited; block headers and peer authentication stay ML-DSA-65. See [docs/POST_QUANTUM_THREAT_MODEL.md](docs/POST_QUANTUM_THREAT_MODEL.md) for open items.
 
 | Standard | Algorithm | Use |
 |----------|-----------|-----|
@@ -79,7 +79,7 @@ The protocol is designed so cryptographic algorithms can be upgraded across the 
 
 ### Classical Security Layer
 
-- **ECDSA secp256k1**: not accepted for transactions; consensus takes only ML-DSA-65 or SLH-DSA-SHA2-192s signatures. Chain ID 11568 is enforced for replay protection.
+- **ECDSA secp256k1**: not accepted for transactions; consensus takes only ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III signatures. Chain ID 11568 is enforced for replay protection.
 - **Network eras**: each consensus restart starts a new era (`types::NETWORK_ERA`, now 3) with its own chain ID, so a transaction signed in an earlier era does not verify. The genesis block commits to the era and chain ID, so its hash changes and the `--genesis-hash` pin tells eras apart; the data directory is stamped with its era and a node refuses another era's data; and peers must advertise the current era's capability bit, so an older node is refused at the handshake.
 - **TLS 1.3 (rustls on `aws-lc-rs`)**: P2P transport encryption with the hybrid X25519MLKEM768 key exchange, ALPN `irondag/5`.
 - **BLAKE3**: Block and Merkle hashing, and Stream A PoW.
@@ -89,7 +89,7 @@ The protocol is designed so cryptographic algorithms can be upgraded across the 
 
 The following are in scope for security reports:
 - Any bypass of P2P peer authentication (ML-DSA-65 auth stream)
-- Signature forgery in ML-DSA-65 or SLH-DSA paths
+- Signature forgery in ML-DSA-65, SLH-DSA or SQIsign paths, including SQIsign malleability that gets past the witness commitment
 - Chain ID replay attacks
 - RPC authentication bypass
 - PoW verification bypass

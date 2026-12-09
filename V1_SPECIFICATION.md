@@ -28,7 +28,7 @@ This document defines the complete specification for IronDAG Blockchain v1.0, in
 
 ### **Excluded Features**
 - ❌ Full sharding (metrics-only)
-- ❌ Post-quantum cryptography (superseded: consensus now accepts only ML-DSA-65 and SLH-DSA-SHA2-192s signatures)
+- ❌ Post-quantum cryptography (superseded: consensus now accepts only post-quantum transaction signatures, ML-DSA-65, SLH-DSA-SHA2-192s and from Fork 3 the opt-in SQIsign level III; block headers use ML-DSA-65)
 - ❌ Verkle trees
 - ❌ Advanced MEV/fairness logic
 
