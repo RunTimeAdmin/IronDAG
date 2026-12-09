@@ -110,16 +110,24 @@ impl Index<usize> for Address {
     }
 }
 
+/// JSON, TOML and other human-readable formats get `0x` hex. Binary formats
+/// (bincode on disk and on the wire) get the raw bytes: 20 for an `Address`, 32 for
+/// a `Hash`, with no length prefix, instead of a 50- or 74-byte hex string.
 impl Serialize for Address {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Serialize as hex string with 0x prefix
-        let hex = format!("0x{}", hex::encode(self.0));
-        serializer.serialize_str(&hex)
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&format!("0x{}", hex::encode(self.0)))
+        } else {
+            self.0.serialize(serializer)
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for Address {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return <[u8; 20]>::deserialize(deserializer).map(Self);
+        }
         let s = String::deserialize(deserializer)?;
         let s = s.strip_prefix("0x").unwrap_or(&s);
         if s.len() != 40 {
@@ -224,16 +232,22 @@ impl Index<usize> for Hash {
     }
 }
 
+/// Hex in human-readable formats, 32 raw bytes in binary ones (see `Address`).
 impl Serialize for Hash {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Serialize as hex string with 0x prefix
-        let hex = format!("0x{}", hex::encode(self.0));
-        serializer.serialize_str(&hex)
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&format!("0x{}", hex::encode(self.0)))
+        } else {
+            self.0.serialize(serializer)
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for Hash {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return <[u8; 32]>::deserialize(deserializer).map(Self);
+        }
         let s = String::deserialize(deserializer)?;
         let s = s.strip_prefix("0x").unwrap_or(&s);
         if s.len() != 64 {
@@ -598,4 +612,71 @@ pub fn hex_to_address(s: &str) -> Result<Address, String> {
 /// Parse a hex string to Hash (convenience function for RPC)
 pub fn hex_to_hash(s: &str) -> Result<Hash, String> {
     Hash::from_hex(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn hash(b: u8) -> Hash {
+        Hash([b; 32])
+    }
+
+    #[test]
+    fn bincode_stores_raw_bytes() {
+        assert_eq!(bincode::serialize(&hash(7)).unwrap(), vec![7u8; 32]);
+        assert_eq!(
+            bincode::serialize(&Address([9; 20])).unwrap(),
+            vec![9u8; 20]
+        );
+        assert_eq!(
+            bincode::serialized_size(&vec![hash(1); 3]).unwrap(),
+            8 + 3 * 32
+        );
+    }
+
+    #[test]
+    fn bincode_round_trips() {
+        let value = (
+            hash(3),
+            Address([4; 20]),
+            vec![hash(5)],
+            Some(Address([6; 20])),
+        );
+        let map: HashMap<Hash, Address> = [(hash(1), Address([2; 20]))].into();
+        let bytes = bincode::serialize(&(value.clone(), map.clone())).unwrap();
+        assert_eq!(
+            bincode::deserialize::<(_, HashMap<Hash, Address>)>(&bytes).unwrap(),
+            (value, map)
+        );
+    }
+
+    #[test]
+    fn bincode_refuses_short_input() {
+        assert!(bincode::deserialize::<Hash>(&[0u8; 31]).is_err());
+        assert!(bincode::deserialize::<Address>(&[0u8; 19]).is_err());
+    }
+
+    #[test]
+    fn json_stays_hex() {
+        let h = hash(0xab);
+        let json = serde_json::to_string(&h).unwrap();
+        assert_eq!(json, format!("\"0x{}\"", "ab".repeat(32)));
+        assert_eq!(serde_json::from_str::<Hash>(&json).unwrap(), h);
+        let a = Address([0xcd; 20]);
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(json, format!("\"0x{}\"", "cd".repeat(20)));
+        assert_eq!(serde_json::from_str::<Address>(&json).unwrap(), a);
+        // Map keys too, and input without the prefix.
+        let map: HashMap<Hash, u8> = [(h, 1)].into();
+        let json = serde_json::to_string(&map).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HashMap<Hash, u8>>(&json).unwrap(),
+            map
+        );
+        let bare = format!("\"{}\"", "cd".repeat(20));
+        assert_eq!(serde_json::from_str::<Address>(&bare).unwrap(), a);
+        assert!(serde_json::from_str::<Hash>("\"0x12\"").is_err());
+    }
 }
