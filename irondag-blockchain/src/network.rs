@@ -7538,6 +7538,69 @@ mod tests {
             "LOCAL_CAPABILITIES must include all REQUIRED_CAPABILITIES"
         );
     }
+
+    /// R-5: the era, its chain ID and its capability bit live in three constants
+    /// that must be bumped together (`types::NETWORK_ERA`, `types::DEFAULT_CHAIN_ID`,
+    /// the era bit in `REQUIRED_CAPABILITIES`). The table ties them, so a bump that
+    /// misses one of them fails here.
+    #[test]
+    fn test_era_constants_move_together() {
+        use crate::types::{DEFAULT_CHAIN_ID, NETWORK_ERA};
+
+        // (era, chain ID, era capability bit). Add a row when NETWORK_ERA is bumped.
+        // Eras 1 and 2 shared chain ID 11567 and had no era bit (D-1 came with era 3).
+        const ERAS: [(u32, u64, u32); 3] =
+            [(1, 11567, 0), (2, 11567, 0), (3, 11568, CAP_NETWORK_ERA_3)];
+
+        let (_, chain_id, era_bit) = ERAS
+            .iter()
+            .copied()
+            .find(|(era, _, _)| *era == NETWORK_ERA)
+            .unwrap_or_else(|| {
+                panic!(
+                    "NETWORK_ERA {} has no row: add (era, chain ID, capability bit)",
+                    NETWORK_ERA
+                )
+            });
+        assert_eq!(
+            DEFAULT_CHAIN_ID, chain_id,
+            "DEFAULT_CHAIN_ID does not match era {}",
+            NETWORK_ERA
+        );
+        assert_eq!(
+            era_bit.count_ones(),
+            1,
+            "era {} needs its own capability bit",
+            NETWORK_ERA
+        );
+        assert_ne!(
+            REQUIRED_CAPABILITIES & era_bit,
+            0,
+            "era {}'s bit must be required of peers",
+            NETWORK_ERA
+        );
+
+        for (era, old_chain_id, old_bit) in
+            ERAS.iter().copied().filter(|(e, _, _)| *e < NETWORK_ERA)
+        {
+            assert_ne!(
+                chain_id, old_chain_id,
+                "era {} reuses era {}'s chain ID, so its transactions would replay",
+                NETWORK_ERA, era
+            );
+            assert_eq!(
+                REQUIRED_CAPABILITIES & old_bit,
+                0,
+                "era {}'s bit is still required",
+                era
+            );
+            assert_ne!(
+                old_bit, era_bit,
+                "era {} reuses era {}'s capability bit",
+                NETWORK_ERA, era
+            );
+        }
+    }
 }
 
 #[cfg(test)]

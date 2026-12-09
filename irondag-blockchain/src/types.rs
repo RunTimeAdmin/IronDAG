@@ -9,7 +9,9 @@ use std::ops::{Deref, Index};
 /// a new era (D-1): the era goes into the genesis block, so the genesis hash changes;
 /// it is stamped in the data directory, so a node refuses data from another era; and
 /// its capability bit is required of peers. Bump it, `DEFAULT_CHAIN_ID` and the
-/// required era capability together. Era 3 is Fork 3.
+/// required era capability together, and add the era's row to the table in
+/// `network::tests::test_era_constants_move_together`, which checks all three.
+/// Era 3 is Fork 3.
 pub const NETWORK_ERA: u32 = 3;
 
 /// Default IronDAG chain ID, new in each era so a transaction signed in one era is
