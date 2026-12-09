@@ -204,6 +204,7 @@ fn print_help() {
     println!("    --cors-origin <ORIGIN>           CORS origin for RPC (e.g., \"*\", \"http://localhost:3000\")");
     println!("    --disable-mining, --no-mining    Disable mining (RPC-only mode)");
     println!("    --single-stream                  Enable single-stream mining (Stream A only, ~66% less CPU)");
+    println!("    --stream-b-workers <N>           Stream B hash workers, 64 MiB each for the node's life (1-16, default: one per CPU)");
     println!("    --quic-idle-timeout <SECS>       QUIC connection idle timeout in seconds (default: 30)");
     println!("    --mining-backend <BACKEND>       Mining backend for Stream B: cpu, gpu, auto (default: cpu)");
     println!("    --test-txs                       Enable test transaction generation (dev only)");
@@ -883,6 +884,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
+        } else if arg == "--stream-b-workers" && idx + 1 < args.len() {
+            let max = irondag::pow::MAX_STREAM_B_WORKERS;
+            match args[idx + 1].parse::<usize>() {
+                Ok(n) if (1..=max).contains(&n) => {
+                    config.stream_b_workers = Some(n);
+                    info!("Stream B hash workers: {} ({} MiB held)", n, n * 64);
+                }
+                _ => {
+                    eprintln!(
+                        "--stream-b-workers must be 1 to {}, got {}",
+                        max,
+                        args[idx + 1]
+                    );
+                    std::process::exit(1);
+                }
+            }
+            skip_indices.insert(idx + 1);
+            skip_next = true;
         } else if arg == "--sled-flush-ms" && idx + 1 < args.len() {
             if let Ok(flush_ms) = args[idx + 1].parse::<u64>() {
                 const MAX_SLED_FLUSH_MS: u64 = 3_600_000; // 1 hour
@@ -1093,6 +1112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--cors-origin",
         "--mining-backend",
         "--sled-cache-mb",
+        "--stream-b-workers",
         "--sled-flush-ms",
         "--zk-keys-dir",
         "--ghostdag-k",
@@ -1121,6 +1141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--cors-origin",
         "--mining-backend",
         "--sled-cache-mb",
+        "--stream-b-workers",
         "--sled-flush-ms",
         "--ghostdag-k",
         "--rpc-rate-limit",

@@ -89,6 +89,9 @@ pub struct NodeConfig {
     pub keep_red_blocks: bool,
     /// Sled cache capacity in megabytes (default: 256)
     pub sled_cache_mb: u64,
+    /// Stream B hash workers, each holding one 64 MiB buffer from startup (N-8).
+    /// `None`: one per CPU, at most `STREAM_B_MEMORY_BUDGET` worth.
+    pub stream_b_workers: Option<usize>,
     /// Sled flush interval in milliseconds (default: 1000)
     pub sled_flush_ms: u64,
     /// Use sled high-throughput mode (default: true)
@@ -157,6 +160,7 @@ impl Default for NodeConfig {
             prune_interval_secs: 60,    // Default: prune every 60 seconds
             keep_red_blocks: false,     // Default: prune red blocks
             sled_cache_mb: 256,         // Default: 256MB cache
+            stream_b_workers: None,     // Default: one per CPU, within the budget
             sled_flush_ms: 200,         // 200ms for faster durability on crash
             sled_high_throughput: true, // Default: high-throughput mode
             #[cfg(feature = "privacy")]
@@ -667,12 +671,13 @@ impl Node {
         }
         check_rpc_exposure(self.config.rpc_bind, self.config.rpc_no_auth)?;
         // Allocate the Stream B hash buffers now, so a node that cannot fails here.
-        let stream_b_pool = crate::pow::init_stream_b_pool()?;
+        let stream_b_pool = crate::pow::init_stream_b_pool(self.config.stream_b_workers)?;
         info!("Starting IronDAG Node...");
         info!(
-            "  Stream B hash pool: {} workers, {} KiB each",
+            "  Stream B hash pool: {} workers, {} KiB each, {} MiB held for the node's life (--stream-b-workers to change)",
             stream_b_pool.size,
-            crate::pow::STREAM_B_BUFFER_BYTES / 1024
+            crate::pow::STREAM_B_BUFFER_BYTES / 1024,
+            stream_b_pool.size * crate::pow::STREAM_B_BUFFER_BYTES / (1024 * 1024)
         );
         info!(
             "  Miner Address: {}",

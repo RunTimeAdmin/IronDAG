@@ -48,7 +48,7 @@ Release build, one thread, Intel i5-6600K, 2026-12-08. On the testnet nodes (AMD
 
 4 MiB fits in the last-level cache of many server CPUs and in on-chip memory of a GPU or ASIC, so it would buy little. 256 MiB is closer to RFC 9106's mining suggestion but costs every node 177 ms and 256 MiB per Stream B block it checks, on hosts that also run the rest of the node. 64 MiB is well past any cache, keeps verification under 50 ms on desktop hardware, and lets an 8 GB machine run a hundred hashes at once.
 
-Every Stream B hash runs on a fixed pool (PR 117): N workers, each with one preallocated 64 MiB buffer, N = min(cores, 1 GiB / 64 MiB). A node therefore never holds more than 1 GiB of Stream B memory, however many peers send blocks. Gossip that finds the pool full is dropped without penalty, and cheap checks (parents, limits, difficulty floor, declared hash against target, PQ signature) run before any Argon2d call.
+Every Stream B hash runs on a fixed pool (PR 117): N workers, each with one preallocated 64 MiB buffer, N = min(cores, 1 GiB / 64 MiB). A node therefore never holds more than 1 GiB of Stream B memory, however many peers send blocks. The buffers are allocated at startup and held for the life of the process, whether or not the node mines (8 workers hold 512 MiB). `--stream-b-workers N` (1 to 16) sets N for a node that needs less, such as an RPC-only node; the startup log prints the size and the memory held. Gossip that finds the pool full is dropped without penalty, and cheap checks (parents, limits, difficulty floor, declared hash against target, PQ signature) run before any Argon2d call.
 
 ## Fork-choice weight
 
