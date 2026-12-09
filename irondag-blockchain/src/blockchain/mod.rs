@@ -2383,7 +2383,7 @@ impl Blockchain {
     /// orphan pool (H-1, H-2). None of them needs the block's parents: limits, a
     /// known stream, a difficulty at or above the stream's floor, the declared hash
     /// meeting the declared difficulty, the miner's signature, each transaction's
-    /// hash recomputed from its body, and the block hash recomputed. Cheapest first. Recomputing a Stream B hash takes about 10 ms, so
+    /// hash recomputed from its body, and the block hash recomputed. Cheapest first. Recomputing a Stream B (Argon2d) hash takes about 30 ms on one core of a testnet node, so
     /// callers run this on a blocking thread, not while holding the chain.
     pub fn precheck_block(block: &Block) -> Result<(), BlockValidationError> {
         // Peers never send genesis: each node builds its own, and sync starts after it.

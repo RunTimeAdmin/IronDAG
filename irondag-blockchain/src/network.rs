@@ -514,7 +514,8 @@ const MAX_MESSAGES_PER_MINUTE: u64 = 3000; // ~50 messages/sec per peer (increas
 const MAX_INVALID_MESSAGES: u32 = 5; // ban after 5 invalid messages
 const MAX_INVALID_BLOCKS: u64 = 3; // ban after 3 invalid blocks
 /// Stream B blocks a peer may have pre-checked at once, and how many it regains per
-/// second (H-2). Recomputing a Stream B hash takes about 10 ms; the whole network
+/// second (H-2). Recomputing a Stream B (Argon2d) hash takes about 30 ms on one core
+/// of a testnet node (`docs/STREAM_B_ARGON2D.md`); the whole network
 /// makes one Stream B block every 5 s, so an honest peer stays far below this.
 const VERIFY_BUDGET_MAX: f64 = 64.0;
 const VERIFY_BUDGET_PER_SEC: f64 = 1.0;
