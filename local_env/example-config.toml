@@ -14,7 +14,7 @@ max_peers = 50
 # single_stream = false
 
 # Chain
-chain_id = 11567
+chain_id = 11568
 # genesis_file = "path/to/genesis.json"
 
 # Data

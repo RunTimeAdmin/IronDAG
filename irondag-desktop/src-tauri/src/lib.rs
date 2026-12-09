@@ -2270,7 +2270,7 @@ mod node_compat_tests {
             nonce: 0,
             data: vec![],
             gas_limit: 21_000,
-            chain_id: 11567,
+            chain_id: 11568,
             hash: [0; 32],
             pq_signature: None,
         }

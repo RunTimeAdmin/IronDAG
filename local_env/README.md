@@ -82,5 +82,5 @@ $r = Invoke-RestMethod -Uri "http://127.0.0.1:8546" -Method Post -Body '{"jsonrp
 [Convert]::ToInt32($r.result, 16)
 ```
 
-MetaMask: RPC URL `http://127.0.0.1:8546`, Chain ID `11567`, symbol IDAG.
+MetaMask: RPC URL `http://127.0.0.1:8546`, Chain ID `11568`, symbol IDAG.
 

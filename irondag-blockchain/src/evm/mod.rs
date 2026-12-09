@@ -12,7 +12,7 @@
 use crate::blockchain::Transaction;
 use crate::types::{keccak256, Address, DEFAULT_CHAIN_ID};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use tracing::debug;
 
@@ -162,13 +162,66 @@ fn h256_to_bytes32(h: H256) -> [u8; 32] {
     arr
 }
 
+/// Window of BLOCKHASH: the 256 numbers below the executing block's, as on Ethereum.
+pub const BLOCKHASH_WINDOW: u64 = 256;
+
+/// The block a transaction executes in, as the EVM sees it (L-2).
+#[derive(Clone, Debug, Default)]
+pub struct BlockEnv {
+    /// NUMBER
+    pub number: u64,
+    /// TIMESTAMP
+    pub timestamp: u64,
+    /// COINBASE: the header's coinbase, which the fees are paid to.
+    pub coinbase: Address,
+    /// BASEFEE: the header's base fee per gas.
+    pub base_fee_per_gas: u128,
+    /// PREVRANDAO: keccak256("IronDAG-prevrandao" || selected parent hash). Miners can
+    /// influence it, so it is not a source of secure randomness.
+    pub prevrandao: [u8; 32],
+    /// BLOCKHASH answers: the (number, hash) of each block on the executing block's
+    /// selected-parent chain within `BLOCKHASH_WINDOW` numbers below `number`.
+    /// A number with no block on that chain answers zero. Shared, since every
+    /// transaction of a block gets a copy of the environment.
+    pub block_hashes: Arc<Vec<(u64, [u8; 32])>>,
+}
+
+impl BlockEnv {
+    /// An environment with only a number and a timestamp, for calls outside a block.
+    pub fn at(number: u64, timestamp: u64) -> Self {
+        Self {
+            number,
+            timestamp,
+            ..Self::default()
+        }
+    }
+
+    /// BLOCKHASH(n): zero unless n is in the window and the selected chain has it.
+    pub fn block_hash(&self, n: u64) -> [u8; 32] {
+        if n >= self.number || self.number - n > BLOCKHASH_WINDOW {
+            return [0u8; 32];
+        }
+        self.block_hashes
+            .iter()
+            .find(|(number, _)| *number == n)
+            .map_or([0u8; 32], |(_, hash)| *hash)
+    }
+}
+
+/// PREVRANDAO for a block whose selected parent is `selected_parent`.
+pub fn prevrandao_for(selected_parent: &crate::types::Hash) -> [u8; 32] {
+    use sha3::{Digest, Keccak256};
+    let mut hasher = Keccak256::new();
+    hasher.update(b"IronDAG-prevrandao");
+    hasher.update(selected_parent.0);
+    hasher.finalize().into()
+}
+
 /// Block environment for SputnikVM execution
 #[derive(Clone, Debug)]
 pub struct SputnikVicinity {
-    pub block_number: u64,
-    pub block_timestamp: u64,
+    pub block: BlockEnv,
     pub block_gas_limit: u64,
-    pub block_coinbase: Address,
     pub chain_id: u64,
     pub origin: Address,
     pub gas_price: u128,
@@ -262,31 +315,22 @@ impl<'a> Backend for SputnikBackend<'a> {
     }
 
     fn block_hash(&self, number: SputnikU256) -> H256 {
-        // SEC-013: Look up block hash from ring buffer (shared with executor)
-        let block_num = number.low_u64();
-        let block_hashes = self
-            .executor
-            .block_hashes
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        for (num, hash) in block_hashes.iter() {
-            if *num == block_num {
-                return *hash;
-            }
+        if number > SputnikU256::from(u64::MAX) {
+            return H256::zero();
         }
-        H256::default() // Block not in recent history
+        H256::from(self.vicinity.block.block_hash(number.low_u64()))
     }
 
     fn block_number(&self) -> SputnikU256 {
-        SputnikU256::from(self.vicinity.block_number)
+        SputnikU256::from(self.vicinity.block.number)
     }
 
     fn block_coinbase(&self) -> H160 {
-        native_to_sputnik_address(self.vicinity.block_coinbase)
+        native_to_sputnik_address(self.vicinity.block.coinbase)
     }
 
     fn block_timestamp(&self) -> SputnikU256 {
-        SputnikU256::from(self.vicinity.block_timestamp)
+        SputnikU256::from(self.vicinity.block.timestamp)
     }
 
     fn block_difficulty(&self) -> SputnikU256 {
@@ -294,8 +338,7 @@ impl<'a> Backend for SputnikBackend<'a> {
     }
 
     fn block_randomness(&self) -> Option<H256> {
-        // Post-merge, use prevrandao - we can implement this later
-        None
+        Some(H256::from(self.vicinity.block.prevrandao))
     }
 
     fn block_gas_limit(&self) -> SputnikU256 {
@@ -303,7 +346,7 @@ impl<'a> Backend for SputnikBackend<'a> {
     }
 
     fn block_base_fee_per_gas(&self) -> SputnikU256 {
-        SputnikU256::from(1u64) // Minimum base fee
+        SputnikU256::from(self.vicinity.block.base_fee_per_gas)
     }
 
     fn chain_id(&self) -> SputnikU256 {
@@ -595,8 +638,6 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
 pub struct EvmTransactionExecutor {
     state: EvmState,
     database: Option<Arc<crate::storage::Database>>,
-    /// SEC-013: Ring buffer for last 256 block hashes (shared with SputnikBackend)
-    block_hashes: Arc<RwLock<VecDeque<(u64, H256)>>>,
 }
 
 impl EvmTransactionExecutor {
@@ -605,7 +646,6 @@ impl EvmTransactionExecutor {
         Self {
             state: EvmState::new(),
             database: None,
-            block_hashes: Arc::new(RwLock::new(VecDeque::new())),
         }
     }
 
@@ -614,45 +654,7 @@ impl EvmTransactionExecutor {
         Self {
             state: EvmState::new(),
             database: Some(database),
-            block_hashes: Arc::new(RwLock::new(VecDeque::new())),
         }
-    }
-
-    /// Updates the block hash ring buffer for BLOCKHASH opcode support.
-    pub fn update_block_hash(&self, block_number: u64, hash: [u8; 32]) {
-        let mut block_hashes = self.block_hashes.write().unwrap_or_else(|e| e.into_inner());
-        if block_hashes.len() >= 256 {
-            block_hashes.pop_front();
-        }
-        block_hashes.push_back((block_number, H256::from(hash)));
-        tracing::debug!(target: "evm::blockhash",
-            block_number = block_number,
-            hash = %hex::encode(&hash[..8]),
-            "Added block hash to ring buffer");
-    }
-
-    /// Replace the ring with these (number, hash) entries, oldest first; only the
-    /// last 256 are kept. Used after blocks are undone, so the ring matches a node
-    /// that applied the same blocks without switching branch (D3b-3).
-    pub fn set_block_hashes(&self, entries: impl IntoIterator<Item = (u64, [u8; 32])>) {
-        let mut block_hashes = self.block_hashes.write().unwrap_or_else(|e| e.into_inner());
-        block_hashes.clear();
-        for (number, hash) in entries {
-            if block_hashes.len() >= 256 {
-                block_hashes.pop_front();
-            }
-            block_hashes.push_back((number, H256::from(hash)));
-        }
-    }
-
-    /// The ring's (number, hash) entries, oldest first.
-    pub fn block_hashes(&self) -> Vec<(u64, [u8; 32])> {
-        self.block_hashes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(number, hash)| (*number, hash.0))
-            .collect()
     }
 
     /// Execute a transaction using SputnikVM (evm crate)
@@ -662,8 +664,7 @@ impl EvmTransactionExecutor {
     fn execute_sputnik(
         &self,
         tx: &Transaction,
-        block_number: u64,
-        block_timestamp: u64,
+        env: &BlockEnv,
         commit: bool,
         block: Option<&dyn BlockState>,
     ) -> Result<ExecutionResult, SputnikFailure> {
@@ -677,20 +678,13 @@ impl EvmTransactionExecutor {
             gas_limit = tx.gas_limit,
             "Starting SputnikVM execution");
 
-        // Build the vicinity (block environment)
-        let gas_price = if tx.fee > 0 && tx.gas_limit > 0 {
-            tx.fee / tx.gas_limit as u128
-        } else {
-            1u128 // Minimum gas price to avoid division by zero
-        };
+        // GASPRICE is what the sender pays per unit of gas (L-5).
         let vicinity = SputnikVicinity {
-            block_number,
-            block_timestamp,
+            block: env.clone(),
             block_gas_limit: crate::blockchain::MAX_BLOCK_GAS, // GASLIMIT opcode: the block's limit
-            block_coinbase: Address::zero(),                   // Default coinbase
             chain_id: tx.chain_id.unwrap_or(DEFAULT_CHAIN_ID_LOCAL),
             origin: tx.from,
-            gas_price,
+            gas_price: crate::mining::effective_gas_price(tx, env.base_fee_per_gas),
         };
 
         // Create the backend
@@ -746,7 +740,9 @@ impl EvmTransactionExecutor {
         // Handle execution result
         use evm::ExitReason;
 
-        let used_gas = tx.gas_limit.saturating_sub(executor.gas());
+        // Gas used after the refund, capped at a fifth of the gas used (EIP-3529), as
+        // Ethereum's receipts report it and the sender pays for it.
+        let used_gas = executor.used_gas();
 
         tracing::debug!(target: "evm::sputnik",
             exit_reason = ?exit_reason,
@@ -869,7 +865,7 @@ impl EvmTransactionExecutor {
             // Use SputnikVM execution
             tracing::debug!(target: "evm", "Using SputnikVM for execution");
             return self
-                .execute_sputnik(tx, block_number, block_timestamp, true, None)
+                .execute_sputnik(tx, &BlockEnv::at(block_number, block_timestamp), true, None)
                 .map_err(|failure| failure.message);
         }
 
@@ -897,7 +893,7 @@ impl EvmTransactionExecutor {
         // Use SputnikVM for deployment (proper storage exposure)
         tracing::debug!(target: "evm", "Using SputnikVM for deployment");
         match self
-            .execute_sputnik(tx, block_number, block_timestamp, true, None)
+            .execute_sputnik(tx, &BlockEnv::at(block_number, block_timestamp), true, None)
             .map_err(|failure| failure.message)
         {
             Ok(result) => {
@@ -913,12 +909,12 @@ impl EvmTransactionExecutor {
         }
     }
 
-    /// Executes a read-only contract call (eth_call style) without committing state.
+    /// Executes a read-only contract call (eth_call style) without committing state,
+    /// as if in a block with environment `env`.
     pub fn execute_readonly(
         &self,
         tx: &Transaction,
-        block_number: u64,
-        block_timestamp: u64,
+        env: &BlockEnv,
     ) -> Result<ExecutionResult, String> {
         if tx.data.is_empty() {
             return Err("Not an EVM call".to_string());
@@ -938,7 +934,7 @@ impl EvmTransactionExecutor {
                 ));
             }
         }
-        self.execute_sputnik(tx, block_number, block_timestamp, false, None)
+        self.execute_sputnik(tx, env, false, None)
             .map_err(|failure| failure.message)
     }
 
@@ -951,8 +947,7 @@ impl EvmTransactionExecutor {
     pub fn execute_in_block(
         &self,
         tx: &Transaction,
-        block_number: u64,
-        block_timestamp: u64,
+        env: &BlockEnv,
         block: &dyn BlockState,
     ) -> Result<ExecutionResult, String> {
         if tx.to != Address::zero() {
@@ -967,7 +962,7 @@ impl EvmTransactionExecutor {
                 ));
             }
         }
-        match self.execute_sputnik(tx, block_number, block_timestamp, true, Some(block)) {
+        match self.execute_sputnik(tx, env, true, Some(block)) {
             Ok(result) => Ok(result),
             Err(failure) if !failure.fatal => Ok(ExecutionResult {
                 success: false,
@@ -1149,8 +1144,13 @@ impl EvmTransactionExecutor {
             0, // nonce
             data, gas_limit,
         );
-        self.execute_sputnik(&tx, block_number, block_timestamp, commit, None)
-            .map_err(|failure| failure.message)
+        self.execute_sputnik(
+            &tx,
+            &BlockEnv::at(block_number, block_timestamp),
+            commit,
+            None,
+        )
+        .map_err(|failure| failure.message)
     }
 
     /// Returns the contract storage value for the given key.
@@ -1231,6 +1231,46 @@ mod tests {
     use crate::storage::Database;
     use tempfile::TempDir;
 
+    /// BLOCKHASH(n) is the selected-chain block numbered n, for the 256 numbers
+    /// below the executing block's; zero for a number with no block on the chain,
+    /// the block's own number or later, and anything older than the window.
+    #[test]
+    fn test_blockhash_window_and_gaps() {
+        let hashes: Vec<(u64, [u8; 32])> = [0u64, 1, 2, 5]
+            .iter()
+            .map(|&n| (n, [n as u8 + 1; 32]))
+            .collect();
+        let env = BlockEnv {
+            block_hashes: Arc::new(hashes),
+            ..BlockEnv::at(6, 0)
+        };
+        assert_eq!(env.block_hash(5), [6u8; 32]);
+        assert_eq!(env.block_hash(0), [1u8; 32]);
+        assert_eq!(env.block_hash(3), [0u8; 32]); // a gap in the selected chain
+        assert_eq!(env.block_hash(6), [0u8; 32]); // the executing block
+        assert_eq!(env.block_hash(7), [0u8; 32]);
+
+        let far = BlockEnv {
+            number: 258,
+            ..env.clone()
+        };
+        assert_eq!(far.block_hash(2), [3u8; 32]); // 256 below: in the window
+        assert_eq!(far.block_hash(1), [0u8; 32]); // 257 below: out of it
+    }
+
+    /// PREVRANDAO is keccak256 of a domain tag and the selected parent's hash.
+    #[test]
+    fn test_prevrandao_is_bound_to_the_parent() {
+        let parent = crate::types::Hash([9u8; 32]);
+        let mut preimage = b"IronDAG-prevrandao".to_vec();
+        preimage.extend_from_slice(&parent.0);
+        assert_eq!(prevrandao_for(&parent), keccak256(&preimage).0);
+        assert_ne!(
+            prevrandao_for(&parent),
+            prevrandao_for(&crate::types::Hash([8u8; 32]))
+        );
+    }
+
     /// SputnikVM runs an account's code only if `exists` reports the account. A
     /// balance, a nonce or code each make it exist on their own.
     #[test]
@@ -1246,10 +1286,8 @@ mod tests {
         let backend = SputnikBackend::new(
             &executor,
             SputnikVicinity {
-                block_number: 1,
-                block_timestamp: 0,
+                block: BlockEnv::at(1, 0),
                 block_gas_limit: crate::blockchain::MAX_BLOCK_GAS,
-                block_coinbase: Address::zero(),
                 chain_id: DEFAULT_CHAIN_ID,
                 origin: Address::zero(),
                 gas_price: 1,

@@ -9,7 +9,7 @@
 [![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL--1.1-lightgrey.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.90+-orange.svg)](https://www.rust-lang.org/)
 [![EVM](https://img.shields.io/badge/EVM-SputnikVM%2C_Shanghai-blue.svg)](#other-features)
-[![Chain ID](https://img.shields.io/badge/Chain%20ID-11567-purple.svg)](https://irondag.io)
+[![Chain ID](https://img.shields.io/badge/Chain%20ID-11568-purple.svg)](https://irondag.io)
 [![Status](https://img.shields.io/badge/Status-Public_testnet_(alpha)-orange.svg)](https://explorer.irondag.io)
 
 [Website](https://irondag.io) &nbsp;|&nbsp; [Block explorer](https://explorer.irondag.io) &nbsp;|&nbsp; [Whitepaper](IronDAG_WHITEPAPER.md) &nbsp;|&nbsp; [Wiki](wiki/Home.md)
@@ -26,12 +26,12 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 
 | | |
 |---|---|
-| **Chain ID** | 11567 |
+| **Chain ID** | 11568 |
 | **Consensus** | GhostDAG-style ordering (selected chain by work); k-cluster blue/red colouring planned (Fork 3). BlockDAG with parallel block production; fork choice by total work over the whole past (Fork 1) |
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default) or SLH-DSA-SHA2-192s (FIPS 205) |
 | **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
-| **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); block-context opcodes (BASEFEE, COINBASE, PREVRANDAO, BLOCKHASH) differ from Ethereum |
+| **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); BLOCKHASH and PREVRANDAO read the selected-parent chain, so they differ from Ethereum |
 | **Supply** | $IDAG, hard cap 10,000,000,000 in code; see [Tokenomics](#tokenomics) |
 
 ---
@@ -41,7 +41,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 The testnet has run since 6 December 2026 as two always-on nodes. Watch it on the [block explorer](https://explorer.irondag.io).
 
 - It runs Fork 1, so every block header commits to its cumulative work (see [Fork choice](#fork-choice)).
-- It restarts from genesis at each consensus fork, so blocks and balances do not carry over.
+- It restarts from genesis at each consensus fork, so blocks and balances do not carry over. Each restart starts a new network era with its own chain ID and genesis hash: transactions, data directories and nodes of an older era are refused. Era 3 (Fork 3) is chain ID 11568; eras 1 and 2 were 11567.
 - There is no faucet. The node refuses faucet requests, and there is no public way to get testnet coins yet.
 - The explorer's RPC is read-only: it answers public read methods and refuses everything that needs an API key.
 
@@ -88,7 +88,7 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 
 ### Other features
 
-- **EVM:** deploy and call Solidity contracts, with multi-threaded execution, conflict detection and automatic retry. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE returns 1, COINBASE returns the zero address, PREVRANDAO returns 0, and BLOCKHASH looks up a DAG block number.
+- **EVM:** deploy and call Solidity contracts, with multi-threaded execution, conflict detection and automatic retry. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE and COINBASE return the block header's base fee and coinbase. BLOCKHASH(n) returns the hash of the block numbered n on the executing block's selected-parent chain, for the 256 numbers below its own. A block's number is its highest parent's plus one, so numbers can skip along that chain: a number with no block on it returns 0, as does any number outside the window. PREVRANDAO is keccak256("IronDAG-prevrandao" || selected parent hash). It is known before the block is mined and a miner can steer it by choosing parents, so contracts must not use it as randomness.
 - **Native account abstraction (not ERC-4337):** smart contract wallets with multisig, social recovery and batched transactions. Gas sponsorship is disabled pending a consensus-level redesign.
 - **Gossip:** seen-set deduplication, random fanout relay, compact blocks, latency-aware routing.
 - **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-65 (default) or SLH-DSA.
@@ -150,7 +150,7 @@ MetaMask can show balances and call view functions but cannot send transactions;
 |---------|-------|
 | Network Name | IronDAG Local |
 | RPC URL | `http://localhost:8546` |
-| Chain ID | `11567` |
+| Chain ID | `11568` |
 | Currency Symbol | `IDAG` |
 
 ### CLI reference
@@ -177,7 +177,7 @@ MetaMask can show balances and call view functions but cannot send transactions;
 - `--data-dir <PATH>`: blockchain data directory (default: `data`; relative paths only)
 
 **Chain configuration:**
-- `--chain-id <ID>`: EIP-155 chain ID (default: 11567)
+- `--chain-id <ID>`: EIP-155 chain ID (default: 11568)
 - `--genesis-file <PATH>`: genesis file (JSON or TOML) with signed post-quantum allocations; see [Getting Started](wiki/Getting-Started.md#genesis-allocations)
 - `--genesis-hash <HEX>`: expected genesis block hash; the node refuses to start if the genesis it builds or has stored differs (the hash is logged at startup as `GENESIS HASH`)
 - `--config <PATH>`: load settings from a TOML file

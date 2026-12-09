@@ -105,7 +105,8 @@ IronDAG uses **SputnikVM** (evm crate) with **Shanghai** fork configuration:
 - **Config**: `Config::shanghai()`
 - **EVM Revision**: Shanghai (supports PUSH0 opcode from EIP-3855)
 - **Precompiles**: 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f), with Ethereum's Shanghai behaviour and gas costs (EIP-2565 modexp, EIP-1108 BN254, EIP-152 blake2f). 0x0a (KZG point evaluation) is Cancun and is not registered: a call to it acts like a call to an empty account. `ecrecover` verifies ECDSA, which is not quantum resistant; see D10 in the post-quantum threat model.
-- **Block context**: BASEFEE returns 1, COINBASE returns the zero address, PREVRANDAO returns 0, and BLOCKHASH looks up a DAG block number, so these differ from Ethereum.
+- **Block context**: BASEFEE and COINBASE return the block header's base fee and coinbase. BLOCKHASH(n) returns the hash of the block numbered n on the executing block's selected-parent chain, for the 256 numbers below its own. A block's number is its highest parent's plus one, so numbers can skip along that chain: a number with no block on it returns 0, as does any number outside the window. PREVRANDAO is keccak256("IronDAG-prevrandao" || selected parent hash). It is known before the block is mined and a miner can steer it by choosing parents, so contracts must not use it as randomness.
+- **Fees**: the sender is charged gas used (after refunds) times the effective gas price, and keeps the rest of the fee. The effective price is the fee over the gas limit, or for a transaction with EIP-1559 fields the lowest of that, `max_fee_per_gas` and base fee plus `max_priority_fee_per_gas`. A `max_fee_per_gas` below the block's base fee makes the transaction invalid. Receipts report `gasUsed` and `effectiveGasPrice`.
 
 ### Supported Opcodes
 

@@ -21,7 +21,7 @@ mod tests {
         let from =
             Transaction::derive_address_from_public_key(&signing_key.verifying_key().to_bytes());
         Transaction::new(from, to, value, fee, nonce)
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign(secret_key)
     }
 
@@ -655,6 +655,31 @@ mod tests {
         assert!(futures::executor::block_on(blockchain.add_block_unchecked(on_time)).is_ok());
     }
 
+    /// Roadmap 1.7: an EIP-1559 max fee per gas below the base fee is refused, and
+    /// the effective gas price is the lowest of fee over gas limit, max fee, and
+    /// base fee plus priority fee.
+    #[test]
+    fn test_effective_gas_price_and_max_fee_rule() {
+        use crate::blockchain::covers_base_fee;
+        use crate::mining::effective_gas_price;
+        let mut tx = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), 0, 21_000 * 300, 0);
+        assert!(covers_base_fee(&tx, 100));
+        assert_eq!(effective_gas_price(&tx, 100), 300);
+        tx.max_fee_per_gas = Some(99);
+        assert!(!covers_base_fee(&tx, 100));
+        tx.max_fee_per_gas = Some(250);
+        assert!(covers_base_fee(&tx, 100));
+        // No priority fee: the base fee.
+        assert_eq!(effective_gas_price(&tx, 100), 100);
+        tx.max_priority_fee_per_gas = Some(120);
+        assert_eq!(effective_gas_price(&tx, 100), 220);
+        // Capped by the max fee, then by fee over gas limit.
+        tx.max_priority_fee_per_gas = Some(1_000);
+        assert_eq!(effective_gas_price(&tx, 100), 250);
+        tx.max_fee_per_gas = Some(1_000);
+        assert_eq!(effective_gas_price(&tx, 100), 300);
+    }
+
     #[test]
     fn test_fee_split_never_mints() {
         use crate::mining::split_transaction_fee as split;
@@ -679,10 +704,11 @@ mod tests {
                 .verifying_key()
                 .to_bytes(),
         );
-        // Base-fee part plus a tip of 100_000, half of which goes to the coinbase.
-        let fee = BASE_FEE * 21_000 + 100_000;
+        // Base fee plus a tip of 10 per gas (210,000), half of which goes to the
+        // coinbase. A 21,000-gas transfer is charged its whole fee.
+        let fee = (BASE_FEE + 10) * 21_000;
         let (share, burned) = crate::mining::split_transaction_fee(fee, BASE_FEE, 21_000);
-        assert_eq!(share, 50_000);
+        assert_eq!(share, 105_000);
         let expected = crate::mining::get_block_reward(1, StreamType::StreamA) + share;
         let funds = 10 * fee;
 
@@ -824,8 +850,8 @@ mod tests {
         );
         let fee = |gas: u64| BASE_FEE * u128::from(gas);
         let with_gas = |nonce: u64, gas: u64| {
-            let mut tx =
-                Transaction::new(sender, [2u8; 20], 1, fee(gas), nonce).with_chain_id(11567);
+            let mut tx = Transaction::new(sender, [2u8; 20], 1, fee(gas), nonce)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID);
             tx.gas_limit = gas;
             tx.hash = tx.calculate_hash();
             tx.sign(&secret)
@@ -863,7 +889,8 @@ mod tests {
         // Exactly at the limit: accepted and executed.
         let at = with_work(&chain, block(vec![with_gas(0, half), with_gas(1, half)]));
         futures::executor::block_on(chain.add_block_unchecked(at)).unwrap();
-        assert_eq!(chain.get_balance(sender), balance - 2 * (1 + fee(half)));
+        // Each transfer is charged 21,000 gas at the base fee, not its gas limit.
+        assert_eq!(chain.get_balance(sender), balance - 2 * (1 + fee(21_000)));
     }
 
     /// Multisig has no working path, so a signed transaction that carries multisig
@@ -946,7 +973,8 @@ mod tests {
             &SigningKey::from_bytes(&secret).verifying_key().to_bytes(),
         );
         let paying = |nonce: u64, gas: u64, fee: u128| {
-            let mut tx = Transaction::new(sender, [2u8; 20], 1, fee, nonce).with_chain_id(11567);
+            let mut tx = Transaction::new(sender, [2u8; 20], 1, fee, nonce)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID);
             tx.gas_limit = gas;
             tx.hash = tx.calculate_hash();
             tx.sign(&secret)
@@ -1544,7 +1572,7 @@ mod tests {
 
     #[test]
     fn test_transaction_with_correct_chain_id_accepted() {
-        // Create blockchain with default chain ID (11567)
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
         let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1562,9 +1590,9 @@ mod tests {
         let receiver = [2u8; 20];
         blockchain.set_balance(sender, 1000 + MIN_FEE).unwrap();
 
-        // Create transaction with correct chain ID (11567)
+        // Create transaction with correct chain ID (DEFAULT_CHAIN_ID)
         let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0)
-            .with_chain_id(11567) // Correct chain ID
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID) // Correct chain ID
             .sign(&sender_secret);
 
         // Create block with transaction
@@ -1579,7 +1607,7 @@ mod tests {
 
     #[test]
     fn test_transaction_with_wrong_chain_id_rejected() {
-        // Create blockchain with default chain ID (11567)
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
         let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1620,7 +1648,7 @@ mod tests {
 
     #[test]
     fn test_transaction_with_zero_chain_id_rejected() {
-        // Create blockchain with default chain ID (11567)
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
         let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1648,7 +1676,7 @@ mod tests {
             BlockHeader::new(vec![genesis_hash], 1, StreamType::StreamA, 4, 1_000_000_000);
         let block = with_work(&blockchain, Block::new(block_header, vec![tx]));
 
-        // Should be rejected due to chain ID mismatch (expected 11567, got 0)
+        // Should be rejected due to chain ID mismatch (expected DEFAULT_CHAIN_ID, got 0)
         let result = futures::executor::block_on(blockchain.add_block_unchecked(block));
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
@@ -1661,7 +1689,7 @@ mod tests {
 
     #[test]
     fn test_transaction_without_chain_id_rejected() {
-        // Create blockchain with default chain ID (11567)
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
         let mut blockchain = classical_test_chain();
 
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
@@ -1698,14 +1726,14 @@ mod tests {
         // This test simulates a replay attack where a transaction signed for one chain
         // is submitted to a different chain
 
-        // Create blockchain with default chain ID (11567)
-        let mut blockchain_11567 = classical_test_chain();
+        // Create blockchain with default chain ID (DEFAULT_CHAIN_ID)
+        let mut blockchain_default = classical_test_chain();
         let genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
         let genesis = Block::new(genesis_header, vec![]);
-        let genesis_hash_11567 = genesis.hash;
-        futures::executor::block_on(blockchain_11567.add_block_unchecked(genesis)).unwrap();
+        let genesis_hash_default = genesis.hash;
+        futures::executor::block_on(blockchain_default.add_block_unchecked(genesis)).unwrap();
 
-        // Set up sender with balance on chain 11567
+        // Set up sender with balance on the default chain
         let sender_secret = [1u8; 32];
         let sender = Transaction::derive_address_from_public_key(
             &SigningKey::from_bytes(&sender_secret)
@@ -1713,28 +1741,28 @@ mod tests {
                 .to_bytes(),
         );
         let receiver = [2u8; 20];
-        blockchain_11567
+        blockchain_default
             .set_balance(sender, 1000 + MIN_FEE)
             .unwrap();
 
-        // Create transaction signed for chain 11567
+        // Create transaction signed for the default chain
         let tx = Transaction::new(sender, receiver, 100, MIN_FEE, 0)
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign(&sender_secret);
 
-        // Transaction is accepted on chain 11567
+        // Transaction is accepted on the default chain
         let block_header = BlockHeader::new(
-            vec![genesis_hash_11567],
+            vec![genesis_hash_default],
             1,
             StreamType::StreamA,
             4,
             1_000_000_000,
         );
         let block = with_work(
-            &blockchain_11567,
+            &blockchain_default,
             Block::new(block_header, vec![tx.clone()]),
         );
-        assert!(futures::executor::block_on(blockchain_11567.add_block_unchecked(block)).is_ok());
+        assert!(futures::executor::block_on(blockchain_default.add_block_unchecked(block)).is_ok());
 
         // Now try to replay the same transaction on a different chain (e.g., chain 1337)
         // Note: We can't easily create a blockchain with a different chain_id using Blockchain::new()
@@ -1742,10 +1770,10 @@ mod tests {
         // which checks tx.chain_id against self.chain_id.
 
         // For this test, we verify that the transaction has chain_id set
-        assert_eq!(tx.chain_id, Some(11567));
+        assert_eq!(tx.chain_id, Some(crate::types::DEFAULT_CHAIN_ID));
 
         // The key protection is that if this tx were submitted to a chain with chain_id 1337,
-        // it would be rejected because tx.chain_id (11567) != blockchain.chain_id (1337)
+        // it would be rejected because tx.chain_id (DEFAULT_CHAIN_ID) != blockchain.chain_id (1337)
     }
 
     // ============================================================================
@@ -2114,7 +2142,7 @@ mod tests {
             data: Vec<u8>,
         ) -> Transaction {
             Transaction::with_data(address_of(secret), to, value, FEE, nonce, data, 200_000)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
                 .sign(secret)
         }
 
@@ -2176,8 +2204,29 @@ mod tests {
             }
         }
 
+        /// What a 21,000-gas transfer paying `FEE` is charged (roadmap 1.7): 21,000
+        /// gas at `FEE` over its gas limit, rounded down.
+        const TRANSFER_CHARGE: u128 = FEE / 21_000 * 21_000;
+
+        /// What applied transactions were charged, from their receipts, and the
+        /// coinbase share and burned part of those charges.
+        fn paid(chain: &Blockchain, txs: &[&Transaction]) -> (u128, u128, u128) {
+            let (mut charged, mut share, mut burned) = (0, 0, 0);
+            for tx in txs {
+                let receipt = chain.get_tx_receipt(&tx.hash).unwrap();
+                let charge = receipt.effective_gas_price * u128::from(receipt.gas_used);
+                let (s, b) =
+                    crate::mining::split_transaction_fee(charge, BASE_FEE, receipt.gas_used);
+                charged += charge;
+                share += s;
+                burned += b;
+            }
+            (charged, share, burned)
+        }
+
         fn reward_and_split() -> (u128, u128, u128) {
-            let (share, burned) = crate::mining::split_transaction_fee(FEE, BASE_FEE, 21_000);
+            let (share, burned) =
+                crate::mining::split_transaction_fee(TRANSFER_CHARGE, BASE_FEE, 21_000);
             let reward = crate::mining::get_block_reward(1, StreamType::StreamA);
             (reward, share, burned)
         }
@@ -2201,7 +2250,7 @@ mod tests {
             ];
             let bad = Transaction::new(bob, RECEIVER, 10, FEE, 0)
                 .with_execute_at_block(100)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
                 .sign(&BOB);
             let watched = [alice, bob, RECEIVER, COINBASE];
             let before = snapshot(&chain, &watched);
@@ -2250,7 +2299,10 @@ mod tests {
             let (block, result) = add(&mut chain, good.clone());
             result.unwrap();
             let (reward, share, burned) = reward_and_split();
-            assert_eq!(chain.get_balance(alice), 10 * FEE - 600 - 3 * FEE);
+            assert_eq!(
+                chain.get_balance(alice),
+                10 * FEE - 600 - 3 * TRANSFER_CHARGE
+            );
             assert_eq!(chain.get_nonce(alice), 3);
             assert_eq!(chain.get_balance(RECEIVER), 600);
             assert_eq!(chain.get_balance(bob), FEE + 50);
@@ -2319,7 +2371,10 @@ mod tests {
 
             let (reward, share, burned) = reward_and_split();
             assert!(chain.has_block_hash(&block.hash));
-            assert_eq!(chain.get_balance(alice), 10 * FEE - 300 - 2 * FEE);
+            assert_eq!(
+                chain.get_balance(alice),
+                10 * FEE - 300 - 2 * TRANSFER_CHARGE
+            );
             assert_eq!(chain.get_nonce(alice), 2);
             assert_eq!(chain.get_balance(bob), FEE + 50);
             assert_eq!(chain.get_nonce(bob), 0);
@@ -2403,7 +2458,10 @@ mod tests {
                 assert!(block_on(chain.add_block_for_sync(z.clone())).unwrap());
                 assert!(chain.is_block_applied(&x.hash) && chain.is_block_applied(&y.hash));
                 assert_eq!(chain.get_nonce(alice), 2);
-                assert_eq!(chain.get_balance(alice), 10 * FEE - 300 - 2 * FEE);
+                assert_eq!(
+                    chain.get_balance(alice),
+                    10 * FEE - 300 - 2 * TRANSFER_CHARGE
+                );
                 assert_eq!(chain.get_balance(RECEIVER), 300);
                 assert_eq!(
                     chain.get_balance(COINBASE),
@@ -2510,9 +2568,9 @@ mod tests {
                     [alice, RECEIVER, OTHER, COINBASE].map(|a| chain.get_balance(a)),
                     chain.get_nonce(alice),
                     chain.get_total_fees_burned(),
-                    // The EVM's BLOCKHASH ring: the applied blocks, not every block
-                    // ever applied, so a switch leaves no trace in it.
-                    chain.evm_executor().unwrap().block_hashes(),
+                    // What BLOCKHASH answers in the newest block: read from the DAG,
+                    // so the order blocks arrived in leaves no trace in it.
+                    chain.latest_evm_block_env().unwrap().block_hashes.to_vec(),
                 ));
                 dirs.push(dir);
             }
@@ -2520,11 +2578,7 @@ mod tests {
             assert_eq!(results[0].0[1], 0);
             assert_eq!(results[0].0[2], 200);
             assert_eq!(results[0].1, 1);
-            let ring: Vec<Hash> = results[0].3.iter().map(|(_, h)| Hash(*h)).collect();
-            assert_eq!(
-                ring,
-                vec![genesis.hash, b1.hash, b2.hash, a1.hash, merge.hash]
-            );
+            assert!(!results[0].3.is_empty());
         }
 
         /// D3b-3 through the peer path, with consensus difficulty: a branch with more
@@ -2759,10 +2813,9 @@ mod tests {
         }
 
         /// D3b-4: a node that stopped after storing a block and before applying it
-        /// applies it in `resume`, which also fills the EVM's BLOCKHASH ring (it is
-        /// empty after a restart).
+        /// applies it in `resume`.
         #[test]
-        fn test_resume_applies_stored_blocks_and_fills_the_ring() {
+        fn test_resume_applies_stored_blocks() {
             let dir = tempfile::tempdir().unwrap();
             let genesis = genesis_block();
             let alice = address_of(&ALICE);
@@ -2784,16 +2837,11 @@ mod tests {
             chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
             chain.set_allow_classical_signatures(true);
             assert_eq!(chain.applied_blocks(), &[genesis.hash, a1.hash]);
-            assert!(chain.evm_executor().unwrap().block_hashes().is_empty());
 
             block_on(chain.resume()).unwrap();
             assert_eq!(chain.applied_blocks(), &[genesis.hash, a1.hash, a2.hash]);
             assert_eq!(chain.get_balance(RECEIVER), 100);
             assert_eq!(chain.get_latest_block().unwrap().hash, a2.hash);
-            assert_eq!(
-                chain.evm_executor().unwrap().block_hashes(),
-                vec![(0, genesis.hash.0), (1, a1.hash.0), (2, a2.hash.0)]
-            );
         }
 
         /// D3b-3: after a restart the node holds the same applied order and index,
@@ -2927,7 +2975,10 @@ mod tests {
             assert!(!receipt.success);
             assert!(receipt.gas_used > 21_000);
             assert!(receipt.logs.is_empty());
-            assert_eq!(chain.get_balance(alice), balance_before - FEE);
+            // Charged for the gas used, not the whole fee.
+            let (charged, _, _) = paid(&chain, &[&call]);
+            assert!(charged < FEE);
+            assert_eq!(chain.get_balance(alice), balance_before - charged);
             assert_eq!(chain.get_nonce(alice), 2);
             assert_eq!(chain.get_balance(contract), 0);
             assert_eq!(slot_0(&chain, contract), None);
@@ -2961,7 +3012,7 @@ mod tests {
 
             // Enough gas to start the call, not enough to read and write the slot.
             let call = Transaction::with_data(alice, counter, 0, FEE, 1, vec![0u8; 4], 21_500)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
                 .sign(&ALICE);
             let block2 = block_on_top(block1.hash, 2, vec![call.clone()]);
             block_on(chain.add_block_unchecked(block2)).unwrap();
@@ -2969,9 +3020,235 @@ mod tests {
             let receipt = chain.get_tx_receipt(&call.hash).unwrap();
             assert!(!receipt.success);
             assert_eq!(receipt.gas_used, 21_500);
-            assert_eq!(chain.get_balance(alice), balance_before - FEE);
+            // All its gas was used: charged the fee, less the rounding of fee per gas.
+            assert_eq!(
+                chain.get_balance(alice),
+                balance_before - FEE / 21_500 * 21_500
+            );
             assert_eq!(chain.get_nonce(alice), 2);
             assert_eq!(slot_0(&chain, counter), None);
+        }
+
+        /// Creation code that deploys `runtime` of any length: CODECOPY the runtime,
+        /// which follows these 11 bytes, to memory 0 and RETURN it.
+        fn deploy_code(runtime: &[u8]) -> Vec<u8> {
+            let n = runtime.len() as u8;
+            let mut code = vec![0x60, n, 0x80, 0x60, 11, 0x60, 0x00, 0x39, 0x60, 0x00, 0xf3];
+            code.extend_from_slice(runtime);
+            code
+        }
+
+        /// Runtime code: store the block context in slots 0 to 8. BASEFEE, COINBASE,
+        /// PREVRANDAO, BLOCKHASH of 1, 3, 0 and 4, NUMBER, TIMESTAMP; then STOP.
+        const BLOCK_CONTEXT: [u8; 45] = [
+            0x48, 0x60, 0x00, 0x55, // BASEFEE -> 0
+            0x41, 0x60, 0x01, 0x55, // COINBASE -> 1
+            0x44, 0x60, 0x02, 0x55, // PREVRANDAO -> 2
+            0x60, 0x01, 0x40, 0x60, 0x03, 0x55, // BLOCKHASH(1) -> 3
+            0x60, 0x03, 0x40, 0x60, 0x04, 0x55, // BLOCKHASH(3) -> 4
+            0x60, 0x00, 0x40, 0x60, 0x05, 0x55, // BLOCKHASH(0) -> 5
+            0x60, 0x04, 0x40, 0x60, 0x06, 0x55, // BLOCKHASH(4) -> 6
+            0x43, 0x60, 0x07, 0x55, // NUMBER -> 7
+            0x42, 0x60, 0x08, 0x55, // TIMESTAMP -> 8
+            0x00, // STOP
+        ];
+
+        fn slot(chain: &Blockchain, contract: Address, index: u8) -> [u8; 32] {
+            let key: [u8; 32] = word(index).try_into().unwrap();
+            let value = chain
+                .evm_executor()
+                .unwrap()
+                .get_contract_storage(contract, &key)
+                .unwrap_or_default();
+            let mut out = [0u8; 32];
+            out[32 - value.len()..].copy_from_slice(&value);
+            out
+        }
+
+        fn u128_word(value: u128) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            out[16..].copy_from_slice(&value.to_be_bytes());
+            out
+        }
+
+        /// Roadmap 1.7: BASEFEE, COINBASE, PREVRANDAO, NUMBER, TIMESTAMP and BLOCKHASH
+        /// read the executing block's header and its selected-parent chain. The call
+        /// runs in a block numbered 4 whose selected parent is numbered 1 and whose
+        /// other parent is numbered 3, so the selected chain has no block numbered 2
+        /// or 3: BLOCKHASH(3) is zero. BLOCKHASH of the block's own number is zero.
+        #[test]
+        fn test_evm_block_context_matches_the_header() {
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let contract = chain
+                .evm_executor()
+                .unwrap()
+                .generate_contract_address(alice, 0);
+
+            let deploy =
+                evm_transaction(&ALICE, Address::zero(), 0, 0, deploy_code(&BLOCK_CONTEXT));
+            let heavy = block_with_work(vec![genesis.hash], 1, 1_000, vec![deploy]);
+            let a1 = block_with_work(vec![genesis.hash], 1, 1, vec![]);
+            let a2 = block_with_work(vec![a1.hash], 2, 1, vec![]);
+            let a3 = block_with_work(vec![a2.hash], 3, 1, vec![]);
+            // Calldata routes it to the EVM; a transaction without data is a transfer.
+            let call = evm_transaction(&ALICE, contract, 0, 1, vec![0u8; 4]);
+            let merge = block_with_work(vec![a3.hash, heavy.hash], 4, 10, vec![call.clone()]);
+            for block in [&heavy, &a1, &a2, &a3, &merge] {
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
+            }
+            assert_eq!(chain.dag().selected_parent(&merge.hash), Some(heavy.hash));
+            assert!(chain.get_tx_receipt(&call.hash).unwrap().success);
+
+            let mut coinbase = [0u8; 32];
+            coinbase[12..].copy_from_slice(&COINBASE.0);
+            assert_eq!(slot(&chain, contract, 0), u128_word(BASE_FEE));
+            assert_eq!(slot(&chain, contract, 1), coinbase);
+            assert_eq!(
+                slot(&chain, contract, 2),
+                crate::evm::prevrandao_for(&heavy.hash)
+            );
+            assert_eq!(slot(&chain, contract, 3), heavy.hash.0);
+            assert_eq!(slot(&chain, contract, 4), [0u8; 32]);
+            assert_eq!(slot(&chain, contract, 5), genesis.hash.0);
+            assert_eq!(slot(&chain, contract, 6), [0u8; 32]);
+            assert_eq!(slot(&chain, contract, 7), u128_word(4));
+            assert_eq!(
+                slot(&chain, contract, 8),
+                u128_word(u128::from(merge.header.timestamp))
+            );
+        }
+
+        /// Roadmap 1.7: the payer is charged gas used times the effective gas price,
+        /// not the whole fee. The base-fee part of each charge is burned and the tip
+        /// split 50/50 with the coinbase (D2). A legacy transaction's price is its fee
+        /// over its gas limit; an EIP-1559 one pays the base fee plus its priority fee,
+        /// capped by its max fee per gas.
+        #[test]
+        fn test_sender_pays_only_for_gas_used() {
+            const TIP: u128 = 10;
+            const PRICE: u128 = BASE_FEE + TIP;
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let (alice, bob) = (address_of(&ALICE), address_of(&BOB));
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            chain.set_balance(bob, 10 * FEE).unwrap();
+
+            let deploy = Transaction::with_data(
+                alice,
+                Address::zero(),
+                0,
+                PRICE * 200_000,
+                0,
+                creation_code(&COUNTER),
+                200_000,
+            )
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign(&ALICE);
+            // A transfer that declares 50,000 gas is charged for 21,000.
+            let mut send = Transaction::new(alice, RECEIVER, 100, PRICE * 50_000, 1);
+            send.gas_limit = 50_000;
+            let send = send
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign(&ALICE);
+            // Its fee allows 3x the base fee per gas; it pays base fee plus 4.
+            let mut eip1559 = Transaction::new(bob, RECEIVER, 50, 3 * BASE_FEE * 21_000, 0);
+            eip1559.max_fee_per_gas = Some(2 * BASE_FEE);
+            eip1559.max_priority_fee_per_gas = Some(4);
+            let eip1559 = eip1559
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign(&BOB);
+
+            let block = block_on_top(
+                genesis.hash,
+                1,
+                vec![deploy.clone(), send.clone(), eip1559.clone()],
+            );
+            block_on(chain.add_block_unchecked(block)).unwrap();
+
+            let deploy_receipt = chain.get_tx_receipt(&deploy.hash).unwrap();
+            assert!(deploy_receipt.success);
+            let deploy_gas = deploy_receipt.gas_used;
+            assert!(deploy_gas > 21_000 && deploy_gas < 200_000);
+            assert_eq!(deploy_receipt.effective_gas_price, PRICE);
+            let send_receipt = chain.get_tx_receipt(&send.hash).unwrap();
+            assert_eq!(
+                (send_receipt.gas_used, send_receipt.effective_gas_price),
+                (21_000, PRICE)
+            );
+            let eip1559_receipt = chain.get_tx_receipt(&eip1559.hash).unwrap();
+            assert_eq!(
+                (
+                    eip1559_receipt.gas_used,
+                    eip1559_receipt.effective_gas_price
+                ),
+                (21_000, BASE_FEE + 4)
+            );
+
+            let charges = [
+                (PRICE * u128::from(deploy_gas), deploy_gas),
+                (PRICE * 21_000, 21_000),
+                ((BASE_FEE + 4) * 21_000, 21_000),
+            ];
+            assert_eq!(
+                chain.get_balance(alice),
+                10 * FEE - charges[0].0 - charges[1].0 - 100
+            );
+            assert_eq!(chain.get_balance(bob), 10 * FEE - charges[2].0 - 50);
+            let (mut share, mut burned) = (0, 0);
+            for (charged, gas) in charges {
+                let (s, b) = crate::mining::split_transaction_fee(charged, BASE_FEE, gas);
+                share += s;
+                burned += b;
+            }
+            assert_eq!(
+                share,
+                (TIP * u128::from(deploy_gas) + TIP * 21_000 + 4 * 21_000) / 2
+            );
+            let reward = crate::mining::get_block_reward(1, StreamType::StreamA);
+            assert_eq!(chain.get_balance(COINBASE), reward + share);
+            assert_eq!(chain.get_total_fees_burned(), burned);
+            assert_eq!(share + burned, charges.iter().map(|c| c.0).sum::<u128>());
+        }
+
+        /// Roadmap 1.7: eth_getTransactionReceipt reports gasUsed and
+        /// effectiveGasPrice as Ethereum does: their product is the fee paid.
+        #[test]
+        fn test_receipt_reports_effective_gas_price() {
+            const PRICE: u128 = BASE_FEE + 10;
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let mut send = Transaction::new(alice, RECEIVER, 100, PRICE * 30_000, 0);
+            send.gas_limit = 30_000;
+            let send = send
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign(&ALICE);
+            let block = block_on_top(genesis.hash, 1, vec![send.clone()]);
+            block_on(chain.add_block_unchecked(block)).unwrap();
+
+            let server =
+                crate::rpc::RpcServer::without_auth(Arc::new(tokio::sync::RwLock::new(chain)));
+            let request = crate::rpc::JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                method: "eth_getTransactionReceipt".to_string(),
+                params: Some(serde_json::json!([format!("0x{}", hex::encode(send.hash))])),
+                id: Some(serde_json::json!(1)),
+            };
+            let response = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(server.handle_request(request, None, None));
+            let receipt = response.result.expect("receipt");
+            assert_eq!(receipt["gasUsed"], format!("0x{:x}", 21_000));
+            assert_eq!(receipt["effectiveGasPrice"], format!("0x{:x}", PRICE));
         }
 
         /// Native transfers and EVM calls in one block see each other's writes:
@@ -3009,11 +3286,13 @@ mod tests {
             }
             assert_eq!(slot_0(&chain, counter), Some(word(2)));
             assert_eq!(chain.get_balance(counter), 7);
-            assert_eq!(chain.get_balance(carol), 10 * FEE - 7 - FEE - 5 - FEE);
+            let (carol_paid, _, _) = paid(&chain, &[&txs[2], &txs[4]]);
+            assert_eq!(chain.get_balance(carol), 10 * FEE - 7 - 5 - carol_paid);
             assert_eq!(chain.get_nonce(carol), 2);
             assert_eq!(chain.get_balance(RECEIVER), 5);
             assert_eq!(chain.get_nonce(alice), 3);
-            assert_eq!(chain.get_balance(alice), 100 * FEE - 10 * FEE - 3 * FEE);
+            let (alice_paid, _, _) = paid(&chain, &[&txs[0], &txs[1], &txs[3]]);
+            assert_eq!(chain.get_balance(alice), 100 * FEE - 10 * FEE - alice_paid);
         }
 
         /// Undoing a block from its record restores the state from before it and
@@ -3123,19 +3402,13 @@ mod tests {
                 snapshot(&miner_node, &watched),
                 snapshot(&peer_node, &watched)
             );
-            let (reward, share, burned) = reward_and_split();
+            let reward = crate::mining::get_block_reward(1, StreamType::StreamA);
             for chain in [&miner_node, &peer_node] {
-                assert_eq!(chain.get_balance(alice), 100 * FEE - 100 - 3 * FEE);
+                let (charged, share, burned) = paid(chain, &txs.iter().collect::<Vec<_>>());
+                assert_eq!(chain.get_balance(alice), 100 * FEE - 100 - charged);
                 assert_eq!(chain.get_balance(RECEIVER), 100);
-                // The two contract transactions declare 200,000 gas, so a larger part
-                // of their fee is the base fee, which is burned.
-                let (contract_share, contract_burned) =
-                    crate::mining::split_transaction_fee(FEE, BASE_FEE, 200_000);
-                assert_eq!(
-                    chain.get_balance(COINBASE),
-                    reward + share + 2 * contract_share
-                );
-                assert_eq!(chain.get_total_fees_burned(), burned + 2 * contract_burned);
+                assert_eq!(chain.get_balance(COINBASE), reward + share);
+                assert_eq!(chain.get_total_fees_burned(), burned);
                 assert_eq!(slot_0(chain, counter), Some(word(1)));
                 assert_eq!(
                     chain.get_block_undo(&block.hash),
@@ -3194,7 +3467,7 @@ mod tests {
         fn sponsored(secret: &[u8; 32], sponsor: Address) -> Transaction {
             Transaction::new(address_of(secret), RECEIVER, 100, FEE, 0)
                 .with_sponsor(sponsor)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
         }
 
         /// A sponsor's daily cap counts what earlier transactions of the same block
@@ -3227,15 +3500,23 @@ mod tests {
             // Each one alone is within the cap.
             for tx in [&first, &second] {
                 let _guard = OverlayGuard::begin(&chain.block_overlay);
-                assert!(block_on(chain.execute_transaction_in_block(tx, &block)).unwrap());
+                assert!(block_on(chain.execute_transaction_in_block(tx, &block))
+                    .unwrap()
+                    .is_some());
             }
 
             // In one block the second would pass the cap, so it is skipped: only the
             // first fee is charged and Bob's nonce does not move.
             let guard = OverlayGuard::begin(&chain.block_overlay);
-            assert!(block_on(chain.execute_transaction_in_block(&first, &block)).unwrap());
-            assert!(!block_on(chain.execute_transaction_in_block(&second, &block)).unwrap());
-            assert_eq!(chain.get_balance(sponsor), 9 * FEE);
+            assert!(block_on(chain.execute_transaction_in_block(&first, &block))
+                .unwrap()
+                .is_some());
+            assert!(
+                block_on(chain.execute_transaction_in_block(&second, &block))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(chain.get_balance(sponsor), 10 * FEE - TRANSFER_CHARGE);
             assert_eq!(chain.get_nonce(address_of(&BOB)), 0);
             drop(guard);
             assert_eq!(chain.get_balance(sponsor), 10 * FEE);
@@ -3252,14 +3533,16 @@ mod tests {
             // the block is committed and accepted, and undoing the block takes it off.
             let block = block_on_top(genesis.hash, 1, vec![first.clone()]);
             let guard = OverlayGuard::begin(&chain.block_overlay);
-            assert!(block_on(chain.execute_transaction_in_block(&first, &block)).unwrap());
+            assert!(block_on(chain.execute_transaction_in_block(&first, &block))
+                .unwrap()
+                .is_some());
             let (undo, effects) =
                 block_on(chain.commit_block_state(&block, guard.finish())).unwrap();
             assert_eq!(spent(&chain), 0);
             chain.apply_block_effects(&block, effects);
-            assert_eq!(spent(&chain), FEE);
-            assert_eq!(chain.get_balance(sponsor), 9 * FEE);
-            assert_eq!(undo.sponsor_spends, vec![(sponsor, FEE)]);
+            assert_eq!(spent(&chain), TRANSFER_CHARGE);
+            assert_eq!(chain.get_balance(sponsor), 10 * FEE - TRANSFER_CHARGE);
+            assert_eq!(undo.sponsor_spends, vec![(sponsor, TRANSFER_CHARGE)]);
 
             block_on(chain.revert_block_state(&block.hash, &undo, true)).unwrap();
             assert_eq!(spent(&chain), 0);
@@ -3277,7 +3560,7 @@ mod tests {
                 commitment.0.to_vec(),
                 21_000,
             )
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign(secret)
         }
 

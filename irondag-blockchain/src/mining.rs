@@ -67,18 +67,36 @@ pub fn get_block_reward(block_height: u64, stream: StreamType) -> u128 {
     base_reward >> era
 }
 
+/// Gas price a transaction pays per unit of gas it uses (L-5).
+///
+/// `tx.fee` is the most the sender pays, so the price is at most `tx.fee / gas_limit`.
+/// A transaction with EIP-1559 fields pays at most `max_fee_per_gas`, and at most the
+/// base fee plus `max_priority_fee_per_gas`. Consensus requires `tx.fee` to cover the
+/// base fee for the whole gas limit and `max_fee_per_gas` to be at least the base
+/// fee, so the price is never below the base fee.
+pub fn effective_gas_price(tx: &Transaction, base_fee_per_gas: u128) -> u128 {
+    let cap = tx.fee / u128::from(tx.gas_limit.max(1));
+    match tx.max_fee_per_gas {
+        Some(max_fee) => {
+            let priced = base_fee_per_gas.saturating_add(tx.max_priority_fee_per_gas.unwrap_or(0));
+            cap.min(max_fee).min(priced)
+        }
+        None => cap,
+    }
+}
+
 /// Split a transaction's charged fee between the block's coinbase and burning (D2).
 ///
-/// Only `tx.fee`, which the sender actually paid, is split. The base-fee part (base fee
-/// per gas times the gas limit, capped at the fee) is burned; the remaining tip is split
-/// 50/50 between the coinbase and burning. Returns `(coinbase_share, burned)`, which
-/// always sum to `fee`, so fees never mint new coins.
-pub fn split_transaction_fee(fee: u128, base_fee_per_gas: u128, gas_limit: u64) -> (u128, u128) {
+/// `charged` is what the sender paid: gas used times the effective gas price. The
+/// base-fee part (base fee per gas times the gas used, capped at the charge) is burned;
+/// the remaining tip is split 50/50 between the coinbase and burning. Returns
+/// `(coinbase_share, burned)`, which always sum to `charged`, so fees never mint coins.
+pub fn split_transaction_fee(charged: u128, base_fee_per_gas: u128, gas_used: u64) -> (u128, u128) {
     let base = base_fee_per_gas
-        .saturating_mul(u128::from(gas_limit))
-        .min(fee);
-    let coinbase_share = (fee - base) / 2;
-    (coinbase_share, fee - coinbase_share)
+        .saturating_mul(u128::from(gas_used))
+        .min(charged);
+    let coinbase_share = (charged - base) / 2;
+    (coinbase_share, charged - coinbase_share)
 }
 
 /// Maximum transactions per block for each stream
@@ -3650,7 +3668,9 @@ mod block_processor_tests {
         let mut tx = Transaction::new(account.address(), RECEIVER, 1_000, FEE, nonce);
         tx.max_fee_per_gas = Some(1_000_000_000);
         tx.max_priority_fee_per_gas = Some(1_000_000_000);
-        tx.with_chain_id(11567).sign_pq(account).unwrap()
+        tx.with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(account)
+            .unwrap()
     }
 
     /// What a stream loop does when it takes the whole Stream A pool for a block.
@@ -3950,7 +3970,10 @@ mod block_processor_tests {
             .with_execute_at_block(100);
         locked.max_fee_per_gas = Some(1_000_000_000);
         locked.max_priority_fee_per_gas = Some(1_000_000_000);
-        let locked = locked.with_chain_id(11567).sign_pq(&locked_sender).unwrap();
+        let locked = locked
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(&locked_sender)
+            .unwrap();
 
         let manager = single_stream_manager(&blockchain);
         for tx in [&tx_1, &tx_2] {

@@ -1284,7 +1284,7 @@ mod tests {
         tx_wrong_chain.chain_id = Some(1338); // Different chain_id in tx field
         tx_wrong_chain.hash = tx_wrong_chain.calculate_hash();
 
-        // The signature was computed with chain_id 11567
+        // The signature was computed with chain_id 1337
         // Verification should fail because the derived address won't match
         let result = tx_wrong_chain.verify_signature(1);
         assert!(result.is_ok(), "verify_signature should return Ok");
@@ -1511,7 +1511,7 @@ mod tests {
         let victim = [0x11u8; 20];
         let attacker_key = PqAccount::new_dilithium3();
         let forged = Transaction::new(victim, [0x22u8; 20], 1_000, 21_000, 0)
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign_pq(&attacker_key)
             .expect("signing works");
 
@@ -1529,7 +1529,7 @@ mod tests {
             PqAccount::new_sphincsplus().expect("SLH-DSA keygen"),
         ] {
             let tx = Transaction::new(owner.address(), [0x22u8; 20], 1_000, 21_000, 0)
-                .with_chain_id(11567)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
                 .sign_pq(&owner)
                 .expect("signing works");
             assert_eq!(tx.verify_signature_for_consensus(1, false), Ok(true));
@@ -1543,7 +1543,7 @@ mod tests {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&secret_key);
         let from = derive_eth_address(signing_key.verifying_key().as_bytes());
         let tx = Transaction::new(from, [0x22u8; 20], 1_000, 21_000, 0)
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign(&secret_key);
 
         assert_eq!(
