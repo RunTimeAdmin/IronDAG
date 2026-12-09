@@ -10,6 +10,12 @@ on:
       - 'Dockerfile'
       - 'irondag-blockchain/**'
 
+# A newer push to the same pull request cancels its older run. Runs on main
+# and tags each get their own group, so they never queue behind or cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}/node
