@@ -181,8 +181,10 @@ pub struct BlockEnv {
     pub prevrandao: [u8; 32],
     /// BLOCKHASH answers: the (number, hash) of each block on the executing block's
     /// selected-parent chain within `BLOCKHASH_WINDOW` numbers below `number`.
-    /// A number with no block on that chain answers zero. Shared, since every
-    /// transaction of a block gets a copy of the environment.
+    /// A number with no block on that chain answers zero. Newest first, so the
+    /// numbers strictly decrease (each block's number is its highest parent's plus
+    /// one); `block_hash` binary-searches on that. Shared, since every transaction
+    /// of a block gets a copy of the environment.
     pub block_hashes: Arc<Vec<(u64, [u8; 32])>>,
 }
 
@@ -201,10 +203,10 @@ impl BlockEnv {
         if n >= self.number || self.number - n > BLOCKHASH_WINDOW {
             return [0u8; 32];
         }
+        // Newest first: an entry numbered above n sorts before it.
         self.block_hashes
-            .iter()
-            .find(|(number, _)| *number == n)
-            .map_or([0u8; 32], |(_, hash)| *hash)
+            .binary_search_by(|(number, _)| n.cmp(number))
+            .map_or([0u8; 32], |i| self.block_hashes[i].1)
     }
 }
 
@@ -1236,7 +1238,7 @@ mod tests {
     /// the block's own number or later, and anything older than the window.
     #[test]
     fn test_blockhash_window_and_gaps() {
-        let hashes: Vec<(u64, [u8; 32])> = [0u64, 1, 2, 5]
+        let hashes: Vec<(u64, [u8; 32])> = [5u64, 2, 1, 0]
             .iter()
             .map(|&n| (n, [n as u8 + 1; 32]))
             .collect();
@@ -1256,6 +1258,33 @@ mod tests {
         };
         assert_eq!(far.block_hash(2), [3u8; 32]); // 256 below: in the window
         assert_eq!(far.block_hash(1), [0u8; 32]); // 257 below: out of it
+    }
+
+    /// The binary search answers what a scan of the list answers, for every number
+    /// in and around the window, on a newest-first list with gaps.
+    #[test]
+    fn test_blockhash_search_matches_a_scan() {
+        let number = 1_000u64;
+        let hashes: Vec<(u64, [u8; 32])> = (number - BLOCKHASH_WINDOW..number)
+            .rev()
+            .filter(|n| n % 7 != 3)
+            .map(|n| (n, keccak256(&n.to_le_bytes()).0))
+            .collect();
+        let env = BlockEnv {
+            block_hashes: Arc::new(hashes.clone()),
+            ..BlockEnv::at(number, 0)
+        };
+        for n in number - BLOCKHASH_WINDOW - 5..number + 5 {
+            let scanned = if n >= number || number - n > BLOCKHASH_WINDOW {
+                [0u8; 32]
+            } else {
+                hashes
+                    .iter()
+                    .find(|(m, _)| *m == n)
+                    .map_or([0u8; 32], |(_, h)| *h)
+            };
+            assert_eq!(env.block_hash(n), scanned, "BLOCKHASH({n})");
+        }
     }
 
     /// PREVRANDAO is keccak256 of a domain tag and the selected parent's hash.

@@ -3680,10 +3680,12 @@ impl Blockchain {
             }
             chain
         });
-        let block_hashes = chain
+        let block_hashes: Vec<(u64, [u8; 32])> = chain
             .iter()
             .filter_map(|hash| Some((self.block_number_of(hash)?, hash.0)))
             .collect();
+        // BlockEnv::block_hash binary-searches on newest first.
+        debug_assert!(block_hashes.windows(2).all(|w| w[0].0 > w[1].0));
         crate::evm::BlockEnv {
             number: header.block_number,
             timestamp: header.timestamp,
