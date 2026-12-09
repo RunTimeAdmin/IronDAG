@@ -1,6 +1,28 @@
 # D3c Fork 3 build: k-cluster blue set
 
-Status: proposal for review, 2026-12-07. No code changed. Main at `65696ff`.
+Status: **built** on branch `fork3/kcluster` (2026-12-09), on main `89f7e68`. It goes live at the next genesis restart, with the rest of era 3. The proposal below is kept as written on 2026-12-07 (main `65696ff`); section 0 says what was built and where it differs.
+
+## 0. As built (2026-12-09)
+
+PRs 1 and 2 of section 6 landed earlier: the tip set and the `max_parents` rename, the shadow tool's depth output and two readings (`docs/fork2-shadow/`). One DAG (section 3.1) landed as roadmap 2.1b (PR 120), with `CanonicalDag` held inside `GhostDAG`. This change is PR 3.
+
+Decided on 2026-12-09:
+1. **Red by depth** (section 3.4) with D = 200 (`KCLUSTER_DEPTH`).
+2. **k = 16** (`KCLUSTER_K`) from the two readings. The 24-hour 3-node run is still open; k is one constant and can change before the restart.
+3. **No `consensus_version`, ALPN or DB-version bump** (section 3.7). D-1 (PR 134) already gives era 3 its own chain ID, genesis, data-dir stamp and handshake capability, so era-2 blocks, data and peers are refused without them.
+4. **Binary `Hash`/`Address` encoding** (section 5): its own PR, same restart.
+
+What changed in the code:
+- `consensus::kcluster::KCluster` is the DAG's storage: header fields, classification, child counts and the tip set. `CanonicalDag` wraps one, so colour, blue work, score, order and tips come from one copy. `KCluster::classify` classifies a would-be block without adding it; `CanonicalDag::work_for` uses it, so the header check and the miner's `expected_cumulative_work` give blue work.
+- Red by depth: a candidate is red if its check would read a block more than D heights below the selected parent (a chain block or a blue it compares). Every ancestor walk then stays within D, since `is_ancestor` walks only down to the height it looks for. With `UNBOUNDED_DEPTH` the shadow tool measures as before.
+- The execution order takes each merge set by score then hash, from the stored classification (the walk the classifier used), instead of by work then hash.
+- `Transition` gains `red`: the applied blocks their merging chain block made red. `follow_transition` passes each block's colour to `apply_block`, and `credit_coinbase` pays a red block nothing and burns its coinbase share of fees.
+- Each block stores its blue and red counts along the selected chain. `GhostDAG`'s blue and red counts now cover the best tip's past; `CanonicalDag::is_blue` answers in the best tip's view (a block not yet in that past counts as blue until it is merged).
+- The miner's log says "reward if blue".
+
+Tests: a reference classifier written from the definition (explicit past and anticone sets, Kaspa's k + 1 merge-set cap) agrees on 120 random DAGs with k 0 to 6; red by depth on both sides of the bound; counts and tip removal; transitions carry colours through random arrival orders and switches, and `resync` gives the same reds; k + 2 parallel blocks at k = 16 make one red; on a chain, the red block's transaction applies, its miner gets nothing, its fee share is burned and its work is left out.
+
+Not done here: the reorg-pays-once test at the chain level (the transition test covers recolouring; undo already restores the coinbase and burned totals), and persisting the classification (it is rebuilt from stored blocks at start, cheap at testnet size).
 
 The rules of Fork 3 were decided in `docs/D3C_FORK_CHOICE_REVIEW.md` section 6 (PR 73): red blocks' transactions are applied, red blocks mint nothing, only blue work counts, classification is GHOSTDAG's full two-condition check, and a `consensus_version` header field defaults to 1. This document does not reopen those. It decides how to build them: where the classification lives, how a block's colour reaches the payout, how the check stays bounded, how k gets chosen, and the order of the PRs.
 

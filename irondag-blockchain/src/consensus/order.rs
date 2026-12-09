@@ -7,18 +7,21 @@
 //!   work, then highest score, then oldest timestamp, then lowest hash.
 //! - Its merge set is the blocks in its past that are neither its selected parent
 //!   nor in its selected parent's past.
+//! - Each merge-set block is blue or red by GHOSTDAG's k-cluster rule (Fork 3,
+//!   `kcluster`, k = `KCLUSTER_K`, depth bound `KCLUSTER_DEPTH`). The selected
+//!   parent is blue, and a block's colour is fixed by the chain block that merges
+//!   it.
 //! - Its own work is its difficulty times its stream's weight (`own_work`). Its
-//!   work is its selected parent's work, plus the own work of every block in its
-//!   merge set, plus its own (Fork 1, `cumulative_work`). Every block counts until
-//!   there is a k-cluster rule (Fork 3), so a block's work is the total own work of
-//!   the block and its whole past, each block counted once. Its score is the
-//!   highest parent score plus one. `GhostDAG` holds the node's one
-//!   `CanonicalDag` and answers from it.
-//! - The order of a block is the order of its selected parent, then its merge set
-//!   sorted by work and then hash, then the block itself. A block's work is its
-//!   selected parent's work, the most among its parents, plus at least 1, so a
-//!   child always has more work than each of its parents and that sort puts
-//!   parents first.
+//!   work is its selected parent's work, plus the own work of the blue blocks in
+//!   its merge set, plus its own (blue work). Its score is the highest parent
+//!   score plus one. A block's work is its selected parent's work, the most among
+//!   its parents, plus at least 1, so a child always has more work than each of
+//!   its parents. `GhostDAG` holds the node's one `CanonicalDag` and answers from
+//!   it.
+//! - The order of a block is the order of its selected parent, then its merge set,
+//!   blue and red together, sorted by score and then hash, then the block itself.
+//!   Score rises along every parent edge, so that sort puts parents first. It is
+//!   the order the classification takes the merge set in.
 //! - The order of the DAG is the order of its best tip, the tip ranked first by the
 //!   same fork choice.
 //!
@@ -28,8 +31,10 @@
 //!
 //! The node applies state in this order (D3b-3). `AppliedOrder` is the order its
 //! state was built in, and `CanonicalDag::transition` says which blocks to undo and
-//! apply to reach the best tip's order when blocks arrive.
+//! apply to reach the best tip's order when blocks arrive, and which of those are
+//! red: a red block's transactions apply, but it mints nothing.
 
+use super::kcluster::{KCluster, KCLUSTER_DEPTH, KCLUSTER_K};
 use crate::blockchain::Block;
 use crate::types::{Hash, StreamType};
 use std::cmp::Reverse;
@@ -103,8 +108,8 @@ impl DagNode {
 /// first), hash (lower first).
 pub(crate) type ForkChoiceKey = (u128, u64, Reverse<u64>, Reverse<Hash>);
 
-/// A set of blocks with their work and score, as the work rule reads it.
-/// `CanonicalDag` is one; the trait keeps the rule apart from its storage.
+/// A set of blocks with their work and score, as the merge bounds read it.
+/// `CanonicalDag` is one; the trait keeps the walk apart from its storage.
 pub(crate) trait WorkSet {
     /// The fork-choice key of a block in the set, `None` for a block outside it.
     fn fork_choice_key(&self, hash: &Hash) -> Option<ForkChoiceKey>;
@@ -195,55 +200,39 @@ fn merge_set_within<S: WorkSet>(
     Ok(Some((sp_key, merge_set)))
 }
 
-/// The work of a block with this header over the blocks of `set` (Fork 1): its
-/// selected parent's work, plus the own work of every block in its merge set,
-/// plus its own. With no parent in the set, its own work. The selected parent's
-/// work already holds its whole past, and the merge set is the rest of the
-/// block's past, so each block in the past counts once.
-///
-/// The one implementation of the work rule: `CanonicalDag::insert` and
-/// `CanonicalDag::work_for` call it.
-///
-/// Cost: one merge set walk (`merge_set_within`) with no bounds. The accept path
-/// checks the merge bounds before a block gets here, so for an accepted block the
-/// walk covers at most `MERGE_SET_LIMIT` merged blocks and the part of the
-/// selected parent's past within `MERGE_DEPTH` scores of it. A block with one
-/// parent takes one step. Rebuilding from stored blocks (`CanonicalDag::new`)
-/// runs it once per block, and every stored block passed the bounds when it was
-/// accepted.
-pub(crate) fn cumulative_work<S: WorkSet>(set: &S, node: &DagNode) -> u128 {
-    let own = node.own_work();
-    let Some((sp_key, merge_set)) = merge_set_within(set, &node.parents, u64::MAX, usize::MAX)
-        .expect("without bounds the walk cannot fail")
-    else {
-        return own;
-    };
-    let merged: u128 = merge_set
-        .iter()
-        .filter_map(|hash| set.node(hash))
-        .map(DagNode::own_work)
-        .sum();
-    sp_key.0 + merged + own
+/// A set of blocks with their colour, blue work and score.
+#[derive(Debug, Clone)]
+pub struct CanonicalDag {
+    /// Every block's header fields and classification, and the tip set.
+    cluster: KCluster,
 }
 
-/// A set of blocks with their cumulative work and score.
-#[derive(Debug, Clone, Default)]
-pub struct CanonicalDag {
-    nodes: HashMap<Hash, DagNode>,
-    work: HashMap<Hash, u128>,
-    score: HashMap<Hash, u64>,
-    /// How many blocks in the set name each block as a parent.
-    child_count: HashMap<Hash, usize>,
-    /// Blocks that no block in the set names as a parent.
-    tips: HashSet<Hash>,
+impl Default for CanonicalDag {
+    fn default() -> Self {
+        Self::empty(KCLUSTER_K, KCLUSTER_DEPTH)
+    }
 }
 
 impl CanonicalDag {
+    /// An empty set classifying with `k` and the depth bound `depth`. Consensus
+    /// uses `default`; other values are for tests and measurement.
+    pub fn empty(k: usize, depth: u64) -> Self {
+        Self {
+            cluster: KCluster::new(k, depth),
+        }
+    }
+
     /// Build from blocks given in any order.
     pub fn new(nodes: impl IntoIterator<Item = (Hash, DagNode)>) -> Self {
-        let pending: HashMap<Hash, DagNode> = nodes.into_iter().collect();
+        let mut dag = Self::default();
+        dag.extend(nodes);
+        dag
+    }
 
-        // Insert parents first (Kahn's algorithm over parents inside the set).
+    /// Add blocks given in any order, parents first (Kahn's algorithm over parents
+    /// inside the given blocks and the set).
+    pub fn extend(&mut self, nodes: impl IntoIterator<Item = (Hash, DagNode)>) {
+        let pending: HashMap<Hash, DagNode> = nodes.into_iter().collect();
         let mut children: HashMap<Hash, Vec<Hash>> = HashMap::new();
         let mut waiting: HashMap<Hash, usize> = HashMap::new();
         for (hash, node) in &pending {
@@ -259,9 +248,8 @@ impl CanonicalDag {
             .filter(|(_, n)| **n == 0)
             .map(|(h, _)| *h)
             .collect();
-        let mut dag = Self::default();
         while let Some(hash) = ready.pop_front() {
-            dag.insert(hash, pending[&hash].clone());
+            self.insert(hash, pending[&hash].clone());
             for child in children.get(&hash).into_iter().flatten() {
                 let n = waiting.get_mut(child).expect("child is in the set");
                 *n -= 1;
@@ -270,90 +258,68 @@ impl CanonicalDag {
                 }
             }
         }
-        dag
     }
 
-    /// Add a block. Its parents that will ever be in the set must already be in it:
-    /// a parent added after its child would not count toward the child's work.
+    /// Add a block and classify it. Its parents that will ever be in the set must
+    /// already be in it: a parent added after its child would not count toward the
+    /// child's work or colour.
     pub fn insert(&mut self, hash: Hash, node: DagNode) {
-        if self.nodes.contains_key(&hash) {
-            return;
-        }
-        let parents: Vec<Hash> = self.in_set_parents(&node).copied().collect();
-        let work = cumulative_work(self, &node);
-        let score = parents.iter().map(|p| self.score[p]).max().unwrap_or(0) + 1;
-        for parent in &parents {
-            *self.child_count.entry(*parent).or_default() += 1;
-            self.tips.remove(parent);
-        }
-        self.work.insert(hash, work);
-        self.score.insert(hash, score);
-        self.tips.insert(hash);
-        self.nodes.insert(hash, node);
+        self.cluster.insert(hash, node);
     }
 
     /// Take a tip back out, for a block that was added and then refused. Returns
     /// false, changing nothing, if the block is not a tip.
     pub fn remove_tip(&mut self, hash: &Hash) -> bool {
-        if !self.tips.remove(hash) {
-            return false;
-        }
-        let node = self.nodes.remove(hash).expect("every tip is in the set");
-        self.work.remove(hash);
-        self.score.remove(hash);
-        for parent in node.parents.iter().filter(|p| self.nodes.contains_key(*p)) {
-            let count = self.child_count.get_mut(parent).expect("counted on insert");
-            *count -= 1;
-            if *count == 0 {
-                self.child_count.remove(parent);
-                self.tips.insert(*parent);
-            }
-        }
-        true
+        self.cluster.remove_tip(hash)
     }
 
     /// Whether the block is in the set.
     pub fn contains(&self, hash: &Hash) -> bool {
-        self.nodes.contains_key(hash)
+        self.cluster.contains(hash)
     }
 
     /// Number of blocks in the set.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.cluster.len()
     }
 
     /// Whether the set is empty.
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.cluster.is_empty()
     }
 
-    fn in_set_parents<'a>(&'a self, node: &'a DagNode) -> impl Iterator<Item = &'a Hash> + 'a {
-        node.parents.iter().filter(|p| self.nodes.contains_key(*p))
+    fn in_set_parents<'a>(&'a self, hash: &Hash) -> impl Iterator<Item = &'a Hash> + 'a {
+        self.cluster.parents(hash)
     }
 
-    /// Cumulative work of a block in this set.
+    /// Blue work of a block in this set: its selected parent's, plus the own work
+    /// of its blue merge-set blocks, plus its own.
     pub fn work(&self, hash: &Hash) -> Option<u128> {
-        self.work.get(hash).copied()
+        self.cluster.data(hash).map(|d| d.blue_work)
     }
 
-    /// The work a block with this header would have in this set
-    /// (`cumulative_work`), which is what its header must commit (Fork 1). It
-    /// depends only on the block's past, so blocks that arrive later do not change
-    /// it. `insert` gives the block the same work.
+    /// The blue work a block with this header would have in this set, which is
+    /// what its header must commit (`cumulative_work`). It depends only on the
+    /// block's past, so blocks that arrive later do not change it. `insert` gives
+    /// the block the same work.
+    ///
+    /// Cost: one classification. The accept path checks the merge bounds first,
+    /// so the merge set holds at most `MERGE_SET_LIMIT` blocks, and each check
+    /// reads at most `KCLUSTER_DEPTH` heights below the selected parent.
     pub fn work_for(&self, node: &DagNode) -> u128 {
-        cumulative_work(self, node)
+        self.cluster.classify(node).0.blue_work
     }
 
     /// Score (longest parent path, counting the block) of a block in this set.
     pub fn score(&self, hash: &Hash) -> Option<u64> {
-        self.score.get(hash).copied()
+        self.cluster.data(hash).map(|d| d.height + 1)
     }
 
     fn key(&self, hash: &Hash) -> ForkChoiceKey {
         (
-            self.work.get(hash).copied().unwrap_or(0),
-            self.score.get(hash).copied().unwrap_or(0),
-            Reverse(self.nodes.get(hash).map_or(0, |n| n.timestamp)),
+            self.work(hash).unwrap_or(0),
+            self.score(hash).unwrap_or(0),
+            Reverse(self.cluster.node(hash).map_or(0, |n| n.timestamp)),
             Reverse(*hash),
         )
     }
@@ -361,10 +327,7 @@ impl CanonicalDag {
     /// The parent ranked first by fork choice. `None` for a block with no parent in
     /// the set (genesis, or the oldest retained blocks).
     pub fn selected_parent(&self, hash: &Hash) -> Option<Hash> {
-        let node = self.nodes.get(hash)?;
-        self.in_set_parents(node)
-            .copied()
-            .max_by_key(|p| self.key(p))
+        self.cluster.data(hash)?.selected_parent
     }
 
     /// The block of `parents` in the set ranked first by fork choice: the selected
@@ -374,20 +337,24 @@ impl CanonicalDag {
         parents
             .iter()
             .copied()
-            .filter(|p| self.nodes.contains_key(p))
+            .filter(|p| self.contains(p))
             .max_by_key(|p| self.key(p))
     }
 
     /// The tip (a block no block in the set names as parent) ranked first by fork
     /// choice. `None` for an empty set.
     pub fn best_tip(&self) -> Option<Hash> {
-        self.tips.iter().copied().max_by_key(|h| self.key(h))
+        self.cluster
+            .tips()
+            .iter()
+            .copied()
+            .max_by_key(|h| self.key(h))
     }
 
     /// Up to `max` tips, best first by fork choice. Reads the tip set kept on insert,
     /// so it costs the number of tips, not the number of blocks.
     pub fn ranked_tips(&self, max: usize) -> Vec<Hash> {
-        let mut tips: Vec<Hash> = self.tips.iter().copied().collect();
+        let mut tips: Vec<Hash> = self.cluster.tips().iter().copied().collect();
         tips.sort_by_key(|h| Reverse(self.key(h)));
         tips.truncate(max);
         tips
@@ -398,12 +365,12 @@ impl CanonicalDag {
     /// the tips and reaches each block through a child, always taking the best block
     /// found so far. Taking the first `n` costs about `n` heap steps.
     pub fn ranked(&self) -> impl Iterator<Item = Hash> + '_ {
-        let mut seen: HashSet<Hash> = self.tips.clone();
+        let mut seen: HashSet<Hash> = self.cluster.tips().clone();
         let mut frontier: BinaryHeap<ForkChoiceKey> =
-            self.tips.iter().map(|h| self.key(h)).collect();
+            self.cluster.tips().iter().map(|h| self.key(h)).collect();
         std::iter::from_fn(move || {
             let Reverse(hash) = frontier.pop()?.3;
-            for parent in self.in_set_parents(&self.nodes[&hash]) {
+            for parent in self.in_set_parents(&hash) {
                 if seen.insert(*parent) {
                     frontier.push(self.key(parent));
                 }
@@ -412,25 +379,61 @@ impl CanonicalDag {
         })
     }
 
-    /// Whether a block in the set is blue. Every block is blue until the k-cluster
-    /// rule (Fork 3) colours them.
+    /// Whether a block in the set is blue in the best tip's view: on its selected
+    /// chain, or merged as blue by a block on it. A block not yet in the best tip's
+    /// past has no colour yet and counts as blue until a chain block merges it.
+    ///
+    /// Walks the best tip's selected chain down to the block's height, since no
+    /// chain block below it can merge it.
+    // shortcut: costs the distance from the best tip to the block, so old blocks
+    // walk far; add a chain index by height if an RPC or explorer page calls this
+    // for many old blocks.
     pub fn is_blue(&self, hash: &Hash) -> bool {
-        self.nodes.contains_key(hash)
+        let Some(height) = self.cluster.data(hash).map(|d| d.height) else {
+            return false;
+        };
+        let mut next = self.best_tip();
+        while let Some(chain_block) = next {
+            if chain_block == *hash {
+                return true;
+            }
+            let data = self.cluster.data(&chain_block).expect("on the chain");
+            if data.height < height {
+                break;
+            }
+            if data.mergeset_reds.contains(hash) {
+                return false;
+            }
+            if data.mergeset_blues.contains(hash) {
+                return true;
+            }
+            next = data.selected_parent;
+        }
+        true
     }
 
-    /// Number of blue blocks in the set.
+    /// Number of blue blocks in the best tip's past, counting the tip.
     pub fn blue_count(&self) -> usize {
-        self.nodes.len()
+        self.best_tip()
+            .and_then(|tip| self.cluster.data(&tip))
+            .map_or(0, |d| d.blue_count as usize)
+    }
+
+    /// Number of red blocks in the best tip's past.
+    pub fn red_count(&self) -> usize {
+        self.best_tip()
+            .and_then(|tip| self.cluster.data(&tip))
+            .map_or(0, |d| d.red_count as usize)
     }
 
     /// The blocks of the set, to build it again (`new`).
     pub fn into_nodes(self) -> impl Iterator<Item = (Hash, DagNode)> {
-        self.nodes.into_iter()
+        self.cluster.into_nodes()
     }
 
     /// Selected parents from `tip` back to a block with none, oldest first.
     pub fn selected_chain(&self, tip: &Hash) -> Vec<Hash> {
-        if !self.nodes.contains_key(tip) {
+        if !self.contains(tip) {
             return Vec::new();
         }
         let mut chain = vec![*tip];
@@ -442,37 +445,44 @@ impl CanonicalDag {
     }
 
     /// The canonical order of `tip` and every block in its past: each chain block
-    /// after its merge set, the merge set by work then hash. Empty if `tip` is not
+    /// after its merge set, the merge set by score then hash. Empty if `tip` is not
     /// in the set.
     pub fn order(&self, tip: &Hash) -> Vec<Hash> {
         let mut order = Vec::new();
-        let mut ordered: HashSet<Hash> = HashSet::new();
         for chain_block in self.selected_chain(tip) {
-            // The selected parent's order, which holds the selected parent and all
-            // its past, is already in `ordered`.
-            let merge_set = self.merge_set(&chain_block, |h| ordered.contains(h));
-            for hash in merge_set.into_iter().chain([chain_block]) {
-                ordered.insert(hash);
-                order.push(hash);
-            }
+            order.extend(self.merge_set(&chain_block));
+            order.push(chain_block);
         }
         order
     }
 
-    /// The blocks in the past of `block` for which `is_ordered` is false, by work
-    /// then hash (parents first). `is_ordered` must hold for the whole past of every
-    /// block it holds for, as it does for the order of any block.
-    fn merge_set(&self, block: &Hash, is_ordered: impl Fn(&Hash) -> bool) -> Vec<Hash> {
-        let mut found: HashSet<Hash> = HashSet::new();
-        let mut stack: Vec<Hash> = self.in_set_parents(&self.nodes[block]).copied().collect();
-        while let Some(hash) = stack.pop() {
-            if is_ordered(&hash) || !found.insert(hash) {
-                continue;
-            }
-            stack.extend(self.in_set_parents(&self.nodes[&hash]).copied());
-        }
-        let mut found: Vec<Hash> = found.into_iter().collect();
-        found.sort_by_key(|h| (self.work[h], *h));
+    /// The red blocks in the order of `tip`: those its selected chain merged as red.
+    pub fn reds(&self, tip: &Hash) -> HashSet<Hash> {
+        self.selected_chain(tip)
+            .iter()
+            .flat_map(|h| {
+                self.cluster
+                    .data(h)
+                    .expect("on the chain")
+                    .mergeset_reds
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// The merge set of a block in the set, blue and red, by score then hash
+    /// (parents first): the blocks of its past outside its selected parent and the
+    /// selected parent's past, in the order the classification took them.
+    fn merge_set(&self, block: &Hash) -> Vec<Hash> {
+        let data = self.cluster.data(block).expect("in the set");
+        let mut found: Vec<Hash> = data
+            .mergeset_blues
+            .iter()
+            .skip(1) // the selected parent
+            .chain(&data.mergeset_reds)
+            .copied()
+            .collect();
+        found.sort_by_key(|h| (self.score(h), *h));
         found
     }
 
@@ -496,6 +506,7 @@ impl CanonicalDag {
             return Ok(Transition {
                 undo: Vec::new(),
                 apply: self.order(&target),
+                red: self.reds(&target),
             });
         };
         if target == current {
@@ -539,18 +550,24 @@ impl CanonicalDag {
             .rev()
             .copied()
             .collect();
-        let mut added: HashSet<Hash> = HashSet::new();
+        // Each new chain block's merge set is its past outside its selected
+        // parent's past, which is everything applied up to the fork and added
+        // since, so it is exactly the blocks to apply before it.
         let mut apply = Vec::new();
+        let mut red = HashSet::new();
         for chain_block in new_chain.into_iter().rev() {
-            let merge_set = self.merge_set(&chain_block, |h| {
-                added.contains(h) || applied.position(h).is_some_and(|p| p <= fork_position)
-            });
-            for hash in merge_set.into_iter().chain([chain_block]) {
-                added.insert(hash);
-                apply.push(hash);
-            }
+            apply.extend(self.merge_set(&chain_block));
+            apply.push(chain_block);
+            red.extend(
+                self.cluster
+                    .data(&chain_block)
+                    .expect("on the chain")
+                    .mergeset_reds
+                    .iter()
+                    .copied(),
+            );
         }
-        Ok(Transition { undo, apply })
+        Ok(Transition { undo, apply, red })
     }
 
     /// What to undo and apply so that `applied` becomes the order of the best tip,
@@ -559,16 +576,30 @@ impl CanonicalDag {
     /// at startup. It compares against the whole canonical order, so it costs time
     /// linear in the DAG; `transition` is the normal path. No limit on the undo.
     pub fn resync(&self, applied: &AppliedOrder) -> Transition {
-        let target = self.canonical_order();
+        let Some(tip) = self.best_tip() else {
+            return Transition {
+                undo: applied.as_slice().iter().rev().copied().collect(),
+                ..Transition::default()
+            };
+        };
+        let target = self.order(&tip);
         let common = applied
             .as_slice()
             .iter()
             .zip(&target)
             .take_while(|(a, b)| a == b)
             .count();
+        let apply = target[common..].to_vec();
+        let applying: HashSet<&Hash> = apply.iter().collect();
+        let red = self
+            .reds(&tip)
+            .into_iter()
+            .filter(|h| applying.contains(h))
+            .collect();
         Transition {
             undo: applied.as_slice()[common..].iter().rev().copied().collect(),
-            apply: target[common..].to_vec(),
+            apply,
+            red,
         }
     }
 
@@ -613,7 +644,7 @@ impl CanonicalDag {
         let mut ranked: Vec<Hash> = candidates
             .iter()
             .copied()
-            .filter(|c| self.nodes.contains_key(c))
+            .filter(|c| self.contains(c))
             .collect();
         ranked.sort_by_key(|c| Reverse(self.key(c)));
         ranked.dedup();
@@ -633,11 +664,11 @@ impl CanonicalDag {
 
 impl WorkSet for CanonicalDag {
     fn fork_choice_key(&self, hash: &Hash) -> Option<ForkChoiceKey> {
-        self.nodes.contains_key(hash).then(|| self.key(hash))
+        self.contains(hash).then(|| self.key(hash))
     }
 
     fn node(&self, hash: &Hash) -> Option<&DagNode> {
-        self.nodes.get(hash)
+        self.cluster.node(hash)
     }
 }
 
@@ -702,6 +733,9 @@ pub struct Transition {
     pub undo: Vec<Hash>,
     /// Blocks to apply after the undo, in order.
     pub apply: Vec<Hash>,
+    /// The blocks of `apply` that are red: their transactions apply, but they
+    /// mint nothing (Fork 3).
+    pub red: HashSet<Hash>,
 }
 
 impl Transition {
@@ -780,7 +814,7 @@ impl std::fmt::Display for MergeBoundError {
 mod tests {
     use super::*;
     use crate::blockchain::BlockHeader;
-    use crate::consensus::GhostDAG;
+    use crate::consensus::{kcluster, GhostDAG};
     use crate::types::StreamType;
     use rand::rngs::StdRng;
     use rand::seq::SliceRandom;
@@ -853,7 +887,7 @@ mod tests {
         blocks
             .iter()
             .map(|b| b.hash)
-            .filter(|h| dag.tips.contains(h))
+            .filter(|h| dag.cluster.tips().contains(h))
             .collect()
     }
 
@@ -1077,6 +1111,84 @@ mod tests {
         assert!(switches > 0);
     }
 
+    /// Fork 3: each applied block carries the colour the chain block merging it
+    /// gave it. With a small k, random DAGs in random arrival order make red blocks
+    /// and switches that recolour them; following the transitions ends with the
+    /// colours of a DAG built in one go, and `resync` gives the same.
+    #[test]
+    fn transitions_carry_each_blocks_colour() {
+        let (mut reds, mut recoloured) = (0, 0);
+        for seed in 0..40 {
+            let blocks = random_dag(seed, 50);
+            let mut rng = StdRng::seed_from_u64(seed + 7_000);
+            let mut dag = CanonicalDag::empty(1, kcluster::UNBOUNDED_DEPTH);
+            let mut applied = AppliedOrder::default();
+            let mut colour: HashMap<Hash, bool> = HashMap::new();
+            for block in random_arrival(&blocks, &mut rng) {
+                let (hash, node) = DagNode::of(block);
+                dag.insert(hash, node);
+                let transition = dag.transition(&applied, usize::MAX).unwrap();
+                assert!(transition.red.iter().all(|h| transition.apply.contains(h)));
+                follow(&mut applied, &transition);
+                for h in &transition.apply {
+                    let blue = !transition.red.contains(h);
+                    if colour.insert(*h, blue).is_some_and(|before| before != blue) {
+                        recoloured += 1;
+                    }
+                }
+            }
+            let mut fresh = CanonicalDag::empty(1, kcluster::UNBOUNDED_DEPTH);
+            fresh.extend(blocks.iter().map(DagNode::of));
+            let tip = fresh.best_tip().unwrap();
+            let expected = fresh.reds(&tip);
+            for h in applied.as_slice() {
+                assert_eq!(colour[h], !expected.contains(h), "seed {seed}");
+                assert_eq!(dag.is_blue(h), !expected.contains(h), "seed {seed}");
+            }
+            assert_eq!(fresh.red_count(), expected.len());
+            assert_eq!(
+                fresh.resync(&AppliedOrder::default()).red,
+                expected,
+                "seed {seed}"
+            );
+            reds += expected.len();
+        }
+        assert!(reds > 20 && recoloured > 0, "{reds} {recoloured}");
+    }
+
+    /// Fork 3: k + 2 parallel blocks under the consensus k make one red, which the
+    /// merging block's work leaves out and its transition marks.
+    #[test]
+    fn k_plus_two_parallel_blocks_make_one_red_at_consensus_k() {
+        let k = kcluster::KCLUSTER_K as u64;
+        let g = block(vec![], 0, 1, T0);
+        let parallel: Vec<Block> = (0..k + 2)
+            .map(|i| block(vec![g.hash], 1, 1, T0 + 1 + i))
+            .collect();
+        let mut dag = CanonicalDag::default();
+        let mut applied = AppliedOrder::default();
+        for b in std::iter::once(&g).chain(&parallel) {
+            let (h, n) = DagNode::of(b);
+            dag.insert(h, n);
+            let transition = dag.transition(&applied, 0).unwrap();
+            follow(&mut applied, &transition);
+        }
+        let merge = block(parallel.iter().map(|b| b.hash).collect(), 2, 1, T0 + 100);
+        let (h, n) = DagNode::of(&merge);
+        assert_eq!(
+            dag.work_for(&n),
+            1 + (k + 1) as u128 + 1,
+            "one red left out"
+        );
+        dag.insert(h, n);
+        let transition = dag.transition(&applied, usize::MAX).unwrap();
+        assert_eq!(transition.red.len(), 1);
+        assert_eq!((dag.blue_count(), dag.red_count()), (k as usize + 3, 1));
+        let red = *transition.red.iter().next().unwrap();
+        assert!(!dag.is_blue(&red));
+        assert!(dag.is_blue(&merge.hash) && dag.is_blue(&g.hash));
+    }
+
     /// A transition that stops part way leaves an applied order that is not the
     /// order of any block. `resync` brings it back to the canonical order, from
     /// which `transition` works again.
@@ -1219,7 +1331,7 @@ mod tests {
         assert!(!dag.remove_tip(&a1.hash));
         assert!(dag.transition(&applied, 1).unwrap().is_empty());
         assert_eq!(dag.best_tip(), Some(a2.hash));
-        assert!(dag.tips.contains(&side.hash));
+        assert!(dag.cluster.tips().contains(&side.hash));
     }
 
     /// A block that merges the losing branch keeps the applied order and appends.
@@ -1368,7 +1480,7 @@ mod tests {
                 (
                     dag.work(h).unwrap(),
                     dag.score(h).unwrap(),
-                    Reverse(dag.nodes[h].timestamp),
+                    Reverse(dag.cluster.node(h).unwrap().timestamp),
                     Reverse(*h),
                 )
             };
@@ -1392,12 +1504,20 @@ mod tests {
                     ghostdag.add_block(b).unwrap();
                 }
                 for b in &blocks {
-                    assert!(ghostdag.is_blue(&b.hash), "seed {seed}");
+                    assert_eq!(
+                        ghostdag.is_blue(&b.hash),
+                        dag.is_blue(&b.hash),
+                        "seed {seed}"
+                    );
                     assert_eq!(ghostdag.get_blue_work(&b.hash), dag.work(&b.hash));
                     assert_eq!(ghostdag.get_blue_score(&b.hash), dag.score(&b.hash));
                 }
                 let stats = ghostdag.get_stats();
-                assert_eq!((stats.blue_blocks, stats.red_blocks), (blocks.len(), 0));
+                assert_eq!(
+                    (stats.blue_blocks, stats.red_blocks),
+                    (dag.blue_count(), dag.red_count()),
+                    "seed {seed}"
+                );
 
                 let ordered: Vec<Hash> = ghostdag
                     .get_ordered_blocks()
@@ -1412,14 +1532,16 @@ mod tests {
         }
     }
 
-    /// Fork 1: a block's work is the total own work of the block and its whole
-    /// past, each block counted once however many paths lead to it.
+    /// With k unbounded every block is blue, so a block's blue work is the total
+    /// own work of the block and its whole past (Fork 1's rule), each block counted
+    /// once however many paths lead to it.
     #[test]
     fn work_is_the_total_work_of_the_block_and_its_past() {
         for seed in 0..20 {
             let blocks = random_dag(seed, 40);
             let by_hash: HashMap<Hash, &Block> = blocks.iter().map(|b| (b.hash, b)).collect();
-            let dag = dag_of(&blocks);
+            let mut dag = CanonicalDag::empty(kcluster::UNBOUNDED, kcluster::UNBOUNDED_DEPTH);
+            dag.extend(blocks.iter().map(DagNode::of));
             for b in &blocks {
                 let total: u128 = past_and_self(&by_hash, b.hash)
                     .iter()

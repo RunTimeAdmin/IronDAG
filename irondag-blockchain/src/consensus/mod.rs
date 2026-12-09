@@ -237,20 +237,21 @@ impl GhostDAG {
         self.storage.get_hot_blocks().len()
     }
 
-    /// Get number of blue blocks
+    /// Number of blue blocks in the best tip's past, counting the tip
     pub fn get_blue_block_count(&self) -> usize {
         self.dag.blue_count()
     }
 
-    /// Get number of red blocks
+    /// Number of red blocks in the best tip's past (Fork 3 k-cluster rule)
     pub fn get_red_block_count(&self) -> usize {
-        self.dag.len() - self.dag.blue_count()
+        self.dag.red_count()
     }
 
     /// Get DAG statistics
     ///
     /// Note: block, transaction and size totals come from the hot cache only, for
-    /// performance. Blue and red counts cover the whole DAG.
+    /// performance. Blue and red counts cover the best tip's past; blocks on other
+    /// tips have no colour until a chain block merges them.
     pub fn get_stats(&self) -> DAGStats {
         let hot_blocks = self.storage.get_hot_blocks();
         let total_blocks = hot_blocks.len();
@@ -293,12 +294,12 @@ impl GhostDAG {
         self.storage.get_block(hash)
     }
 
-    /// Check if block is in blue set
+    /// Whether the block is blue in the best tip's view (`CanonicalDag::is_blue`)
     pub fn is_blue(&self, hash: &Hash) -> bool {
         self.dag.is_blue(hash)
     }
 
-    /// Check if block is in red set
+    /// Whether the block is red in the best tip's view
     pub fn is_red(&self, hash: &Hash) -> bool {
         self.dag.contains(hash) && !self.dag.is_blue(hash)
     }

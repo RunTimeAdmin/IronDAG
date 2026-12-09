@@ -738,10 +738,89 @@ mod tests {
         }
     }
 
+    /// Fork 3: k + 1 parallel blocks, merged in two steps, make one red. Its transaction applies, but it
+    /// mints nothing: no reward, and its coinbase share of fees is burned. Every
+    /// other block is paid as before, and the supply adds up.
+    #[test]
+    fn test_red_block_applies_its_transactions_and_mints_nothing() {
+        use crate::blockchain::MIN_BASE_FEE_PER_GAS as BASE_FEE;
+        use crate::consensus::kcluster::KCLUSTER_K;
+        use crate::types::Hash;
+
+        let t0 = chrono::Utc::now().timestamp() as u64 - 10_000;
+        let mut chain = classical_test_chain();
+        let mut genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE);
+        genesis_header.timestamp = t0;
+        let genesis = Block::new(genesis_header, vec![]);
+        futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
+
+        let fee = (BASE_FEE + 10) * 21_000;
+        let (share, burn) = crate::mining::split_transaction_fee(fee, BASE_FEE, 21_000);
+        let add = |chain: &mut Blockchain, parents: Vec<Hash>, n: u64, t: u64, i: u8, txs| {
+            let mut header = BlockHeader::new(parents, n, StreamType::StreamA, 4, BASE_FEE);
+            header.timestamp = t;
+            header.coinbase = Address([100 + i; 20]);
+            let block = with_work(chain, Block::new(header, txs));
+            let hash = block.hash;
+            futures::executor::block_on(chain.add_block_unchecked(block)).unwrap();
+            hash
+        };
+
+        // k + 1 parallel blocks on genesis, each paying one fee from its own sender.
+        // They are merged in two steps (10, then the rest on top), so the first
+        // merging block is in the anticone of the rest too: the last of them sees
+        // k + 1 blues and is the one red.
+        let count = KCLUSTER_K + 1;
+        let mut parallel = Vec::new();
+        for i in 0..count as u8 {
+            let secret = [i + 1; 32];
+            let sender = Transaction::derive_address_from_public_key(
+                &SigningKey::from_bytes(&secret).verifying_key().to_bytes(),
+            );
+            chain.set_balance(sender, fee + 100).unwrap();
+            let tx = signed_transaction(&secret, [9u8; 20], 100, fee, 0);
+            parallel.push(add(&mut chain, vec![genesis.hash], 1, t0 + 10, i, vec![tx]));
+        }
+        // At most 10 parents per block: merge 10, then the rest on top.
+        let m1 = add(&mut chain, parallel[..10].to_vec(), 2, t0 + 20, 50, vec![]);
+        let mut parents = vec![m1];
+        parents.extend(&parallel[10..]);
+        let m2 = add(&mut chain, parents, 3, t0 + 30, 51, vec![]);
+
+        let red: Vec<Hash> = parallel
+            .iter()
+            .copied()
+            .filter(|h| !chain.is_blue_block(h))
+            .collect();
+        assert_eq!(red.len(), 1, "exactly one red");
+        let reward = crate::mining::get_block_reward(1, StreamType::StreamA);
+        for (i, hash) in parallel.iter().enumerate() {
+            let coinbase = Address([100 + i as u8; 20]);
+            let expected = if red.contains(hash) {
+                0
+            } else {
+                reward + share
+            };
+            assert_eq!(chain.get_balance(coinbase), expected, "block {i}");
+        }
+        // Every transaction applied, the red block's too.
+        assert_eq!(chain.get_balance(Address([9u8; 20])), 100 * count as u128);
+        // Burned: each fee's burn, plus the red block's coinbase share.
+        assert_eq!(chain.get_total_fees_burned(), burn * count as u128 + share);
+        // The red block's own work is not in the merging block's work.
+        let with_red = chain
+            .expected_cumulative_work(&[m2], StreamType::StreamA, 4)
+            .unwrap();
+        let all = (count as u128 + 4) * 4;
+        assert_eq!(with_red, all - 4, "one red block's work is left out");
+    }
+
     /// Emission hole (docs/D3C_FORK_CHOICE_REVIEW.md, section 2), closed by the
     /// merge depth bound (D3c). A private branch forked from genesis cannot be merged
     /// once the honest chain is more than `MERGE_DEPTH` ahead, so it pays nothing. A
-    /// branch forked within the depth still merges, and its blocks pay their rewards.
+    /// branch forked within the depth still merges. From Fork 3 a branch forked 20
+    /// blocks back is red (20 honest blocks in its anticone, more than k), so it
+    /// merges but its blocks pay nothing either.
     #[test]
     fn test_old_private_branch_cannot_be_merged() {
         use crate::blockchain::MERGE_DEPTH;
@@ -810,7 +889,7 @@ mod tests {
         }
         assert_eq!(chain.get_balance(attacker), 0);
 
-        // A branch forked 20 blocks back, within the depth, still merges and pays.
+        // A branch forked 20 blocks back, within the depth, still merges.
         let fork = MERGE_DEPTH as usize;
         let mut late_tip = honest_chain[fork];
         for i in 1..=3 {
@@ -825,7 +904,7 @@ mod tests {
             .unwrap();
         }
         assert_eq!(chain.get_balance(late), 0);
-        peer_block(
+        let merge = peer_block(
             &mut chain,
             vec![honest_tip, late_tip],
             merge_number,
@@ -833,9 +912,11 @@ mod tests {
             honest,
         )
         .unwrap();
-        let reward = |n| crate::mining::get_block_reward(n, StreamType::StreamA);
-        let expected: u128 = (MERGE_DEPTH + 1..=MERGE_DEPTH + 3).map(reward).sum();
-        assert_eq!(chain.get_balance(late), expected);
+        // Merged, but red: each late block has the 20 honest blocks after the fork
+        // in its anticone, more than k = 16, so it mints nothing.
+        assert_eq!(chain.ranked_tips(1), vec![merge]);
+        assert!(!chain.is_blue_block(&late_tip));
+        assert_eq!(chain.get_balance(late), 0);
     }
 
     /// SEC-01: the transactions of one block may declare at most MAX_BLOCK_GAS in
@@ -3348,7 +3429,7 @@ mod tests {
             assert!(chain.has_block_hash(&block.hash));
 
             // Apply the block's state again.
-            let overlay = block_on(chain.execute_block(&block)).unwrap();
+            let overlay = block_on(chain.execute_block(&block, true)).unwrap();
             let (_undo, effects) = block_on(chain.commit_block_state(&block, overlay)).unwrap();
             chain.apply_block_effects(&block, effects);
             assert_eq!(snapshot(&chain, &watched), after);
@@ -3585,7 +3666,7 @@ mod tests {
         /// checks pass. Those checks refuse transactions to the closed pool, so the
         /// deposit tests start here to keep the pool's bookkeeping covered.
         fn accept_block(chain: &mut Blockchain, block: &Block) -> crate::blockchain::BlockUndo {
-            let overlay = block_on(chain.execute_block(block)).unwrap();
+            let overlay = block_on(chain.execute_block(block, true)).unwrap();
             let (undo, effects) = block_on(chain.commit_block_state(block, overlay)).unwrap();
             chain.apply_block_effects(block, effects);
             undo
@@ -3630,7 +3711,7 @@ mod tests {
             let block = block_on_top(genesis.hash, 1, vec![pool_deposit(&ALICE, commitment, 0)]);
 
             // Execute and commit, as execute_and_store_block does before GhostDAG.
-            let overlay = block_on(chain.execute_block(&block)).unwrap();
+            let overlay = block_on(chain.execute_block(&block, true)).unwrap();
             let (undo, effects) = block_on(chain.commit_block_state(&block, overlay)).unwrap();
             assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
             drop(effects);

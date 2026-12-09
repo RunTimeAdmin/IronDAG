@@ -18,7 +18,7 @@
 
 ---
 
-IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum transaction signatures. It orders its BlockDAG GhostDAG-style (selected chain by work, with k-cluster blue/red colouring planned for Fork 3), mines it with BraidCore, two proof-of-work streams side by side, and runs a Shanghai-rules EVM with precompiles 0x01 to 0x09.
+IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum transaction signatures. It orders its BlockDAG with GHOSTDAG's k-cluster rule (k = 16; late parallel blocks are red, keep their transactions and mint nothing), mines it with BraidCore, two proof-of-work streams side by side, and runs a Shanghai-rules EVM with precompiles 0x01 to 0x09.
 
 > **Testnet only.** There is no mainnet and no $IDAG to buy, and testnet coins have no value. This is alpha software and has not had an external security audit.
 
@@ -27,7 +27,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 | | |
 |---|---|
 | **Chain ID** | 11568 |
-| **Consensus** | GhostDAG-style ordering (selected chain by work); k-cluster blue/red colouring planned (Fork 3). BlockDAG with parallel block production; fork choice by total work over the whole past (Fork 1) |
+| **Consensus** | GHOSTDAG k-cluster colouring (Fork 3, k = 16): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard) |
 | **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
@@ -53,7 +53,7 @@ The deployment files (nginx site and node compose files) are in [deploy/public-t
 
 ### BraidCore mining
 
-Two independent proof-of-work streams reference each other's blocks as parents, and GhostDAG-style ordering puts them into one history. Every block is blue today; the k-cluster rule that colours late blocks red is planned for Fork 3.
+Two independent proof-of-work streams reference each other's blocks as parents, and GhostDAG-style ordering puts them into one history. From Fork 3 the k-cluster rule colours a block red when more than k = 16 blue blocks were mined in parallel with it. A red block's transactions still apply, but it earns no reward and adds no work, so mining in parallel on purpose does not pay.
 
 | Stream | Algorithm | Target block time | Reward |
 |--------|-----------|-------------------|--------|
@@ -194,7 +194,7 @@ Run `irondagd --help` for the full reference.
 | Stream A mining (Blake3) | ✅ 10 s target |
 | Stream B mining (Argon2d) | ✅ 5 s target; memory-hard, not ASIC-proof (D7) |
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
-| Fork choice | ✅ Fork 1: whole-past work, Stream B weighted, committed in the header. Next: k-cluster blue set and no reward for red blocks (Fork 3) |
+| Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (k = 16, red blocks mint nothing) is in main and goes live at the next genesis restart |
 | EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
 | P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid key exchange (D5-3) and ML-DSA-65 peer authentication (D5-2), no Ed25519 left on the wire (D5-5); peer pinning is open (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet, sponsor-policy registration and server-side key generation disabled |

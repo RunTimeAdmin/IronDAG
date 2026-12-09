@@ -90,12 +90,14 @@ GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
 
 #### Blue Score Calculation
 
-Today a block is blue if any parent is blue, so in practice every block is blue; `consensus::kcluster` holds the k-cluster check planned for Fork 3 and is not used by consensus yet. `--ghostdag-k` (default 4, range 1 to 64) caps the parents a miner names; it is not the k-cluster parameter.
+Fork 3: `CanonicalDag` classifies every block with `consensus::kcluster` (k = `KCLUSTER_K` = 16, depth bound `KCLUSTER_DEPTH` = 200). A block's selected parent is its parent with the most blue work. Its merge set (its past outside the selected parent's past) is taken by score then hash, and each block in it is blue only if at most k blues are in its anticone and no blue in that anticone already has k. A candidate whose check would read more than 200 heights below the selected parent is red, which bounds the cost per block. `--ghostdag-k` (default 4, range 1 to 64) caps the parents a miner names; it is not the k-cluster parameter.
 
 ```
-Blue Score = max(blue scores of blue parents) + 1
-Blue Work  = max(blue work of blue parents) + max(difficulty, 1)
+Score     = max(parent scores) + 1
+Blue Work = blue work of the selected parent + own work of the blue merge-set blocks + own work
 ```
+
+A red block keeps its place in the execution order and its transactions apply, but it earns no reward and its coinbase share of fees is burned (`Blockchain::credit_coinbase`). Its colour is fixed by the chain block that merges it, and `Transition::red` carries it to execution, so a reorg that recolours a block undoes and reapplies it with the new colour.
 
 Fork choice ranks by blue work (cumulative proof of work), then blue score, timestamp and hash. Tips offered to miners and the block ordering use it, so a longer branch of easy blocks loses to a shorter branch with more work. State is still applied as blocks arrive, so switching which state a node holds needs design item D3 (see [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md), D8).
 
@@ -106,7 +108,7 @@ Fork choice ranks by blue work (cumulative proof of work), then blue score, time
 - `get_blue_set()` - Get blue (selected) blocks
 - `get_blue_score(hash)` - Get blue score for a block
 - `get_blue_work(hash)` - Get cumulative work for a block
-- `is_blue(hash)` - Check if block is in blue set
+- `is_blue(hash)` - Whether the block is blue in the best tip's view
 - `get_tips()` - Current DAG tips, most work first
 
 #### Canonical Order (`src/consensus/order.rs`)

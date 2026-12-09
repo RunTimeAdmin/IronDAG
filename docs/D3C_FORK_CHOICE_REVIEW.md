@@ -151,7 +151,7 @@ B and E are not recommended. Revisit E only if K is shown to drift in practice.
 
 Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 1"). Left for Fork 3: the k-cluster blue set and no reward for red blocks. `MAX_REORG_UNDO` and difficulty adjustment are unchanged.
 
-**Fork 3 design (2026-12-06, not started).** Called Fork 2 until 2026-12-08, when the Argon2d genesis restart (testnet13) took that name. Option D, with these parts decided:
+**Fork 3 design (2026-12-06; built 2026-12-09, see `docs/D3C_FORK2_BUILD.md` section 0).** Called Fork 2 until 2026-12-08, when the Argon2d genesis restart (testnet13) took that name. Option D, with these parts decided. As built, the `consensus_version` field below was dropped: D-1's network era (chain ID, genesis, data-dir stamp, handshake capability) already keeps era-2 blocks, data and peers out.
 
 - **Red blocks are applied and mint nothing.**
   - A red block keeps its place in the order and its transactions execute as they do today.
@@ -234,7 +234,7 @@ An external design review of Fork 3 (Manus AI, 2026-12-06) was checked against t
 2. Should the weight follow cost or reward share? Both streams emit 5 IDAG/s, which matches cost only if miners split spending evenly.
 3. Merge depth bound and merge set limit: decided, 200 block numbers and 100 blocks. The depth rule is stricter than `MAX_PARENT_AGE` (100,000), which is left in place but no longer binds.
 4. Pruning: with `blue_work` in the header, how does a node validate it for blocks near the retained-window edge? Answered for now (Fork 1 step 2): there is no edge. `CanonicalDag` never drops a block. `red_blocks_to_prune` has selected nothing since D3b-3, a restart rebuilds the set from every stored block, every accept path requires all of a block's parents, and snapshot restore is refused. The set therefore holds the whole past of every block it is asked about, and the header work is validated for every block. GhostDAG's retained window plays no part in the check (its own totals count pruned blocks as zero, so they are not compared with the header). Still open: a design that prunes blocks or syncs from a snapshot needs a rule for a block whose past is not held, for example trusting the committed work at or below a validated pruning point, as Kaspa does. No such rule exists yet, and none should be added without a decision.
-5. Fork 3 cost bound: can the anticone check stop at `score(SP) - MERGE_DEPTH`?
+5. Fork 3 cost bound: can the anticone check stop at `score(SP) - MERGE_DEPTH`? Settled by rule (2026-12-09): red by depth. A candidate whose check would read below `score(SP) - KCLUSTER_DEPTH` (200) is red, so the check is bounded by construction rather than by proof. The deepest check measured on the testnet is 26.
    - The merge bounds limit the blocks the new block's walk reaches, but not older blue blocks in its selected parent's past.
    - Example: a block merged by a chain block just below SP only had to be within `MERGE_DEPTH` of that chain block's selected parent, so it can sit just under the floor and still be in a candidate's anticone.
    - Either prove a floor that is enough, or keep a reachability index as Kaspa does.
