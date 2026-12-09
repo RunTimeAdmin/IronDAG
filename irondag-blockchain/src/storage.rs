@@ -2653,7 +2653,8 @@ mod tests {
             {
                 let db = this_era_dir(&path);
                 db.insert(b"block:old", b"some chain data").unwrap();
-                db.insert(STORAGE_FORMAT_KEY, &format.to_le_bytes()).unwrap();
+                db.insert(STORAGE_FORMAT_KEY, &format.to_le_bytes())
+                    .unwrap();
                 db.flush().unwrap();
             }
             match Database::open(&path) {
@@ -2707,7 +2708,10 @@ mod tests {
         Database::open(&path).expect("reopens once stamped");
 
         let refused: [(&str, Option<Vec<u8>>); 3] = [
-            ("undecodable", Some(b"0x-hex encoded block from format 1".to_vec())),
+            (
+                "undecodable",
+                Some(b"0x-hex encoded block from format 1".to_vec()),
+            ),
             ("other hash", Some(bincode::serialize(&other).unwrap())),
             ("no block", None),
         ];
