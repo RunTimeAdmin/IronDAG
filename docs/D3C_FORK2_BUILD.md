@@ -1,6 +1,6 @@
 # D3c Fork 3 build: k-cluster blue set
 
-Status: **live.** Built in PR 138 (2026-12-09), on main `89f7e68`; running on the public testnet since the era-3 genesis restart at 06:17 UTC on 2026-12-09 (image testnet14, main `4cf8dca`), with the rest of era 3. The proposal below is kept as written on 2026-12-07 (main `65696ff`); section 0 says what was built and where it differs.
+Status: **live.** Built in PR 138 (2026-12-09), on main `89f7e68`; running on the public testnet since the era-3 genesis restart at 06:17 UTC on 2026-12-09 (image testnet14, main `4cf8dca`), with the rest of era 3. k = 16 is provisional: it went live before step 3 below (the 24-hour 3-node run and a shadow reading on Argon2d-era data), which is still open. The proposal below is kept as written on 2026-12-07 (main `65696ff`); section 0 says what was built and where it differs.
 
 ## 0. As built (2026-12-09)
 
@@ -8,7 +8,7 @@ PRs 1 and 2 of section 6 landed earlier: the tip set and the `max_parents` renam
 
 Decided on 2026-12-09:
 1. **Red by depth** (section 3.4) with D = 200 (`KCLUSTER_DEPTH`).
-2. **k = 16** (`KCLUSTER_K`) from the two readings. The 24-hour 3-node run is still open; k is one constant and can change before the restart.
+2. **k = 16** (`KCLUSTER_K`) from the two readings. The 24-hour 3-node run is still open; k is one constant, and if the run calls for another value it changes at a planned genesis restart.
 3. **No `consensus_version`, ALPN or DB-version bump** (section 3.7). D-1 (PR 134) already gives era 3 its own chain ID, genesis, data-dir stamp and handshake capability, so era-2 blocks, data and peers are refused without them.
 4. **Binary `Hash`/`Address` encoding** (section 5): its own PR, same restart.
 
