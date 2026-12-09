@@ -1,6 +1,6 @@
 name: irondag-testnet
 
-# IronDAG public testnet node B, always on. Image irondag-node:testnet13, main 51d7663 (Fork 2 restart: Argon2d Stream B, weight 1,000,000, One DAG, PRs 117-126).
+# IronDAG public testnet node B, always on. Image irondag-node:testnet14, main 4cf8dca (era 3 genesis restart: Fork 3 k-cluster, SQIsign accounts, binary encoding; chain ID 11568).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 # .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
@@ -8,7 +8,7 @@ name: irondag-testnet
 
 services:
   node:
-    image: irondag-node:testnet13
+    image: irondag-node:testnet14
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0
@@ -22,7 +22,7 @@ services:
     volumes: ["data:/app/data"]
     command: ["--port", "30480", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0", "--data-dir", "data",
               "--miner-address", "2222222222222222222222222222222222222222", "--advertise", "${IRONDAG_ADVERTISE:?set in .env}", "--peer", "${IRONDAG_PEER:?set in .env}",
-              "--genesis-hash", "0x47c45a624ce30739fd189c80c4e3e4e5aa8d355d103bda8020acd4fb20420c71"]
+              "--genesis-hash", "0xdfb3c28cb4d4c62bf62643688936136f14499bbe2c98227395d5796cb0991f97"]
     logging:
       driver: json-file
       options: { max-size: "50m", max-file: "3" }
