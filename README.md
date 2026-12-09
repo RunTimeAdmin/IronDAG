@@ -260,6 +260,18 @@ $IDAG has a hard cap of 10,000,000,000 in code. The planned split is 70% mining 
 
 ---
 
+## How this code is written
+
+Most of IronDAG's code and documentation is written with an AI coding assistant, Claude Code (Anthropic), working under the maintainer's direction. Of the 202 non-merge commits on `main` up to 9 December 2026, 192 carry a `Co-Authored-By: Claude ...` trailer naming the model that helped. Every AI-assisted commit keeps that trailer.
+
+What that means for anyone relying on the code:
+
+- **One maintainer.** One person chooses each change and merges every pull request. A second maintainer is a roadmap item (4.6) and not in place yet.
+- **Tests, not trust.** AI-written code can be wrong in confident ways. The rule for consensus, cryptography and networking changes is a test that pins the new behaviour, and CI runs formatting, clippy and the test suite on every pull request.
+- **No outside audit yet.** Treat the node as unaudited testnet software (see Status). Report problems as described in [SECURITY.md](SECURITY.md).
+
+---
+
 ## Contributing and contact
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
