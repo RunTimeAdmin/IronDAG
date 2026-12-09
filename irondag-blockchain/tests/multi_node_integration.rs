@@ -136,6 +136,23 @@ impl TestNode {
         self.mining_manager().stop_mining().await;
     }
 
+    /// Wait until the node counts at least `min_peers` connected peers
+    pub async fn wait_for_peers(&self, min_peers: usize, timeout_secs: u64) -> Result<(), String> {
+        let result = timeout(Duration::from_secs(timeout_secs), async {
+            while self.peer_count() < min_peers {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        result.map_err(|_| {
+            format!(
+                "Timeout waiting for {} peers (current: {})",
+                min_peers,
+                self.peer_count()
+            )
+        })
+    }
+
     /// Wait for the node to reach a specific block height
     pub async fn wait_for_height(
         &self,
@@ -514,14 +531,20 @@ async fn test_restarted_peer_reconnects_past_stale_connection() {
 
 /// Test 2: Block Propagation Across Network
 ///
-/// Start 3 connected nodes
-/// Mine a block on node1
-/// Verify block appears on node2 and node3 within timeout
-/// Verify all nodes have same block height
+/// Start 3 nodes linked node1 <-> node2 <-> node3
+/// Mine a few blocks on node1 once both links are up
+/// Verify node2 and node3 reach node1's height (the test never links node1 to node3)
+///
+/// The test waits on conditions with deadlines, not fixed sleeps: under a loaded
+/// machine (the full suite at idle priority) a fixed 10 s window was sometimes too
+/// short and node3 was still at height 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_block_propagation_three_nodes() {
-    // Create 3 nodes with mining enabled on node1 only (spaced by 10)
-    let node1 = TestNode::new(1, 50201, 51201, true)
+    // node1 is the only miner. It is created with mining off and started below, once
+    // both links are up, so every block it mines has somewhere to go. With mining on
+    // here, Node::start would mine before the links exist, and start_mining would
+    // add a second mining loop to the first.
+    let node1 = TestNode::new(1, 50201, 51201, false)
         .await
         .expect("Failed to create node1");
     let node2 = TestNode::new(2, 50211, 51211, false)
@@ -546,34 +569,48 @@ async fn test_block_propagation_three_nodes() {
         .await
         .expect("Failed to connect node2 to node3");
 
-    // Wait for connections to establish
-    sleep(Duration::from_secs(2)).await;
+    // Each side has to count the link, not only the dialler.
+    node1
+        .wait_for_peers(1, 30)
+        .await
+        .expect("node1 did not see node2");
+    node2
+        .wait_for_peers(2, 30)
+        .await
+        .expect("node2 did not see both node1 and node3");
+    node3
+        .wait_for_peers(1, 30)
+        .await
+        .expect("node3 did not see node2");
 
-    // Start mining on node1
     node1.start_mining().await;
-
-    // Wait for at least 3 blocks to be mined and propagated
-    sleep(Duration::from_secs(10)).await;
-
-    // Stop mining
+    node1
+        .wait_for_height(3, 120)
+        .await
+        .expect("node1 did not mine 3 blocks");
     node1.stop_mining().await;
 
-    // Get heights
-    let height1 = node1.block_height().await;
-    let height2 = node2.block_height().await;
-    let height3 = node3.block_height().await;
+    // A block still being mined when mining stops can land after this read; the
+    // others then end above `target`, which the checks allow.
+    let target = node1.block_height().await;
+    let started = std::time::Instant::now();
+    node2
+        .wait_for_height(target, 60)
+        .await
+        .expect("node2 did not receive node1's blocks");
+    node3
+        .wait_for_height(target, 60)
+        .await
+        .expect("node3 did not receive node1's blocks");
 
     println!(
-        "Block heights: node1={}, node2={}, node3={}",
-        height1, height2, height3
+        "Block heights: node1={}, node2={}, node3={} (target {} reached in {:?})",
+        node1.block_height().await,
+        node2.block_height().await,
+        node3.block_height().await,
+        target,
+        started.elapsed()
     );
-
-    // All nodes should have some blocks (at least genesis + some mined blocks)
-    assert!(height1 >= 2, "Node1 should have at least 2 blocks");
-
-    // Node2 and node3 should have received some blocks (may not be fully synced due to timing)
-    assert!(height2 > 0, "Node2 should have received some blocks");
-    assert!(height3 > 0, "Node3 should have received some blocks");
 
     // Clean up
     let _ = node1.shutdown().await;
