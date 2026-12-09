@@ -3147,17 +3147,21 @@ mod tests {
                 creation_code(&COUNTER),
                 200_000,
             )
-            .with_chain_id(11567)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign(&ALICE);
             // A transfer that declares 50,000 gas is charged for 21,000.
             let mut send = Transaction::new(alice, RECEIVER, 100, PRICE * 50_000, 1);
             send.gas_limit = 50_000;
-            let send = send.with_chain_id(11567).sign(&ALICE);
+            let send = send
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign(&ALICE);
             // Its fee allows 3x the base fee per gas; it pays base fee plus 4.
             let mut eip1559 = Transaction::new(bob, RECEIVER, 50, 3 * BASE_FEE * 21_000, 0);
             eip1559.max_fee_per_gas = Some(2 * BASE_FEE);
             eip1559.max_priority_fee_per_gas = Some(4);
-            let eip1559 = eip1559.with_chain_id(11567).sign(&BOB);
+            let eip1559 = eip1559
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign(&BOB);
 
             let block = block_on_top(
                 genesis.hash,
@@ -3223,7 +3227,9 @@ mod tests {
             chain.set_balance(alice, 10 * FEE).unwrap();
             let mut send = Transaction::new(alice, RECEIVER, 100, PRICE * 30_000, 0);
             send.gas_limit = 30_000;
-            let send = send.with_chain_id(11567).sign(&ALICE);
+            let send = send
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign(&ALICE);
             let block = block_on_top(genesis.hash, 1, vec![send.clone()]);
             block_on(chain.add_block_unchecked(block)).unwrap();
 
