@@ -252,8 +252,13 @@ static STREAM_B_POOL: std::sync::OnceLock<StreamBPool> = std::sync::OnceLock::ne
 
 /// The process-wide Stream B pool, started with default settings on first use.
 pub fn stream_b_pool() -> &'static StreamBPool {
+    start_stream_b_pool(None)
+}
+
+/// The pool, started with `workers` (or the default size) if it is not running yet.
+fn start_stream_b_pool(workers: Option<usize>) -> &'static StreamBPool {
     STREAM_B_POOL.get_or_init(|| {
-        let size = stream_b_pool_size(STREAM_B_MEMORY_BUDGET, STREAM_B_BUFFER_BYTES);
+        let size = stream_b_pool_size(workers, STREAM_B_MEMORY_BUDGET, STREAM_B_BUFFER_BYTES);
         match StreamBPool::start(size) {
             Ok(pool) => pool,
             Err(e) => panic!("cannot start the Stream B hash pool: {e}"),
@@ -261,9 +266,14 @@ pub fn stream_b_pool() -> &'static StreamBPool {
     })
 }
 
+/// Most workers `--stream-b-workers` may ask for: what the memory budget holds.
+pub const MAX_STREAM_B_WORKERS: usize = STREAM_B_MEMORY_BUDGET / STREAM_B_BUFFER_BYTES;
+
 /// Start the Stream B pool at node startup, so its buffers are allocated before
-/// the node takes work and a failure stops the node at once.
-pub fn init_stream_b_pool() -> Result<StreamBPoolStats, String> {
+/// the node takes work and a failure stops the node at once. Every worker holds
+/// its 64 MiB buffer for the life of the process (N-8); `workers` (the
+/// `--stream-b-workers` setting) bounds that, and `None` gives one per CPU.
+pub fn init_stream_b_pool(workers: Option<usize>) -> Result<StreamBPoolStats, String> {
     let budget_fits = STREAM_B_BUFFER_BYTES <= STREAM_B_MEMORY_BUDGET;
     if !budget_fits {
         return Err(format!(
@@ -271,15 +281,36 @@ pub fn init_stream_b_pool() -> Result<StreamBPoolStats, String> {
              {STREAM_B_MEMORY_BUDGET}-byte budget"
         ));
     }
-    Ok(stream_b_pool().stats())
+    if let Some(n) = workers {
+        if !(1..=MAX_STREAM_B_WORKERS).contains(&n) {
+            return Err(format!(
+                "--stream-b-workers must be 1 to {MAX_STREAM_B_WORKERS}, got {n}"
+            ));
+        }
+    }
+    let pool = start_stream_b_pool(workers);
+    // The pool is per process: a second node in the same process shares the first's.
+    if let Some(n) = workers {
+        if pool.size() != n {
+            warn!(
+                "Stream B pool already running with {} workers; --stream-b-workers {} ignored",
+                pool.size(),
+                n
+            );
+        }
+    }
+    Ok(pool.stats())
 }
 
-/// One worker per CPU, but no more than the memory budget holds, and at least one.
-fn stream_b_pool_size(budget: usize, buffer: usize) -> usize {
-    let cpus = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(1);
-    cpus.min(budget / buffer.max(1)).max(1)
+/// `requested` workers if set, else one per CPU; never more than the memory budget
+/// holds, and at least one.
+fn stream_b_pool_size(requested: Option<usize>, budget: usize, buffer: usize) -> usize {
+    let wanted = requested.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+    });
+    wanted.min(budget / buffer.max(1)).max(1)
 }
 
 impl StreamBPool {
@@ -1423,6 +1454,26 @@ mod tests {
         }
         assert_eq!(stream_b_buffers_allocated(), pool.size());
         assert!(pool.size() * STREAM_B_BUFFER_BYTES <= STREAM_B_MEMORY_BUDGET);
+    }
+
+    /// N-8: `--stream-b-workers` sets the pool size, within the memory budget; with
+    /// no setting the pool has one worker per CPU. Out-of-range settings are refused
+    /// before any pool starts.
+    #[test]
+    fn stream_b_workers_setting_sizes_the_pool() {
+        let (budget, buffer) = (STREAM_B_MEMORY_BUDGET, STREAM_B_BUFFER_BYTES);
+        assert_eq!(MAX_STREAM_B_WORKERS, 16);
+        assert_eq!(stream_b_pool_size(Some(1), budget, buffer), 1);
+        assert_eq!(stream_b_pool_size(Some(3), budget, buffer), 3);
+        assert_eq!(stream_b_pool_size(Some(100), budget, buffer), 16);
+        assert_eq!(stream_b_pool_size(Some(0), budget, buffer), 1);
+        let cpus = std::thread::available_parallelism().map_or(1, |p| p.get());
+        assert_eq!(stream_b_pool_size(None, budget, buffer), cpus.min(16));
+        assert_eq!(stream_b_pool_size(None, buffer, buffer), 1);
+        for refused in [0, MAX_STREAM_B_WORKERS + 1] {
+            let err = init_stream_b_pool(Some(refused)).unwrap_err();
+            assert!(err.contains("--stream-b-workers must be 1 to 16"), "{err}");
+        }
     }
 
     /// A job that panics on a worker does not kill the worker or lose its buffer.
