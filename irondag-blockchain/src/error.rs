@@ -74,6 +74,9 @@ pub enum BlockchainError {
     #[error("This data directory holds the chain of network era {found} (0: written before eras were stamped), but this node runs era {current}. Chains of different eras are separate networks: stop the node, move the data directory away and start from genesis, or run a build for era {found}")]
     WrongNetworkEra { found: u32, current: u32 },
 
+    #[error("This data directory stores values in storage format {found} (0: not stamped, and its stored blocks do not read in format {current}), but this node uses format {current}. Era-3 builds before PR 140 wrote hashes as hex strings, which this build cannot read: stop the node, move the data directory away and resync from genesis")]
+    WrongStorageFormat { found: u32, current: u32 },
+
     #[error("Database migration from v{from} to v{to} failed: {reason}")]
     MigrationFailed { from: u32, to: u32, reason: String },
 }
