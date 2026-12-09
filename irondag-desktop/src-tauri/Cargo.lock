@@ -2875,6 +2875,7 @@ dependencies = [
  "serde_json",
  "sha3 0.10.9",
  "slh-dsa",
+ "sqisign-rs",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

@@ -212,7 +212,7 @@ curl -X POST http://localhost:8546 \
 
 ## Connect MetaMask (read-only)
 
-IronDAG accepts only post-quantum transaction signatures (ML-DSA-65 or SLH-DSA). MetaMask signs with ECDSA, so it can read state but cannot send transactions. MetaMask also cannot send the API key header, so it only works against a local node started with `--rpc-no-auth`.
+IronDAG accepts only post-quantum transaction signatures (ML-DSA-65, SLH-DSA or SQIsign). MetaMask signs with ECDSA, so it can read state but cannot send transactions. MetaMask also cannot send the API key header, so it only works against a local node started with `--rpc-no-auth`.
 
 1. Open MetaMask
 2. Click network dropdown → "Add Network"
@@ -233,7 +233,7 @@ IronDAG accepts only post-quantum transaction signatures (ML-DSA-65 or SLH-DSA).
 
 Consensus rejects ECDSA and Ed25519 transaction signatures. Tools that sign with secp256k1 keys (ethers.js wallets, Foundry `--private-key`, MetaMask) can call view functions through `eth_call`, but their transactions are rejected.
 
-Sign transactions with the desktop wallet in `irondag-desktop/`. It signs with ML-DSA-65 by default or SLH-DSA, stores keys as 32-byte seeds in an encrypted keystore (format v2), and talks to a local node on RPC port 8546 by default.
+Sign transactions with the desktop wallet in `irondag-desktop/`. It signs with ML-DSA-65 by default, SLH-DSA, or experimentally SQIsign level III, and stores keys in an encrypted keystore (format v2): 32-byte seeds, or SQIsign's 417-byte secret key, and talks to a local node on RPC port 8546 by default.
 
 The node does not generate, store or sign with your keys: `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey` and `irondag_createPqTransaction` are disabled, and so are the faucet and sponsor-policy registration.
 

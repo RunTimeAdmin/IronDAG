@@ -65,7 +65,7 @@ Ranked by worst outcome.
 
 | Threat | Decision | Change |
 |---|---|---|
-| T1 | **Fix** | Consensus accepts only ML-DSA-65 or SLH-DSA transaction signatures (`Transaction::verify_signature_for_consensus`, `Blockchain::allow_classical_signatures` defaults to false). ECDSA/Ed25519 verification code remains for tests and tooling only. |
+| T1 | **Fix** | Consensus accepts only ML-DSA-65, SLH-DSA or (from Fork 3) SQIsign level III transaction signatures (`Transaction::verify_signature_for_consensus`, `Blockchain::allow_classical_signatures` defaults to false). ECDSA/Ed25519 verification code remains for tests and tooling only. |
 | T2 | **Fix** | The PQ public key must derive to `from` (`PqSignature::signer_address`). Regression test `test_pq_signature_not_bound_to_sender_is_rejected`. |
 | T3 | **Fix** | Multisig transactions are refused at the mempool and in blocks: the Ed25519 multisig path was never wired to a wallet registry and is removed until a post-quantum design lands. Every transaction entering the mempool (RPC or gossip) goes through the same stateless check as block validation. Faucet minting is disabled, and the node has no RPC that generates, stores, exports, imports or signs with account keys. Sponsorship is disabled at consensus until sponsors sign inside the transaction. |
 | T4 | **Mitigate** | Peer blocks must meet their declared difficulty on every path. Stream C blocks (no proof of work) are rejected on the peer and local paths alike, and the node no longer mines them, so its state never holds blocks its peers refuse. Foreign genesis blocks are rejected. A peer block's number may be at most 50 above its highest known parent (numbers come from each miner's counter, so siblings can share one and a block can sit below a parent; they do not order blocks). Every non-genesis block must carry a valid ML-DSA-65 header signature whose key hashes to the header's `miner_key_hash`, which the proof-of-work hash and the signed header both cover, so a relayer cannot re-sign a block with its own key; any other scheme is rejected by name, so a scheme added for transactions never reaches headers by accident. Difficulty is set by consensus (D1): a peer block must declare exactly the difficulty its ancestry requires. Tips, ordering and finality rank by cumulative work (D8, first step). State follows the best tip by that fork choice and switches branch by undoing and re-executing, up to 200 blocks deep (D3b-3). |
@@ -84,7 +84,7 @@ Ranked by worst outcome.
 ### Design work before the relaunch (not done here)
 
 **D0. PQ wallet. Done in the desktop wallet.**
-- The wallet key is a 32-byte seed: ML-DSA-65 by default, SLH-DSA-SHA2-192s as the "hash-based" option. It is stored with the same Argon2id + AES-256-GCM scheme in keystore format version 2.
+- The wallet key is a 32-byte seed: ML-DSA-65 by default, SLH-DSA-SHA2-192s as the "hash-based" option. A SQIsign level III key ("compact", experimental) is kept as its 417-byte reference secret key instead, because SQIsign specifies no key derivation from a seed and the crate could draw randomness in another order after an upgrade; loading one signs and verifies a test message first. It is stored with the same Argon2id + AES-256-GCM scheme in keystore format version 2.
 - Transactions carry the chain ID and are signed with hedged randomness.
 - Legacy Ed25519 keystores are refused rather than reinterpreted, and saving a new keystore backs up the old file.
 - Key export requires the keystore password.

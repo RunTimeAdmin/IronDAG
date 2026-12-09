@@ -29,7 +29,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 | **Chain ID** | 11568 |
 | **Consensus** | GhostDAG-style ordering (selected chain by work); k-cluster blue/red colouring planned (Fork 3). BlockDAG with parallel block production; fork choice by total work over the whole past (Fork 1) |
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
-| **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default) or SLH-DSA-SHA2-192s (FIPS 205) |
+| **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard) |
 | **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
 | **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); BLOCKHASH and PREVRANDAO read the selected-parent chain, so they differ from Ethereum |
 | **Supply** | $IDAG, hard cap 10,000,000,000 in code; see [Tokenomics](#tokenomics) |
@@ -77,7 +77,7 @@ Since Fork 1 (6 December 2026), a node follows the branch with the most total wo
 
 ### Post-quantum security
 
-- **Transactions:** consensus accepts only ML-DSA-65 or SLH-DSA-SHA2-192s signatures; ECDSA and Ed25519 are rejected.
+- **Transactions:** consensus accepts only ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III signatures; ECDSA and Ed25519 are rejected.
 - **Blocks:** every non-genesis block carries its miner's post-quantum signature (nodes sign with ML-DSA-65).
 - **Peers:** each node has a persistent ML-DSA-65 identity key and proves it on the first stream of every connection (D5-2).
 - **Transport:** the TLS 1.3 key exchange is the hybrid X25519MLKEM768 (ML-KEM-768 is FIPS 203) with no classical fallback, so recorded P2P traffic stays protected against a future quantum computer (D5-3).
@@ -91,7 +91,7 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 - **EVM:** deploy and call Solidity contracts, with multi-threaded execution, conflict detection and automatic retry. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE and COINBASE return the block header's base fee and coinbase. BLOCKHASH(n) returns the hash of the block numbered n on the executing block's selected-parent chain, for the 256 numbers below its own. A block's number is its highest parent's plus one, so numbers can skip along that chain: a number with no block on it returns 0, as does any number outside the window. PREVRANDAO is keccak256("IronDAG-prevrandao" || selected parent hash). It is known before the block is mined and a miner can steer it by choosing parents, so contracts must not use it as randomness.
 - **Native account abstraction (not ERC-4337):** smart contract wallets with multisig, social recovery and batched transactions. Gas sponsorship is disabled pending a consensus-level redesign.
 - **Gossip:** seen-set deduplication, random fanout relay, compact blocks, latency-aware routing.
-- **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-65 (default) or SLH-DSA.
+- **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-65 (default), SLH-DSA or SQIsign level III (experimental).
 - **Fees:** the base-fee part of each fee is burned; of the rest, half is burned and half goes to the block's coinbase.
 - **Off by default:** Verkle state proofs (KZG on BN254), the privacy layer (Groth16 on BN254, `privacy` cargo feature) and horizontal sharding (`irondagd` does not enable it).
 
@@ -205,7 +205,7 @@ Run `irondagd --help` for the full reference.
 | Privacy layer | ⚠️ Feature-flagged; Groth16 on BN254 is not quantum resistant |
 | Horizontal sharding | ⚠️ Implemented, off by default |
 | Block explorer | ✅ Public at [explorer.irondag.io](https://explorer.irondag.io) |
-| Desktop wallet | ✅ v0.2.0: ML-DSA-65 or SLH-DSA signing, encrypted keystore (format v2) |
+| Desktop wallet | ✅ v0.2.0: ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |
 | External security audit | Pending |
 
 Open security items are tracked in the [threat model](docs/POST_QUANTUM_THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).

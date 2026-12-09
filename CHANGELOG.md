@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Consensus hard fork (Fork 3): SQIsign level III accounts, opt-in.** New `PqAccountType::SqiSign3` (SQIsign round 3, isogeny based): 129-byte public keys and 306-byte signatures, 435 bytes per transaction instead of about 5 KB for ML-DSA-65. Not a NIST standard and not audited; ML-DSA-65 stays the default and block headers and peer authentication stay ML-DSA-65.
+- **Consensus hard fork (Fork 3): SQIsign level III accounts, opt-in.** New `PqAccountType::SqiSign3` (SQIsign round 3, isogeny based): 129-byte public keys and 306-byte signatures, 435 bytes per transaction instead of about 5 KB for ML-DSA-65. Not a NIST standard and not audited; ML-DSA-65 stays the default and block headers and peer authentication stay ML-DSA-65. The desktop wallet can create SQIsign accounts ("Create Compact Wallet (Experimental)"); their keystore and backup hold the 417-byte secret key.
 
 ### Changed
 - **Consensus hard fork (Fork 3): blocks commit to transaction witnesses.** The proof-of-work hash now covers `Keccak256("IronDAG-block-txs-v1" || transactions root || witness root)` (`pow::transactions_commitment`), where the witness root is the Merkle root of each transaction's `witness_hash` (signatures, public keys, multisig and privacy data). Transaction hashes are unchanged. SQIsign signatures are malleable; with this, a rewritten signature invalidates the block instead of making a second valid copy of it.

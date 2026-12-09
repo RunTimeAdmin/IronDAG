@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::io::{BufRead, BufReader};
 use std::thread;
 use tauri::State;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use aes_gcm::aead::Aead;
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -22,7 +22,7 @@ use pqkeys::{Scheme, WalletKey};
 // ----------------------------------------------------------------------------
 
 struct KeyStore {
-    /// Post-quantum signing key (ML-DSA-65 or SLH-DSA), derived from a 32-byte seed
+    /// Post-quantum signing key (ML-DSA-65, SLH-DSA or SQIsign level III)
     secret_key: Option<WalletKey>,
     /// Derived AES key for encrypting data files (from keystore password)
     encryption_key: Option<[u8; 32]>,
@@ -61,7 +61,7 @@ impl KeyStore {
     }
 
     fn clear_key(&mut self) {
-        // WalletKey wipes its seed on drop
+        // WalletKey wipes its secret on drop
         self.secret_key = None;
     }
 
@@ -94,7 +94,7 @@ struct EncryptedKeystore {
     scheme: Option<Scheme>,
     salt: String,      // hex-encoded 16-byte salt
     nonce: String,     // hex-encoded 12-byte nonce
-    ciphertext: String, // hex-encoded encrypted 32-byte key seed
+    ciphertext: String, // hex-encoded encrypted key secret (32-byte seed, or SQIsign secret key)
 }
 
 /// Refuse keystores this wallet cannot use, rather than reading an old Ed25519 key as a
@@ -668,12 +668,19 @@ fn validate_address(addr: &str) -> Result<String, String> {
     Ok(format!("0x{}", addr.to_lowercase()))
 }
 
-fn validate_private_key(key: &str) -> Result<Vec<u8>, String> {
+/// Decode a backup's hex secret, which must be `len` bytes.
+fn validate_private_key(key: &str, len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let key = key.strip_prefix("0x").unwrap_or(key);
-    if key.len() != 64 {
-        return Err(format!("Invalid private key: expected 64 hex characters, got {}", key.len()));
+    if key.len() != 2 * len {
+        return Err(format!(
+            "Invalid private key: expected {} hex characters, got {}",
+            2 * len,
+            key.len()
+        ));
     }
-    hex::decode(key).map_err(|e| format!("Invalid private key hex: {}", e))
+    hex::decode(key)
+        .map(Zeroizing::new)
+        .map_err(|e| format!("Invalid private key hex: {}", e))
 }
 
 #[allow(dead_code)]
@@ -1069,23 +1076,20 @@ async fn get_mining_dashboard(state: State<'_, RpcConfig>) -> Result<Value, Stri
 // Key Management Commands
 // ----------------------------------------------------------------------------
 
-/// Parse a key backup: `0x<64 hex>` for ML-DSA-65, or `<scheme>:0x<64 hex>` (as produced
-/// by `export_private_key`). An explicit `scheme` argument applies to an unprefixed backup.
-fn parse_key_backup(backup: &str, scheme: Option<&str>) -> Result<(Scheme, [u8; 32]), String> {
+/// Parse a key backup: `0x<64 hex>` for ML-DSA-65, or `<scheme>:0x<hex>` (as produced by
+/// `export_private_key`): a 32-byte seed, or for `sqisign-iii` the 417-byte secret key. An
+/// explicit `scheme` argument applies to an unprefixed backup.
+fn parse_key_backup(
+    backup: &str,
+    scheme: Option<&str>,
+) -> Result<(Scheme, Zeroizing<Vec<u8>>), String> {
     let (prefix, hex_part) = match backup.trim().split_once(':') {
         Some((p, h)) => (Some(p), h),
         None => (scheme, backup.trim()),
     };
     let scheme = Scheme::parse(prefix)?;
-    let mut bytes = validate_private_key(hex_part)?;
-    if bytes.len() != 32 {
-        bytes.zeroize();
-        return Err("Key seed must be 32 bytes".to_string());
-    }
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&bytes);
-    bytes.zeroize();
-    Ok((scheme, seed))
+    let secret = validate_private_key(hex_part, scheme.secret_len())?;
+    Ok((scheme, secret))
 }
 
 #[tauri::command]
@@ -1107,9 +1111,8 @@ fn import_key(
     private_key_hex: String,
     scheme: Option<String>,
 ) -> Result<String, String> {
-    let (scheme, mut seed) = parse_key_backup(&private_key_hex, scheme.as_deref())?;
-    let key = WalletKey::from_seed(scheme, &seed);
-    seed.zeroize();
+    let (scheme, secret) = parse_key_backup(&private_key_hex, scheme.as_deref())?;
+    let key = WalletKey::from_secret(scheme, &secret)?;
     let address = key.address();
 
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
@@ -1127,7 +1130,7 @@ fn get_wallet_address(keystore: State<'_, Arc<Mutex<KeyStore>>>) -> Result<Strin
     Ok(format!("0x{}", hex::encode(address)))
 }
 
-/// Export the loaded key as `<scheme>:0x<seed>`. Requires the keystore password, so a script
+/// Export the loaded key as `<scheme>:0x<secret>` (a seed, or SQIsign's secret key). Requires the keystore password, so a script
 /// running in the webview cannot read the key from an unlocked wallet on its own.
 #[tauri::command]
 fn export_private_key(
@@ -1137,7 +1140,7 @@ fn export_private_key(
     let ks = keystore.lock().map_err(|e| e.to_string())?;
     let key = ks.secret_key.as_ref().ok_or("No key loaded")?;
     verify_key_password(&get_keystore_path()?, &password, key)?;
-    Ok(format!("{}:0x{}", key.scheme().name(), hex::encode(key.seed())))
+    Ok(format!("{}:0x{}", key.scheme().name(), hex::encode(key.secret())))
 }
 
 // ----------------------------------------------------------------------------
@@ -1167,7 +1170,7 @@ fn verify_key_password(path: &Path, password: &str, key: &WalletKey) -> Result<(
     }
     let (_, mut derived_key, mut plaintext) = read_and_decrypt_keystore_at(path, password)?;
     derived_key.zeroize();
-    let matches = plaintext.as_slice() == key.seed();
+    let matches = plaintext.as_slice() == key.secret();
     plaintext.zeroize();
     if !matches {
         return Err("The loaded key is not the one saved in the keystore".to_string());
@@ -1221,8 +1224,9 @@ fn create_keystore(
     // Derive 32-byte AES key from password via Argon2id
     let derived_key = derive_key_from_password(&password, &salt)?;
 
-    // Encrypt the 32-byte key seed with AES-256-GCM (random 12-byte nonce)
-    let (ciphertext, nonce) = encrypt_data(&derived_key, key.seed())?;
+    // Encrypt the key secret (seed, or SQIsign secret key) with AES-256-GCM (random
+    // 12-byte nonce)
+    let (ciphertext, nonce) = encrypt_data(&derived_key, key.secret())?;
 
     let encrypted_keystore = EncryptedKeystore {
         version: KEYSTORE_VERSION,
@@ -1265,15 +1269,9 @@ fn unlock_keystore(
     let (encrypted, derived_key, mut plaintext) = read_and_decrypt_keystore(&password)?;
     let scheme = keystore_scheme(&encrypted)?;
 
-    if plaintext.len() != 32 {
-        plaintext.zeroize();
-        return Err("Decrypted key has invalid length".to_string());
-    }
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&plaintext);
+    let key = WalletKey::from_secret(scheme, &plaintext);
     plaintext.zeroize();
-    let key = WalletKey::from_seed(scheme, &seed);
-    seed.zeroize();
+    let key = key?;
     let address = key.address();
 
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
@@ -2286,8 +2284,11 @@ mod node_compat_tests {
     #[test]
     fn wallet_transactions_pass_node_consensus() {
         let chain = irondag::blockchain::Blockchain::new();
-        for scheme in [Scheme::MlDsa65, Scheme::SlhDsaSha2_192s] {
-            let key = WalletKey::from_seed(scheme, &[42u8; 32]);
+        for scheme in [Scheme::MlDsa65, Scheme::SlhDsaSha2_192s, Scheme::SqiSign3] {
+            let key = match scheme {
+                Scheme::SqiSign3 => WalletKey::generate(scheme),
+                _ => WalletKey::from_secret(scheme, &[42u8; 32]).unwrap(),
+            };
             let tx = signed_transfer(&key, key.address());
             let node_tx = to_node(&tx);
 
@@ -2313,17 +2314,24 @@ mod node_compat_tests {
 
     #[test]
     fn node_rejects_wallet_signature_for_someone_elses_address() {
-        let key = WalletKey::from_seed(Scheme::MlDsa65, &[1u8; 32]);
+        let key = WalletKey::from_secret(Scheme::MlDsa65, &[1u8; 32]).unwrap();
         let forged = signed_transfer(&key, [9u8; 20]);
         assert_eq!(to_node(&forged).verify_signature_for_consensus(1, false), Ok(false));
     }
 
     #[test]
     fn key_backup_round_trip_keeps_scheme_and_address() {
-        let key = WalletKey::from_seed(Scheme::SlhDsaSha2_192s, &[5u8; 32]);
-        let backup = format!("{}:0x{}", key.scheme().name(), hex::encode(key.seed()));
-        let (scheme, seed) = parse_key_backup(&backup, None).unwrap();
-        assert_eq!(WalletKey::from_seed(scheme, &seed).address(), key.address());
+        for key in [
+            WalletKey::from_secret(Scheme::SlhDsaSha2_192s, &[5u8; 32]).unwrap(),
+            WalletKey::generate(Scheme::SqiSign3),
+        ] {
+            let backup = format!("{}:0x{}", key.scheme().name(), hex::encode(key.secret()));
+            let (scheme, secret) = parse_key_backup(&backup, None).unwrap();
+            assert_eq!(scheme, key.scheme());
+            assert_eq!(WalletKey::from_secret(scheme, &secret).unwrap().address(), key.address());
+        }
+        // A seed is not a SQIsign key.
+        assert!(parse_key_backup(&format!("sqisign-iii:0x{}", hex::encode([5u8; 32])), None).is_err());
         // An unprefixed backup defaults to ML-DSA-65
         let (scheme, _) = parse_key_backup(&format!("0x{}", hex::encode([5u8; 32])), None).unwrap();
         assert_eq!(scheme, Scheme::MlDsa65);
@@ -2360,7 +2368,7 @@ mod keystore_password_tests {
     fn write_keystore(path: &Path, key: &WalletKey, password: &str) {
         let salt = [7u8; 16];
         let derived_key = derive_key_from_password(password, &salt).unwrap();
-        let (ciphertext, nonce) = encrypt_data(&derived_key, key.seed()).unwrap();
+        let (ciphertext, nonce) = encrypt_data(&derived_key, key.secret()).unwrap();
         let encrypted = EncryptedKeystore {
             version: KEYSTORE_VERSION,
             scheme: Some(key.scheme()),
@@ -2376,8 +2384,8 @@ mod keystore_password_tests {
         let dir = std::env::temp_dir().join(format!("irondag-reauth-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keystore.enc");
-        let saved = WalletKey::from_seed(Scheme::MlDsa65, &[1u8; 32]);
-        let other = WalletKey::from_seed(Scheme::MlDsa65, &[2u8; 32]);
+        let saved = WalletKey::from_secret(Scheme::MlDsa65, &[1u8; 32]).unwrap();
+        let other = WalletKey::from_secret(Scheme::MlDsa65, &[2u8; 32]).unwrap();
 
         // No keystore yet: a created or imported key cannot send until it is saved.
         let err = verify_key_password(&path, "pw", &saved).unwrap_err();
@@ -2390,6 +2398,26 @@ mod keystore_password_tests {
         // The right password for a different key does not authorize this one.
         let err = verify_key_password(&path, "correct horse", &other).unwrap_err();
         assert!(err.contains("not the one saved"), "{}", err);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A SQIsign key's 417-byte secret goes into the keystore and comes back as the
+    /// same account, as unlock_keystore reads it.
+    #[test]
+    fn sqisign_key_survives_the_keystore() {
+        let dir = std::env::temp_dir().join(format!("irondag-sqisign-ks-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keystore.enc");
+        let key = WalletKey::generate(Scheme::SqiSign3);
+        write_keystore(&path, &key, "pw");
+
+        let (encrypted, _, plaintext) = read_and_decrypt_keystore_at(&path, "pw").unwrap();
+        let scheme = keystore_scheme(&encrypted).unwrap();
+        assert_eq!(scheme, Scheme::SqiSign3);
+        let loaded = WalletKey::from_secret(scheme, &plaintext).unwrap();
+        assert_eq!(loaded.address(), key.address());
+        assert!(verify_key_password(&path, "pw", &key).is_ok());
 
         fs::remove_dir_all(&dir).unwrap();
     }
