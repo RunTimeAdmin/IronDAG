@@ -324,11 +324,11 @@ Returns current mining status.
 **Returns**: `Object` with mining state
 
 #### irondag_startMining
-Starts mining (if stopped).
+Starts mining (if stopped), with the streams the node mined before: a node run with `--single-stream` stays on Stream A. A node that is already mining keeps its running miners.
 
 **Parameters**: None
 
-**Returns**: `Object` - Success status
+**Returns**: `Object` - `status` is `"started"`, or `"already_running"` when the node was mining already
 
 #### irondag_stopMining
 Stops mining.
