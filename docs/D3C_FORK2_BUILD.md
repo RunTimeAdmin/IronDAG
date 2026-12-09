@@ -1,6 +1,6 @@
 # D3c Fork 3 build: k-cluster blue set
 
-Status: **built** on branch `fork3/kcluster` (2026-12-09), on main `89f7e68`. It goes live at the next genesis restart, with the rest of era 3. The proposal below is kept as written on 2026-12-07 (main `65696ff`); section 0 says what was built and where it differs.
+Status: **live.** Built in PR 138 (2026-12-09), on main `89f7e68`; running on the public testnet since the era-3 genesis restart at 06:17 UTC on 2026-12-09 (image testnet14, main `4cf8dca`), with the rest of era 3. The proposal below is kept as written on 2026-12-07 (main `65696ff`); section 0 says what was built and where it differs.
 
 ## 0. As built (2026-12-09)
 

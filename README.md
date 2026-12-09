@@ -40,7 +40,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 
 The testnet has run since 6 December 2026 as two always-on nodes. Watch it on the [block explorer](https://explorer.irondag.io).
 
-- It runs Fork 1, so every block header commits to its cumulative work (see [Fork choice](#fork-choice)).
+- Since 9 December 2026 it runs era 3 (Fork 3, chain ID 11568): the GHOSTDAG k-cluster rule with k = 16, so blocks mined too far in parallel are red and mint nothing, and every header commits to its blue work (see [Fork choice](#fork-choice)).
 - It restarts from genesis at each consensus fork, so blocks and balances do not carry over. Each restart starts a new network era with its own chain ID and genesis hash: transactions, data directories and nodes of an older era are refused. Era 3 (Fork 3) is chain ID 11568; eras 1 and 2 were 11567.
 - There is no faucet. The node refuses faucet requests, and there is no public way to get testnet coins yet.
 - The explorer's RPC is read-only: it answers public read methods and refuses everything that needs an API key.
@@ -194,7 +194,7 @@ Run `irondagd --help` for the full reference.
 | Stream A mining (Blake3) | ✅ 10 s target |
 | Stream B mining (Argon2d) | ✅ 5 s target; memory-hard, not ASIC-proof (D7) |
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
-| Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (k = 16, red blocks mint nothing) is in main and goes live at the next genesis restart |
+| Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (k = 16, red blocks mint nothing), live on the testnet since 9 December 2026 |
 | EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
 | P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid key exchange (D5-3) and ML-DSA-65 peer authentication (D5-2), no Ed25519 left on the wire (D5-5); peer pinning is open (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet, sponsor-policy registration and server-side key generation disabled |

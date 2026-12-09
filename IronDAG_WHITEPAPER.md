@@ -5,7 +5,7 @@
 ## Executive Summary
 
 > **Status note (December 2026).** Parts of this whitepaper describe plans, not the code on the public testnet. Where it differs from the [README](README.md) status table, the README is current. Not true today:
-> - **GhostDAG:** the k-cluster rule (k = 16) and no reward for red blocks are in the code from Fork 3, and reach the public testnet at its next genesis restart. Until then the testnet runs Fork 2, where every block is blue and late blocks are still paid.
+> - **GhostDAG:** the k-cluster rule (k = 16) and no reward for red blocks are live on the public testnet since the Fork 3 genesis restart on 9 December 2026.
 > - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BLOCKHASH reads the selected-parent chain and PREVRANDAO is derived from the selected parent's hash, so both differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
 > - **Signatures:** consensus accepts only ML-DSA-65 and SLH-DSA-SHA2-192s. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
 > - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
