@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **README states how the code is written (roadmap 4.7).** A "How this code is written" section says most code and docs are written with Claude Code under the maintainer's direction (192 of 202 non-merge commits on `main` carry a Claude co-author trailer), that one maintainer merges every pull request, and that the node has had no outside audit.
 - **Consensus hard fork (Fork 3): SQIsign level III accounts, opt-in.** New `PqAccountType::SqiSign3` (SQIsign round 3, isogeny based): 129-byte public keys and 306-byte signatures, 435 bytes per transaction instead of about 5 KB for ML-DSA-65. Not a NIST standard and not audited; ML-DSA-65 stays the default and block headers and peer authentication stay ML-DSA-65. The desktop wallet can create SQIsign accounts ("Create Compact Wallet (Experimental)"); their keystore and backup hold the 417-byte secret key.
 
 ### Changed
