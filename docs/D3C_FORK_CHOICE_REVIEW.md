@@ -2,6 +2,8 @@
 
 Status: proposal for review, 2026-12-05. No code changed yet. Revised after an independent read; claims are marked **verified** (checked in code), **reasoned** (follows from code, not run) or **uncertain**.
 
+Update, 2026-12-09: Stream B now uses Argon2d, about 30 ms per hash on one core of a testnet node (`docs/STREAM_B_ARGON2D.md`). The Stream B figures below are B3MemHash's, as measured for this review.
+
 ## 1. Problem
 
 Fork choice ranks blocks by "work": a block's work is its heaviest parent's work plus its own difficulty. Both streams add raw difficulty on the same scale, and difficulty counts hashes (`target = MAX / difficulty`, `pow::difficulty_to_target`). The two streams' hashes do not cost the same:

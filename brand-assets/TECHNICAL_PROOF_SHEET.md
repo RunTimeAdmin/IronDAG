@@ -94,7 +94,7 @@ Core Mining Tests: 17/17 passing (100%)
 ### Crypto-Agility
 
 -   **`hash_version` byte in BlockHeader**: Every block commits the hash algorithm identifier into the PoW bytes, so a future planned fork to a new hash function leaves no ambiguity about old blocks. Peers refuse any other value today.
--   **Capabilities bitmask in P2P handshake**: Each node advertises supported algorithms (`CAP_ML_KEM_768`, `CAP_ML_DSA_65`, `CAP_SLH_DSA`, `CAP_BLAKE3_POW`, `CAP_B3MEMHASH`) so the network can negotiate a safe upgrade window.
+-   **Capabilities bitmask in P2P handshake**: Each node advertises supported algorithms and its network era (`CAP_BLAKE3_POW`, `CAP_ARGON2D_POW`, `CAP_DILITHIUM3` for ML-DSA-65, `CAP_SPHINCS_PLUS`, `CAP_NETWORK_ERA_3`). Peers missing the required bits are refused at the handshake, and retired bits are never reused.
 
 ### Consensus Security
 
