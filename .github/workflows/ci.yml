@@ -1,12 +1,20 @@
 name: CI
 
+# Pushes to other branches are checked by their pull request run, so a push
+# to a PR branch runs CI once, not twice.
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
     branches: [main]
   schedule:
     - cron: '0 4 * * *'  # Nightly at 4 AM UTC
+
+# A newer push to the same pull request cancels its older run. Runs on main
+# and tags each get their own group, so they never queue behind or cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
