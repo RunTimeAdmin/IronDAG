@@ -48,7 +48,7 @@ Release build, one thread, Intel i5-6600K, 2026-12-08. On the testnet nodes (AMD
 
 4 MiB fits in the last-level cache of many server CPUs and in on-chip memory of a GPU or ASIC, so it would buy little. 256 MiB is closer to RFC 9106's mining suggestion but costs every node 177 ms and 256 MiB per Stream B block it checks, on hosts that also run the rest of the node. 64 MiB is well past any cache, keeps verification under 50 ms on desktop hardware, and lets an 8 GB machine run a hundred hashes at once.
 
-Every Stream B hash runs on a fixed pool (PR 117): N workers, each with one preallocated 64 MiB buffer, N = min(cores, 1 GiB / 64 MiB). A node therefore never holds more than 1 GiB of Stream B memory, however many peers send blocks. Gossip that finds the pool full is dropped without penalty, and cheap checks (parents, limits, difficulty floor, declared hash against target, PQ signature) run before any Argon2d call.
+Every Stream B hash runs on a fixed pool (PR 117): N workers, each with one preallocated 64 MiB buffer, N = min(cores, 1 GiB / 64 MiB). A node therefore never holds more than 1 GiB of Stream B memory, however many peers send blocks. The buffers are allocated at startup and held for the life of the process, whether or not the node mines (8 workers hold 512 MiB). `--stream-b-workers N` (1 to 16) sets N for a node that needs less, such as an RPC-only node; the startup log prints the size and the memory held. Gossip that finds the pool full is dropped without penalty, and cheap checks (parents, limits, difficulty floor, declared hash against target, PQ signature) run before any Argon2d call.
 
 ## Fork-choice weight
 
@@ -96,6 +96,33 @@ An earlier value, 22,000, divided the CPU ratio by 5 for an assumed GPU gain on 
 - The Stream B parameters change (see the upgrade path below).
 
 Each of these is a consensus change and needs a scheduled fork.
+
+### Consequence: most fork-choice work is Stream B (D-2)
+
+Decision, 2026-12-09: keep 1,000,000 until a re-check trigger fires. Recorded for the 9 December roadmap check (D-2), which asked to write down why the weight stays or to change it at the next restart.
+
+**What the weight does to the stream balance.** Per CPU core, Stream A adds about 3.6 million units of work a second (3.6 MH/s at weight 1) and Stream B about 33 million (33 H/s at weight 1,000,000). If honest miners give both streams equal cores, Stream B carries about 90% of fork-choice work. At the old weight, 22,000, it carried about 17%. So for fork choice IronDAG is now mostly an Argon2d chain. Stream A adds throughput and a second way to mine, but little security.
+
+**Why that is acceptable.** The weight sets the work of each stream to what it costs an attacker. When it does, the cost of an attack is the honest network's total work priced at the attacker's cheapest rate, whichever stream that work came from. Moving honest work from one stream to the other does not change that cost. What the share does change is how much a mistake in the weight matters: with Stream B at about 90%, an error in the Argon2d cost estimate moves the security of the whole chain, and an error on the Blake3 side moves little.
+
+**The options.**
+
+| Weight | Stream B share (equal CPU cores) | Effect |
+|--------|----------------------------------|--------|
+| About 110,000 (honest CPU ratio) | About 50% | Looks balanced, but with GPUs an attacker buys Stream A work about 7 times cheaper than Stream B work (19 MH/J against 2.5 MH/J of weighted Stream B work), so it mines Stream A and outweighs honest Stream B miners. This is the weakness the 22,000 value had. |
+| **1,000,000 (kept)** | About 90% | Equal attacker cost per unit of work with GPUs on both streams, at the low end of the GPU range. |
+| 190 million or more (ASIC basis) | Over 99.9% | Right only once a Blake3 ASIC can mine IronDAG's preimage; Stream A would then add almost nothing to fork choice. |
+| Stream A not counted | 100% | Same effect as the ASIC basis, simpler to explain, but a design change that drops Stream A's role in fork choice for good. |
+
+**Caveats kept with the decision.**
+
+- The cost model is energy only. Hardware and rental price are left out, and for a short attack on rented hardware they dominate.
+- 1,000,000 assumes Argon2d GPU miners reach the memory-bandwidth limit. If they stay near CPU efficiency, as the measured password-cracking rates suggest, the right weight is up to 5 times higher, and GPU work on Stream A is up to 5 times cheaper for an attacker than the weight prices it.
+- The 90% share is derived, not measured. The measured share of blue work by stream comes from the 24-hour 3-node reading (roadmap brief 8, `docs/fork2-shadow/`).
+
+**Monitored item: a Blake3 ASIC that can mine Stream A.** The ASIC basis is set aside only because existing Blake3 ASICs (Bitmain AL1, IceRiver AL0) hash Alephium's header, `blake3(blake3(header))`, not IronDAG's preimage. Nobody has checked whether their firmware or a new chip could take IronDAG's input. Check before mainnet and then every quarter: the Blake3 listings on minerstat and WhatToMine, Alephium miner firmware notes, and any IronDAG-specific miner announced. If one can, move to the ASIC basis at the next scheduled fork.
+
+**Public wording.** "Two streams" describes how blocks are produced, not a second layer of security. The whitepaper's "51% Attacks: Mitigated (BraidCore)" (`IronDAG_WHITEPAPER.md`, under its "Out of date" note) overstates this and should go in the next whitepaper revision.
 
 ## What it does not do
 

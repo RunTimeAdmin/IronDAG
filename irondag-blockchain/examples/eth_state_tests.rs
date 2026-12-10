@@ -88,6 +88,9 @@ impl BlockState for State {
             }
         })
     }
+    fn clear_storage(&self, a: Address) {
+        self.with(a, |x| x.storage.clear())
+    }
 }
 
 // ---- RLP and the Merkle Patricia trie ----

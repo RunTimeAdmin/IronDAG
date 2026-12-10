@@ -36,13 +36,17 @@ Pass rate of the cases run: 98.0%.
 
 ## Differences found
 
-Three are real differences from Shanghai. They change consensus, so they are fixed in a separate pull request (Fork 4).
+Three are real differences from Shanghai. They change consensus and are fixed in Fork 4 (below).
 
 1. **Pairing precompile gas (0x08).** IronDAG charged 34,000 plus 45,000 per pair; EIP-1108 is 45,000 plus 34,000 per pair. A unit test pinned the wrong values. About 78 failing cases (`stZeroKnowledge`, `precompsEIP2929`).
 2. **SELFDESTRUCT kept code and storage.** The backend's `Apply::Delete` zeroed only the balance and nonce, so a destroyed contract kept its code and storage and could still be called. Shanghai deletes the whole account. The backend also ignored `reset_storage`, the signal that an address was created again after being deleted. About 259 failing cases across `eip6780_selfdestruct`, `stSystemOperationsTest`, `stCallCodes`, `stRefundTest` and others.
 3. **modexp with no base and no modulus (0x05).** IronDAG treated any length over 2^32 as out of gas. With zero base and modulus lengths the EIP-2565 complexity is zero, so Ethereum charges the 200 minimum whatever the exponent length. 8 cases (`stPreCompiledContracts/modexp` 12 to 15 and 76 to 79).
 
-With the first two patched, 18,246 of 18,274 cases pass (99.8%). The 28 left are the 8 modexp cases and the 20 below.
+With the first two patched by hand, 18,246 of 18,274 cases passed (99.8%). The 28 left were the 8 modexp cases and the 20 below.
+
+## After Fork 4
+
+With all three fixed, 18,254 of 18,274 cases pass (99.9%), and no case that passed before fails. The 20 left are those below.
 
 ## Remaining failures, not changed
 

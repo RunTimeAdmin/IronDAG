@@ -860,6 +860,18 @@ fn check_peer_rate_limit(peer_scores: &mut PeerScores, addr: &SocketAddr) -> boo
     true
 }
 
+/// The penalty for sending a block that fails `Blockchain::check_block`: a bad
+/// proof of work bans at once (H-2), anything else counts as one invalid block.
+fn block_penalty(error: &crate::error::BlockValidationError) -> PenaltyReason {
+    use crate::error::BlockValidationError as E;
+    match error {
+        E::InvalidBlockHash { .. }
+        | E::InsufficientProofOfWork { .. }
+        | E::UnexpectedDifficulty { .. } => PenaltyReason::InvalidProofOfWork,
+        _ => PenaltyReason::InvalidBlock,
+    }
+}
+
 /// Check if a peer is currently banned (for use before accepting connections)
 fn is_peer_banned(peer_scores: &PeerScores, addr: &SocketAddr) -> bool {
     peer_scores.is_banned(addr)
@@ -1472,6 +1484,27 @@ impl NetworkManager {
             .await
             .get(&peer_addr)
             .cloned()
+    }
+
+    /// Penalise a sync peer that sent a block failing `Blockchain::check_block`,
+    /// as gossip does (`check_peer_block`, N-7). A bad proof of work bans it at
+    /// once; a banned peer's connection is closed. Returns whether it is banned.
+    pub async fn penalize_sync_peer(
+        &self,
+        peer_addr: SocketAddr,
+        error: &crate::error::BlockValidationError,
+    ) -> bool {
+        let banned = {
+            let mut scores = self.peer_scores.write().await;
+            penalize_peer(&mut scores, &peer_addr, block_penalty(error));
+            scores.is_banned(&peer_addr)
+        };
+        if banned {
+            if let Some(connection) = self.get_peer_connection(peer_addr).await {
+                connection.close(BANNED_PEER_CLOSE.into(), b"banned");
+            }
+        }
+        banned
     }
 
     /// This node's ID: the hash of its ML-DSA-65 identity key (D5-1).
@@ -3916,6 +3949,8 @@ async fn process_gossip_handshake(
 /// Close code for a connection dropped because another connection to the same
 /// peer is kept.
 const DUPLICATE_CONNECTION_CLOSE: u32 = 2;
+/// QUIC close code for a peer banned while connected (N-7).
+const BANNED_PEER_CLOSE: u32 = 3;
 
 /// Of two live connections to one peer, whether to keep the new one. Both nodes
 /// must keep the same connection, or each closes the one the other kept and both
@@ -4593,15 +4628,11 @@ async fn check_peer_block(
                 block.header.block_number, from_addr, e
             );
             block_seen.write().await.remove(&block.hash);
-            let reason = match e {
-                crate::error::BlockValidationError::InvalidBlockHash { .. }
-                | crate::error::BlockValidationError::InsufficientProofOfWork { .. }
-                | crate::error::BlockValidationError::UnexpectedDifficulty { .. } => {
-                    PenaltyReason::InvalidProofOfWork
-                }
-                _ => PenaltyReason::InvalidBlock,
-            };
-            penalize_peer(&mut *peer_scores.write().await, &from_addr, reason);
+            penalize_peer(
+                &mut *peer_scores.write().await,
+                &from_addr,
+                block_penalty(&e),
+            );
             None
         }
     }
@@ -7652,6 +7683,25 @@ mod peer_block_check_tests {
         }
         let scores = peer_scores.read().await;
         assert!(scores[&from].banned_until.is_some());
+    }
+
+    /// N-7: a sync peer is penalised like a gossip peer. A bad proof of work bans
+    /// it at once; one oversized block does not.
+    #[test]
+    fn sync_block_penalties_match_gossip() {
+        use crate::error::BlockValidationError as E;
+        let mut scores = PeerScores::default();
+        let bad_pow = SocketAddr::from(([10, 0, 0, 2], 9000));
+        let oversized = SocketAddr::from(([10, 0, 0, 3], 9000));
+        let hash = E::InvalidBlockHash {
+            expected: String::new(),
+            computed: String::new(),
+        };
+        penalize_peer(&mut scores, &bad_pow, block_penalty(&hash));
+        assert!(scores.is_banned(&bad_pow));
+        let size = E::BlockSizeExceeded { size: 2, max: 1 };
+        penalize_peer(&mut scores, &oversized, block_penalty(&size));
+        assert!(!scores.is_banned(&oversized));
     }
 
     /// N-6: a copy of a real block with a transaction body changed and its hash
