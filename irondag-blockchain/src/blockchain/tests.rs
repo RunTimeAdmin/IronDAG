@@ -3088,11 +3088,12 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        /// Fork 4: SELFDESTRUCT deletes the contract's code and storage, as Shanghai
-        /// does; before, only its balance and nonce went. Undoing the block brings
-        /// both back.
+        /// EIP-6780 (H-1): SELFDESTRUCT of a contract created in an earlier
+        /// transaction sends its balance and leaves code, storage and nonce alone.
+        /// The block touches none of the contract's 20,000 slots: under Shanghai
+        /// rules it rewrote every one of them for a fixed gas cost.
         #[test]
-        fn test_selfdestruct_deletes_code_and_storage() {
+        fn test_selfdestruct_keeps_a_contract_created_earlier() {
             let dir = tempfile::tempdir().unwrap();
             let genesis = genesis_block();
             let mut chain = test_chain(Some(dir.path()), &genesis);
@@ -3110,23 +3111,237 @@ mod tests {
             block_on(chain.add_block_unchecked(block1.clone())).unwrap();
             let receipt = chain.get_tx_receipt(&deploy.hash).unwrap();
             let contract = Address(receipt.contract_address.unwrap());
-            assert_eq!(code_at(&chain, contract), STORE_OR_SELFDESTRUCT.to_vec());
 
             let store = evm_transaction(&ALICE, contract, 0, 1, vec![0u8; 32]);
             let block2 = block_on_top(block1.hash, 2, vec![store.clone()]);
             block_on(chain.add_block_unchecked(block2.clone())).unwrap();
-            assert!(chain.get_tx_receipt(&store.hash).unwrap().success);
             assert_eq!(slot_0(&chain, contract), Some(word(42)));
 
-            let destroy = evm_transaction(&ALICE, contract, 0, 2, word(1));
+            let db = chain.database().unwrap();
+            let mut batch = db.begin_batch();
+            for i in 1..=20_000u32 {
+                let mut key = [0u8; 32];
+                key[28..].copy_from_slice(&i.to_be_bytes());
+                batch.put_storage(&contract, &key, &word(1));
+            }
+            db.commit_batch(batch).unwrap();
+
+            // The call sends 7 along; SELFDESTRUCT sends it on to the caller.
+            let destroy = evm_transaction(&ALICE, contract, 7, 2, word(1));
             let block3 = block_on_top(block2.hash, 3, vec![destroy.clone()]);
             block_on(chain.add_block_unchecked(block3.clone())).unwrap();
             assert!(chain.get_tx_receipt(&destroy.hash).unwrap().success);
+            assert_eq!(code_at(&chain, contract), STORE_OR_SELFDESTRUCT.to_vec());
+            assert_eq!(slot_0(&chain, contract), Some(word(42)));
+            assert_eq!(chain.get_nonce(contract), 1);
+            assert_eq!(chain.get_balance(contract), 0);
+            assert_eq!(db.contract_storage_keys(&contract).len(), 20_001);
+            let undo = chain.get_block_undo(&block3.hash).unwrap();
+            assert!(undo.storage.is_empty());
+            assert!(undo.code.is_empty());
+        }
+
+        /// EIP-6780: a contract created in an earlier transaction that names itself
+        /// as the SELFDESTRUCT target keeps its balance; Shanghai burned it.
+        #[test]
+        fn test_selfdestruct_to_itself_keeps_the_balance() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            chain.set_balance(address_of(&ALICE), 10 * FEE).unwrap();
+
+            // Runtime: ADDRESS, SELFDESTRUCT. Deployed with 5.
+            let runtime = [0x30, 0xff];
+            let deploy = evm_transaction(&ALICE, Address::zero(), 5, 0, creation_code(&runtime));
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            let contract = Address(
+                chain
+                    .get_tx_receipt(&deploy.hash)
+                    .unwrap()
+                    .contract_address
+                    .unwrap(),
+            );
+            assert_eq!(chain.get_balance(contract), 5);
+
+            let call = evm_transaction(&ALICE, contract, 0, 1, Vec::new());
+            let block2 = block_on_top(block1.hash, 2, vec![call.clone()]);
+            block_on(chain.add_block_unchecked(block2)).unwrap();
+            assert!(chain.get_tx_receipt(&call.hash).unwrap().success);
+            assert_eq!(chain.get_balance(contract), 5);
+            assert_eq!(code_at(&chain, contract), runtime.to_vec());
+        }
+
+        /// EIP-6780: a contract that runs SELFDESTRUCT in the transaction that
+        /// creates it is deleted, storage written by its init code included, and
+        /// its balance goes to the target. Undoing the block leaves nothing behind.
+        #[test]
+        fn test_contract_destroyed_in_its_creating_transaction_is_deleted() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let contract = chain
+                .evm_executor()
+                .unwrap()
+                .generate_contract_address(alice, 0);
+
+            // Init code: PUSH1 42, PUSH1 0, SSTORE, CALLER, SELFDESTRUCT. Sent 5.
+            let init = vec![0x60, 0x2a, 0x60, 0x00, 0x55, 0x33, 0xff];
+            let deploy = evm_transaction(&ALICE, Address::zero(), 5, 0, init);
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            assert!(chain.get_tx_receipt(&deploy.hash).unwrap().success);
             assert!(code_at(&chain, contract).is_empty());
-            assert_eq!(slot_0(&chain, contract), Some(word(0)));
+            assert_eq!(slot_0(&chain, contract), None);
+            assert_eq!(chain.get_nonce(contract), 0);
+            assert_eq!(chain.get_balance(contract), 0);
+            let db = chain.database().unwrap();
+            assert!(db.contract_storage_keys(&contract).is_empty());
+
+            block_on(chain.undo_block(&block1.hash)).unwrap();
+            assert_eq!(chain.get_nonce(alice), 0);
+            assert!(db.contract_storage_keys(&contract).is_empty());
+        }
+
+        /// Runtime code: CREATE2 with salt 0 and the calldata as init code, then
+        /// store the new address (zero on failure) in slot 0.
+        /// CALLDATASIZE, PUSH1 0, PUSH1 0, CALLDATACOPY, PUSH1 0, CALLDATASIZE,
+        /// PUSH1 0, PUSH1 0, CREATE2, PUSH1 0, SSTORE, STOP
+        const CREATE2_FACTORY: [u8; 18] = [
+            0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x60, 0x00, 0x36, 0x60, 0x00, 0x60, 0x00, 0xf5,
+            0x60, 0x00, 0x55, 0x00,
+        ];
+
+        /// A call to the factory with a million gas. A CREATE2 that collides uses
+        /// all the gas it was given, and 1/64 of 200,000 is too little for the
+        /// SSTORE that follows.
+        fn factory_call(factory: Address, nonce: u64, init: Vec<u8>) -> Transaction {
+            Transaction::with_data(
+                address_of(&ALICE),
+                factory,
+                0,
+                5 * FEE,
+                nonce,
+                init,
+                1_000_000,
+            )
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign(&ALICE)
+        }
+
+        /// Deploy `CREATE2_FACTORY` (nonce 0), then have it create `init` (nonce 1).
+        /// Returns the last block, the factory's address and the child's address.
+        fn factory_creates(
+            chain: &mut Blockchain,
+            genesis: &Block,
+            init: &[u8],
+        ) -> (Block, Address, Address) {
+            let deploy =
+                evm_transaction(&ALICE, Address::zero(), 0, 0, deploy_code(&CREATE2_FACTORY));
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            let factory = Address(
+                chain
+                    .get_tx_receipt(&deploy.hash)
+                    .unwrap()
+                    .contract_address
+                    .unwrap(),
+            );
+
+            let create = evm_transaction(&ALICE, factory, 0, 1, init.to_vec());
+            let block2 = block_on_top(block1.hash, 2, vec![create.clone()]);
+            block_on(chain.add_block_unchecked(block2.clone())).unwrap();
+            assert!(chain.get_tx_receipt(&create.hash).unwrap().success);
+            let slot = slot_0(chain, factory).expect("CREATE2 succeeded");
+            (block2, factory, Address(slot[12..].try_into().unwrap()))
+        }
+
+        /// H-1's loop: a CREATE2 child that self-destructs in a later transaction
+        /// keeps its code under EIP-6780, so creating it again at the same address
+        /// fails instead of clearing its storage again.
+        #[test]
+        fn test_create2_cannot_recreate_a_self_destructed_contract() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            chain.set_balance(address_of(&ALICE), 20 * FEE).unwrap();
+            // Child runtime: CALLER, SELFDESTRUCT.
+            let init = deploy_code(&[0x33, 0xff]);
+            let (block2, factory, child) = factory_creates(&mut chain, &genesis, &init);
+            assert_eq!(code_at(&chain, child), vec![0x33, 0xff]);
+
+            let destroy = evm_transaction(&ALICE, child, 0, 2, Vec::new());
+            let again = factory_call(factory, 3, init);
+            let block3 = block_on_top(block2.hash, 3, vec![destroy.clone(), again.clone()]);
+            block_on(chain.add_block_unchecked(block3)).unwrap();
+            assert!(chain.get_tx_receipt(&destroy.hash).unwrap().success);
+            assert!(chain.get_tx_receipt(&again.hash).unwrap().success);
+            // CREATE2 returned zero, and a zero slot is not stored.
+            assert_eq!(slot_0(&chain, factory), None);
+            assert_eq!(code_at(&chain, child), vec![0x33, 0xff]);
+        }
+
+        /// EIP-7610 holds by construction: a child whose init code writes storage
+        /// and deploys no code has nonce 1, so CREATE2 onto it again fails and its
+        /// storage stays.
+        #[test]
+        fn test_create2_cannot_recreate_an_account_with_storage() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            chain.set_balance(address_of(&ALICE), 20 * FEE).unwrap();
+            // Child init code: PUSH1 42, PUSH1 0, SSTORE, STOP (no runtime code).
+            let init = vec![0x60, 0x2a, 0x60, 0x00, 0x55, 0x00];
+            let (block2, factory, child) = factory_creates(&mut chain, &genesis, &init);
+            assert!(code_at(&chain, child).is_empty());
+            assert_eq!(chain.get_nonce(child), 1);
+            assert_eq!(slot_0(&chain, child), Some(word(42)));
+
+            let again = factory_call(factory, 2, init);
+            let block3 = block_on_top(block2.hash, 3, vec![again.clone()]);
+            block_on(chain.add_block_unchecked(block3)).unwrap();
+            assert!(chain.get_tx_receipt(&again.hash).unwrap().success);
+            assert_eq!(slot_0(&chain, factory), None);
+            assert_eq!(slot_0(&chain, child), Some(word(42)));
+        }
+
+        /// Writing zero to a slot removes it from storage, and undoing the block
+        /// puts the old value back.
+        #[test]
+        fn test_zero_slot_is_removed() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            chain.set_balance(address_of(&ALICE), 10 * FEE).unwrap();
+            // Runtime: store the first calldata word in slot 0.
+            // PUSH1 0, CALLDATALOAD, PUSH1 0, SSTORE, STOP
+            let runtime = [0x60, 0x00, 0x35, 0x60, 0x00, 0x55, 0x00];
+            let deploy = evm_transaction(&ALICE, Address::zero(), 0, 0, creation_code(&runtime));
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            let contract = Address(
+                chain
+                    .get_tx_receipt(&deploy.hash)
+                    .unwrap()
+                    .contract_address
+                    .unwrap(),
+            );
+
+            let write = evm_transaction(&ALICE, contract, 0, 1, word(42));
+            let block2 = block_on_top(block1.hash, 2, vec![write]);
+            block_on(chain.add_block_unchecked(block2.clone())).unwrap();
+            assert_eq!(slot_0(&chain, contract), Some(word(42)));
+
+            let clear = evm_transaction(&ALICE, contract, 0, 2, word(0));
+            let block3 = block_on_top(block2.hash, 3, vec![clear]);
+            block_on(chain.add_block_unchecked(block3.clone())).unwrap();
+            assert_eq!(slot_0(&chain, contract), None);
+            let db = chain.database().unwrap();
+            assert!(db.contract_storage_keys(&contract).is_empty());
 
             block_on(chain.undo_block(&block3.hash)).unwrap();
-            assert_eq!(code_at(&chain, contract), STORE_OR_SELFDESTRUCT.to_vec());
             assert_eq!(slot_0(&chain, contract), Some(word(42)));
         }
 

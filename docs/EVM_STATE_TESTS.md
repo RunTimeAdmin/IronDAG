@@ -48,6 +48,21 @@ With the first two patched by hand, 18,246 of 18,274 cases passed (99.8%). The 2
 
 With all three fixed, 18,254 of 18,274 cases pass (99.9%), and no case that passed before fails. The 20 left are those below.
 
+## SELFDESTRUCT follows EIP-6780 (H-1)
+
+Shanghai's SELFDESTRUCT deletes every self-destructed contract, so IronDAG cleared all of its storage slots one by one for a fixed gas cost, and a CREATE2 factory could repeat that on every re-creation (H-1 in the 10 December review). SELFDESTRUCT now follows EIP-6780 from Cancun: it deletes an account only in the transaction that created it. The other Shanghai rules stay. IronDAG has no TSTORE, MCOPY or blob transactions.
+
+Run on 10 December 2026 with the same fixtures:
+
+| Expected results | Pass | Fail |
+|---|---|---|
+| Shanghai | 18,015 | 259 |
+| Cancun (the runner's `FORK` set to `"Cancun"` for this run only) | 17,960 | 472 |
+
+All 239 cases that now fail against Shanghai pass against Cancun's expected results, the whole `eip6780_selfdestruct` folder included. They are the SELFDESTRUCT cases of `stSystemOperationsTest`, `stCallCodes`, `stCallDelegateCodes*`, `stStaticCall`, `stRandom` and others. The other 20 Shanghai failures are the ones below and fail against Cancun too. The rest of the Cancun failures are features IronDAG does not have: blob transactions (`eip4844_blobs`, 221), transient storage (`eip1153_tstore`, `stEIP1153-transientStorage`, 85), MCOPY (`eip5656_mcopy`, `stEIP5656-MCOPY`, 116) and `stPreCompiledContracts` (23, which all pass against Shanghai, so most likely the point evaluation precompile). 7 more, in `stBadOpcode` and `stSpecialTest`, were not looked at.
+
+The runner still scores Shanghai results, so its pass count against Shanghai is now 18,015 of 18,274 (98.6%).
+
 ## Remaining failures, not changed
 
 | Cases | Folder | Reason |
