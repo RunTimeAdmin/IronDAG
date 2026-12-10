@@ -166,6 +166,15 @@ opt-level = 3
 [profile.dev.package.sqisign-verify]
 opt-level = 3
 
+# SLH-DSA-SHA2-192s signing is millions of SHA-256 calls. Optimising these two
+# cut the 28 NIST signing cases (src/pqc/nist_acvp.rs) from 12 to 7 minutes in
+# a debug build; the rest of slh-dsa is generic and compiles at our opt-level.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
