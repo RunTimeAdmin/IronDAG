@@ -393,6 +393,49 @@ fn restart_test_config(port: u16, data_dir: &std::path::Path, miner: u8) -> Node
     }
 }
 
+/// A node shut down in-process, its object still alive, must release its port and
+/// tell its peers at once. Before shutdown closed the QUIC endpoint, the socket
+/// stayed bound (it allows address reuse), so a node started again on that port
+/// shared it with the dead socket, lost its handshake replies and could not
+/// reconnect: the nightly partition and recovery tests failed every night.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_shutdown_frees_the_port_and_drops_peers() {
+    let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let staying = Node::new(restart_test_config(52421, dirs[0].path(), 47)).await;
+    let leaving = Node::new(restart_test_config(52431, dirs[1].path(), 48)).await;
+    staying.start().await.expect("first node starts");
+    leaving.start().await.expect("second node starts");
+    staying
+        .connect_peer("127.0.0.1:52431".parse().unwrap())
+        .await
+        .expect("nodes connect");
+    let staying_network = staying.network_manager();
+    assert_eq!(staying_network.open_connection_count().await, 1);
+
+    leaving.shutdown().await.expect("shutdown");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let bound = loop {
+        match std::net::UdpSocket::bind("127.0.0.1:52431") {
+            Ok(socket) => break Some(socket),
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                sleep(Duration::from_millis(100)).await
+            }
+            Err(_) => break None,
+        }
+    };
+    assert!(bound.is_some(), "the shut-down node still holds its port");
+    while staying_network.open_connection_count().await > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the peer still holds the connection to the shut-down node"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    drop(leaving);
+    let _ = staying.shutdown().await;
+}
+
 /// A node that crashes leaves its peer holding the old connection, which looks
 /// open until the 30 s idle timeout. When the peer has the lower node ID and
 /// dialled, it keeps that connection over the restarted node's dial

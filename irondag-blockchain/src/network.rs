@@ -1857,10 +1857,21 @@ impl NetworkManager {
         *self.is_running.write().await = false;
     }
 
-    /// Shuts down the network layer gracefully.
+    /// Shuts down the network layer gracefully. Every connection is closed and the
+    /// QUIC endpoint released: peers drop this node at once instead of holding a
+    /// dead connection until it times out, and the port is free for a node started
+    /// again in the same process. Without this, the old socket stayed bound (the
+    /// socket allows address reuse), so a node restarted in-process shared its port
+    /// with the dead one, missed its handshake replies and could not reconnect.
     pub async fn shutdown(&self) {
         info!("Network shutdown requested");
         let _ = self.shutdown_tx.send(true);
+        if let Some(endpoint) = self.quic_endpoint.write().await.take() {
+            endpoint.close(SHUTDOWN_CLOSE.into(), b"node shutting down");
+            // Give the close frames a moment to leave, without holding shutdown up.
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), endpoint.wait_idle()).await;
+        }
     }
 
     /// Starts the periodic peer exchange task (runs every 5 minutes).
@@ -3942,6 +3953,8 @@ async fn process_gossip_handshake(
 const DUPLICATE_CONNECTION_CLOSE: u32 = 2;
 /// QUIC close code for a peer banned while connected (N-7).
 const BANNED_PEER_CLOSE: u32 = 3;
+/// QUIC close code sent to every peer when this node shuts down.
+const SHUTDOWN_CLOSE: u32 = 4;
 
 /// Of two live connections to one peer, whether to keep the new one. Both nodes
 /// must keep the same connection, or each closes the one the other kept and both
