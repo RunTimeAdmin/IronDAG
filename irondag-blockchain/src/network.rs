@@ -176,6 +176,22 @@ fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// The address that per-IP limits (bans, budgets, the orphan pool's per-peer cap)
+/// are kept under (D-3). IPv4 as is, IPv4-mapped IPv6 as its IPv4 address, other
+/// IPv6 as its /64: a single host is usually handed a whole /64 and can send from
+/// any address in it, so keying by the full address would give it 2^64 budgets.
+pub(crate) fn peer_ip_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(std::net::Ipv6Addr::from_bits(
+                v6.to_bits() & !(u64::MAX as u128),
+            )),
+        },
+    }
+}
+
 /// Whether peer exchange may pass `addr` to, or take it from, the peer at `via`.
 /// Public addresses always. A private or loopback address only between peers that
 /// are themselves private: a node behind NAT advertises an address (such as its
@@ -349,8 +365,8 @@ impl Default for PeerScore {
 /// Peer scores by connection (`ip:port`), and the abuse limits that must outlast a
 /// connection, by IP address. A connection's score is dropped when it closes, and
 /// a peer can reconnect from any source port, so the ban, its offense count and
-/// the Stream B verify budget are kept per IP (N-4). Derefs to the map of
-/// per-connection scores.
+/// the Stream B verify budget are kept per IP (N-4), an IPv6 peer's per /64
+/// (`peer_ip_key`, D-3). Derefs to the map of per-connection scores.
 #[derive(Debug, Default)]
 pub struct PeerScores {
     by_addr: HashMap<SocketAddr, PeerScore>,
@@ -460,7 +476,7 @@ impl PeerScores {
     fn is_banned(&self, addr: &SocketAddr) -> bool {
         let now = Instant::now();
         self.by_ip
-            .get(&addr.ip())
+            .get(&peer_ip_key(addr.ip()))
             .is_some_and(|limits| limits.banned_until.is_some_and(|until| until > now))
             || self.by_addr.get(addr).is_some_and(PeerScore::is_banned)
     }
@@ -473,7 +489,7 @@ impl PeerScores {
         reason: String,
         now: Instant,
     ) -> (std::time::Duration, u32) {
-        let limits = self.by_ip.entry(addr.ip()).or_default();
+        let limits = self.by_ip.entry(peer_ip_key(addr.ip())).or_default();
         limits.offense_count = limits.offense_count.saturating_add(1);
         let duration = ban_duration_for_offense(limits.offense_count);
         limits.banned_until = Some(now + duration);
@@ -489,7 +505,7 @@ impl PeerScores {
     /// False if it is empty.
     fn spend_verify_budget(&mut self, addr: &SocketAddr, now: Instant) -> bool {
         self.by_ip
-            .entry(addr.ip())
+            .entry(peer_ip_key(addr.ip()))
             .or_default()
             .spend_verify_budget(now)
     }
@@ -498,7 +514,7 @@ impl PeerScores {
     /// False if it does not hold that much.
     fn spend_signature_budget(&mut self, addr: &SocketAddr, gas: u64, now: Instant) -> bool {
         self.by_ip
-            .entry(addr.ip())
+            .entry(peer_ip_key(addr.ip()))
             .or_default()
             .spend_signature_budget(gas, now)
     }
@@ -8256,5 +8272,46 @@ mod peer_block_check_tests {
         let forgotten = now + ban_duration_for_offense(1) + OFFENSE_MEMORY;
         scores.prune_ips(forgotten);
         assert!(scores.by_ip.is_empty());
+    }
+
+    /// D-3: per-IP limits key IPv4 as is, IPv4-mapped IPv6 as IPv4, and other
+    /// IPv6 by its /64.
+    #[test]
+    fn peer_ip_key_groups_ipv6_by_64() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(peer_ip_key(ip("10.0.0.1")), ip("10.0.0.1"));
+        assert_ne!(peer_ip_key(ip("10.0.0.1")), peer_ip_key(ip("10.0.0.2")));
+        assert_eq!(peer_ip_key(ip("::ffff:10.0.0.1")), ip("10.0.0.1"));
+        assert_eq!(
+            peer_ip_key(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd")),
+            ip("2001:db8:1:2::")
+        );
+        assert_eq!(
+            peer_ip_key(ip("2001:db8:1:2::1")),
+            peer_ip_key(ip("2001:db8:1:2:ffff::9"))
+        );
+        assert_ne!(
+            peer_ip_key(ip("2001:db8:1:2::1")),
+            peer_ip_key(ip("2001:db8:1:3::1"))
+        );
+    }
+
+    /// D-3: an IPv6 peer cannot escape a ban or refill its budget by moving to
+    /// another address in its /64. A peer in the next /64 is unaffected.
+    #[test]
+    fn addresses_in_one_ipv6_64_share_bans_and_budgets() {
+        let mut scores = PeerScores::default();
+        let now = Instant::now();
+        let at = |s: &str| SocketAddr::new(s.parse().unwrap(), 9000);
+
+        scores.ban(&at("2001:db8:1:2::1"), "test".to_string(), now);
+        assert!(scores.is_banned(&at("2001:db8:1:2::abcd")));
+        assert!(!scores.is_banned(&at("2001:db8:1:3::1")));
+
+        for _ in 0..VERIFY_BUDGET_MAX as usize {
+            assert!(scores.spend_verify_budget(&at("2001:db8:5:6::1"), now));
+        }
+        assert!(!scores.spend_verify_budget(&at("2001:db8:5:6::2"), now));
+        assert!(scores.spend_verify_budget(&at("2001:db8:5:7::1"), now));
     }
 }
