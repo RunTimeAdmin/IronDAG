@@ -1356,7 +1356,10 @@ mod sync_penalty_tests {
         }
         let mut block = Block::new(header, vec![tx]);
         if !oversized {
-            block.hash.0[0] ^= 0xff;
+            // All ones misses any target. Flipping one byte of the real hash met
+            // Stream B's floor target about one run in 32 (the header takes the
+            // current time), and the block then failed on its signature instead.
+            block.hash = Hash([0xff; 32]);
         }
         block
     }
