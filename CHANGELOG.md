@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Leftovers from the initial commit.** The Foundry test setup (`contracts/`, `test/`, the `lib/forge-std` submodule, `foundry.toml`, `foundry.lock`, `.gitmodules`, `docs/INSTALL_FORGE.md`) and `release/README.txt` had not changed since June. Nothing built or tested them, and the release README described a Windows ZIP and `start_node.bat` that do not exist. The test ERC-20 there was named "IronDAG Token" with symbol IDAG, which reads like the native coin. `docs/SMART_CONTRACT_TUTORIAL.md` still covers writing and deploying Solidity contracts.
 
 ### Added
+- **EVM state tests in CI (roadmap item 7).** A new workflow runs Ethereum's GeneralStateTests (Shanghai results, `ethereum/legacytests` at `1f581b8`, cached) through the block execution path on pull requests that touch the EVM or block execution, and weekly. It fails on any case outside the known list of 259 (`tests/vectors/eth-state-tests/shanghai-failures.list`), each explained in `docs/EVM_STATE_TESTS.md`.
 - **Chain stall alarm.** A node now logs `Chain stalled: no new block for N minutes` at ERROR when no block has been added for 10 minutes, repeats it every 5 minutes, and logs when blocks come again. `GET /health` answers 503 with `"status":"stalled"` and the idle time while that lasts. It reads the lock-free block number, so a stuck chain lock cannot silence it. On 2026-12-09 both testnet nodes stopped adding blocks for 21 hours and nothing said so. `deploy/public-testnet/stall-ping.sh` is a cron dead-man check for the node hosts: it pings a Healthchecks.io check while the newest block is under 10 minutes old and reports a failure otherwise, so a stalled chain, a dead node or a dead host all raise an alert.
 - **NIST ACVP vectors for ML-DSA-65 and SLH-DSA-SHA2-192s (roadmap 3.4).** New tests in `src/pqc/nist_acvp.rs` check key generation, signing and verification against NIST's ACVP test cases for the two parameter sets consensus uses: 70 ML-DSA-65 and 52 SLH-DSA cases, covering the context-string interface the node uses, the FIPS "internal" functions and, for ML-DSA, external mu. ML-DSA key generation goes through `PqAccount::from_ml_dsa_seed`, the node's own path. SLH-DSA signing is slow in debug builds, so each pull request signs 4 of the 28 SLH-DSA cases and the nightly job signs all of them; `slh-dsa` and `sha2` now build optimised in dev and test profiles. The vectors are trimmed from usnistgov/ACVP-Server to about 1.5 MB; see `tests/vectors/nist-acvp/README.md`. SQIsign already had its own KAT test. ML-KEM-768 lives inside `aws-lc-rs` (TLS) and is not covered here.
 - **Fuzz targets (roadmap 3.1).** `irondag-blockchain/fuzz` has cargo-fuzz targets for P2P message decoding, peer blocks (`precheck_block`), transactions, GHOSTDAG k-cluster colouring and ML-DSA, SLH-DSA and SQIsign signature checks, plus a seed corpus generator. CI fuzzes each target for 5 minutes nightly. See `docs/FUZZING.md`.
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Network era 4: Fork 4, EIP-6780 SELFDESTRUCT (H-1) and the header state digest (H-2) ship together (M-1).** Fork 4 changed EVM results with no era or activation point, so a node built from `main` would have joined the era-3 testnet and split from it on the first pairing call, SELFDESTRUCT or modexp edge case, silently until H-2. `NETWORK_ERA` is now 4, `DEFAULT_CHAIN_ID` 11569 (era 3 was 11568), and peers must send the new `CAP_NETWORK_ERA_4` bit, so era-3 nodes are refused at the handshake and era-3 transactions never verify. The genesis hash changes with the era. The era table test has era 4's row. Deploy and local configs, the explorer, the desktop wallet default and the docs move to 11569; the testnet runs era 3 until its genesis restart (steps in `docs/D3C_FORK2_BUILD.md`).
+- **Docs say what shipped (L-3).** The post-quantum threat model marks D3c (the k-cluster blue set) done in Fork 3, with k = 16 provisional. The wiki says the Verkle light client works only with Verkle on, which the testnet doesn't use. Old CHANGELOG headings no longer reuse roadmap numbers ("Phase 2.1/2.2/2.4" became dated labels). A server host name in the April testnet entry is now "node A/B". Roadmap item I-7, the stale Merkle comment in `pow.rs`, was already fixed in #110.
 - **Consensus change (era 4): block headers commit a state digest (H-2).** Nothing compared state between nodes, so two nodes could accept the same blocks and hold different balances or storage without an error (a version skew, as with Fork 4, or a nondeterminism). After each block, a node now chains a state digest: Keccak-256 of `IronDAG-state-v1`, the digest before the block, and what the block changed (every balance, nonce, code hash and storage slot whose value changed, the receipts, the fees burned, the privacy pool deposits and the sponsor spends). The first block, genesis, chains from its header's commitment to the allocations. A block's `state_root` (already in the proof-of-work hash) must be its selected parent's digest, so each block on the selected chain commits the state its parent left, and a node whose state differs refuses the next block with `UnexpectedStateRoot`. The check runs as the block arrives when its selected parent is on the applied chain, before it is stored; otherwise when state reaches it, and a block that fails then is disqualified with every block built on it, so fork choice never picks them. The miner reads the value from `Blockchain::expected_state_root`. The digest is kept in each block's undo record, so storage format 3: data directories of format 2 are refused. It is not a Merkle root: it shows that two states differ but cannot prove one account. Rides the era-4 restart with Fork 4.
 - **Public claims match the code (roadmap 0.1 follow-ups).** The whitepaper no longer claims 160,000+ TPS from sharding, invented DAG stats, Byzantine fault tolerance, MetaMask support, "129+ IronDAG-specific" RPC methods or a "complete" RPC list with nine methods that do not exist. It now says throughput is unmeasured, gives a ceiling of about 240 ML-DSA-65 transfers a second from the block limits, marks sharding and Verkle trees as off by default, and has a real file tree. The staking guide described validator staking that does not exist; it now says IronDAG has none and what oracle registration really is. The wallet guide, V1 spec (k-cluster parameters, finality), SECURITY.md (no hash-algorithm scheduler) and the technical proof sheet (129 RPC methods) are corrected too. The stale `IronDAG_WHITEPAPER.html` copy (B3MemHash, Ed25519 peer identity, "MetaMask live") is removed; the Markdown is the one source.
 - **Per-IP peer limits group IPv6 by /64 (D-3).** Bans, offense counts, the Stream B verify budget, the signature budget and the orphan pool's per-peer cap were kept per full IP address. An IPv6 host usually holds a whole /64 and could send from a fresh address each time, escaping bans and getting new budgets. They are now kept per /64 for IPv6 (`network::peer_ip_key`); IPv4 is unchanged and IPv4-mapped IPv6 counts as its IPv4 address. The listener is IPv4-only today, so nothing changes on the testnet. Node-local, no consensus change.
@@ -47,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.x-testnet] - 2026-04-10
 
 ### Testnet LIVE Status
-- **Infrastructure**: Two-node cluster operational (srv1296980 miner + srv1296981 sync)
+- **Infrastructure**: Two-node cluster operational (node A mining, node B syncing)
 - **Mining**: BraidCore active: Stream A (Blake3, ~10s) and Stream B (KHeavyHash, ~5s) mining. Stream C available via --enable-stream-c flag
 - **Block Height**: 150+ and growing
 - **P2P**: QUIC transport fully operational (TLS, gossip, sync, ML-KEM-768 key exchange)
@@ -158,7 +160,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **RPC Metrics**: Request count, duration histogram, error tracking via Prometheus
 - **Sync Performance**: O(1) short ID lookup via HashMap, cached timestamp, FIFO orphan eviction, move semantics
 
-### Changed - Phase 2.4: Smart Contract Interaction
+### Changed - Smart Contract Interaction (Jan 2026)
 - **eth_getStorageAt RPC Method**: Read contract storage slots by address and position
 - **Database Storage Layer**: Persistent contract storage with composite keys `[address + storage_key]`
 - **EVM Storage Interface**: Executor methods for reading persistent storage
@@ -179,7 +181,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 - Added `PHASE2_4_COMPLETE.md` with implementation details
 - Added `SANITY_CHECK_ANALYSIS.md` with pending verification items
-- Updated `STATUS.md` with Phase 2.4 completion
+- Updated `STATUS.md` with the contract interaction work
 - Updated `TECHNICAL_STATUS.md` with contract interaction status
 - Updated `README.md` to reflect smart contract capabilities
 - Updated `CHANGELOG.md` with optimization commits
@@ -199,7 +201,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.0] - 2026-01-15
 
-### Added - Phase 2.2: MetaMask/Web3 Compatibility
+### Added - MetaMask/Web3 Compatibility (Jan 2026)
 - **EIP-155 Transaction Hashing**: Full support for chain ID replay protection
 - **ECDSA Signature Verification**: Support for both legacy (v=27/28) and EIP-155 formats
 - **Smart Contract Deployment**: Verified working via ethers.js and MetaMask
@@ -216,7 +218,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **HTTP Payload Handling**: Fixed ECONNRESET for contract deployments (commit 6e523d4)
 
 ### Documentation
-- Updated `TECHNICAL_STATUS.md` with Phase 2.2 completion details
+- Updated `TECHNICAL_STATUS.md` with the Web3 compatibility details
 - Updated `NEXT_PRIORITIES.md` with new priorities and completed achievements
 - Updated `README.md` to reflect Web3 compatibility
 - Updated `STATUS.md` with Jan 15 achievements
@@ -231,7 +233,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-01-14
 
-### Added - Phase 2.1: Fine-Grained Locking Architecture
+### Added - Fine-Grained Locking Architecture (Jan 2026)
 - **Lock-Free Account Storage**: Implemented DashMap for unlimited concurrent reads
 - **Separate Lock Domains**: Split monolithic blockchain lock into independent domains
 - **Async/Sync Safety**: Added tokio::task::block_in_place wrappers
@@ -254,7 +256,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 - Added `PHASE2_FINE_GRAINED_LOCKING_COMPLETE.md` with complete architecture details
-- Updated `TECHNICAL_STATUS.md` with Phase 2.1 results
+- Updated `TECHNICAL_STATUS.md` with the locking results
 - Updated `STATUS.md` with performance metrics
 
 ---

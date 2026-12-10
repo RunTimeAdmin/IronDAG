@@ -18,6 +18,10 @@ cargo run --release --example eth_state_tests -- legacytests/Cancun/GeneralState
 
 `STATE_TEST_FAILURES=<file>` writes the failing case names to a file.
 
+## In CI
+
+`.github/workflows/state-tests.yml` runs the same fixtures (cached at commit `1f581b8`) on every pull request that touches the EVM, the block execution path, the runner or `Cargo.lock`, on pushes to main that do, weekly, and by hand. It fails if any case fails that is not in `irondag-blockchain/tests/vectors/eth-state-tests/shanghai-failures.list`: the 259 failures below (the 20 unchanged ones and the 239 that follow EIP-6780). A listed case that starts passing is reported as a notice so the list can shrink.
+
 ## Result on `main` at 9593a5c (9 December 2026)
 
 2,807 files, 20,105 Shanghai cases.
