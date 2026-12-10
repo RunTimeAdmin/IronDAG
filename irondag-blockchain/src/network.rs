@@ -232,11 +232,16 @@ fn log_peer_diversity(peer_count: usize, subnet_counts: &HashMap<[u8; 2], usize>
     }
 }
 
-/// Persist a peer address to sled storage for reconnection on restart.
-async fn persist_peer(blockchain: &Arc<RwLock<Blockchain>>, addr: &SocketAddr) {
+/// Persist a peer address to sled storage for reconnection on restart, with the
+/// node ID it proved, so the reconnection is pinned to that ID (D5-4).
+async fn persist_peer(
+    blockchain: &Arc<RwLock<Blockchain>>,
+    addr: &SocketAddr,
+    node_id: &crate::quic_transport::NodeId,
+) {
     if let Some(db) = blockchain.read().await.database() {
         let key = [PEER_PREFIX, addr.to_string().as_bytes()].concat();
-        if let Err(e) = db.insert_raw(key, vec![]) {
+        if let Err(e) = db.insert_raw(key, node_id.0.to_vec()) {
             warn!("Failed to persist peer {}: {}", addr, e);
         } else {
             debug!("Persisted peer {} to sled storage", addr);
@@ -256,15 +261,21 @@ async fn remove_persisted_peer(blockchain: &Arc<RwLock<Blockchain>>, addr: &Sock
     }
 }
 
-/// Load persisted peers from sled storage. Returns vector of peer addresses.
-async fn load_persisted_peers(blockchain: &Arc<RwLock<Blockchain>>) -> Vec<SocketAddr> {
+/// Load persisted peers from sled storage, each with the node ID it proved when
+/// it was saved (none for peers saved before D5-4).
+async fn load_persisted_peers(
+    blockchain: &Arc<RwLock<Blockchain>>,
+) -> Vec<(SocketAddr, Option<crate::quic_transport::NodeId>)> {
     let mut peers = Vec::new();
     if let Some(db) = blockchain.read().await.database() {
-        for (key, _) in db.scan_prefix_bytes(PEER_PREFIX) {
+        for (key, value) in db.scan_prefix_bytes(PEER_PREFIX) {
             let key_str = String::from_utf8_lossy(&key);
             let addr_str = key_str.strip_prefix("peer:").unwrap_or(&key_str);
             if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-                peers.push(addr);
+                let node_id = <[u8; 32]>::try_from(value.as_ref())
+                    .ok()
+                    .map(crate::types::Hash);
+                peers.push((addr, node_id));
             }
         }
         if !peers.is_empty() {
@@ -273,6 +284,38 @@ async fn load_persisted_peers(blockchain: &Arc<RwLock<Blockchain>>) -> Vec<Socke
     }
     peers
 }
+
+/// Parse a peer as `IP:PORT` or, pinned to a node ID (D5-4), as
+/// `<node ID, 64 hex digits>@IP:PORT`.
+pub fn parse_peer(
+    peer: &str,
+) -> Result<(SocketAddr, Option<crate::quic_transport::NodeId>), String> {
+    let (node_id, addr) = match peer.split_once('@') {
+        Some((id, addr)) => {
+            let bytes = hex::decode(id.strip_prefix("0x").unwrap_or(id))
+                .map_err(|_| format!("node ID '{}' is not hex", id))?;
+            let bytes = <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| format!("node ID '{}' is not 32 bytes", id))?;
+            (Some(crate::types::Hash(bytes)), addr)
+        }
+        None => (None, peer),
+    };
+    let addr = addr
+        .parse::<SocketAddr>()
+        .map_err(|_| format!("'{}' is not IP:PORT", addr))?;
+    Ok((addr, node_id))
+}
+
+/// Write a peer the way `parse_peer` reads it.
+pub fn format_peer(addr: SocketAddr, node_id: Option<crate::quic_transport::NodeId>) -> String {
+    match node_id {
+        Some(id) => format!("{}@{}", hex::encode(id.0), addr),
+        None => addr.to_string(),
+    }
+}
+
+/// QUIC close code for a dialled peer that proved a node ID other than its pin.
+const PIN_MISMATCH_CLOSE: u32 = 5;
 
 /// Calculate Jaccard similarity between two peer address sets.
 /// Returns a value between 0.0 (disjoint sets) and 1.0 (identical sets).
@@ -1217,6 +1260,9 @@ pub struct NetworkManager {
 
     /// Node ID each connected peer proved on connect (peer_addr -> node ID, D5-2)
     peer_identities: Arc<RwLock<HashMap<SocketAddr, crate::quic_transport::NodeId>>>,
+    /// The node ID a peer this node dials must prove (D5-4): from `id@addr` in the
+    /// config, or the ID a saved peer proved before. A config pin wins.
+    pinned_peers: Arc<RwLock<HashMap<SocketAddr, crate::quic_transport::NodeId>>>,
     /// Shutdown signal sender for graceful shutdown (watch channel)
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Shutdown signal receiver (cloned for accept loop)
@@ -1417,6 +1463,7 @@ impl NetworkManager {
             last_block_received,
             local_tip_height,
             peer_identities,
+            pinned_peers: Arc::new(RwLock::new(HashMap::new())),
             shutdown_tx,
             shutdown_rx,
             subnet_peer_counts,
@@ -1531,6 +1578,28 @@ impl NetworkManager {
         crate::quic_transport::node_id(self.identity.public_key())
     }
 
+    /// Pin a peer: a connection this node dials to `addr` is dropped unless the
+    /// peer proves `node_id` (D5-4). Replaces any pin, so a config pin wins over a
+    /// saved one.
+    pub async fn pin_peer(&self, addr: SocketAddr, node_id: crate::quic_transport::NodeId) {
+        self.pinned_peers.write().await.insert(addr, node_id);
+    }
+
+    /// Pin a saved peer to the node ID it proved before, unless `addr` is already
+    /// pinned (by the config).
+    pub async fn pin_saved_peer(&self, addr: SocketAddr, node_id: crate::quic_transport::NodeId) {
+        self.pinned_peers
+            .write()
+            .await
+            .entry(addr)
+            .or_insert(node_id);
+    }
+
+    /// The node ID a dial to `addr` must prove, if it is pinned.
+    pub async fn pinned_node_id(&self, addr: SocketAddr) -> Option<crate::quic_transport::NodeId> {
+        self.pinned_peers.read().await.get(&addr).copied()
+    }
+
     /// The node ID a connected peer proved when it connected (D5-2).
     pub async fn peer_node_id(
         &self,
@@ -1551,6 +1620,13 @@ impl NetworkManager {
         // Load persisted peers from sled storage and queue for reconnection
         // FIX: Also register them as known peers to avoid rejection on reconnect
         let persisted_peers = load_persisted_peers(&self.blockchain).await;
+        for (addr, node_id) in &persisted_peers {
+            if let Some(node_id) = node_id {
+                self.pin_saved_peer(*addr, *node_id).await;
+            }
+        }
+        let persisted_peers: Vec<SocketAddr> =
+            persisted_peers.into_iter().map(|(addr, _)| addr).collect();
         if !persisted_peers.is_empty() {
             info!(
                 "Registering {} persisted peers as known",
@@ -1600,8 +1676,9 @@ impl NetworkManager {
         }
 
         info!(
-            "QUIC endpoint listening on {}",
-            endpoint.local_addr().unwrap_or(self.listen_addr)
+            "QUIC endpoint listening on {}, node ID {} (peers pin it as ID@IP:PORT)",
+            endpoint.local_addr().unwrap_or(self.listen_addr),
+            hex::encode(self.node_id().0)
         );
 
         let peers = self.peers.clone();
@@ -1778,7 +1855,7 @@ impl NetworkManager {
                                 }
                                 peer_scores.write().await.insert(addr, PeerScore::default());
                                 // Persist peer for reconnection on restart
-                                persist_peer(&blockchain, &addr).await;
+                                persist_peer(&blockchain, &addr, &peer_node_id).await;
 
                                 // Log peer diversity after accepting new peer
                                 {
@@ -2221,6 +2298,35 @@ impl NetworkManager {
             }
         };
 
+        // Peer pinning (D5-4): a pinned peer that proves another node ID is dropped
+        // here, before the handshake, so nothing it sends is read.
+        if let Some(pinned) = self.pinned_node_id(addr).await {
+            if pinned != peer_node_id {
+                warn!(
+                    "Peer {} proved node {} but is pinned to node {}; dropping it",
+                    addr,
+                    hex::encode(peer_node_id.0),
+                    hex::encode(pinned.0)
+                );
+                connection.close(PIN_MISMATCH_CLOSE.into(), b"node ID does not match the pin");
+                if let Some(prefix) = subnet_prefix_16(&addr) {
+                    let mut subnet_counts = self.subnet_peer_counts.write().await;
+                    if let Some(count) = subnet_counts.get_mut(&prefix) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            subnet_counts.remove(&prefix);
+                        }
+                    }
+                }
+                return Err(crate::error::BlockchainError::Network(format!(
+                    "{} proved node {}, not the pinned node {}",
+                    addr,
+                    hex::encode(peer_node_id.0),
+                    hex::encode(pinned.0)
+                )));
+            }
+        }
+
         // One connection per peer (`register_connection`). The peer may have dialled
         // this node while this dial was authenticating.
         let registration = register_connection(
@@ -2279,7 +2385,7 @@ impl NetworkManager {
         *self.cached_fanout_peers.write().await = None;
         debug!("QUIC connection established to {}", addr);
         // Persist peer for reconnection on restart
-        persist_peer(&self.blockchain, &addr).await;
+        persist_peer(&self.blockchain, &addr, &peer_node_id).await;
 
         info!(
             "Peer {} authenticated as node {}",
@@ -6334,6 +6440,41 @@ mod tests {
         assert!(check_message_time(&message).is_err());
         message.timestamp = now - 301;
         assert!(check_message_time(&message).is_err());
+    }
+
+    /// Peers parse as `IP:PORT` or `ID@IP:PORT` (D5-4), and print back the same way.
+    #[test]
+    fn test_parse_peer_with_and_without_a_pin() {
+        let id = crate::types::Hash([0xab; 32]);
+        let pinned = format!("{}@10.0.0.1:8080", hex::encode(id.0));
+        let (addr, node_id) = parse_peer(&pinned).unwrap();
+        assert_eq!(addr, "10.0.0.1:8080".parse::<SocketAddr>().unwrap());
+        assert_eq!(node_id, Some(id));
+        assert_eq!(format_peer(addr, node_id), pinned);
+        assert_eq!(parse_peer(&format!("0x{}", pinned)).unwrap().1, Some(id));
+
+        assert_eq!(parse_peer("10.0.0.1:8080").unwrap(), (addr, None));
+        assert_eq!(format_peer(addr, None), "10.0.0.1:8080");
+
+        assert!(parse_peer("abcd@10.0.0.1:8080").is_err(), "short ID");
+        assert!(parse_peer(&format!("{}@10.0.0.1:8080", "zz".repeat(32))).is_err());
+        assert!(parse_peer(&format!("{}@10.0.0.1", hex::encode(id.0))).is_err());
+        assert!(parse_peer("10.0.0.1").is_err());
+    }
+
+    /// A pin from the config wins over the ID a saved peer proved before.
+    #[tokio::test]
+    async fn test_config_pin_wins_over_saved_pin() {
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        let network = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap());
+        let addr: SocketAddr = "10.0.0.2:8080".parse().unwrap();
+        let (config, saved) = (crate::types::Hash([1; 32]), crate::types::Hash([2; 32]));
+
+        network.pin_saved_peer(addr, saved).await;
+        assert_eq!(network.pinned_node_id(addr).await, Some(saved));
+        network.pin_peer(addr, config).await;
+        network.pin_saved_peer(addr, saved).await;
+        assert_eq!(network.pinned_node_id(addr).await, Some(config));
     }
 
     // Tests for global peer limit constant

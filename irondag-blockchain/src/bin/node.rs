@@ -186,9 +186,9 @@ fn print_help() {
     println!("    --rpc-bind <IP>                  JSON-RPC listen address (default: 127.0.0.1; 0.0.0.0 exposes it)");
     println!("    --http-api-port <PORT>           HTTP API port (default: derived from P2P port)");
     println!("    --data-dir <PATH>                Blockchain data directory");
-    println!("    --peer <ADDR>                    Connect to peer at startup (IP:PORT)");
+    println!("    --peer <ADDR>                    Connect to peer at startup (IP:PORT, or NODE_ID@IP:PORT to pin it)");
     println!(
-        "    --bootstrap-peer <ADDR>          Add bootstrap peer for initial connection (IP:PORT)"
+        "    --bootstrap-peer <ADDR>          Add bootstrap peer for initial connection (IP:PORT, or NODE_ID@IP:PORT to pin it)"
     );
     println!(
         "    --advertise <ADDR>               P2P handshake address for external peers (IP:PORT)"
@@ -403,17 +403,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(ref bootstrap_peers) = cfg.bootstrap_peers {
             for peer in bootstrap_peers {
-                if let Ok(addr) = peer.parse::<std::net::SocketAddr>() {
-                    config.bootstrap_peers.push(addr.to_string());
-                    info!("[config] bootstrap_peer = {}", peer);
+                match irondag::network::parse_peer(peer) {
+                    Ok((addr, id)) => {
+                        config
+                            .bootstrap_peers
+                            .push(irondag::network::format_peer(addr, id));
+                        info!("[config] bootstrap_peer = {}", peer);
+                    }
+                    Err(e) => warn!("[config] ignoring bootstrap_peer '{}': {}", peer, e),
                 }
             }
         }
         if let Some(ref peers) = cfg.peers {
             for peer in peers {
-                if let Ok(addr) = peer.parse::<std::net::SocketAddr>() {
-                    config.bootstrap_peers.push(addr.to_string());
-                    info!("[config] peer = {}", peer);
+                match irondag::network::parse_peer(peer) {
+                    Ok((addr, id)) => {
+                        config
+                            .bootstrap_peers
+                            .push(irondag::network::format_peer(addr, id));
+                        info!("[config] peer = {}", peer);
+                    }
+                    Err(e) => warn!("[config] ignoring peer '{}': {}", peer, e),
                 }
             }
         }
@@ -576,10 +586,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--peer" && idx + 1 < args.len() {
-            if let Ok(peer_addr) = args[idx + 1].parse::<std::net::SocketAddr>() {
-                info!("Will connect to peer: {}", peer_addr);
+            if let Ok((peer_addr, id)) = irondag::network::parse_peer(&args[idx + 1]) {
+                info!("Will connect to peer: {}", args[idx + 1]);
                 // Dialled by node.start() with the bootstrap peers
-                config.bootstrap_peers.push(peer_addr.to_string());
+                config
+                    .bootstrap_peers
+                    .push(irondag::network::format_peer(peer_addr, id));
             } else {
                 warn!("Invalid peer address: {}", args[idx + 1]);
             }
@@ -587,13 +599,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_next = true;
         } else if arg == "--bootstrap-peer" && idx + 1 < args.len() {
             let peer_str = args[idx + 1].clone();
-            match peer_str.parse::<std::net::SocketAddr>() {
-                Ok(addr) => {
-                    config.bootstrap_peers.push(addr.to_string());
-                    info!("Bootstrap peer: {}", addr);
+            match irondag::network::parse_peer(&peer_str) {
+                Ok((addr, id)) => {
+                    config
+                        .bootstrap_peers
+                        .push(irondag::network::format_peer(addr, id));
+                    info!("Bootstrap peer: {}", peer_str);
                 }
-                Err(_) => {
-                    eprintln!("Invalid --bootstrap-peer address '{}'. Expected format: IP:PORT (e.g., 192.168.1.1:8080)", peer_str);
+                Err(e) => {
+                    eprintln!(
+                        "Invalid --bootstrap-peer '{}': {}. Expected IP:PORT or NODE_ID@IP:PORT",
+                        peer_str, e
+                    );
                     std::process::exit(1);
                 }
             }

@@ -436,6 +436,46 @@ async fn test_shutdown_frees_the_port_and_drops_peers() {
     let _ = staying.shutdown().await;
 }
 
+/// Peer pinning (D5-4): a dial to a peer pinned to another node ID is dropped right
+/// after the identity proof, before the handshake, so no gossip is read from it.
+/// Pinned to the ID it proves, the same peer connects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_pinned_peer_must_prove_its_node_id() {
+    let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let target_id = {
+        let identity =
+            irondag::network::load_or_generate_node_identity(dirs[1].path().to_str().unwrap())
+                .unwrap();
+        irondag::quic_transport::node_id(identity.public_key())
+    };
+    let dialler = Node::new(restart_test_config(52441, dirs[0].path(), 49)).await;
+    let target = Node::new(restart_test_config(52451, dirs[1].path(), 50)).await;
+    dialler.start().await.expect("dialler starts");
+    target.start().await.expect("target starts");
+    let target_addr: SocketAddr = "127.0.0.1:52451".parse().unwrap();
+    let network = dialler.network_manager();
+
+    let mut wrong = target_id;
+    wrong.0[0] ^= 0xff;
+    network.pin_peer(target_addr, wrong).await;
+    let refused = dialler.connect_peer(target_addr).await;
+    assert!(refused.is_err(), "a peer with another node ID is refused");
+    assert_eq!(network.open_connection_count().await, 0);
+    assert_eq!(network.peer_count(), 0);
+    assert_eq!(network.peer_node_id(target_addr).await, None);
+
+    network.pin_peer(target_addr, target_id).await;
+    dialler
+        .connect_peer(target_addr)
+        .await
+        .expect("the peer proves its pinned node ID");
+    assert_eq!(network.open_connection_count().await, 1);
+    assert_eq!(network.peer_node_id(target_addr).await, Some(target_id));
+
+    let _ = dialler.shutdown().await;
+    let _ = target.shutdown().await;
+}
+
 /// A node that crashes leaves its peer holding the old connection, which looks
 /// open until the 30 s idle timeout. When the peer has the lower node ID and
 /// dialled, it keeps that connection over the restarted node's dial
