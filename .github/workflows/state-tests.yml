@@ -1,0 +1,111 @@
+name: EVM state tests
+
+# Runs Ethereum's GeneralStateTests (Shanghai results) through IronDAG's block
+# execution path (examples/eth_state_tests.rs) and fails if any case fails that is
+# not in the known list. See docs/EVM_STATE_TESTS.md for why each listed case fails.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'irondag-blockchain/src/evm/**'
+      - 'irondag-blockchain/src/blockchain/**'
+      - 'irondag-blockchain/examples/eth_state_tests.rs'
+      - 'irondag-blockchain/tests/vectors/eth-state-tests/**'
+      - 'irondag-blockchain/Cargo.lock'
+      - '.github/workflows/state-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'irondag-blockchain/src/evm/**'
+      - 'irondag-blockchain/src/blockchain/**'
+      - 'irondag-blockchain/examples/eth_state_tests.rs'
+      - 'irondag-blockchain/tests/vectors/eth-state-tests/**'
+      - 'irondag-blockchain/Cargo.lock'
+      - '.github/workflows/state-tests.yml'
+  schedule:
+    - cron: '30 5 * * 1'  # Weekly, Monday 05:30 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # ethereum/legacytests (MIT), 4 June 2025. Its Cancun folder holds Shanghai results.
+  LEGACYTESTS_COMMIT: 1f581b8ccdc4c63acf5f2c5c1b155c690c32a8eb
+
+defaults:
+  run:
+    working-directory: irondag-blockchain
+
+jobs:
+  state-tests:
+    name: EVM state tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          version: "25.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            irondag-blockchain/target
+          key: ${{ runner.os }}-state-tests-${{ hashFiles('irondag-blockchain/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-state-tests-
+
+      - name: Cache fixtures
+        id: fixtures
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: legacytests/Cancun/GeneralStateTests
+          key: legacytests-${{ env.LEGACYTESTS_COMMIT }}
+
+      - name: Fetch fixtures
+        if: steps.fixtures.outputs.cache-hit != 'true'
+        working-directory: .
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/ethereum/legacytests
+          cd legacytests
+          git sparse-checkout set Cancun/GeneralStateTests
+          git checkout --quiet "$LEGACYTESTS_COMMIT"
+
+      - name: Run state tests
+        run: |
+          STATE_TEST_FAILURES="$RUNNER_TEMP/failures" \
+            cargo run --release --locked --example eth_state_tests -- \
+            "$GITHUB_WORKSPACE/legacytests/Cancun/GeneralStateTests" | tee "$RUNNER_TEMP/summary"
+
+      - name: Compare with the known failures
+        run: |
+          files=$(sed -nE 's/^([0-9]+) files, fork .*/\1/p' "$RUNNER_TEMP/summary")
+          if [ "${files:-0}" -lt 2800 ]; then
+            echo "::error::the runner read ${files:-0} fixture files, expected 2,807"
+            exit 1
+          fi
+          sort -u tests/vectors/eth-state-tests/shanghai-failures.list > "$RUNNER_TEMP/known"
+          sort -u "$RUNNER_TEMP/failures" > "$RUNNER_TEMP/now"
+          fixed=$(comm -23 "$RUNNER_TEMP/known" "$RUNNER_TEMP/now")
+          new=$(comm -13 "$RUNNER_TEMP/known" "$RUNNER_TEMP/now")
+          if [ -n "$fixed" ]; then
+            echo "::notice::$(echo "$fixed" | wc -l) known failures now pass. Remove them from shanghai-failures.list:"
+            echo "$fixed"
+          fi
+          if [ -n "$new" ]; then
+            echo "::error::$(echo "$new" | wc -l) state test cases fail that are not in shanghai-failures.list:"
+            echo "$new"
+            exit 1
+          fi
+          echo "$(wc -l < "$RUNNER_TEMP/now") failures, all known."
