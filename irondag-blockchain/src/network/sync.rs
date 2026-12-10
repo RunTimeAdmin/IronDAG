@@ -267,7 +267,8 @@ struct OrphanState {
     queue: VecDeque<Hash>,
     /// Sum of the stored orphans' sizes
     bytes: usize,
-    /// Orphans stored per sending peer's IP address
+    /// Orphans stored per sending peer's IP address (an IPv6 peer's /64,
+    /// `peer_ip_key`)
     per_peer: HashMap<std::net::IpAddr, usize>,
     /// Orphans and bytes stored per sending peer's subnet
     per_subnet: HashMap<Subnet, Share>,
@@ -279,10 +280,11 @@ impl OrphanState {
     fn take(&mut self, hash: &Hash) -> Option<OrphanEntry> {
         let entry = self.orphans.remove(hash)?;
         self.bytes -= entry.size;
-        if let Some(count) = self.per_peer.get_mut(&entry.peer.ip()) {
+        let key = super::peer_ip_key(entry.peer.ip());
+        if let Some(count) = self.per_peer.get_mut(&key) {
             *count -= 1;
             if *count == 0 {
-                self.per_peer.remove(&entry.peer.ip());
+                self.per_peer.remove(&key);
             }
         }
         let subnet = Subnet::of(entry.peer.ip());
@@ -407,12 +409,12 @@ impl OrphanPool {
         }
 
         let mut evicted = Vec::new();
-        let ip = peer.ip();
+        let ip = super::peer_ip_key(peer.ip());
         let subnet = Subnet::of(ip);
 
         // A peer, or a subnet, at its limit gives up its own oldest orphan.
         let own = if state.per_peer.get(&ip).copied().unwrap_or(0) >= self.max_per_peer {
-            state.oldest_position(|e| e.peer.ip() == ip)
+            state.oldest_position(|e| super::peer_ip_key(e.peer.ip()) == ip)
         } else if state.per_subnet.get(&subnet).map_or(0, |s| s.count) >= self.max_per_subnet {
             state.oldest_position(|e| Subnet::of(e.peer.ip()) == subnet)
         } else {
@@ -1155,6 +1157,27 @@ mod orphan_pool_tests {
         for port in 9000..9005 {
             let from = SocketAddr::from(([10, 0, 0, 1], port));
             for _ in 0..200 {
+                pool.add_orphan(orphan(number, 0), from).await;
+                number += 1;
+            }
+        }
+        assert_eq!(pool.orphan_count().await, MAX_ORPHANS_PER_PEER + 1);
+        assert!(pool.is_orphan(&other.block().hash).await);
+    }
+
+    /// D-3: addresses in one IPv6 /64 count as one peer for the per-peer cap.
+    /// Five of them sending 100 orphans each hold one peer's 200, not the /32's
+    /// 400. A peer in another network keeps its orphan.
+    #[tokio::test]
+    async fn addresses_in_one_ipv6_64_share_the_per_peer_cap() {
+        let pool = OrphanPool::new(1000);
+        let at = |s: &str| SocketAddr::new(s.parse().unwrap(), 9000);
+        let other = orphan(0, 0);
+        pool.add_orphan(other.clone(), at("2001:db9::1")).await;
+        let mut number = 1;
+        for host in 1..=5u16 {
+            let from = at(&format!("2001:db8:0:1::{host:x}"));
+            for _ in 0..100 {
                 pool.add_orphan(orphan(number, 0), from).await;
                 number += 1;
             }
