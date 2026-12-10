@@ -27,12 +27,12 @@ async fn test_all_rpc_methods() {
     let response = rpc_server
         .handle_request(make_request("net_version", Some(json!([]))), None, None)
         .await;
-    assert_eq!(response.result, Some(json!("11568")));
+    assert_eq!(response.result, Some(json!("11569")));
 
     let response = rpc_server
         .handle_request(make_request("eth_chainId", Some(json!([]))), None, None)
         .await;
-    assert_eq!(response.result, Some(json!("0x2d30")));
+    assert_eq!(response.result, Some(json!("0x2d31")));
 
     let response = rpc_server
         .handle_request(make_request("net_peerCount", Some(json!([]))), None, None)

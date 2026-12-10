@@ -11,7 +11,7 @@
 //!   --duration <secs>     Test duration in seconds (default: 60)
 //!   --accounts <n>        Number of sender accounts to generate (default: 10)
 //!   --value <wei>         Value per transaction in wei (default: 1000000000000000)
-//!   --chain-id <N>        Chain ID (default: the era's chain ID, 11568)
+//!   --chain-id <N>        Chain ID (default: the era's chain ID, 11569)
 //!   --ramp-up             Enable ramp-up phases (100->500->1000 TPS)
 //!   --json                Output results in JSON format
 

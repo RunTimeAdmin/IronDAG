@@ -9,7 +9,7 @@
 [![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL--1.1-lightgrey.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.90+-orange.svg)](https://www.rust-lang.org/)
 [![EVM](https://img.shields.io/badge/EVM-SputnikVM%2C_Shanghai-blue.svg)](#other-features)
-[![Chain ID](https://img.shields.io/badge/Chain%20ID-11568-purple.svg)](https://irondag.io)
+[![Chain ID](https://img.shields.io/badge/Chain%20ID-11569-purple.svg)](https://irondag.io)
 [![Status](https://img.shields.io/badge/Status-Public_testnet_(alpha)-orange.svg)](https://explorer.irondag.io)
 
 [Website](https://irondag.io) &nbsp;|&nbsp; [Block explorer](https://explorer.irondag.io) &nbsp;|&nbsp; [Whitepaper](IronDAG_WHITEPAPER.md) &nbsp;|&nbsp; [Wiki](wiki/Home.md)
@@ -26,7 +26,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 
 | | |
 |---|---|
-| **Chain ID** | 11568 |
+| **Chain ID** | 11569 (era 4; the testnet runs era 3, 11568, until its restart) |
 | **Consensus** | GHOSTDAG k-cluster colouring (Fork 3, k = 16): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard) |
@@ -41,7 +41,8 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 The testnet has run since 6 December 2026 as two always-on nodes. Watch it on the [block explorer](https://explorer.irondag.io).
 
 - Since 9 December 2026 it runs era 3 (Fork 3, chain ID 11568): the GHOSTDAG k-cluster rule with k = 16, so blocks mined too far in parallel are red and mint nothing, and every header commits to its blue work (see [Fork choice](#fork-choice)). k = 16 is provisional until a 24-hour 3-node run on Argon2d timing confirms it; if it changes, it changes at a planned genesis restart.
-- It restarts from genesis at each consensus fork, so blocks and balances do not carry over. Each restart starts a new network era with its own chain ID and genesis hash: transactions, data directories and nodes of an older era are refused. Era 3 (Fork 3) is chain ID 11568; eras 1 and 2 were 11567.
+- It restarts from genesis at each consensus fork, so blocks and balances do not carry over. Each restart starts a new network era with its own chain ID and genesis hash: transactions, data directories and nodes of an older era are refused. Era 4 is chain ID 11569, era 3 (Fork 3) is 11568, and eras 1 and 2 were 11567.
+- **What runs where.** The testnet runs era 3: main 4cf8dca plus the ban deadlock fix (#164), image `testnet14-ban`. `main` is already era 4 (chain ID 11569): Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. A node built from `main` can't join the testnet until the era-4 genesis restart.
 - There is no faucet. The node refuses faucet requests, and there is no public way to get testnet coins yet.
 - The explorer's RPC is read-only: it answers public read methods and refuses everything that needs an API key.
 
@@ -149,7 +150,7 @@ MetaMask can show balances and call view functions but cannot send transactions;
 |---------|-------|
 | Network Name | IronDAG Local |
 | RPC URL | `http://localhost:8546` |
-| Chain ID | `11568` |
+| Chain ID | `11569` |
 | Currency Symbol | `IDAG` |
 
 ### CLI reference
@@ -176,7 +177,7 @@ MetaMask can show balances and call view functions but cannot send transactions;
 - `--data-dir <PATH>`: blockchain data directory (default: `data`; relative paths only)
 
 **Chain configuration:**
-- `--chain-id <ID>`: EIP-155 chain ID (default: 11568)
+- `--chain-id <ID>`: EIP-155 chain ID (default: 11569)
 - `--genesis-file <PATH>`: genesis file (JSON or TOML) with signed post-quantum allocations; see [Getting Started](wiki/Getting-Started.md#genesis-allocations)
 - `--genesis-hash <HEX>`: expected genesis block hash; the node refuses to start if the genesis it builds or has stored differs (the hash is logged at startup as `GENESIS HASH`)
 - `--config <PATH>`: load settings from a TOML file

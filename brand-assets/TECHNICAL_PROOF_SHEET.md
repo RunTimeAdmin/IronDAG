@@ -147,7 +147,7 @@ Core Mining Tests: 17/17 passing (100%)
 
 -   **Phase**: Phase 3 (Operational)
 -   **RPC Endpoint**: https://rpc.irondag.io (public testnet endpoint)
--   **Chain ID**: 11568 (0x2D30)
+-   **Chain ID**: 11569 (0x2D31)
 -   **Network Status**: Live and operational
 
 ### GitHub Repository

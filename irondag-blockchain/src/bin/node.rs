@@ -194,7 +194,7 @@ fn print_help() {
         "    --advertise <ADDR>               P2P handshake address for external peers (IP:PORT)"
     );
     println!("    --max-peers <N>                  Maximum peer connections (default: 50)");
-    println!("    --chain-id <N>                  Chain ID for EIP-155 replay protection (default: 11568)");
+    println!("    --chain-id <N>                  Chain ID for EIP-155 replay protection (default: 11569)");
     println!("    --genesis-file <PATH>            Genesis file (JSON or TOML) with signed PQ allocations");
     println!("    --genesis-hash <HEX>             Expected genesis block hash; refuse to start on any other");
     println!("    --miner-address <HEX>            Miner reward address (40 hex chars, optional 0x prefix)");
@@ -263,7 +263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //   --peer <addr>                   Connect to peer at startup
     //   --bootstrap-peer <addr>         Add bootstrap peer (can repeat); node connects on start
     //   --advertise <addr>              P2P handshake address (e.g. public IP:8080)
-    //   --chain-id <N>              Chain ID for EIP-155 (default: 11568)
+    //   --chain-id <N>              Chain ID for EIP-155 (default: 11569)
     let args: Vec<String> = std::env::args().collect();
     #[cfg(debug_assertions)]
     let mut generate_test_txs = false; // Disabled by default for production; use --test-txs to enable

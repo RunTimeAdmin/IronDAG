@@ -59,6 +59,9 @@ pub const CAP_ARGON2D_POW: u32 = 1 << 7; // Argon2d PoW (Stream B)
 /// older era lacks it and is refused at the handshake with "missing capability"
 /// (D-1). Each era gets its own bit; the current one is required.
 pub const CAP_NETWORK_ERA_3: u32 = 1 << 8;
+/// Network era 4: chain ID 11569, Fork 4 EVM rules, EIP-6780 SELFDESTRUCT and the
+/// state digest in every header. Replaces era 3's bit, which is no longer sent.
+pub const CAP_NETWORK_ERA_4: u32 = 1 << 9;
 
 /// Bitmask of capabilities this node advertises. Update when new features ship.
 pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
@@ -66,13 +69,13 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
     | CAP_DILITHIUM3
     | CAP_SPHINCS_PLUS
     | CAP_COMPACT_BLOCKS
-    | CAP_NETWORK_ERA_3;
+    | CAP_NETWORK_ERA_4;
 
 /// Minimum capability set a peer MUST advertise to be accepted.
 /// Peers missing these bits cannot validate IronDAG blocks and are rejected
 /// during the handshake: the two PoW algorithms required for Stream A/B/C
 /// validation, and the current network era (D-1).
-pub const REQUIRED_CAPABILITIES: u32 = CAP_BLAKE3_POW | CAP_ARGON2D_POW | CAP_NETWORK_ERA_3;
+pub const REQUIRED_CAPABILITIES: u32 = CAP_BLAKE3_POW | CAP_ARGON2D_POW | CAP_NETWORK_ERA_4;
 
 /// Returns true if `peer_caps` satisfies `REQUIRED_CAPABILITIES`.
 pub fn meets_required_capabilities(peer_caps: u32) -> bool {
@@ -7590,8 +7593,9 @@ mod tests {
         assert!(!meets_required_capabilities(old_node));
     }
 
-    /// D-1: a node of era 2 (testnet13) advertises everything a current node needs
-    /// except the era 3 bit, and is refused at the handshake.
+    /// D-1: a node of an earlier era advertises everything a current node needs
+    /// except the current era's bit, and is refused at the handshake: era 2
+    /// (testnet13) had no era bit, era 3 (testnet14) sends only its own.
     #[test]
     fn test_previous_era_peer_is_refused() {
         let era_2 = CAP_BLAKE3_POW
@@ -7599,8 +7603,10 @@ mod tests {
             | CAP_DILITHIUM3
             | CAP_SPHINCS_PLUS
             | CAP_COMPACT_BLOCKS;
+        let era_3 = era_2 | CAP_NETWORK_ERA_3;
         assert!(!meets_required_capabilities(era_2));
-        assert!(meets_required_capabilities(era_2 | CAP_NETWORK_ERA_3));
+        assert!(!meets_required_capabilities(era_3));
+        assert!(meets_required_capabilities(era_2 | CAP_NETWORK_ERA_4));
     }
 
     #[test]
@@ -7636,8 +7642,12 @@ mod tests {
 
         // (era, chain ID, era capability bit). Add a row when NETWORK_ERA is bumped.
         // Eras 1 and 2 shared chain ID 11567 and had no era bit (D-1 came with era 3).
-        const ERAS: [(u32, u64, u32); 3] =
-            [(1, 11567, 0), (2, 11567, 0), (3, 11568, CAP_NETWORK_ERA_3)];
+        const ERAS: [(u32, u64, u32); 4] = [
+            (1, 11567, 0),
+            (2, 11567, 0),
+            (3, 11568, CAP_NETWORK_ERA_3),
+            (4, 11569, CAP_NETWORK_ERA_4),
+        ];
 
         let (_, chain_id, era_bit) = ERAS
             .iter()

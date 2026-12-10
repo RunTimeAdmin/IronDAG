@@ -23,7 +23,7 @@ miner_address = "0x0101010101010101010101010101010101010101"  # replace with you
 single_stream = false
 
 # Chain
-chain_id = 11568
+chain_id = 11569
 
 # Data (relative path)
 data_dir = "testnet-data"

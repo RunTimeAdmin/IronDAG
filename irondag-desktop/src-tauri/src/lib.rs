@@ -2269,7 +2269,7 @@ mod node_compat_tests {
             nonce: 0,
             data: vec![],
             gas_limit: key.scheme().transfer_gas(),
-            chain_id: 11568,
+            chain_id: 11569,
             hash: [0; 32],
             pq_signature: None,
         }

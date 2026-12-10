@@ -11,14 +11,15 @@ use std::ops::{Deref, Index};
 /// its capability bit is required of peers. Bump it, `DEFAULT_CHAIN_ID` and the
 /// required era capability together, and add the era's row to the table in
 /// `network::tests::test_era_constants_move_together`, which checks all three.
-/// Era 3 is Fork 3.
-pub const NETWORK_ERA: u32 = 3;
+/// Era 3 is Fork 3. Era 4 adds Fork 4 (Shanghai EVM rules), EIP-6780 SELFDESTRUCT
+/// (H-1) and the state digest in every header (H-2).
+pub const NETWORK_ERA: u32 = 4;
 
 /// Default IronDAG chain ID, new in each era so a transaction signed in one era is
 /// refused in the next (it is part of every transaction hash). 11567 was eras 1 and
-/// 2 (registered on chainlist.org); 11568 is era 3.
+/// 2; 11568 was era 3; 11569 is era 4.
 /// Override via --chain-id for a separate testnet deployment.
-pub const DEFAULT_CHAIN_ID: u64 = 11568;
+pub const DEFAULT_CHAIN_ID: u64 = 11569;
 
 /// Legacy alias for DEFAULT_CHAIN_ID (deprecated, use DEFAULT_CHAIN_ID instead)
 pub const CHAIN_ID: u64 = DEFAULT_CHAIN_ID;
