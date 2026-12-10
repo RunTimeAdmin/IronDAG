@@ -3072,6 +3072,64 @@ mod tests {
             assert_eq!(chain.get_balance(RECEIVER), 100);
         }
 
+        /// Runtime code: with a zero first calldata word store 42 in slot 0, otherwise
+        /// SELFDESTRUCT to the caller. PUSH1 0, CALLDATALOAD, PUSH1 12, JUMPI,
+        /// PUSH1 42, PUSH1 0, SSTORE, STOP, JUMPDEST, CALLER, SELFDESTRUCT
+        const STORE_OR_SELFDESTRUCT: [u8; 15] = [
+            0x60, 0x00, 0x35, 0x60, 0x0c, 0x57, 0x60, 0x2a, 0x60, 0x00, 0x55, 0x00, 0x5b, 0x33,
+            0xff,
+        ];
+
+        fn code_at(chain: &Blockchain, contract: Address) -> Vec<u8> {
+            chain
+                .evm_executor()
+                .unwrap()
+                .get_contract_code(contract)
+                .unwrap_or_default()
+        }
+
+        /// Fork 4: SELFDESTRUCT deletes the contract's code and storage, as Shanghai
+        /// does; before, only its balance and nonce went. Undoing the block brings
+        /// both back.
+        #[test]
+        fn test_selfdestruct_deletes_code_and_storage() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+
+            let deploy = evm_transaction(
+                &ALICE,
+                Address::zero(),
+                0,
+                0,
+                deploy_code(&STORE_OR_SELFDESTRUCT),
+            );
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            let receipt = chain.get_tx_receipt(&deploy.hash).unwrap();
+            let contract = Address(receipt.contract_address.unwrap());
+            assert_eq!(code_at(&chain, contract), STORE_OR_SELFDESTRUCT.to_vec());
+
+            let store = evm_transaction(&ALICE, contract, 0, 1, vec![0u8; 32]);
+            let block2 = block_on_top(block1.hash, 2, vec![store.clone()]);
+            block_on(chain.add_block_unchecked(block2.clone())).unwrap();
+            assert!(chain.get_tx_receipt(&store.hash).unwrap().success);
+            assert_eq!(slot_0(&chain, contract), Some(word(42)));
+
+            let destroy = evm_transaction(&ALICE, contract, 0, 2, word(1));
+            let block3 = block_on_top(block2.hash, 3, vec![destroy.clone()]);
+            block_on(chain.add_block_unchecked(block3.clone())).unwrap();
+            assert!(chain.get_tx_receipt(&destroy.hash).unwrap().success);
+            assert!(code_at(&chain, contract).is_empty());
+            assert_eq!(slot_0(&chain, contract), Some(word(0)));
+
+            block_on(chain.undo_block(&block3.hash)).unwrap();
+            assert_eq!(code_at(&chain, contract), STORE_OR_SELFDESTRUCT.to_vec());
+            assert_eq!(slot_0(&chain, contract), Some(word(42)));
+        }
+
         /// A call that runs out of gas is the sender's own fault: failed receipt, fee
         /// paid, nonce advanced, block accepted.
         #[test]

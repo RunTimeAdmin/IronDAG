@@ -123,6 +123,9 @@ pub trait BlockState {
     fn set_nonce(&self, address: Address, nonce: u64);
     fn set_code(&self, address: Address, code: Vec<u8>);
     fn set_storage(&self, address: Address, key: [u8; 32], value: [u8; 32]);
+    /// Zero every storage slot of `address`, committed or written earlier in the
+    /// block: SELFDESTRUCT, or a contract created again at that address (Fork 4).
+    fn clear_storage(&self, address: Address);
 }
 
 /// Why a SputnikVM run did not succeed.
@@ -487,9 +490,14 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                         basic,
                         code,
                         storage,
-                        reset_storage: _,
+                        reset_storage,
                     } => {
                         let native_addr = sputnik_to_native_address(address);
+                        // The account was deleted and created again in this
+                        // transaction: its old storage is gone (Fork 4).
+                        if reset_storage {
+                            block.clear_storage(native_addr);
+                        }
                         let balance = basic.balance.as_u128();
                         if balance != block.balance(native_addr) {
                             block.set_balance(native_addr, balance);
@@ -512,9 +520,14 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                         }
                     }
                     Apply::Delete { address } => {
+                        // SELFDESTRUCT (Shanghai rules): the whole account goes,
+                        // code and storage included (Fork 4; only the balance and
+                        // nonce went before).
                         let native_addr = sputnik_to_native_address(address);
                         block.set_balance(native_addr, 0);
                         block.set_nonce(native_addr, 0);
+                        block.set_code(native_addr, Vec::new());
+                        block.clear_storage(native_addr);
                     }
                 }
             }
@@ -535,9 +548,16 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                     basic,
                     code,
                     storage,
-                    reset_storage: _,
+                    reset_storage,
                 } => {
                     let native_addr = sputnik_to_native_address(address);
+                    if reset_storage {
+                        if let (Some(db), Some(b)) = (&self.executor.database, &mut batch) {
+                            for key in db.contract_storage_keys(&native_addr) {
+                                b.remove_storage(&native_addr, &key);
+                            }
+                        }
+                    }
 
                     // Update balance (in-memory cache AND collect into batch)
                     let balance = basic.balance.as_u128();
@@ -607,13 +627,21 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                     tracing::debug!(target: "evm::sputnik",
                         address = %hex::encode(&native_addr.0[0..8]),
                         "Deleting account");
-                    // Zero out in-memory state
+                    // Zero out in-memory state; the code goes too (Fork 4)
                     self.executor.state.set_balance(native_addr, 0);
                     self.executor.state.set_nonce(native_addr, 0);
-                    // C8: Queue zeroed balance + nonce in atomic batch
+                    self.executor.state.remove_contract(native_addr);
+                    // C8: Queue zeroed balance + nonce, and the code and storage
+                    // removals, in the atomic batch
                     if let Some(ref mut b) = batch {
                         b.put_balance(&native_addr, 0);
                         b.put_nonce(&native_addr, 0);
+                        b.remove_contract_code(&native_addr);
+                        if let Some(db) = &self.executor.database {
+                            for key in db.contract_storage_keys(&native_addr) {
+                                b.remove_storage(&native_addr, &key);
+                            }
+                        }
                     }
                 }
             }

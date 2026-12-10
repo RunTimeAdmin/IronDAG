@@ -73,6 +73,19 @@ impl BlockOverlay {
         self.tx.as_deref().and_then(&f).or_else(|| f(self))
     }
 
+    /// Storage slots of `address` written so far in this block, both layers.
+    pub fn storage_keys(&self, address: &Address) -> Vec<[u8; 32]> {
+        let mut keys: Vec<[u8; 32]> = self
+            .storage
+            .range((*address, [0u8; 32])..=(*address, [0xffu8; 32]))
+            .map(|((_, key), _)| *key)
+            .collect();
+        if let Some(tx) = &self.tx {
+            keys.extend(tx.storage_keys(address));
+        }
+        keys
+    }
+
     /// Fees charged to `sponsor` so far in this block, both layers counted.
     pub fn sponsor_spend(&self, sponsor: &Address) -> u128 {
         let own = self

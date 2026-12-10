@@ -784,6 +784,15 @@ impl Database {
         })
     }
 
+    /// The storage slots `address` holds on disk (Fork 4: SELFDESTRUCT clears them).
+    pub fn contract_storage_keys(&self, address: &Address) -> Vec<[u8; 32]> {
+        let mut prefix = vec![STORAGE_VERSION, key_prefix::CONTRACT_STORAGE];
+        prefix.extend_from_slice(address.as_ref());
+        self.scan_prefix_bytes(&prefix)
+            .filter_map(|(key, _)| key.get(prefix.len()..)?.try_into().ok())
+            .collect()
+    }
+
     /// Scan all keys with a given binary prefix (optimized)
     pub fn scan_prefix_bytes(
         &self,
