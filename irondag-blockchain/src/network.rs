@@ -2518,7 +2518,12 @@ impl NetworkManager {
                 "[BROADCAST_BLOCK] Broadcasting own-mined block #{} to ALL {} peers",
                 block.header.block_number, peer_count
             );
-            peers.iter().copied().collect()
+            // Release the peers lock before the writes, which record their results
+            // under the peer scores lock: holding both lets a task that takes them
+            // in the other order deadlock the broadcast.
+            let all = peers.iter().copied().collect();
+            drop(peers);
+            all
         } else {
             // Relayed blocks: use sqrt-based fanout with adaptive increase for stale blocks
             // Stale blocks (>10 blocks behind tip) get doubled fanout to help lagging nodes converge
@@ -3181,6 +3186,9 @@ impl NetworkManager {
             );
             selected
         };
+        // Release the peers lock before the writes and the full-block fallback
+        // (see `broadcast_block`).
+        drop(peers);
 
         // Create the compact block message
         let message = NetworkMessage::NewCompactBlock { compact_block };
@@ -3520,33 +3528,15 @@ async fn handle_peer(
                     if let Err(e) = check_message_time(&authenticated) {
                         warn!("Message verification failed from {}: {}", addr, e);
                         // BPR-008: Penalize peer for invalid message (may result in ban)
+                        if penalize_and_disconnect_if_banned(
+                            &ctx,
+                            addr,
+                            conn_id,
+                            PenaltyReason::InvalidMessage,
+                        )
+                        .await
                         {
-                            let mut scores = ctx.peer_scores.write().await;
-                            penalize_peer(&mut scores, &addr, PenaltyReason::InvalidMessage);
-                            // Check if peer was banned
-                            if let Some(score) = scores.get(&addr) {
-                                if score.is_banned() {
-                                    // Disconnect banned peer
-                                    cleanup_peer_state_on_error(
-                                        &ctx.peers,
-                                        &ctx.peer_scores,
-                                        &ctx.peer_count_atomic,
-                                        &ctx.connection_types,
-                                        &ctx.subnet_peer_counts,
-                                        &ctx.quic_connections,
-                                        &ctx.gossip_streams,
-                                        &ctx.peer_advertised_addrs,
-                                        &ctx.peer_request_peers_time,
-                                        &ctx.peer_exchange_lists,
-                                        &ctx.cached_fanout_peers,
-                                        addr,
-                                        conn_id,
-                                    )
-                                    .await;
-                                    warn!("Disconnected banned peer {}", addr);
-                                    break;
-                                }
-                            }
+                            break;
                         }
                         continue;
                     }
@@ -3632,33 +3622,15 @@ async fn handle_peer(
                     // Reject unsigned messages - signature verification is mandatory
                     warn!("Rejected unsigned/invalid message from {} - all P2P messages must be signed", addr);
                     // BPR-008: Penalize peer for invalid message (may result in ban)
+                    if penalize_and_disconnect_if_banned(
+                        &ctx,
+                        addr,
+                        conn_id,
+                        PenaltyReason::MalformedMessage,
+                    )
+                    .await
                     {
-                        let mut scores = ctx.peer_scores.write().await;
-                        penalize_peer(&mut scores, &addr, PenaltyReason::MalformedMessage);
-                        // Check if peer was banned
-                        if let Some(score) = scores.get(&addr) {
-                            if score.is_banned() {
-                                // Disconnect banned peer
-                                cleanup_peer_state_on_error(
-                                    &ctx.peers,
-                                    &ctx.peer_scores,
-                                    &ctx.peer_count_atomic,
-                                    &ctx.connection_types,
-                                    &ctx.subnet_peer_counts,
-                                    &ctx.quic_connections,
-                                    &ctx.gossip_streams,
-                                    &ctx.peer_advertised_addrs,
-                                    &ctx.peer_request_peers_time,
-                                    &ctx.peer_exchange_lists,
-                                    &ctx.cached_fanout_peers,
-                                    addr,
-                                    conn_id,
-                                )
-                                .await;
-                                warn!("Disconnected banned peer {}", addr);
-                                break;
-                            }
-                        }
+                        break;
                     }
                 }
             }
@@ -4105,6 +4077,44 @@ async fn connection_replaced(
         .await
         .get(&addr)
         .is_some_and(|c| c.stable_id() != connection.stable_id())
+}
+
+/// Penalize a peer for a bad message and, if that bans it, disconnect it. Returns
+/// whether the peer is banned. The score lock is released before the disconnect,
+/// which takes it again: holding it there made the task wait on itself, and with
+/// the lock held forever every block broadcast waited too (the testnet stall of
+/// 2026-12-09).
+async fn penalize_and_disconnect_if_banned(
+    ctx: &NetworkContext,
+    addr: SocketAddr,
+    conn_id: usize,
+    reason: PenaltyReason,
+) -> bool {
+    let banned = {
+        let mut scores = ctx.peer_scores.write().await;
+        penalize_peer(&mut scores, &addr, reason);
+        scores.get(&addr).is_some_and(|score| score.is_banned())
+    };
+    if banned {
+        cleanup_peer_state_on_error(
+            &ctx.peers,
+            &ctx.peer_scores,
+            &ctx.peer_count_atomic,
+            &ctx.connection_types,
+            &ctx.subnet_peer_counts,
+            &ctx.quic_connections,
+            &ctx.gossip_streams,
+            &ctx.peer_advertised_addrs,
+            &ctx.peer_request_peers_time,
+            &ctx.peer_exchange_lists,
+            &ctx.cached_fanout_peers,
+            addr,
+            conn_id,
+        )
+        .await;
+        warn!("Disconnected banned peer {}", addr);
+    }
+    banned
 }
 
 /// Cleanup peer state on error
@@ -6038,6 +6048,35 @@ mod tests {
             assert!(keep_new_connection(&low, &high, outbound, outbound));
             assert!(keep_new_connection(&high, &low, outbound, outbound));
         }
+    }
+
+    /// A peer banned for bad messages is disconnected without deadlocking (testnet
+    /// stall, 2026-12-09): the handler held the peer scores lock while the
+    /// disconnect took it again, so the task waited on itself, the lock stayed
+    /// taken and every block broadcast waited behind it. Now the ban returns, the
+    /// peer is gone and the lock is free.
+    #[tokio::test]
+    async fn test_banning_a_peer_for_bad_messages_frees_the_scores_lock() {
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        let network = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap());
+        let ctx = network.ctx.clone();
+        let peer: SocketAddr = "10.0.0.7:30481".parse().unwrap();
+        ctx.peers.write().await.insert(peer);
+        ctx.peer_count_atomic.store(1, Ordering::Relaxed);
+
+        for n in 1..=MAX_INVALID_MESSAGES {
+            let banned = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                penalize_and_disconnect_if_banned(&ctx, peer, 0, PenaltyReason::InvalidMessage),
+            )
+            .await
+            .expect("penalizing a peer must not deadlock");
+            assert_eq!(banned, n == MAX_INVALID_MESSAGES, "message {}", n);
+        }
+        assert!(!ctx.peers.read().await.contains(&peer));
+        assert_eq!(ctx.peer_count_atomic.load(Ordering::Relaxed), 0);
+        assert!(ctx.peer_scores.try_write().is_ok());
+        assert!(is_peer_banned(&*ctx.peer_scores.read().await, &peer));
     }
 
     /// A peer that stops reading cannot hold gossip up (testnet stall, 2026-12-07):
