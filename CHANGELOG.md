@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- **Leftovers from the initial commit.** The Foundry test setup (`contracts/`, `test/`, the `lib/forge-std` submodule, `foundry.toml`, `foundry.lock`, `.gitmodules`, `docs/INSTALL_FORGE.md`) and `release/README.txt` had not changed since June. Nothing built or tested them, and the release README described a Windows ZIP and `start_node.bat` that do not exist. The test ERC-20 there was named "IronDAG Token" with symbol IDAG, which reads like the native coin. `docs/SMART_CONTRACT_TUTORIAL.md` still covers writing and deploying Solidity contracts.
+
 ### Added
 - **NIST ACVP vectors for ML-DSA-65 and SLH-DSA-SHA2-192s (roadmap 3.4).** New tests in `src/pqc/nist_acvp.rs` check key generation, signing and verification against NIST's ACVP test cases for the two parameter sets consensus uses: 70 ML-DSA-65 and 52 SLH-DSA cases, covering the context-string interface the node uses, the FIPS "internal" functions and, for ML-DSA, external mu. ML-DSA key generation goes through `PqAccount::from_ml_dsa_seed`, the node's own path. SLH-DSA signing is slow in debug builds, so each pull request signs 4 of the 28 SLH-DSA cases and the nightly job signs all of them; `slh-dsa` and `sha2` now build optimised in dev and test profiles. The vectors are trimmed from usnistgov/ACVP-Server to about 1.5 MB; see `tests/vectors/nist-acvp/README.md`. SQIsign already had its own KAT test. ML-KEM-768 lives inside `aws-lc-rs` (TLS) and is not covered here.
 - **Fuzz targets (roadmap 3.1).** `irondag-blockchain/fuzz` has cargo-fuzz targets for P2P message decoding, peer blocks (`precheck_block`), transactions, GHOSTDAG k-cluster colouring and ML-DSA, SLH-DSA and SQIsign signature checks, plus a seed corpus generator. CI fuzzes each target for 5 minutes nightly. See `docs/FUZZING.md`.

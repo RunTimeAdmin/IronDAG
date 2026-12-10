@@ -104,7 +104,6 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 - **Rust** 1.90+ ([install](https://rustup.rs))
 - **protoc** (Protocol Buffers compiler): [install on Windows](docs/INSTALL_PROTOC.md)
 - **Node.js** 20.19+ (optional, for the explorer and desktop wallet front ends)
-- **Foundry** (optional, for Solidity tests): [install Forge on Windows](docs/INSTALL_FORGE.md)
 
 ### Dev setup
 
@@ -230,7 +229,6 @@ IronDAG/
 │       └── rpc/                # gRPC servers and RPC rate limiting (JSON-RPC is rpc.rs)
 ├── irondag-explorer-frontend/  # React + Vite block explorer
 ├── irondag-desktop/            # Tauri desktop wallet
-├── contracts/                  # Solidity smart contracts
 ├── deploy/public-testnet/      # Public testnet nginx and node compose files
 ├── brand-assets/               # Logos, banners, icons
 └── docs/                       # Design reviews, threat model, operations
