@@ -98,7 +98,8 @@ pub fn gas_cost(id: u8, input: &[u8]) -> Option<u64> {
         0x05 => modexp_gas(input),
         0x06 => Some(150),
         0x07 => Some(6_000),
-        0x08 => Some(34_000 + 45_000 * (input.len() / 192) as u64),
+        // EIP-1108: 45,000 plus 34,000 per pair (Fork 4; it had the two swapped).
+        0x08 => Some(45_000 + 34_000 * (input.len() / 192) as u64),
         // Wrong-length input still pays nothing extra: it fails in `run`.
         0x09 => Some(if input.len() == 213 {
             u32::from_be_bytes([input[0], input[1], input[2], input[3]]) as u64
@@ -191,12 +192,18 @@ fn read_len(input: &[u8], offset: usize) -> usize {
 
 fn modexp_gas(input: &[u8]) -> Option<u64> {
     let (blen, elen, mlen) = (read_len(input, 0), read_len(input, 32), read_len(input, 64));
-    // No real call can pay for a length over 2^32: the complexity alone is over u64.
-    if blen > u32::MAX as usize || elen > u32::MAX as usize || mlen > u32::MAX as usize {
+    // No real call can pay for a base or modulus over 2^32 bytes: the complexity
+    // alone is over u64.
+    if blen > u32::MAX as usize || mlen > u32::MAX as usize {
         return None;
     }
     let words = (blen.max(mlen) as u128).div_ceil(8);
     let complexity = words * words;
+    // With no base and no modulus the complexity is zero, so the call costs the
+    // 200 minimum whatever the exponent length, as on Ethereum (Fork 4).
+    if complexity == 0 {
+        return Some(200);
+    }
 
     let head_len = elen.min(32);
     let head = padded(input, 96usize.checked_add(blen)?, head_len);
@@ -208,11 +215,11 @@ fn modexp_gas(input: &[u8]) -> Option<u64> {
     let iterations = if elen <= 32 {
         head_bits.saturating_sub(1)
     } else {
-        8 * (elen as u128 - 32) + head_bits.saturating_sub(1)
+        (8 * (elen as u128 - 32)).saturating_add(head_bits.saturating_sub(1))
     }
     .max(1);
 
-    let gas = (complexity * iterations / 3).max(200);
+    let gas = (complexity.saturating_mul(iterations) / 3).max(200);
     u64::try_from(gas).ok()
 }
 
@@ -516,8 +523,8 @@ mod tests {
         assert_eq!(gas_cost(0x03, &[0; 33]), Some(840));
         assert_eq!(gas_cost(0x06, &[]), Some(150));
         assert_eq!(gas_cost(0x07, &[]), Some(6_000));
-        assert_eq!(gas_cost(0x08, &[]), Some(34_000));
-        assert_eq!(gas_cost(0x08, &[0; 384]), Some(124_000));
+        assert_eq!(gas_cost(0x08, &[]), Some(45_000));
+        assert_eq!(gas_cost(0x08, &[0; 384]), Some(113_000));
         let mut b2 = vec![0u8; 213];
         b2[3] = 12;
         assert_eq!(gas_cost(0x09, &b2), Some(12));
@@ -540,6 +547,29 @@ mod tests {
         huge[0] = 1;
         assert_eq!(gas_cost(0x05, &huge), None);
         assert_eq!(call(0x05, &huge, u64::MAX), Err(PrecompileError::OutOfGas));
+    }
+
+    /// Fork 4: with no base and no modulus the complexity is zero, so modexp costs
+    /// the 200 minimum and returns nothing, however long the exponent is declared.
+    /// Ethereum's stPreCompiledContracts/modexp cases 29 and 30.
+    #[test]
+    fn modexp_with_no_base_or_modulus_costs_the_minimum() {
+        for exponent_len in [[0u8, 0, 4, 0, 0, 0, 0, 0], [0x80, 0, 0, 0, 0, 0, 0, 0]] {
+            let mut input = vec![0u8; 96];
+            if exponent_len[0] == 0x80 {
+                input[32] = 0x80; // 2^255
+            } else {
+                input[56..64].copy_from_slice(&exponent_len); // 2^42
+            }
+            assert_eq!(gas_cost(0x05, &input), Some(200));
+            assert_eq!(call(0x05, &input, 200), Ok((Vec::new(), 200)));
+        }
+        // With a base, that exponent length is priced as EIP-2565 says, far over
+        // any block's gas: complexity 1, iterations 8 * (2^42 - 32).
+        let mut input = vec![0u8; 96];
+        input[31] = 1; // base length 1
+        input[58] = 4; // exponent length 2^42
+        assert_eq!(gas_cost(0x05, &input), Some(((1u64 << 45) - 256) / 3));
     }
 
     #[test]

@@ -408,6 +408,27 @@ impl crate::evm::BlockState for BlockView<'_> {
         self.0
             .with_overlay(|o| o.storage.insert((address, key), value));
     }
+
+    /// Writes zero to each slot, so the block's undo record keeps the old values.
+    fn clear_storage(&self, address: Address) {
+        let mut keys = self
+            .0
+            .database
+            .as_ref()
+            .map(|db| db.contract_storage_keys(&address))
+            .unwrap_or_default();
+        keys.extend(
+            self.0
+                .block_overlay
+                .lock()
+                .as_ref()
+                .map(|o| o.storage_keys(&address))
+                .unwrap_or_default(),
+        );
+        for key in keys {
+            self.set_storage(address, key, [0u8; 32]);
+        }
+    }
 }
 
 impl Blockchain {
