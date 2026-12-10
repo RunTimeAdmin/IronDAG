@@ -208,17 +208,18 @@ impl GhostDAG {
         self.dag.work(hash)
     }
 
-    /// Prune old red blocks from the DAG to bound memory usage.
-    /// Should be called periodically (e.g., every 100 blocks) from the blockchain layer.
-    pub fn prune_old_blocks(&mut self, current_height: u64) {
+    /// Evict blocks more than 100 heights old from the storage hot cache, to bound
+    /// memory. The cache only: blue or red, the blocks stay in `CanonicalDag` and,
+    /// with a database, on disk. Called every 100 blocks from the blockchain layer.
+    pub fn evict_old_cached_blocks(&mut self, current_height: u64) {
         let finality_depth = 100; // Match FINALITY_DEPTH constant
-        let pruned = self
+        let evicted = self
             .storage
-            .prune_red_blocks(current_height, finality_depth);
-        if pruned > 0 {
+            .evict_old_hot_blocks(current_height, finality_depth);
+        if evicted > 0 {
             debug!(
-                "GhostDAG: pruned {} old red blocks at height {}",
-                pruned, current_height
+                "GhostDAG: evicted {} old cached blocks at height {}",
+                evicted, current_height
             );
         }
     }

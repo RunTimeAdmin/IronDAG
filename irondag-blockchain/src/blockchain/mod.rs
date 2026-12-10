@@ -1096,9 +1096,9 @@ impl Blockchain {
         let block_number = block.header.block_number;
         self.accept_block(block).await?;
 
-        // 6. Periodic pruning: every 100 blocks, prune red blocks.
+        // 6. Every 100 blocks, evict old blocks from GhostDAG's storage cache.
         if block_number % 100 == 0 {
-            self.with_ghostdag_write(|g| g.prune_old_blocks(block_number));
+            self.with_ghostdag_write(|g| g.evict_old_cached_blocks(block_number));
         }
 
         Ok(())
