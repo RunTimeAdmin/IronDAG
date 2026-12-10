@@ -7976,6 +7976,9 @@ mod peer_block_check_tests {
         let mut header = BlockHeader::new(parents, number, stream, difficulty, 1_000_000_000);
         header.timestamp = timestamp;
         header.cumulative_work = work + extra_work;
+        header.state_root = chain
+            .expected_state_root(&header.parent_hashes)
+            .expect("parent applied");
         header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         let mut block = Block::new(header, vec![]);
         while !crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {

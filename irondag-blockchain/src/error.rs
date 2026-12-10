@@ -49,6 +49,12 @@ pub enum BlockchainError {
     #[error("Block commits cumulative work {declared}, consensus requires {expected}")]
     UnexpectedCumulativeWork { declared: u128, expected: u128 },
 
+    #[error("Block declares state root {declared}, but its selected parent's state digest is {expected}")]
+    UnexpectedStateRoot {
+        declared: crate::types::Hash,
+        expected: crate::types::Hash,
+    },
+
     #[error("Validation error: {0}")]
     Validation(String),
 
@@ -74,7 +80,7 @@ pub enum BlockchainError {
     #[error("This data directory holds the chain of network era {found} (0: written before eras were stamped), but this node runs era {current}. Chains of different eras are separate networks: stop the node, move the data directory away and start from genesis, or run a build for era {found}")]
     WrongNetworkEra { found: u32, current: u32 },
 
-    #[error("This data directory stores values in storage format {found} (0: not stamped, and its stored blocks do not read in format {current}), but this node uses format {current}. Era-3 builds before PR 140 wrote hashes as hex strings, which this build cannot read: stop the node, move the data directory away and resync from genesis")]
+    #[error("This data directory stores values in storage format {found} (0: not stamped, and its stored blocks do not read back; 2: not stamped, written before undo records carried a state digest), but this node uses format {current}. This build cannot read it: stop the node, move the data directory away and resync from genesis")]
     WrongStorageFormat { found: u32, current: u32 },
 
     #[error("Database migration from v{from} to v{to} failed: {reason}")]

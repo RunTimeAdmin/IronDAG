@@ -41,12 +41,16 @@ mod tests {
     }
 
     /// Make a block acceptable to peer validation: set the consensus difficulty for its
-    /// parents and the work that follows from it, mine a nonce that meets the
-    /// difficulty, then add the miner's ML-DSA-65 signature.
+    /// parents, the work that follows from it and the state root (H-2) when the
+    /// chain knows it, mine a nonce that meets the difficulty, then add the miner's
+    /// ML-DSA-65 signature.
     fn seal(chain: &Blockchain, mut block: Block) -> Block {
         block.header.difficulty = chain
             .expected_difficulty(&block.header.parent_hashes, block.header.stream_type)
             .expect("parents known");
+        if let Some(root) = chain.expected_state_root(&block.header.parent_hashes) {
+            block.header.state_root = root;
+        }
         mine_and_sign(with_work(chain, block))
     }
 
@@ -2917,6 +2921,7 @@ mod tests {
             let mut chain = Blockchain::with_storage(db.clone()).unwrap();
             chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
             chain.set_allow_classical_signatures(true);
+            chain.exempt_from_state_root_checks([a1.hash, a2.hash]);
             assert_eq!(chain.applied_blocks(), &[genesis.hash, a1.hash]);
 
             block_on(chain.resume()).unwrap();
@@ -2947,6 +2952,7 @@ mod tests {
             let db = reopen(dir.path());
             let mut chain = Blockchain::with_storage(db).unwrap();
             chain.set_allow_classical_signatures(true);
+            chain.exempt_from_state_root_checks([a1.hash, side.hash]);
             assert_eq!(chain.applied_blocks(), &applied[..]);
             assert_eq!(chain.get_balance(RECEIVER), balance);
             assert!(chain.get_transaction_by_hash(&tx.hash).is_some());
@@ -3128,6 +3134,129 @@ mod tests {
             block_on(chain.undo_block(&block3.hash)).unwrap();
             assert_eq!(code_at(&chain, contract), STORE_OR_SELFDESTRUCT.to_vec());
             assert_eq!(slot_0(&chain, contract), Some(word(42)));
+        }
+
+        /// A block on `parents` committing `state_root` (H-2), with `coinbase` so two
+        /// blocks on the same parents differ.
+        fn block_with_root(
+            parents: Vec<Hash>,
+            number: u64,
+            state_root: Hash,
+            coinbase: Address,
+        ) -> Block {
+            let mut header = BlockHeader::new(parents, number, StreamType::StreamA, 4, BASE_FEE);
+            header.coinbase = coinbase;
+            header.state_root = state_root;
+            built(Block::new(header, vec![]))
+        }
+
+        /// The accept path with the state root checked: what `add_block_unchecked`
+        /// runs, without exempting the block.
+        fn add_checked(chain: &mut Blockchain, block: Block) -> crate::error::BlockchainResult<()> {
+            block_on(chain.add_block_impl(block, crate::blockchain::LocalCheck::Unchecked))
+        }
+
+        fn digest_after(chain: &Blockchain, block: &Block) -> Hash {
+            chain.get_block_undo(&block.hash).unwrap().state_digest
+        }
+
+        /// H-2: a block whose selected parent is the applied tip must declare that
+        /// parent's state digest. A wrong one is refused before the block is stored;
+        /// the right one, which the miner reads from `expected_state_root`, is
+        /// accepted.
+        #[test]
+        fn test_state_root_checked_on_arrival() {
+            let genesis = genesis_block();
+            let mut chain = test_chain(None, &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let a1 = block_on_top(genesis.hash, 1, vec![transfer(&ALICE, RECEIVER, 100, 0)]);
+            block_on(chain.add_block_unchecked(a1.clone())).unwrap();
+            let expected = digest_after(&chain, &a1);
+            assert_ne!(expected, digest_after(&chain, &genesis));
+            assert_eq!(chain.expected_state_root(&[a1.hash]), Some(expected));
+
+            let wrong = block_with_root(vec![a1.hash], 2, Hash([7u8; 32]), COINBASE);
+            match add_checked(&mut chain, wrong.clone()) {
+                Err(crate::error::BlockchainError::UnexpectedStateRoot {
+                    declared,
+                    expected: e,
+                }) => {
+                    assert_eq!(declared, Hash([7u8; 32]));
+                    assert_eq!(e, expected);
+                }
+                other => panic!("expected UnexpectedStateRoot, got {:?}", other),
+            }
+            assert!(chain.get_block_by_hash(&wrong.hash).is_none());
+            assert_eq!(chain.get_block_count(), 2);
+
+            let right = block_with_root(vec![a1.hash], 2, expected, COINBASE);
+            add_checked(&mut chain, right.clone()).unwrap();
+            assert!(chain.get_block_undo(&right.hash).is_some());
+        }
+
+        /// H-2: the digest depends on the order state is built in, not on the order
+        /// blocks arrive in: two chains given the same blocks in different orders
+        /// agree.
+        #[test]
+        fn test_state_digest_does_not_depend_on_arrival_order() {
+            let genesis = genesis_block();
+            let left = block_with_root(vec![genesis.hash], 1, Hash::default(), COINBASE);
+            let right = block_with_root(vec![genesis.hash], 1, Hash::default(), RECEIVER);
+            let merge = block_on_parents(vec![left.hash, right.hash], 2, vec![]);
+
+            let digest = |blocks: [&Block; 3]| {
+                let mut chain = test_chain(None, &genesis);
+                for block in blocks {
+                    block_on(chain.add_block_unchecked(block.clone())).unwrap();
+                }
+                assert_eq!(chain.applied.last(), Some(merge.hash));
+                digest_after(&chain, &merge)
+            };
+            assert_eq!(
+                digest([&left, &right, &merge]),
+                digest([&right, &left, &merge])
+            );
+        }
+
+        /// H-2: a block whose selected parent is on a side branch is checked when
+        /// state reaches it. A wrong state root there disqualifies the block and
+        /// every block built on it, and state goes back to a qualified tip.
+        #[test]
+        fn test_wrong_state_root_on_a_side_branch_is_disqualified() {
+            let genesis = genesis_block();
+            let mut chain = test_chain(None, &genesis);
+            let root = digest_after(&chain, &genesis);
+            let a1 = block_with_root(vec![genesis.hash], 1, root, COINBASE);
+            add_checked(&mut chain, a1.clone()).unwrap();
+            let a2 = block_with_root(vec![a1.hash], 2, digest_after(&chain, &a1), COINBASE);
+            add_checked(&mut chain, a2.clone()).unwrap();
+
+            // s1 is lighter than a2: stored, not applied. s2 (wrong root) and s3 make
+            // the side branch heavier, so state moves to it and reaches s2.
+            let s1 = block_with_root(vec![genesis.hash], 1, root, RECEIVER);
+            add_checked(&mut chain, s1.clone()).unwrap();
+            let s2 = block_with_root(vec![s1.hash], 2, Hash([9u8; 32]), RECEIVER);
+            add_checked(&mut chain, s2.clone()).unwrap();
+            let s3 = block_with_root(vec![s2.hash], 3, Hash::default(), RECEIVER);
+            add_checked(&mut chain, s3.clone()).unwrap();
+
+            chain.with_dag(|dag| {
+                assert!(dag.is_disqualified(&s2.hash));
+                assert!(dag.is_disqualified(&s3.hash));
+                assert!(!dag.is_disqualified(&s1.hash));
+                assert_eq!(dag.best_tip(), Some(a2.hash));
+                assert_eq!(dag.ranked_tips(4), vec![a2.hash]);
+            });
+            // State went back to a2 in the same call, not with the next block.
+            assert!(!chain.needs_resync);
+            assert_eq!(chain.applied.last(), Some(a2.hash));
+            assert!(chain.get_block_undo(&s2.hash).is_none());
+            assert!(chain.get_block_undo(&s3.hash).is_none());
+            assert_eq!(
+                chain.expected_state_root(&[a2.hash]),
+                Some(digest_after(&chain, &a2))
+            );
         }
 
         /// A call that runs out of gas is the sender's own fault: failed receipt, fee
