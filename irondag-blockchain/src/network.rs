@@ -7884,6 +7884,30 @@ mod peer_block_check_tests {
         assert!(scores.values().any(|s| s.banned_until.is_some()));
     }
 
+    /// `check_peer_block` for a block the test expects to pass. The Stream B pool is
+    /// shared by every test in the process, and a flood test fills it on purpose; a
+    /// full pool drops the block unchecked. So wait for a free permit before each
+    /// try, and try again only when the pool's drop count shows a drop. 60 tries
+    /// stay inside the peer's verify budget of 64.
+    async fn check_peer_block_when_pool_free(
+        block: &Block,
+        from: SocketAddr,
+        block_seen: &RwLock<HashMap<Hash, Instant>>,
+        peer_scores: &RwLock<PeerScores>,
+    ) -> Option<CheckedBlock> {
+        let pool = crate::pow::stream_b_pool();
+        for _ in 0..60 {
+            drop(pool.permit().await);
+            let dropped = pool.stats().dropped;
+            let checked = check_peer_block(block, from, block_seen, peer_scores).await;
+            if checked.is_some() || pool.stats().dropped == dropped {
+                return checked;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        None
+    }
+
     /// A block mined at its stream's floor difficulty and signed, as a miner sends it.
     fn mined_block(miner: &crate::pqc::PqAccount, stream: StreamType, n: u64) -> Block {
         let mut header = BlockHeader::new(
@@ -8130,7 +8154,7 @@ mod peer_block_check_tests {
             let order = |b: &Block| b.transactions.iter().map(|tx| tx.hash).collect::<Vec<_>>();
             assert_eq!(order(&rebuilt), order(&block), "{stream:?} order");
             assert!(
-                check_peer_block(&rebuilt, from, &block_seen, &peer_scores)
+                check_peer_block_when_pool_free(&rebuilt, from, &block_seen, &peer_scores)
                     .await
                     .is_some(),
                 "{stream:?} rebuilt block refused"
