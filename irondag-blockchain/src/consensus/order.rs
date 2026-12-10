@@ -205,6 +205,10 @@ fn merge_set_within<S: WorkSet>(
 pub struct CanonicalDag {
     /// Every block's header fields and classification, and the tip set.
     cluster: KCluster,
+    /// Blocks whose selected chain holds a block with a wrong state root (H-2),
+    /// that block included. Fork choice never picks them. Not stored: after a
+    /// restart the check fails again when state reaches the block.
+    disqualified: HashSet<Hash>,
 }
 
 impl Default for CanonicalDag {
@@ -219,6 +223,7 @@ impl CanonicalDag {
     pub fn empty(k: usize, depth: u64) -> Self {
         Self {
             cluster: KCluster::new(k, depth),
+            disqualified: HashSet::new(),
         }
     }
 
@@ -265,12 +270,54 @@ impl CanonicalDag {
     /// child's work or colour.
     pub fn insert(&mut self, hash: Hash, node: DagNode) {
         self.cluster.insert(hash, node);
+        if self
+            .selected_parent(&hash)
+            .is_some_and(|parent| self.disqualified.contains(&parent))
+        {
+            self.disqualified.insert(hash);
+        }
+    }
+
+    /// Take a block with a wrong state root out of fork choice (H-2), with every
+    /// block whose selected chain runs through it. Each of those has more work
+    /// than the block, so it ranks before it: the walk stops at the block.
+    pub fn disqualify(&mut self, hash: &Hash) {
+        let Some(height) = self.cluster.data(hash).map(|d| d.height) else {
+            return;
+        };
+        let mut found = vec![*hash];
+        for candidate in self.ranked() {
+            if candidate == *hash {
+                break;
+            }
+            let mut next = Some(candidate);
+            while let Some(block) = next {
+                if block == *hash || self.disqualified.contains(&block) {
+                    found.push(candidate);
+                    break;
+                }
+                if self.cluster.data(&block).is_none_or(|d| d.height <= height) {
+                    break;
+                }
+                next = self.selected_parent(&block);
+            }
+        }
+        self.disqualified.extend(found);
+    }
+
+    /// Whether fork choice skips the block (`disqualify`).
+    pub fn is_disqualified(&self, hash: &Hash) -> bool {
+        self.disqualified.contains(hash)
     }
 
     /// Take a tip back out, for a block that was added and then refused. Returns
     /// false, changing nothing, if the block is not a tip.
     pub fn remove_tip(&mut self, hash: &Hash) -> bool {
-        self.cluster.remove_tip(hash)
+        let removed = self.cluster.remove_tip(hash);
+        if removed {
+            self.disqualified.remove(hash);
+        }
+        removed
     }
 
     /// Whether the block is in the set.
@@ -343,7 +390,12 @@ impl CanonicalDag {
 
     /// The tip (a block no block in the set names as parent) ranked first by fork
     /// choice. `None` for an empty set.
+    /// While some blocks are disqualified (H-2), the best block that is not, which
+    /// may be a parent of a disqualified tip.
     pub fn best_tip(&self) -> Option<Hash> {
+        if !self.disqualified.is_empty() {
+            return self.ranked().find(|h| !self.disqualified.contains(h));
+        }
         self.cluster
             .tips()
             .iter()
@@ -353,8 +405,19 @@ impl CanonicalDag {
 
     /// Up to `max` tips, best first by fork choice. Reads the tip set kept on insert,
     /// so it costs the number of tips, not the number of blocks.
+    /// Disqualified tips (H-2) are left out; if that leaves none, the best block
+    /// that is not disqualified stands in.
     pub fn ranked_tips(&self, max: usize) -> Vec<Hash> {
-        let mut tips: Vec<Hash> = self.cluster.tips().iter().copied().collect();
+        let mut tips: Vec<Hash> = self
+            .cluster
+            .tips()
+            .iter()
+            .copied()
+            .filter(|h| !self.disqualified.contains(h))
+            .collect();
+        if tips.is_empty() && max > 0 {
+            return self.best_tip().into_iter().collect();
+        }
         tips.sort_by_key(|h| Reverse(self.key(h)));
         tips.truncate(max);
         tips
@@ -507,6 +570,7 @@ impl CanonicalDag {
                 undo: Vec::new(),
                 apply: self.order(&target),
                 red: self.reds(&target),
+                chain: self.selected_chain(&target).into_iter().collect(),
             });
         };
         if target == current {
@@ -555,6 +619,7 @@ impl CanonicalDag {
         // since, so it is exactly the blocks to apply before it.
         let mut apply = Vec::new();
         let mut red = HashSet::new();
+        let chain: HashSet<Hash> = new_chain.iter().copied().collect();
         for chain_block in new_chain.into_iter().rev() {
             apply.extend(self.merge_set(&chain_block));
             apply.push(chain_block);
@@ -567,7 +632,12 @@ impl CanonicalDag {
                     .copied(),
             );
         }
-        Ok(Transition { undo, apply, red })
+        Ok(Transition {
+            undo,
+            apply,
+            red,
+            chain,
+        })
     }
 
     /// What to undo and apply so that `applied` becomes the order of the best tip,
@@ -596,10 +666,16 @@ impl CanonicalDag {
             .into_iter()
             .filter(|h| applying.contains(h))
             .collect();
+        let chain = self
+            .selected_chain(&tip)
+            .into_iter()
+            .filter(|h| applying.contains(h))
+            .collect();
         Transition {
             undo: applied.as_slice()[common..].iter().rev().copied().collect(),
             apply,
             red,
+            chain,
         }
     }
 
@@ -736,6 +812,10 @@ pub struct Transition {
     /// The blocks of `apply` that are red: their transactions apply, but they
     /// mint nothing (Fork 3).
     pub red: HashSet<Hash>,
+    /// The blocks of `apply` on the best tip's selected chain. Only their headers'
+    /// state roots can be checked (H-2): a merged block's state root is about its
+    /// own selected parent, whose state this order never holds.
+    pub chain: HashSet<Hash>,
 }
 
 impl Transition {

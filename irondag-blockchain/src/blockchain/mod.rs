@@ -251,6 +251,10 @@ pub struct Blockchain {
     applied: crate::consensus::order::AppliedOrder,
     /// Undo records of applied blocks, on a chain without a database.
     memory_undo: HashMap<crate::types::Hash, BlockUndo>,
+    /// Blocks added with `add_block_unchecked`: their state roots are not checked
+    /// (H-2), since tests build them before the state they would commit exists.
+    /// Always empty in a node build.
+    unchecked_blocks: HashSet<crate::types::Hash>,
     /// Transactions a branch switch undid, for the miner to put back in its pool.
     reorged_transactions: Vec<Transaction>,
     /// Set when the applied order may not be the order of any one block: a
@@ -363,6 +367,80 @@ fn stream_slot(stream: StreamType) -> usize {
     }
 }
 
+/// How many branches with a wrong state root one call skips before leaving the
+/// rest to the next block (H-2, `follow_and_skip_wrong_roots`).
+const MAX_WRONG_ROOT_RETRIES: usize = 8;
+
+/// Domain tag of the state digest (H-2).
+const STATE_DIGEST_TAG: &[u8] = b"IronDAG-state-v1";
+
+/// The state digest after a block (H-2): Keccak-256 of the tag, the digest before
+/// the block and what the block changed. That is each balance, nonce, code hash and
+/// storage slot whose value differs from before (in key order, as the overlay keeps
+/// them), each receipt, the fees burned, the privacy pool deposits and the sponsor
+/// spends. A write that
+/// leaves a value as it was is left out, so builds that touch more keys for the
+/// same result agree. It is not a Merkle root: it shows that two nodes' states
+/// differ, but cannot prove one account's value.
+fn state_digest_after(
+    previous: &crate::types::Hash,
+    undo: &BlockUndo,
+    receipts: &[(crate::types::Hash, TxReceipt)],
+) -> crate::error::BlockchainResult<crate::types::Hash> {
+    use sha3::{Digest, Keccak256};
+    let mut hasher = Keccak256::new();
+    hasher.update(STATE_DIGEST_TAG);
+    hasher.update(previous.0);
+    for (address, old, new) in &undo.balances {
+        if old.unwrap_or(0) != *new {
+            hasher.update(b"b");
+            hasher.update(address.0);
+            hasher.update(new.to_be_bytes());
+        }
+    }
+    for (address, old, new) in &undo.nonces {
+        if old.unwrap_or(0) != *new {
+            hasher.update(b"n");
+            hasher.update(address.0);
+            hasher.update(new.to_be_bytes());
+        }
+    }
+    for (address, old, new) in &undo.code {
+        if old.as_deref().unwrap_or_default() != new.as_slice() {
+            hasher.update(b"c");
+            hasher.update(address.0);
+            hasher.update(Keccak256::digest(new));
+        }
+    }
+    for (address, key, old, new) in &undo.storage {
+        if old.as_deref().unwrap_or(&[0u8; 32]) != new.as_slice() {
+            hasher.update(b"s");
+            hasher.update(address.0);
+            hasher.update(key);
+            hasher.update(new);
+        }
+    }
+    for (tx_hash, receipt) in receipts {
+        let bytes = bincode::serialize(receipt)?;
+        hasher.update(b"r");
+        hasher.update(tx_hash.0);
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(&bytes);
+    }
+    hasher.update(b"f");
+    hasher.update(undo.burned_fees.to_be_bytes());
+    for commitment in &undo.pool_deposits {
+        hasher.update(b"p");
+        hasher.update(commitment.0);
+    }
+    for (sponsor, fee) in &undo.sponsor_spends {
+        hasher.update(b"x");
+        hasher.update(sponsor.0);
+        hasher.update(fee.to_be_bytes());
+    }
+    Ok(crate::types::Hash(hasher.finalize().into()))
+}
+
 /// Account state (balance + nonce) stored in lock-free map
 #[derive(Clone, Copy, Debug)]
 pub struct AccountState {
@@ -446,6 +524,7 @@ impl Blockchain {
             block_overlay: overlay::OverlaySlot::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
+            unchecked_blocks: HashSet::new(),
             reorged_transactions: Vec::new(),
             needs_resync: false,
             evm_enabled: false,
@@ -492,6 +571,7 @@ impl Blockchain {
             block_overlay: overlay::OverlaySlot::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
+            unchecked_blocks: HashSet::new(),
             reorged_transactions: Vec::new(),
             needs_resync: false,
             evm_enabled: false,
@@ -559,6 +639,7 @@ impl Blockchain {
             block_overlay: overlay::OverlaySlot::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
+            unchecked_blocks: HashSet::new(),
             reorged_transactions: Vec::new(),
             needs_resync: false,
             evm_enabled: false,
@@ -626,6 +707,7 @@ impl Blockchain {
             block_overlay: overlay::OverlaySlot::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
+            unchecked_blocks: HashSet::new(),
             reorged_transactions: Vec::new(),
             needs_resync: false,
             evm_enabled: false,
@@ -935,13 +1017,26 @@ impl Blockchain {
 
     /// For tests that build blocks by hand: no difficulty, base fee, block number,
     /// timestamp or miner signature rules, only the hash recompute and the checks
-    /// that `accept_block` runs. Never compiled into the node.
+    /// that `accept_block` runs, less the state root (H-2). Never compiled into the
+    /// node.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn add_block_unchecked(
         &mut self,
         block: Block,
     ) -> crate::error::BlockchainResult<()> {
+        self.unchecked_blocks.insert(block.hash);
         self.add_block_impl(block, LocalCheck::Unchecked).await
+    }
+
+    /// Skip the state root check (H-2) for blocks a test added with
+    /// `add_block_unchecked` before reopening the chain from its database: the
+    /// exemption is not stored. Never compiled into the node.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn exempt_from_state_root_checks(
+        &mut self,
+        hashes: impl IntoIterator<Item = crate::types::Hash>,
+    ) {
+        self.unchecked_blocks.extend(hashes);
     }
 
     async fn add_block_impl(
@@ -1139,6 +1234,17 @@ impl Blockchain {
             }
             Ok(())
         })?;
+        // H-2: the header commits its selected parent's state digest. Checked here
+        // when that parent is on the applied tip's selected chain; otherwise when
+        // state reaches the block (`follow_transition`).
+        if let Some(expected) = self.state_root_on_arrival(&block) {
+            if block.header.state_root != expected {
+                return Err(crate::error::BlockchainError::UnexpectedStateRoot {
+                    declared: block.header.state_root,
+                    expected,
+                });
+            }
+        }
         self.check_block_transactions(&block)?;
 
         let (needs_resync, applied) = (self.needs_resync, &self.applied);
@@ -1174,7 +1280,7 @@ impl Blockchain {
         // state cannot reach the best tip now. Each block undone or applied is
         // atomic, so state stopped at a consistent point; the next block repairs
         // it from the whole order.
-        match self.follow_transition(transition).await {
+        match self.follow_and_skip_wrong_roots(transition).await {
             Ok(()) => self.needs_resync = false,
             Err(e) => {
                 error!(
@@ -1214,9 +1320,32 @@ impl Blockchain {
                 "Bringing state to the best tip after a restart"
             );
         }
-        self.follow_transition(transition).await?;
+        self.follow_and_skip_wrong_roots(transition).await?;
         self.needs_resync = false;
         Ok(())
+    }
+
+    /// `follow_transition`, and when a block on the way declares a wrong state root
+    /// (H-2), which disqualifies it, follow the new best tip at once instead of
+    /// waiting for the next block: that may be the local miner's, which waits for
+    /// state to reach the best tip. Each retry disqualifies another block; the
+    /// count is capped so a run of bad branches cannot hold the lock.
+    async fn follow_and_skip_wrong_roots(
+        &mut self,
+        transition: crate::consensus::order::Transition,
+    ) -> crate::error::BlockchainResult<()> {
+        let mut result = self.follow_transition(transition).await;
+        for _ in 0..MAX_WRONG_ROOT_RETRIES {
+            if !matches!(
+                result,
+                Err(crate::error::BlockchainError::UnexpectedStateRoot { .. })
+            ) {
+                break;
+            }
+            let transition = self.with_dag(|dag| dag.resync(&self.applied));
+            result = self.follow_transition(transition).await;
+        }
+        result
     }
 
     /// Persist a block (unless `already_stored`) and add it to the in-memory
@@ -1305,10 +1434,98 @@ impl Blockchain {
             let block = self.get_block_by_hash(hash).ok_or_else(|| {
                 crate::error::BlockchainError::Storage(format!("Block {} is not stored", hash))
             })?;
+            if transition.chain.contains(hash) {
+                self.check_chain_state_root(&block)?;
+            }
             self.apply_block(&block, !transition.red.contains(hash))
                 .await?;
         }
         Ok(())
+    }
+
+    /// The state root a new block must declare, when it can be known before the
+    /// block joins the DAG (H-2): its selected parent's state digest, if that parent
+    /// is on the applied tip's selected chain. `None` defers the check to
+    /// `check_chain_state_root`.
+    fn state_root_on_arrival(&self, block: &Block) -> Option<crate::types::Hash> {
+        if block.header.block_number == 0 || self.unchecked_blocks.contains(&block.hash) {
+            return None;
+        }
+        let parent = self.with_dag(|dag| dag.best_parent(&block.header.parent_hashes))?;
+        self.chain_state_digest(&parent)
+    }
+
+    /// Check the state root of a block on the best tip's selected chain as state
+    /// reaches it (H-2). Its selected parent is then applied on that chain, so the
+    /// parent's undo record holds the digest the header must declare. A block that
+    /// declares another is disqualified with every block built on it, and the
+    /// transition stops; the next block moves state to the new best tip.
+    fn check_chain_state_root(&mut self, block: &Block) -> crate::error::BlockchainResult<()> {
+        if block.header.block_number == 0 || self.unchecked_blocks.contains(&block.hash) {
+            return Ok(());
+        }
+        let Some(parent) = self.with_dag(|dag| dag.selected_parent(&block.hash)) else {
+            return Ok(());
+        };
+        let expected = self
+            .get_block_undo(&parent)
+            .ok_or_else(|| {
+                crate::error::BlockchainError::Storage(format!(
+                    "No undo record for block {}",
+                    parent
+                ))
+            })?
+            .state_digest;
+        if block.header.state_root == expected {
+            return Ok(());
+        }
+        warn!(
+            block = %block.hash,
+            declared = %block.header.state_root,
+            expected = %expected,
+            "Block declares a wrong state root: disqualifying it and its descendants"
+        );
+        self.with_dag_mut(|dag| dag.disqualify(&block.hash));
+        Err(crate::error::BlockchainError::UnexpectedStateRoot {
+            declared: block.header.state_root,
+            expected,
+        })
+    }
+
+    /// State digest after `block` in the order of `block` itself (H-2), if state
+    /// holds it: `block` is on the applied tip's selected chain, at most
+    /// `MAX_REORG_UNDO` blocks back, and the applied order is the tip's order.
+    fn chain_state_digest(&self, block: &crate::types::Hash) -> Option<crate::types::Hash> {
+        if self.needs_resync {
+            return None;
+        }
+        let tip = self.applied.last()?;
+        let on_chain = self.with_dag(|dag| {
+            let mut next = Some(tip);
+            for _ in 0..=MAX_REORG_UNDO {
+                match next {
+                    Some(hash) if hash == *block => return true,
+                    Some(hash) => next = dag.selected_parent(&hash),
+                    None => return false,
+                }
+            }
+            false
+        });
+        if !on_chain {
+            return None;
+        }
+        self.get_block_undo(block).map(|undo| undo.state_digest)
+    }
+
+    /// The state root a block with these parents must declare (H-2), for the miner:
+    /// the state digest of the parent that will be its selected parent. `None` if
+    /// that parent is not on the applied tip's selected chain; retry later.
+    pub fn expected_state_root(
+        &self,
+        parents: &[crate::types::Hash],
+    ) -> Option<crate::types::Hash> {
+        let parent = self.with_dag(|dag| dag.best_parent(parents))?;
+        self.chain_state_digest(&parent)
     }
 
     /// Execute a stored block on the current state and commit it: state, receipts,
@@ -1487,6 +1704,22 @@ impl Blockchain {
             undo.storage
                 .push((*address, *key, self.committed_storage(address, key)?, *new));
         }
+        // H-2: chain the state digest from the last applied block's, or, for the
+        // first block (genesis), from its header's commitment to the allocations.
+        let previous = match self.applied.last() {
+            Some(last) => {
+                self.get_block_undo(&last)
+                    .ok_or_else(|| {
+                        crate::error::BlockchainError::Storage(format!(
+                            "No undo record for block {}",
+                            last
+                        ))
+                    })?
+                    .state_digest
+            }
+            None => block.header.state_root,
+        };
+        undo.state_digest = state_digest_after(&previous, &undo, &overlay.receipts)?;
 
         // One atomic sled batch: state, receipts, undo record and the block.
         if let Some(db) = &self.database {

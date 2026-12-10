@@ -2369,7 +2369,14 @@ impl MiningManager {
             // and the number is the highest parent's plus one. None means an ancestor is
             // not available locally; retry like invalid parents.
             // Fork 1: the header commits the work these parents give at that difficulty.
-            let (expected_difficulty, expected_number, expected_base_fee, expected_work) = {
+            // H-2: and the state digest of its selected parent.
+            let (
+                expected_difficulty,
+                expected_number,
+                expected_base_fee,
+                expected_work,
+                expected_state_root,
+            ) = {
                 let chain = self.blockchain.read().await;
                 let difficulty = chain.expected_difficulty(&parent_hashes, StreamType::StreamA);
                 (
@@ -2379,6 +2386,7 @@ impl MiningManager {
                     difficulty.and_then(|d| {
                         chain.expected_cumulative_work(&parent_hashes, StreamType::StreamA, d)
                     }),
+                    chain.expected_state_root(&parent_hashes),
                 )
             };
             if !parent_hashes.is_empty() {
@@ -2389,7 +2397,8 @@ impl MiningManager {
                     && expected_difficulty.is_some()
                     && expected_number.is_some()
                     && expected_base_fee.is_some()
-                    && expected_work.is_some();
+                    && expected_work.is_some()
+                    && expected_state_root.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream A's pool before retrying
                     {
@@ -2410,12 +2419,20 @@ impl MiningManager {
                     continue;
                 }
             }
-            let (Some(difficulty), Some(block_number), Some(base_fee), Some(cumulative_work)) = (
+            let (
+                Some(difficulty),
+                Some(block_number),
+                Some(base_fee),
+                Some(cumulative_work),
+                Some(state_root),
+            ) = (
                 expected_difficulty,
                 expected_number,
                 expected_base_fee,
                 expected_work,
-            ) else {
+                expected_state_root,
+            )
+            else {
                 continue; // unreachable: checked with the parents above
             };
 
@@ -2427,6 +2444,7 @@ impl MiningManager {
                 base_fee,
             );
             header_template.cumulative_work = cumulative_work;
+            header_template.state_root = state_root;
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             if let Some(ref keypair) = self.dilithium_keypair {
                 // Committed before the work, so no relayer can re-sign with another key.
@@ -2818,7 +2836,14 @@ impl MiningManager {
             // and the number is the highest parent's plus one. None means an ancestor is
             // not available locally; retry like invalid parents.
             // Fork 1: the header commits the work these parents give at that difficulty.
-            let (expected_difficulty, expected_number, expected_base_fee, expected_work) = {
+            // H-2: and the state digest of its selected parent.
+            let (
+                expected_difficulty,
+                expected_number,
+                expected_base_fee,
+                expected_work,
+                expected_state_root,
+            ) = {
                 let chain = self.blockchain.read().await;
                 let difficulty = chain.expected_difficulty(&parent_hashes, StreamType::StreamB);
                 (
@@ -2828,6 +2853,7 @@ impl MiningManager {
                     difficulty.and_then(|d| {
                         chain.expected_cumulative_work(&parent_hashes, StreamType::StreamB, d)
                     }),
+                    chain.expected_state_root(&parent_hashes),
                 )
             };
             if !parent_hashes.is_empty() {
@@ -2838,7 +2864,8 @@ impl MiningManager {
                     && expected_difficulty.is_some()
                     && expected_number.is_some()
                     && expected_base_fee.is_some()
-                    && expected_work.is_some();
+                    && expected_work.is_some()
+                    && expected_state_root.is_some();
                 if !valid {
                     // Task #25: Return transactions to Stream B's pool before retrying
                     {
@@ -2859,12 +2886,20 @@ impl MiningManager {
                     continue;
                 }
             }
-            let (Some(difficulty), Some(block_number), Some(base_fee), Some(cumulative_work)) = (
+            let (
+                Some(difficulty),
+                Some(block_number),
+                Some(base_fee),
+                Some(cumulative_work),
+                Some(state_root),
+            ) = (
                 expected_difficulty,
                 expected_number,
                 expected_base_fee,
                 expected_work,
-            ) else {
+                expected_state_root,
+            )
+            else {
                 continue; // unreachable: checked with the parents above
             };
 
@@ -2876,6 +2911,7 @@ impl MiningManager {
                 base_fee,
             );
             header_template.cumulative_work = cumulative_work;
+            header_template.state_root = state_root;
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             if let Some(ref keypair) = self.dilithium_keypair {
                 // Committed before the work, so no relayer can re-sign with another key.
@@ -3722,6 +3758,9 @@ mod block_processor_tests {
             header.cumulative_work = chain
                 .expected_cumulative_work(&[parent], stream, difficulty)
                 .expect("parent known");
+            header.state_root = chain
+                .expected_state_root(&[parent])
+                .expect("parent applied");
             header
         };
         let keypair = manager

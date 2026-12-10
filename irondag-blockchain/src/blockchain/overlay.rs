@@ -161,6 +161,10 @@ pub struct BlockUndo {
     pub pool_deposits: Vec<Hash>,
     /// (sponsor, fee) pairs the block added to sponsors' spend windows. Taken off on undo.
     pub sponsor_spends: Vec<(Address, u128)>,
+    /// State digest after the block, in the order it was applied in (H-2). A
+    /// block on the best tip's selected chain commits its selected parent's
+    /// digest in `state_root`.
+    pub state_digest: Hash,
 }
 
 #[cfg(test)]

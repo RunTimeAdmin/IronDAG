@@ -29,11 +29,14 @@ const DB_VERSION_KEY: &[u8] = b"__db_version__";
 const NETWORK_ERA_KEY: &[u8] = b"__network_era__";
 /// Key of the encoding of the values in the data directory (R-4)
 const STORAGE_FORMAT_KEY: &[u8] = b"__storage_format__";
-/// Encoding of `Hash` and `Address` inside stored values. Format 1 wrote them as
-/// `0x` hex strings even in bincode; format 2 (#140) writes the raw 32 or 20 bytes.
-/// Neither can be read as the other, and the era stamp does not tell them apart:
-/// era-3 builds before #140 wrote format 1.
-const CURRENT_STORAGE_FORMAT: u32 = 2;
+/// Encoding of stored values. Format 1 wrote `Hash` and `Address` as `0x` hex
+/// strings even in bincode; format 2 (#140) writes the raw 32 or 20 bytes; format 3
+/// (H-2) adds the state digest to each block's undo record. None can be read as
+/// another, and the era stamp does not tell them apart.
+const CURRENT_STORAGE_FORMAT: u32 = 3;
+/// The format an era-3 directory written before the stamp existed is in, when its
+/// stored blocks read back: format 2, since format 3 came after the stamp.
+const UNSTAMPED_READABLE_FORMAT: u32 = 2;
 /// Key used to mark migration in progress
 const MIGRATION_IN_PROGRESS_KEY: &[u8] = b"__migration_in_progress__";
 /// Current database schema version. Version 2 is Fork 1: block headers commit
@@ -493,9 +496,8 @@ fn check_network_era(db: &sled::Db, fresh: bool) -> crate::error::BlockchainResu
 
 /// Stamp a fresh database with this build's storage format, and refuse a database
 /// stamped with another (R-4). Call after `check_network_era`, so the data is of
-/// this era. An era-3 directory written before the stamp existed is checked by
-/// reading a stored block back: if it decodes in this format under its own key, the
-/// directory is stamped and opens; otherwise it is refused as format 0.
+/// this era. An era-3 directory written before the stamp existed is format 2 if a
+/// stored block decodes under its own key, and format 0 otherwise; both are refused.
 fn check_storage_format(db: &sled::Db, fresh: bool) -> crate::error::BlockchainResult<()> {
     let current = CURRENT_STORAGE_FORMAT;
     let found = match db.get(STORAGE_FORMAT_KEY)? {
@@ -507,17 +509,12 @@ fn check_storage_format(db: &sled::Db, fresh: bool) -> crate::error::BlockchainR
             })?;
             u32::from_le_bytes(arr)
         }
-        None if fresh || first_block_reads_back(db)? => {
-            if !fresh {
-                info!(
-                    "Stored blocks read as storage format {}; stamping the data directory",
-                    current
-                );
-            }
+        None if fresh => {
             db.insert(STORAGE_FORMAT_KEY, &current.to_le_bytes())?;
             db.flush()?;
             return Ok(());
         }
+        None if first_block_reads_back(db)? => UNSTAMPED_READABLE_FORMAT,
         None => 0,
     };
     if found != current {
@@ -2677,10 +2674,10 @@ mod tests {
         }
     }
 
-    /// R-4: an era-3 data dir written before the stamp existed opens and is stamped
-    /// when its stored block reads back in this format (testnet14 nodes upgrading in
-    /// place). It is refused when the block does not decode, decodes to another hash,
-    /// or when there is chain data but no block to check.
+    /// R-4: an era-3 data dir written before the stamp existed is refused. If its
+    /// stored block reads back it is format 2, whose undo records have no state
+    /// digest (H-2); otherwise (the block does not decode, decodes to another hash,
+    /// or there is chain data but no block to check) it is format 0.
     #[test]
     fn test_unstamped_storage_format_checked_by_reading_a_block() {
         use crate::blockchain::BlockHeader;
@@ -2697,34 +2694,17 @@ mod tests {
         );
         let block_key = make_key(key_prefix::BLOCK, block.hash.as_ref());
 
-        let path = temp_dir.path().join("current");
-        {
-            let db = this_era_dir(&path);
-            db.insert(&block_key, bincode::serialize(&block).unwrap())
-                .unwrap();
-            db.flush().unwrap();
-        }
-        {
-            let db = Database::open(&path).expect("a current-format dir opens");
-            let format = db.get_raw(STORAGE_FORMAT_KEY).unwrap().unwrap();
-            assert_eq!(
-                u32::from_le_bytes(format.as_slice().try_into().unwrap()),
-                CURRENT_STORAGE_FORMAT
-            );
-            let read = BlockStore::new(&db).get(&block.hash).unwrap();
-            assert_eq!(read.map(|b| b.hash), Some(block.hash));
-        }
-        Database::open(&path).expect("reopens once stamped");
-
-        let refused: [(&str, Option<Vec<u8>>); 3] = [
+        let refused: [(&str, Option<Vec<u8>>, u32); 4] = [
+            ("readable", Some(bincode::serialize(&block).unwrap()), 2),
             (
                 "undecodable",
                 Some(b"0x-hex encoded block from format 1".to_vec()),
+                0,
             ),
-            ("other hash", Some(bincode::serialize(&other).unwrap())),
-            ("no block", None),
+            ("other hash", Some(bincode::serialize(&other).unwrap()), 0),
+            ("no block", None, 0),
         ];
-        for (name, value) in refused {
+        for (name, value, expected) in refused {
             let path = temp_dir.path().join(name);
             {
                 let db = this_era_dir(&path);
@@ -2736,11 +2716,11 @@ mod tests {
             }
             match Database::open(&path) {
                 Err(crate::error::BlockchainError::WrongStorageFormat { found, current }) => {
-                    assert_eq!(found, 0, "{}", name);
+                    assert_eq!(found, expected, "{}", name);
                     assert_eq!(current, CURRENT_STORAGE_FORMAT);
                 }
                 Err(e) => panic!("{}: expected WrongStorageFormat, got {}", name, e),
-                Ok(_) => panic!("{}: an unverified data dir was opened", name),
+                Ok(_) => panic!("{}: an unstamped data dir was opened", name),
             }
         }
     }
