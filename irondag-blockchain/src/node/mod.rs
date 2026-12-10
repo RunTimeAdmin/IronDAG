@@ -902,6 +902,13 @@ impl Node {
         let network_for_rpc = self.network_manager.clone();
         let mining_for_rpc = self.mining_manager.clone();
         let blockchain_for_rpc = self.blockchain.clone();
+        // Watch for a chain that stops growing: logged, and `/health` answers 503.
+        let chain_watch = Arc::new(ChainWatch::new(
+            self.blockchain.read().await.get_cached_block_number_arc(),
+            now_ms(),
+        ));
+        tokio::spawn(watch_for_stalls(chain_watch.clone()));
+        let chain_watch_for_rpc = chain_watch;
         let data_dir_for_rpc = self.config.data_dir.clone();
 
         let rpc_bind = self.config.rpc_bind;
@@ -936,6 +943,7 @@ impl Node {
                 Some(mining_for_rpc),
                 Some(blockchain_for_rpc),
                 data_dir_for_rpc,
+                Some(chain_watch_for_rpc),
             )
             .await;
         });
@@ -1397,6 +1405,85 @@ fn check_rpc_exposure(rpc_bind: std::net::IpAddr, rpc_no_auth: bool) -> Result<(
     Ok(())
 }
 
+/// How long the chain may go without a new block before the node calls itself
+/// stalled. Both streams normally add blocks every few seconds.
+const STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How often the watchdog looks, and how often it repeats its error while stalled.
+const STALL_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const STALL_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Notices when the chain stops growing. On 2026-12-09 both testnet nodes stopped
+/// adding blocks while their RPC, logs and miners kept running, and nothing said
+/// so for 21 hours. Reads the lock-free block number, so a stuck chain lock
+/// cannot stop it.
+pub struct ChainWatch {
+    number: Arc<std::sync::atomic::AtomicU64>,
+    /// Block number last seen, and when it last changed (ms since the epoch).
+    seen: std::sync::atomic::AtomicU64,
+    changed_ms: std::sync::atomic::AtomicU64,
+}
+
+impl ChainWatch {
+    /// Watch `number` (`Blockchain::get_cached_block_number_arc`), counting from now.
+    pub fn new(number: Arc<std::sync::atomic::AtomicU64>, now_ms: u64) -> Self {
+        let seen = number.load(std::sync::atomic::Ordering::Acquire);
+        Self {
+            number,
+            seen: std::sync::atomic::AtomicU64::new(seen),
+            changed_ms: std::sync::atomic::AtomicU64::new(now_ms),
+        }
+    }
+
+    /// How long the chain has gone without a new block, `None` while that is
+    /// under `STALL_AFTER`.
+    pub fn stalled_for(&self, now_ms: u64) -> Option<std::time::Duration> {
+        use std::sync::atomic::Ordering;
+        let number = self.number.load(Ordering::Acquire);
+        if self.seen.swap(number, Ordering::AcqRel) != number {
+            self.changed_ms.store(now_ms, Ordering::Release);
+            return None;
+        }
+        let idle = std::time::Duration::from_millis(
+            now_ms.saturating_sub(self.changed_ms.load(Ordering::Acquire)),
+        );
+        (idle >= STALL_AFTER).then_some(idle)
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Log an error while the chain is stalled: when it starts, then every
+/// `STALL_LOG_EVERY`, and once when blocks come again.
+async fn watch_for_stalls(watch: Arc<ChainWatch>) {
+    let mut interval = tokio::time::interval(STALL_CHECK_EVERY);
+    let mut last_logged: Option<std::time::Duration> = None;
+    loop {
+        interval.tick().await;
+        match (watch.stalled_for(now_ms()), last_logged) {
+            (Some(idle), last) if last.is_none_or(|l| idle >= l + STALL_LOG_EVERY) => {
+                error!(
+                    minutes = idle.as_secs() / 60,
+                    block = watch.number.load(std::sync::atomic::Ordering::Acquire),
+                    "Chain stalled: no new block for {} minutes",
+                    idle.as_secs() / 60
+                );
+                last_logged = Some(idle);
+            }
+            (None, Some(_)) => {
+                warn!("Chain moving again: a new block arrived after a stall");
+                last_logged = None;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Start JSON-RPC HTTP server with port conflict detection and automatic fallback
 #[allow(clippy::too_many_arguments)]
 async fn start_rpc_server(
@@ -1412,6 +1499,7 @@ async fn start_rpc_server(
     mining_manager: Option<Arc<MiningManager>>,
     blockchain: Option<Arc<RwLock<Blockchain>>>,
     data_dir: String, // Data directory for error log path
+    chain_watch: Option<Arc<ChainWatch>>,
 ) {
     use chrono::Utc;
     use std::path::PathBuf;
@@ -1628,6 +1716,7 @@ async fn start_rpc_server(
         let rpc_server_clone = rpc_server.clone();
         let metrics_clone = metrics.clone();
         let ready_clone = ready.clone();
+        let chain_watch_clone = chain_watch.clone();
         let tls_acceptor_clone = tls_acceptor.clone();
         let cors_allowed_origins_inner = cors_allowed_origins_clone.clone();
         let network_manager_clone = network_manager.clone();
@@ -1964,20 +2053,34 @@ async fn start_rpc_server(
 
             // Check for /health endpoint
             if header_str.starts_with("GET /health") {
-                let health_status = serde_json::json!({
-                    "status": "healthy",
-                    "timestamp": std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs()
-                });
+                // A stalled chain is unhealthy (503), so a monitor sees it.
+                let stalled = chain_watch_clone
+                    .as_ref()
+                    .and_then(|watch| watch.stalled_for(now_ms()));
+                let health_status = match stalled {
+                    Some(idle) => serde_json::json!({
+                        "status": "stalled",
+                        "seconds_since_last_block": idle.as_secs(),
+                        "timestamp": now_ms() / 1000
+                    }),
+                    None => serde_json::json!({
+                        "status": "healthy",
+                        "timestamp": now_ms() / 1000
+                    }),
+                };
+                let status_line = if stalled.is_some() {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
                 let response_json = serde_json::to_string(&health_status).unwrap();
                 let cors_part = cors_allow_origin
                     .as_ref()
                     .map(|h| format!("\r\n{}", h))
                     .unwrap_or_default();
                 let http_response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {}\r\nContent-Type: application/json{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status_line,
                         cors_part,
                         response_json.len(),
                         response_json
@@ -2424,6 +2527,7 @@ mod rpc_exposure_tests {
             None,
             None,
             data_dir,
+            None,
         ));
 
         // A GET has no Content-Length; the server must answer, not wait for a body.
@@ -2451,6 +2555,62 @@ mod rpc_exposure_tests {
             "{}",
             reply
         );
+    }
+    /// A chain with no new block for `STALL_AFTER` is reported stalled, and a new
+    /// block starts the clock again.
+    #[test]
+    fn chain_watch_reports_a_chain_without_new_blocks() {
+        let number = Arc::new(std::sync::atomic::AtomicU64::new(5));
+        let watch = ChainWatch::new(number.clone(), 0);
+        let minute = 60_000;
+        assert_eq!(watch.stalled_for(9 * minute), None);
+        assert_eq!(watch.stalled_for(10 * minute), Some(STALL_AFTER));
+        number.store(6, std::sync::atomic::Ordering::Release);
+        assert_eq!(watch.stalled_for(11 * minute), None);
+        assert_eq!(watch.stalled_for(20 * minute), None);
+        assert_eq!(watch.stalled_for(21 * minute), Some(STALL_AFTER));
+    }
+
+    /// `/health` answers 503 with the idle time while the chain is stalled, so an
+    /// outside monitor can tell.
+    #[tokio::test]
+    async fn health_is_unavailable_while_the_chain_is_stalled() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+        let rpc_server = Arc::new(RpcServer::without_auth(blockchain));
+        let data_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let number = Arc::new(std::sync::atomic::AtomicU64::new(3));
+        let last_block_ms = now_ms() - STALL_AFTER.as_millis() as u64 - 60_000;
+        let watch = Arc::new(ChainWatch::new(number, last_block_ms));
+        tokio::spawn(start_rpc_server(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            rpc_server,
+            None,
+            Arc::new(RwLock::new(true)),
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            None,
+            data_dir,
+            Some(watch),
+        ));
+        let reply = exchange(
+            port,
+            b"GET /health HTTP/1.1
+Host: localhost
+
+",
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 503"), "{}", reply);
+        assert!(reply.contains(r#""status":"stalled""#), "{}", reply);
     }
 }
 
