@@ -533,7 +533,7 @@ Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768
 | `node` | `src/node/` | Node startup and wiring (`Node`, `NodeConfig`) |
 | `metrics` | `src/metrics.rs` | Prometheus metrics |
 | `reputation` | `src/reputation.rs` | Address reputation |
-| `light_client` | `src/light_client.rs` | Light client verification against Verkle state roots |
+| `light_client` | `src/light_client.rs` | Light client verification against Verkle state roots. Works only with Verkle on (`enable_verkle`, off by default), so the testnet doesn't use it |
 | `quic_transport` | `src/quic_transport.rs` | QUIC endpoint and TLS certificates |
 | `recurring` | `src/recurring/` | Recurring payment registry (RPC only; not executed by blocks) |
 | `stop_loss` | `src/stop_loss/` | Stop-loss orders |

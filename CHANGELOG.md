@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Consensus hard fork (Fork 3): SQIsign level III accounts, opt-in.** New `PqAccountType::SqiSign3` (SQIsign round 3, isogeny based): 129-byte public keys and 306-byte signatures, 435 bytes per transaction instead of about 5 KB for ML-DSA-65. Not a NIST standard and not audited; ML-DSA-65 stays the default and block headers and peer authentication stay ML-DSA-65. The desktop wallet can create SQIsign accounts ("Create Compact Wallet (Experimental)"); their keystore and backup hold the 417-byte secret key.
 
 ### Changed
+- **Docs say what shipped (L-3).** The post-quantum threat model marks D3c (the k-cluster blue set) done in Fork 3, with k = 16 provisional. The wiki says the Verkle light client works only with Verkle on, which the testnet doesn't use. Old CHANGELOG headings no longer reuse roadmap numbers ("Phase 2.1/2.2/2.4" became dated labels). A server host name in the April testnet entry is now "node A/B". Roadmap item I-7, the stale Merkle comment in `pow.rs`, was already fixed in #110.
 - **Consensus change (era 4): block headers commit a state digest (H-2).** Nothing compared state between nodes, so two nodes could accept the same blocks and hold different balances or storage without an error (a version skew, as with Fork 4, or a nondeterminism). After each block, a node now chains a state digest: Keccak-256 of `IronDAG-state-v1`, the digest before the block, and what the block changed (every balance, nonce, code hash and storage slot whose value changed, the receipts, the fees burned, the privacy pool deposits and the sponsor spends). The first block, genesis, chains from its header's commitment to the allocations. A block's `state_root` (already in the proof-of-work hash) must be its selected parent's digest, so each block on the selected chain commits the state its parent left, and a node whose state differs refuses the next block with `UnexpectedStateRoot`. The check runs as the block arrives when its selected parent is on the applied chain, before it is stored; otherwise when state reaches it, and a block that fails then is disqualified with every block built on it, so fork choice never picks them. The miner reads the value from `Blockchain::expected_state_root`. The digest is kept in each block's undo record, so storage format 3: data directories of format 2 are refused. It is not a Merkle root: it shows that two states differ but cannot prove one account. Rides the era-4 restart with Fork 4.
 - **Public claims match the code (roadmap 0.1 follow-ups).** The whitepaper no longer claims 160,000+ TPS from sharding, invented DAG stats, Byzantine fault tolerance, MetaMask support, "129+ IronDAG-specific" RPC methods or a "complete" RPC list with nine methods that do not exist. It now says throughput is unmeasured, gives a ceiling of about 240 ML-DSA-65 transfers a second from the block limits, marks sharding and Verkle trees as off by default, and has a real file tree. The staking guide described validator staking that does not exist; it now says IronDAG has none and what oracle registration really is. The wallet guide, V1 spec (k-cluster parameters, finality), SECURITY.md (no hash-algorithm scheduler) and the technical proof sheet (129 RPC methods) are corrected too. The stale `IronDAG_WHITEPAPER.html` copy (B3MemHash, Ed25519 peer identity, "MetaMask live") is removed; the Markdown is the one source.
 - **Per-IP peer limits group IPv6 by /64 (D-3).** Bans, offense counts, the Stream B verify budget, the signature budget and the orphan pool's per-peer cap were kept per full IP address. An IPv6 host usually holds a whole /64 and could send from a fresh address each time, escaping bans and getting new budgets. They are now kept per /64 for IPv6 (`network::peer_ip_key`); IPv4 is unchanged and IPv4-mapped IPv6 counts as its IPv4 address. The listener is IPv4-only today, so nothing changes on the testnet. Node-local, no consensus change.
@@ -46,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.x-testnet] - 2026-04-10
 
 ### Testnet LIVE Status
-- **Infrastructure**: Two-node cluster operational (srv1296980 miner + srv1296981 sync)
+- **Infrastructure**: Two-node cluster operational (node A mining, node B syncing)
 - **Mining**: BraidCore active: Stream A (Blake3, ~10s) and Stream B (KHeavyHash, ~5s) mining. Stream C available via --enable-stream-c flag
 - **Block Height**: 150+ and growing
 - **P2P**: QUIC transport fully operational (TLS, gossip, sync, ML-KEM-768 key exchange)
@@ -157,7 +158,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **RPC Metrics**: Request count, duration histogram, error tracking via Prometheus
 - **Sync Performance**: O(1) short ID lookup via HashMap, cached timestamp, FIFO orphan eviction, move semantics
 
-### Changed - Phase 2.4: Smart Contract Interaction
+### Changed - Smart Contract Interaction (Jan 2026)
 - **eth_getStorageAt RPC Method**: Read contract storage slots by address and position
 - **Database Storage Layer**: Persistent contract storage with composite keys `[address + storage_key]`
 - **EVM Storage Interface**: Executor methods for reading persistent storage
@@ -178,7 +179,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Documentation
 - Added `PHASE2_4_COMPLETE.md` with implementation details
 - Added `SANITY_CHECK_ANALYSIS.md` with pending verification items
-- Updated `STATUS.md` with Phase 2.4 completion
+- Updated `STATUS.md` with the contract interaction work
 - Updated `TECHNICAL_STATUS.md` with contract interaction status
 - Updated `README.md` to reflect smart contract capabilities
 - Updated `CHANGELOG.md` with optimization commits
@@ -198,7 +199,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.0] - 2026-01-15
 
-### Added - Phase 2.2: MetaMask/Web3 Compatibility
+### Added - MetaMask/Web3 Compatibility (Jan 2026)
 - **EIP-155 Transaction Hashing**: Full support for chain ID replay protection
 - **ECDSA Signature Verification**: Support for both legacy (v=27/28) and EIP-155 formats
 - **Smart Contract Deployment**: Verified working via ethers.js and MetaMask
@@ -215,7 +216,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **HTTP Payload Handling**: Fixed ECONNRESET for contract deployments (commit 6e523d4)
 
 ### Documentation
-- Updated `TECHNICAL_STATUS.md` with Phase 2.2 completion details
+- Updated `TECHNICAL_STATUS.md` with the Web3 compatibility details
 - Updated `NEXT_PRIORITIES.md` with new priorities and completed achievements
 - Updated `README.md` to reflect Web3 compatibility
 - Updated `STATUS.md` with Jan 15 achievements
@@ -230,7 +231,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-01-14
 
-### Added - Phase 2.1: Fine-Grained Locking Architecture
+### Added - Fine-Grained Locking Architecture (Jan 2026)
 - **Lock-Free Account Storage**: Implemented DashMap for unlimited concurrent reads
 - **Separate Lock Domains**: Split monolithic blockchain lock into independent domains
 - **Async/Sync Safety**: Added tokio::task::block_in_place wrappers
@@ -253,7 +254,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 - Added `PHASE2_FINE_GRAINED_LOCKING_COMPLETE.md` with complete architecture details
-- Updated `TECHNICAL_STATUS.md` with Phase 2.1 results
+- Updated `TECHNICAL_STATUS.md` with the locking results
 - Updated `STATUS.md` with performance metrics
 
 ---
