@@ -11,7 +11,7 @@ Brand assets for IronDAG, a post-quantum Layer 1 with BraidCore Mining.
 | **Name** | IronDAG |
 | **Ticker** | $IDAG |
 | **Chain** | IronDAG testnet (no mainnet yet) |
-| **Chain ID** | 11568 |
+| **Chain ID** | 11569 |
 | **Positioning** | Industrial-strength, quantum-resistant DAG infrastructure |
 
 ---

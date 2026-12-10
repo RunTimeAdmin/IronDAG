@@ -527,7 +527,7 @@ Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768
 
 | Module | Location | Purpose |
 |--------|----------|---------|
-| `types` | `src/types.rs` | Common type definitions (chain ID 11568) |
+| `types` | `src/types.rs` | Common type definitions (chain ID 11569) |
 | `error` | `src/error.rs` | Error types |
 | `config` | `src/config.rs` | Configuration loading |
 | `node` | `src/node/` | Node startup and wiring (`Node`, `NodeConfig`) |

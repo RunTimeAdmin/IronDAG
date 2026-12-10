@@ -182,3 +182,32 @@ New:
 3. Merge-set execution order changes to score, then hash (section 3.3). Recommended.
 4. The first k reading from a copy of one stopped testnet node (section 4, step 2). Needs a short restart of one node.
 5. Whether binary `Hash`/`Address` encoding (and D5-5 if ready) rides the same restart.
+
+## 10. Era 4 restart (Fork 4, H-1, H-2)
+
+Era 4 is a genesis restart like era 3: new chain ID (11569), new required capability bit, new genesis hash, and storage format 3 (H-2), so era-3 nodes, transactions and data directories are all refused. Nothing carries over.
+
+**Before the build**
+1. Settle k from the 24-hour 3-node run (section 4, step 3). If it changes, set `KCLUSTER_K` and update the README and section 0 in the same PR as the shadow reading.
+2. Build one image from merged `main` (git archive of the commit, `docker build`), tagged `testnet15`.
+
+**Genesis pin**
+3. Run the image once on a throwaway data dir with mining off and no `--genesis-hash`, read `GENESIS HASH` from the log, and run it again to confirm the same hash.
+
+**Ship and stage (nothing stops yet)**
+4. `docker save | gzip`, copy to both hosts, `docker load`, and check that the image ID matches on both.
+5. On each host, keep `docker-compose.yml` as `docker-compose.yml.testnet14-ban` and copy the current volume aside (it includes the node key). Stage the new compose file (image `testnet15`, new `--genesis-hash`) as `docker-compose.yml.testnet15`.
+
+**Switch (both hosts in the same minute)**
+6. `docker compose down -v`, move the staged compose file into place, `docker compose up -d`. The two eras can't peer, so neither node can run ahead on its own.
+
+**Check (first 15 minutes)**
+7. In the logs: genesis hash equals the pin, no panics, no `Chain stalled` errors, and no `UnexpectedStateRoot` refusals.
+8. RPC: `eth_chainId` is `0x2d31`, heights rise on both nodes, and the tips stay within a few blocks of each other. Each node has 1 peer.
+9. `/health` answers 200. The Healthchecks ping on node A keeps reporting up (it reads the newest block's timestamp, so it needs no change).
+
+**After**
+10. Rebuild and upload the explorer front end (it shows chain ID 11569).
+11. A record PR: compose files under `deploy/public-testnet/` (image, `--genesis-hash`, header comment) and the README "What runs where" line.
+
+**Rollback:** the `docker-compose.yml.testnet14-ban` file and the copied volume on each host bring back era 3 as it was.

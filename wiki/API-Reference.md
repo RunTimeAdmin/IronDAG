@@ -50,7 +50,7 @@ Until the node is ready, JSON-RPC calls get HTTP 503 with error `-32000` "Node i
 ### Chain ID
 
 ```
-11568 (0x2d30)
+11569 (0x2d31)
 ```
 
 Set with `--chain-id <N>`. Every transaction must include this chain ID; transactions without one, or with a different one, are rejected.
@@ -117,7 +117,7 @@ Returns the chain ID as lowercase hex.
 {
   "jsonrpc": "2.0",
   "id": 1,
-  "result": "0x2d30"
+  "result": "0x2d31"
 }
 ```
 
@@ -541,7 +541,7 @@ Returns the chain ID as a decimal string.
 {
   "jsonrpc": "2.0",
   "id": 1,
-  "result": "11568"
+  "result": "11569"
 }
 ```
 
@@ -575,7 +575,7 @@ Submits a transaction signed with ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level 
 |-------|--------|
 | `from`, `to` | `0x`-prefixed 20-byte address |
 | `value`, `fee` | JSON number in base units |
-| `nonce`, `gas_limit`, `chain_id` | JSON number. `chain_id` must be 11568 |
+| `nonce`, `gas_limit`, `chain_id` | JSON number. `chain_id` must be 11569 |
 | `data` | Array of byte values |
 | `hash` | `0x`-prefixed 32-byte transaction hash that was signed |
 | `signature`, `public_key` | Empty arrays (classical signature fields, unused) |
@@ -619,7 +619,7 @@ Test vectors: `irondag-blockchain/src/blockchain/testdata/tx_hash_v2_vectors.jso
       "signature": [...],
       "public_key": [...]
     },
-    "chain_id": 11568
+    "chain_id": 11569
   }],
   "id": 1
 }
@@ -868,7 +868,7 @@ MetaMask cannot send an `X-API-Key` header. Start the node with `--rpc-no-auth` 
 |---------|-------|
 | Network Name | IronDAG Testnet |
 | RPC URL | http://localhost:8546 |
-| Chain ID | 11568 |
+| Chain ID | 11569 |
 | Currency Symbol | IDAG |
 
 ---
@@ -884,7 +884,7 @@ const { ethers } = require('ethers');
 
 const req = new ethers.FetchRequest('http://localhost:8546');
 req.setHeader('X-API-Key', 'YOUR_API_KEY');
-const provider = new ethers.JsonRpcProvider(req, 11568, { staticNetwork: true });
+const provider = new ethers.JsonRpcProvider(req, 11569, { staticNetwork: true });
 
 // Get balance
 const balance = await provider.getBalance('0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B');
