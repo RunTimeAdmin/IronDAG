@@ -2,7 +2,7 @@
 
 ## 📱 Wallet Overview
 
-IronDAG wallets allow you to store, send, and receive IronDAG tokens, interact with smart contracts, and participate in staking.
+IronDAG wallets allow you to store, send and receive IronDAG tokens and interact with smart contracts. IronDAG is proof of work and has no staking (see the [Staking](STAKING_GUIDE.md) note).
 
 ---
 
@@ -152,7 +152,7 @@ IronDAG-wallet tx --hash 0xabcd...
 
 - **Pending:** Waiting for confirmation
 - **Confirmed:** Included in block
-- **Finalized:** GhostDAG finalized
+- **Finalized:** 200 or more places below the newest block in the node's applied order (the RPC `finalized` tag); the node will not undo it
 - **Failed:** Transaction failed
 
 ### **Transaction Fees**
@@ -164,19 +164,6 @@ IronDAG-wallet tx --hash 0xabcd...
 ---
 
 ## 🎯 Advanced Features
-
-### **Staking**
-
-```bash
-# Stake IronDAG
-IronDAG-wallet stake \
-  --wallet my_wallet \
-  --amount 10000 \
-  --validator validator_id
-
-# View staking status
-IronDAG-wallet staking --wallet my_wallet
-```
 
 ### **Smart Contracts**
 
@@ -236,7 +223,7 @@ IronDAG-wallet cancel-tx --hash 0xabcd...
 ## 📚 Additional Resources
 
 - [Security Guide](SECURITY_GUIDE.md)
-- [Staking Guide](STAKING_GUIDE.md)
+- [Staking (there is none)](STAKING_GUIDE.md)
 - [Transaction Guide](TRANSACTION_GUIDE.md)
 - [FAQ](FAQ.md)
 

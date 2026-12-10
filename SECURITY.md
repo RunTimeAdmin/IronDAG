@@ -73,7 +73,7 @@ IronDAG uses the three finalized NIST post-quantum standards. Consensus accepts 
 
 The protocol is designed so cryptographic algorithms can be upgraded across the network without a disruptive hard fork:
 
-- **`hash_version: u8` in `BlockHeader`** — The hash algorithm identifier is included as an input to the PoW hash itself. Current value: `0x01` (BLAKE3). When a governance action schedules a new hash algorithm at a future block height, all nodes switch deterministically and the version byte changes, making the upgrade verifiable from block data alone.
+- **`hash_version: u8` in `BlockHeader`** — The hash algorithm identifier is included as an input to the PoW hash itself. Current value: `0x01` (BLAKE3). Blocks with any other value are refused (`precheck_block`). Changing the algorithm is a hard fork shipped in a new release; there is no on-chain scheduler (the governance scheduler was removed in roadmap item 1.8).
 
 - **`capabilities: u32` bitmask in P2P handshake**: each node advertises which algorithms it supports (`CAP_ML_KEM_768`, `CAP_ML_DSA_65`, `CAP_SLH_DSA`, `CAP_BLAKE3_POW`, `CAP_ARGON2D_POW`, `CAP_COMPACT_BLOCKS`; bit 1, the old `CAP_B3MEMHASH`, is retired). This enables the network to observe capability adoption before enforcing a new minimum, preventing a hard split.
 
