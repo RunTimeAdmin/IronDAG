@@ -99,10 +99,11 @@ GAS_PER_BYTE: 16 (for transaction data)
 ### **GhostDAG Parameters**
 
 ```rust
-K: 3 // Blue set selection parameter
-BLUE_SCORE_ALGORITHM: BFS-based traversal
-BLOCK_ORDERING: Blue score (primary), timestamp (secondary)
-FINALITY_RULE: k-deep confirmation (k = 6 blocks)
+KCLUSTER_K: 16      // GHOSTDAG k-cluster parameter (Fork 3, provisional)
+KCLUSTER_DEPTH: 200 // a check reaching further below the selected parent makes the block red
+FORK_CHOICE: highest blue work (the work of the block's blue past)
+MERGE_SET_ORDER: blue score, then hash
+FINALITY_RULE: 200 places below the newest in the applied order (MAX_REORG_UNDO), final for this node
 ```
 
 ### **Block Validation Rules**

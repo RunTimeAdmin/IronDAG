@@ -124,7 +124,8 @@ pub trait BlockState {
     fn set_code(&self, address: Address, code: Vec<u8>);
     fn set_storage(&self, address: Address, key: [u8; 32], value: [u8; 32]);
     /// Zero every storage slot of `address`, committed or written earlier in the
-    /// block: SELFDESTRUCT, or a contract created again at that address (Fork 4).
+    /// block: a CREATE target, or an account deleted by SELFDESTRUCT. Both have no
+    /// slots from before the transaction (see `Eip6780State`), so this finds none.
     fn clear_storage(&self, address: Address);
 }
 
@@ -493,8 +494,8 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                         reset_storage,
                     } => {
                         let native_addr = sputnik_to_native_address(address);
-                        // The account was deleted and created again in this
-                        // transaction: its old storage is gone (Fork 4).
+                        // A CREATE target. It has no stored slots (EIP-7610 holds
+                        // by construction, see `Eip6780State`); clear any anyway.
                         if reset_storage {
                             block.clear_storage(native_addr);
                         }
@@ -520,9 +521,9 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                         }
                     }
                     Apply::Delete { address } => {
-                        // SELFDESTRUCT (Shanghai rules): the whole account goes,
-                        // code and storage included (Fork 4; only the balance and
-                        // nonce went before).
+                        // SELFDESTRUCT of an account created in this transaction
+                        // (EIP-6780): the whole account goes. Its slots were all
+                        // written in this transaction and are not in `apply`.
                         let native_addr = sputnik_to_native_address(address);
                         block.set_balance(native_addr, 0);
                         block.set_nonce(native_addr, 0);
@@ -612,9 +613,14 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                             value = %hex::encode(&value_bytes[0..4]),
                             "Storage change from apply()");
 
-                        // C8: Queue storage write in atomic batch
+                        // C8: Queue storage write in atomic batch. A zero slot is
+                        // removed, not stored.
                         if let Some(ref mut b) = batch {
-                            b.put_storage(&native_addr, &key_bytes, &value_bytes);
+                            if value_bytes == [0u8; 32] {
+                                b.remove_storage(&native_addr, &key_bytes);
+                            } else {
+                                b.put_storage(&native_addr, &key_bytes, &value_bytes);
+                            }
                         }
                     }
 
@@ -627,7 +633,8 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                     tracing::debug!(target: "evm::sputnik",
                         address = %hex::encode(&native_addr.0[0..8]),
                         "Deleting account");
-                    // Zero out in-memory state; the code goes too (Fork 4)
+                    // Account created in this transaction (EIP-6780): zero out
+                    // in-memory state, code included
                     self.executor.state.set_balance(native_addr, 0);
                     self.executor.state.set_nonce(native_addr, 0);
                     self.executor.state.remove_contract(native_addr);
@@ -659,6 +666,167 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
                 }
             }
         }
+    }
+}
+
+/// SputnikVM's stack state with SELFDESTRUCT as in EIP-6780 (Cancun). SputnikVM
+/// 0.41 has no Cancun config, so this wraps its Shanghai `MemoryStackState`.
+///
+/// SELFDESTRUCT still sends the whole balance to the target. It deletes the
+/// account only if the account was created in the same transaction; otherwise
+/// code, storage and nonce stay, and a contract that names itself as the target
+/// keeps its balance instead of burning it. Under Shanghai rules every
+/// SELFDESTRUCT cleared all of the contract's storage at a fixed gas cost, so a
+/// contract with many slots could stall every node (H-1). Now only accounts whose
+/// slots were all written, and paid for, in the same transaction can be deleted.
+///
+/// EIP-7610 (a CREATE onto an account that has storage fails) needs no check
+/// here: genesis allocates no code or storage, storage is only written by an
+/// account's own code, and a created account gets nonce 1. So an account with
+/// storage always has nonce 1 or more until it is deleted, which removes the
+/// storage too, and SputnikVM already refuses a CREATE onto a nonzero nonce.
+struct Eip6780State<'backend, 'config, B> {
+    inner: evm::executor::stack::MemoryStackState<'backend, 'config, B>,
+    /// Accounts created in this transaction: SputnikVM resets a CREATE target's
+    /// storage just before running its init code. An entry is not removed when
+    /// that CREATE reverts; it does not need to be, since the address then has no
+    /// code and can only run SELFDESTRUCT after a later CREATE puts it back here.
+    created: std::collections::HashSet<H160>,
+}
+
+impl<'backend, 'config, B: Backend> Eip6780State<'backend, 'config, B> {
+    fn new(
+        metadata: evm::executor::stack::StackSubstateMetadata<'config>,
+        backend: &'backend mut B,
+    ) -> Self {
+        Self {
+            inner: evm::executor::stack::MemoryStackState::new(metadata, backend),
+            created: std::collections::HashSet::new(),
+        }
+    }
+}
+
+impl<B: Backend> Backend for Eip6780State<'_, '_, B> {
+    fn gas_price(&self) -> SputnikU256 {
+        self.inner.gas_price()
+    }
+    fn origin(&self) -> H160 {
+        self.inner.origin()
+    }
+    fn block_hash(&self, number: SputnikU256) -> H256 {
+        self.inner.block_hash(number)
+    }
+    fn block_number(&self) -> SputnikU256 {
+        self.inner.block_number()
+    }
+    fn block_coinbase(&self) -> H160 {
+        self.inner.block_coinbase()
+    }
+    fn block_timestamp(&self) -> SputnikU256 {
+        self.inner.block_timestamp()
+    }
+    fn block_difficulty(&self) -> SputnikU256 {
+        self.inner.block_difficulty()
+    }
+    fn block_randomness(&self) -> Option<H256> {
+        self.inner.block_randomness()
+    }
+    fn block_gas_limit(&self) -> SputnikU256 {
+        self.inner.block_gas_limit()
+    }
+    fn block_base_fee_per_gas(&self) -> SputnikU256 {
+        self.inner.block_base_fee_per_gas()
+    }
+    fn chain_id(&self) -> SputnikU256 {
+        self.inner.chain_id()
+    }
+    fn exists(&self, address: H160) -> bool {
+        self.inner.exists(address)
+    }
+    fn basic(&self, address: H160) -> Basic {
+        self.inner.basic(address)
+    }
+    fn code(&self, address: H160) -> Vec<u8> {
+        self.inner.code(address)
+    }
+    fn storage(&self, address: H160, index: H256) -> H256 {
+        self.inner.storage(address, index)
+    }
+    fn original_storage(&self, address: H160, index: H256) -> Option<H256> {
+        self.inner.original_storage(address, index)
+    }
+}
+
+impl<'config, B: Backend> evm::executor::stack::StackState<'config>
+    for Eip6780State<'_, 'config, B>
+{
+    fn metadata(&self) -> &evm::executor::stack::StackSubstateMetadata<'config> {
+        self.inner.metadata()
+    }
+    fn metadata_mut(&mut self) -> &mut evm::executor::stack::StackSubstateMetadata<'config> {
+        self.inner.metadata_mut()
+    }
+    fn enter(&mut self, gas_limit: u64, is_static: bool) {
+        self.inner.enter(gas_limit, is_static)
+    }
+    fn exit_commit(&mut self) -> Result<(), evm::ExitError> {
+        self.inner.exit_commit()
+    }
+    fn exit_revert(&mut self) -> Result<(), evm::ExitError> {
+        self.inner.exit_revert()
+    }
+    fn exit_discard(&mut self) -> Result<(), evm::ExitError> {
+        self.inner.exit_discard()
+    }
+    fn is_empty(&self, address: H160) -> bool {
+        self.inner.is_empty(address)
+    }
+    fn deleted(&self, address: H160) -> bool {
+        self.inner.deleted(address)
+    }
+    fn is_cold(&self, address: H160) -> bool {
+        self.inner.is_cold(address)
+    }
+    fn is_storage_cold(&self, address: H160, key: H256) -> bool {
+        self.inner.is_storage_cold(address, key)
+    }
+    fn inc_nonce(&mut self, address: H160) -> Result<(), evm::ExitError> {
+        self.inner.inc_nonce(address)
+    }
+    fn set_storage(&mut self, address: H160, key: H256, value: H256) {
+        self.inner.set_storage(address, key, value)
+    }
+    /// Called only by CREATE, on its target, after the collision checks.
+    fn reset_storage(&mut self, address: H160) {
+        self.created.insert(address);
+        self.inner.reset_storage(address)
+    }
+    fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>) {
+        self.inner.log(address, topics, data)
+    }
+    /// Called only by SELFDESTRUCT. EIP-6780: delete only an account created in
+    /// this transaction.
+    fn set_deleted(&mut self, address: H160) {
+        if self.created.contains(&address) {
+            self.inner.set_deleted(address)
+        }
+    }
+    fn set_code(&mut self, address: H160, code: Vec<u8>) {
+        self.inner.set_code(address, code)
+    }
+    fn transfer(&mut self, transfer: evm::Transfer) -> Result<(), evm::ExitError> {
+        self.inner.transfer(transfer)
+    }
+    /// Called only by SELFDESTRUCT, after the balance went to the target. It
+    /// matters only when the target is the contract itself: EIP-6780 burns that
+    /// balance only for an account created in this transaction.
+    fn reset_balance(&mut self, address: H160) {
+        if self.created.contains(&address) {
+            self.inner.reset_balance(address)
+        }
+    }
+    fn touch(&mut self, address: H160) {
+        self.inner.touch(address)
     }
 }
 
@@ -698,7 +866,7 @@ impl EvmTransactionExecutor {
         commit: bool,
         block: Option<&dyn BlockState>,
     ) -> Result<ExecutionResult, SputnikFailure> {
-        use evm::executor::stack::{MemoryStackState, StackExecutor, StackSubstateMetadata};
+        use evm::executor::stack::{StackExecutor, StackSubstateMetadata};
         use evm::Config;
 
         tracing::debug!(target: "evm::sputnik",
@@ -733,8 +901,8 @@ impl EvmTransactionExecutor {
         // Create substate metadata with gas limit
         let metadata = StackSubstateMetadata::new(tx.gas_limit, &config);
 
-        // Create memory stack state
-        let state = MemoryStackState::new(metadata, &mut backend);
+        // Memory stack state, with SELFDESTRUCT as in EIP-6780
+        let state = Eip6780State::new(metadata, &mut backend);
 
         // Ethereum precompiles 0x01-0x09 (H-3); before this the set was empty.
         let precompiles = precompiles::IronDagPrecompiles;
@@ -803,7 +971,7 @@ impl EvmTransactionExecutor {
                 // Apply state changes if commit is true
                 let evm_logs = if commit {
                     let state = executor.into_state();
-                    let (values, logs) = state.deconstruct();
+                    let (values, logs) = state.inner.deconstruct();
 
                     // Apply changes to the backend (THIS persists storage AND captures logs)
                     backend.apply(values, logs, true);

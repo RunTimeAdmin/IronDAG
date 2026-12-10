@@ -9,19 +9,19 @@
 > - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BLOCKHASH reads the selected-parent chain and PREVRANDAO is derived from the selected parent's hash, so both differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
 > - **Signatures:** transactions are signed with ML-DSA-65, SLH-DSA-SHA2-192s or, from Fork 3, the opt-in SQIsign level III (isogeny based, smaller, not a NIST standard). Block headers and peer authentication use ML-DSA-65 only. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
 > - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
-> - **Sharding:** off by default and not enabled in `irondagd`. The TPS figures below are not measured on the testnet.
+> - **Sharding:** off by default and not enabled in `irondagd`. No throughput figure has been measured on the testnet; section 13 gives a ceiling worked out from the block limits.
 
 IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quantum cryptography and BraidCore mining architecture. Currently ready for testnet deployment, IronDAG integrates advanced features at the protocol level rather than as afterthoughts.
 
 **Websites**: [IRONDAG.network](https://irondag.network) | [IRONDAG.io](https://irondag.io) | [IRONDAG.xyz](https://irondag.xyz)
 
 **Key Differentiators:**
-- BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered GhostDAG-style (k-cluster colouring planned for Fork 3)
+- BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered by GHOSTDAG (k-cluster colouring, live since Fork 3)
 - Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-768), FIPS 204 (ML-DSA-65), FIPS 205 (SLH-DSA)
-- Verkle Trees for stateless validation
+- Verkle trees for stateless validation (experimental, off by default)
 - Rule-Based Fraud Detection & Forensics
 - MEV-Aware Transaction Ordering
-- Native Sharding with cross-shard support (160,000+ TPS with 10 shards)
+- Sharding with cross-shard support (code exists, off by default and not enabled in `irondagd`)
 - EVM via SputnikVM (Shanghai opcodes; precompiles 0x01 to 0x09)
 
 ---
@@ -267,10 +267,10 @@ SecurityPolicy {
 
 ### Horizontal Scalability
 
-IronDAG implements production-ready sharding:
+IronDAG has sharding code. It is off by default (`enable_sharding = false`), `irondagd` does not turn it on, and it has not run on the testnet:
 
 **Features:**
-- Configurable shard count (default: 10)
+- Configurable shard count (10 when enabled)
 - Consistent hashing for address assignment
 - Cross-shard transaction support
 - Shard-aware block propagation
@@ -297,7 +297,7 @@ CrossShardTransaction {
 - Shard utilization
 - Load balancing stats
 
-**Implementation**: `src/sharding.rs`
+**Implementation**: `src/sharding/`
 
 ---
 
@@ -307,12 +307,14 @@ CrossShardTransaction {
 
 IronDAG runs an EVM (SputnikVM, Shanghai opcodes). It is not fully EVM-compatible yet: precompiles 0x01 to 0x09 are registered but 0x0a (KZG, Cancun) is not, block-context opcodes differ from Ethereum, and transactions need a post-quantum signature. The list below is the target:
 
-**Supported:**
+**Target:**
 - Solidity smart contracts
 - Web3.js/ethers.js integration
 - MetaMask wallet support
 - Existing Ethereum tooling
 - Remix IDE compatibility
+
+**Today:** contracts run on SputnikVM, and the `eth_*` read methods in Appendix B answer standard calls. Sending needs a post-quantum signature, so MetaMask, Remix through an injected wallet and other ECDSA tooling cannot send. There is no `eth_getLogs`, no filter method and no `web3_*` method yet.
 
 **JSON-RPC Methods:**
 ```javascript
@@ -324,12 +326,12 @@ eth_call(tx)
 eth_estimateGas(tx)
 
 // IronDAG-specific extensions
-IronDAG_getFairnessMetrics()
-IronDAG_getRiskScore(address)
-IronDAG_traceFunds(address)
+irondag_getFairnessMetrics()
+irondag_getRiskScore(address)
+irondag_traceFunds(address)
 ```
 
-**Implementation**: `src/evm.rs`, `src/rpc.rs`
+**Implementation**: `src/evm/`, `src/rpc.rs`
 
 ---
 
@@ -343,29 +345,16 @@ IronDAG orders its BlockDAG with GHOSTDAG's k-cluster rule (Fork 3, k = 16). A r
 - Parallel block production
 - Blue/Red block classification
 - Topological ordering
-- Byzantine fault tolerance
-- Fast block times (5 s and 10 s targets)
+- Fork choice by blue work (the work of a block's blue past)
+- Block time targets of 5 s (Stream B) and 10 s (Stream A)
 
-**Advantages over Chains:**
-- No orphan blocks wasted
-- Higher transaction throughput
-- Lower latency
-- Better resource utilization
+**Compared with a single chain:**
+- Parallel blocks are merged instead of orphaned. A blue block adds its work and earns its reward; a red block's transactions still apply, but it earns nothing and adds no work.
+- Two streams with different proof of work feed one ordering.
 
-**Stats:**
-```json
-{
-  "blue_blocks": 1534,
-  "red_blocks": 23,
-  "total_blocks": 1557,
-  "blue_ratio": 98.5,
-  "tps": 4521.3,
-  "shard_count": 10,
-  "sharded_tps": 45213.0
-}
-```
+**Live numbers:** `irondag_getDagStats` returns the node's current blue and red block counts. No throughput figure has been measured on the testnet.
 
-**Implementation**: `src/consensus.rs`
+**Implementation**: `src/consensus/` (`kcluster.rs` for the colouring, `order.rs` for the ordering)
 
 ---
 
@@ -405,10 +394,10 @@ Complete observability out of the box:
 ### Complete API Suite
 
 **JSON-RPC API:**
-- 129+ IronDAG-specific RPC methods (`irondag_*`)
-- Full Ethereum-compatible subset (`eth_*`, `net_*`, `web3_*`)
+- 129 JSON-RPC methods: 108 IronDAG-specific (`irondag_*`), 19 `eth_*` and 2 `net_*`
+- An Ethereum-compatible subset (no `eth_getLogs`, filters or `web3_*` yet)
 - Security, forensics, sharding, PQ accounts, DAG stats
-- WebSocket support
+- HTTP only (no WebSocket or `eth_subscribe` yet)
 - Rate limiting built-in
 
 **Block Explorer:**
@@ -487,65 +476,25 @@ Complete observability out of the box:
 
 ### Throughput
 
-#### Base Throughput (Single Shard)
+No throughput figure has been measured on the testnet, and there has been no load test. The block limits give a ceiling:
 
-- **Stream A (ASIC)**: 1,000 TPS
-  - 10,000 transactions per block
-  - 10-second block time
-  - 1,000 TPS per shard
+- A block holds at most 30,000,000 gas (`MAX_BLOCK_GAS`) and 4 MiB (`MAX_BLOCK_SIZE`).
+- An ML-DSA-65 transfer costs 21,000 gas and takes about 5 KB, so size binds first: about 800 transfers per block.
+- The streams target one block every 10 s (Stream A) and every 5 s (Stream B), 0.3 blocks a second together.
+- That puts the ceiling near 240 ML-DSA-65 transfers a second. SLH-DSA (about 16 KB a signature) and SQIsign (790,000 extra gas a check) transactions lower it.
 
-- **Stream B (CPU)**: 5,000 TPS
-  - 5,000 transactions per block
-  - 5-second block time
-  - 1,000 TPS per shard
-
-- **Combined Base**: ~16,000 TPS per shard
-
-#### Sharded Throughput
-
-With native sharding enabled (default: 10 shards), throughput scales linearly:
-
-- **10 Shards**: ~160,000 TPS
-  - Each shard processes ~16,000 TPS independently
-  - Parallel processing across all shards
-  - Cross-shard transactions add minimal overhead (~5-10%)
-
-- **50 Shards**: ~800,000 TPS
-  - Linear scaling with shard count
-  - Efficient for high-volume applications
-  - Maintains low latency per shard
-
-- **100 Shards**: ~1,600,000 TPS
-  - Theoretical maximum with current architecture
-  - 90% efficiency (10% overhead for coordination)
-  - Real-world: ~1,440,000 TPS (accounting for overhead)
-
-**Sharding Configuration**:
-- **Default**: 10 shards (160,000 TPS)
-- **Configurable**: 1-100 shards
-- **Assignment Strategy**: Consistent hashing (deterministic routing)
-- **Cross-Shard Support**: Two-phase commit protocol
-
-**Performance Notes**:
-- Same-shard transactions: Full throughput (no overhead)
-- Cross-shard transactions: ~5-10% overhead (two-phase commit)
-- Real-world efficiency: 90-95% of theoretical max at scale
+Sharding would raise the ceiling, but it is off by default and has not run on the testnet.
 
 ### Latency
 
-- **Same-Shard Finality**: 1-10 seconds (stream-dependent)
-- **Cross-Shard Finality**: 2-12 seconds (adds validation phase)
-- **Confirmation**: 1 block (probabilistic)
-- **Deep Confirmation**: 6 blocks recommended
-- **Shard Latency**: Independent per shard (no global consensus delay)
+- **Inclusion:** the next block on either stream; at the targets one comes every 3.3 s on average.
+- **Finality:** a block becomes final for a node once it is 200 places below the newest in that node's applied order (`MAX_REORG_UNDO`); the RPC `finalized` tag returns it. A deeper reorg is refused, so the node never undoes it, but this is final for that node only.
 
 ### Storage
 
-- **Block Size**: Average 10-100 KB
-- **State Size**: Grows with accounts (~100 bytes/account)
-- **Per-Shard State**: Distributed across shards (reduces per-node storage)
-- **Verkle Proofs**: ~1-2 KB per proof
-- **Shard Overhead**: Minimal (consistent hashing, cross-shard tracking)
+- **Block size:** at most 4 MiB.
+- **Transaction size:** about 5 KB for ML-DSA-65, 435 bytes for SQIsign level III.
+- **Verkle proofs:** experimental, off by default.
 
 ---
 
@@ -1002,12 +951,12 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 |---------|-------|----------|--------|---------|-------|
 | **Post-Quantum** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
 | **MEV Protection** | ✅ Built-in | 🟡 External | ❌ | ❌ | ✅ |
-| **Verkle Trees** | ✅ | 🟡 Planned | ❌ | ❌ | ❌ |
+| **Verkle Trees** | 🟡 Experimental, off by default | 🟡 Planned | ❌ | ❌ | ❌ |
 | **Rule-Based Security** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
 | **DAG Consensus** | ✅ GHOSTDAG k-cluster (k = 16, Fork 3) | ❌ | ❌ | ❌ | ✅ |
 | **EVM Compatible** | 🟡 Precompiles 0x01-0x09; block context differs | ✅ | ❌ | ❌ | ❌ |
-| **Sharding** | ✅ Native | 🟡 Planned | ❌ | ✅ | ❌ |
-| **TPS** | 160,000+ (10 shards)<br>1.6M+ (100 shards) | 15-30 | 65,000 | 250 | 32,000+ |
+| **Sharding** | 🟡 Code exists, off by default | 🟡 Planned | ❌ | ✅ | ❌ |
+| **TPS** | Not measured; ceiling about 240 (section 13) | 15-30 | 65,000 | 250 | 32,000+ |
 | **Block Time** | 5-10s | 12s | 0.4s | 20s | 1s |
 
 ---
@@ -1054,20 +1003,20 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 - GHOSTDAG k-cluster colouring ✅ (Fork 3, k = 16)
 - P2P networking ✅
 - Storage persistence ✅
-- Full RPC API (129+ methods) ✅
+- JSON-RPC API (129 methods) ✅
 
 ### Phase 2: Advanced Features ✅
 - Post-quantum crypto ✅
-- Verkle trees ✅
+- Verkle trees (experimental, off by default)
 - MEV protection ✅
 - Security forensics ✅
-- Sharding (core) ✅
+- Sharding (code exists, off by default, not enabled in `irondagd`)
 - Block explorer ✅
 - Monitoring (Prometheus/Grafana) ✅
 
 ### Phase 3: Testnet Launch (Current)
 - ✅ Testnet-ready deployment
-- ✅ All features operational
+- ⚠️ Sharding, Verkle and the privacy features are off by default
 - ⚠️ Multi-node testing (recommended)
 - ⚠️ Documentation polish
 - ⚠️ Testnet configuration guide
@@ -1274,9 +1223,9 @@ IronDAG is a Layer 1 blockchain that integrates:
 ✅ **Quantum Resistance** - Future-proof cryptography
 ✅ **Rule-Based Security** - Protocol-level fraud detection  
 ✅ **BraidCore Mining** - Multi-stream architecture
-✅ **Advanced State Management** - Verkle trees
+🟡 **Advanced State Management** - Verkle trees (experimental, off by default)
 ✅ **Fair Transaction Ordering** - MEV protection
-✅ **Horizontal Scaling** - Native sharding
+🟡 **Horizontal Scaling** - sharding code, off by default
 🟡 **EVM** - SputnikVM, Shanghai opcodes, precompiles 0x01 to 0x09; block context not yet Ethereum-equal
 
 **IronDAG delivers post-quantum security with BraidCore mining architecture.**
@@ -1285,41 +1234,39 @@ IronDAG is a Layer 1 blockchain that integrates:
 
 ## Appendix A: File Structure
 
+Main folders of `irondag-blockchain/src` (not every file):
+
 ```
 IronDAG/
-├── IronDAG-blockchain/
+├── irondag-blockchain/
 │   ├── src/
-│   │   ├── bin/node.rs              # Node binary
-│   │   ├── blockchain/              # Core blockchain
-│   │   ├── mining/                  # BraidCore mining
-│   │   │   ├── fairness.rs          # MEV detection
-│   │   │   └── ordering.rs          # Tx ordering
-│   │   ├── pqc/                     # Post-quantum crypto
-│   │   │   └── accounts.rs          # PQ accounts
-│   │   ├── verkle/                  # Verkle trees
-│   │   │   ├── tree.rs              # Tree implementation
-│   │   │   └── proof.rs             # Proof generation
-│   │   ├── security/                # Security layer
-│   │   │   ├── forensics.rs         # Fund tracing
-│   │   │   ├── risk_scoring.rs      # Risk analysis
-│   │   │   └── policies.rs          # Security policies
-│   │   ├── consensus.rs             # GhostDAG
-│   │   ├── sharding.rs              # Sharding
-│   │   ├── evm.rs                   # EVM integration
-│   │   ├── rpc.rs                   # JSON-RPC API
-│   │   ├── network.rs               # P2P networking
-│   │   ├── storage.rs               # Persistence
-│   │   ├── metrics.rs               # Monitoring
-│   │   └── light_client.rs          # Light client
+│   │   ├── bin/node.rs              # Node binary (irondagd)
+│   │   ├── blockchain/              # Blocks, validation, state, execution
+│   │   ├── consensus/               # GHOSTDAG: k-cluster colouring, ordering
+│   │   ├── mining.rs, mining/       # BraidCore mining, fairness, tx ordering
+│   │   ├── pow.rs                   # Proof of work (Blake3, Argon2d)
+│   │   ├── evm/                     # SputnikVM integration, precompiles
+│   │   ├── pqc/                     # Post-quantum accounts and signatures
+│   │   ├── network.rs, network/     # P2P, sync, orphan pool
+│   │   ├── quic_transport.rs        # QUIC with hybrid X25519MLKEM768 TLS
+│   │   ├── rpc.rs, rpc/             # JSON-RPC API
+│   │   ├── storage.rs               # Sled persistence
+│   │   ├── security/                # Risk scoring, forensics, policies
+│   │   ├── sharding/                # Sharding (off by default)
+│   │   ├── verkle/                  # Verkle trees (experimental)
+│   │   ├── privacy/, zk/            # Privacy features (off by default)
+│   │   ├── oracles/                 # Oracle registry and price feeds
+│   │   └── metrics.rs               # Prometheus metrics
+│   ├── fuzz/                        # cargo-fuzz targets
 │   └── Cargo.toml
-├── IronDAG-explorer-frontend/         # Block explorer
-├── grafana/                          # Monitoring dashboards
-└── docs/                             # Documentation
+├── irondag-desktop/                 # Desktop wallet
+├── grafana/                         # Monitoring dashboards
+└── docs/                            # Documentation
 ```
 
 ---
 
-## Appendix B: RPC Methods (Complete List)
+## Appendix B: RPC Methods (Selected)
 
 ### Ethereum-Compatible Methods
 - `eth_blockNumber`
@@ -1336,14 +1283,20 @@ IronDAG/
 - `eth_gasPrice`
 - `eth_chainId`
 - `eth_syncing`
+- `eth_getCode`
+- `eth_getStorageAt`
+- `eth_feeHistory`
+- `eth_maxPriorityFeePerGas`
+- `eth_getBlockTransactionCountByNumber`
 - `net_version`
 - `net_peerCount`
+
+All 19 `eth_*` and both `net_*` methods are listed above.
 
 ### IronDAG-Specific Methods
 
 **DAG & Consensus:**
 - `irondag_getDagStats`, `irondag_getTps`, `irondag_getBlueScore`
-- `irondag_getBlockOrder`, `irondag_getParentHashes`
 
 **Fairness & MEV:**
 - `irondag_getMevMetrics`, `irondag_getBlockFairness`
@@ -1352,12 +1305,12 @@ IronDAG/
 
 **Security & Risk:**
 - `irondag_getRiskScore`, `irondag_getRiskLabels`
-- `irondag_getTransactionRisk`, `irondag_analyzeBehavior`
+- `irondag_getTransactionRisk`
 - `irondag_detectAnomalies`
 
 **Forensics:**
 - `irondag_traceFunds`, `irondag_getAddressSummary`
-- `irondag_findRelatedAddresses`, `irondag_getTransactionPath`
+- `irondag_findRelatedAddresses`
 
 **Sharding:**
 - `irondag_getShardStats`, `irondag_getCrossShardTransaction`
@@ -1366,23 +1319,22 @@ IronDAG/
 
 **Verkle & Light Client:**
 - `irondag_getStateRoot`, `irondag_getStateProof`
-- `irondag_verifyStateProof`, `irondag_getLightClientProof`
+- `irondag_verifyStateProof`
 
 **Post-Quantum:**
-- `irondag_getPqAccountType`, `irondag_createPqAccount`
-- `irondag_signPqTransaction`, `irondag_verifyPqSignature`
+- `irondag_getPqAccountType`
 
 **Policies:**
 - `irondag_addSecurityPolicy`, `irondag_removeSecurityPolicy`
-- `irondag_getSecurityPolicies`, `irondag_checkPolicy`
+- `irondag_getSecurityPolicies`
 
-*129+ total IronDAG-specific RPC methods - see full documentation for complete list*
+*129 methods in all, 108 of them `irondag_*`. See `wiki/API-Reference.md` for the rest.*
 
 ---
 
 **Document Version**: 1.1
-**Last Updated**: January 2026
-**Status**: Testnet Ready | Production Potential
+**Last Updated**: December 2026
+**Status**: Public testnet (era 3)
 
 ---
 

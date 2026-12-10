@@ -488,6 +488,7 @@ impl crate::evm::BlockState for BlockView<'_> {
     }
 
     /// Writes zero to each slot, so the block's undo record keeps the old values.
+    /// The commit then removes those slots.
     fn clear_storage(&self, address: Address) {
         let mut keys = self
             .0
@@ -1734,7 +1735,13 @@ impl Blockchain {
                 batch.put_contract_code(address, new);
             }
             for (address, key, _, new) in &undo.storage {
-                batch.put_storage(address, key, new);
+                // A zero slot is removed, not stored, so cleared storage leaves
+                // no keys behind.
+                if *new == [0u8; 32] {
+                    batch.remove_storage(address, key);
+                } else {
+                    batch.put_storage(address, key, new);
+                }
             }
             for (tx_hash, receipt) in &overlay.receipts {
                 batch.put_raw(
@@ -2031,7 +2038,11 @@ impl Blockchain {
         }
         if self.database.is_some() {
             for (address, key, _, new) in &undo.storage {
-                current &= self.committed_storage(address, key)?.as_deref() == Some(&new[..]);
+                let committed = self.committed_storage(address, key)?;
+                current &= match committed.as_deref() {
+                    Some(value) => value == &new[..],
+                    None => *new == [0u8; 32],
+                };
             }
         }
         if !current {

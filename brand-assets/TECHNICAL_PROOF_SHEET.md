@@ -29,7 +29,7 @@ Status: CLEAN BUILD
 -   **Lines of Code**: 10,196+ production lines
 -   **Modules**: 15 core modules + 10 subdirectories
 -   **External Dependencies**: 13 crates (all properly configured)
--   **API Methods**: 129+ JSON-RPC endpoints implemented
+-   **API Methods**: 129 JSON-RPC methods (108 `irondag_*`, 19 `eth_*`, 2 `net_*`)
 
 ### Test Coverage
 
@@ -130,7 +130,7 @@ Core Mining Tests: 17/17 passing (100%)
 ### RPC API
 
 -   **Standard**: JSON-RPC 2.0 compatible
--   **Methods**: 129+ endpoints covering:
+-   **Methods**: 129 methods covering:
     -   Blockchain queries
     -   Account operations
     -   Transaction submission
