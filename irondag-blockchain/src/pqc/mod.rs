@@ -5,6 +5,8 @@
 //! (see `quic_transport`).
 
 pub mod accounts;
+#[cfg(test)]
+mod nist_acvp;
 
 pub use accounts::{
     PqAccount, PqAccountType, PqSignature, SignaturePurpose, SIGNATURE_GAS_IN_BASE,
