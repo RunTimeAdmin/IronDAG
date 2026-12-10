@@ -1985,12 +1985,12 @@ impl MiningManager {
                     continue;
                 }
 
-                // Step 2: In-memory GhostDAG pruning (existing logic)
+                // Step 2: evict old blocks from GhostDAG's storage cache (memory only)
                 if !keep_red {
                     let blockchain = blockchain_prune.read().await;
                     if let Some(dag) = blockchain.ghostdag() {
                         if let Ok(mut dag) = dag.try_write() {
-                            dag.prune_old_blocks(current_height);
+                            dag.evict_old_cached_blocks(current_height);
                         }
                     }
                 }

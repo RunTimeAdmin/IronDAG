@@ -302,21 +302,21 @@ impl HybridDagStorage {
         self.hot_blocks_order.retain(|h| !set.contains(h));
     }
 
-    /// Prune red blocks (blocks not in blue set) that are older than the finality threshold.
-    /// Returns the count of pruned blocks.
-    pub fn prune_red_blocks(&mut self, current_height: u64, finality_depth: u64) -> usize {
+    /// Evict hot-cache entries numbered more than `finality_depth` below
+    /// `current_height`, to bound memory. Only the cache: with a database the
+    /// blocks stay on disk and are read from there. This has nothing to do with
+    /// Fork 3 colours; every block old enough is evicted, blue or red.
+    /// Returns the number of evicted blocks.
+    pub fn evict_old_hot_blocks(&mut self, current_height: u64, finality_depth: u64) -> usize {
         if current_height <= finality_depth {
             return 0;
         }
         let threshold = current_height - finality_depth;
 
-        // Find blocks NOT in hot_blue_set that are older than threshold
         let to_prune: Vec<Hash> = self
             .hot_blocks
             .iter()
-            .filter(|(hash, block)| {
-                !self.hot_blue_set.contains(*hash) && block.header.block_number < threshold
-            })
+            .filter(|(_, block)| block.header.block_number < threshold)
             .map(|(hash, _)| *hash)
             .collect();
 
@@ -336,7 +336,7 @@ impl HybridDagStorage {
 
         if pruned_count > 0 {
             debug!(
-                "Pruned {} red blocks older than height {}",
+                "Evicted {} cached blocks below height {}",
                 pruned_count, threshold
             );
         }
@@ -597,5 +597,30 @@ mod tests {
         assert_eq!(blue, [h(1), h(4)].into());
         assert_eq!(ordering, vec![h(4), h(1)]);
         assert_eq!(scores.get(&h(4)), Some(&1));
+    }
+
+    #[test]
+    fn evict_old_hot_blocks_drops_only_blocks_below_the_depth() {
+        use crate::blockchain::BlockHeader;
+        use crate::types::StreamType;
+
+        let mut storage = HybridDagStorage::new(DagStorageConfig::default());
+        let mut hashes = Vec::new();
+        for number in [10u64, 50, 99, 100, 150] {
+            let header = BlockHeader::new(vec![], number, StreamType::StreamA, 1, 1_000_000_000);
+            let block = Block::new(header, vec![]);
+            hashes.push(block.hash);
+            storage.add_block(&block).unwrap();
+        }
+
+        // Too short a chain: nothing is old enough.
+        assert_eq!(storage.evict_old_hot_blocks(100, 100), 0);
+
+        // Height 200, depth 100: blocks numbered below 100 go, the rest stay.
+        assert_eq!(storage.evict_old_hot_blocks(200, 100), 3);
+        for (hash, kept) in hashes.iter().zip([false, false, false, true, true]) {
+            assert_eq!(storage.get_hot_blocks().contains_key(hash), kept);
+            assert_eq!(storage.is_finalized(hash), !kept);
+        }
     }
 }
