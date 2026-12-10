@@ -397,7 +397,7 @@ Complete observability out of the box:
 - 129 JSON-RPC methods: 108 IronDAG-specific (`irondag_*`), 19 `eth_*` and 2 `net_*`
 - An Ethereum-compatible subset (no `eth_getLogs`, filters or `web3_*` yet)
 - Security, forensics, sharding, PQ accounts, DAG stats
-- WebSocket support
+- HTTP only (no WebSocket or `eth_subscribe` yet)
 - Rate limiting built-in
 
 **Block Explorer:**
