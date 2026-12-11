@@ -21,6 +21,46 @@ fn auth_from_request<T>(req: &Request<T>) -> (Option<String>, Option<std::net::I
     (api_key, ip)
 }
 
+/// The gRPC status for a JSON-RPC error, so a gRPC client sees the same refusal a
+/// JSON-RPC client does. Unauthorized is matched by message first: it shares code
+/// -32001 with block-not-found.
+fn rpc_status(error: &crate::rpc::JsonRpcError) -> Status {
+    use crate::rpc::{
+        RPC_BLOCK_NOT_FOUND, RPC_INVALID_ADDRESS, RPC_INVALID_PARAMS, RPC_INVALID_REQUEST,
+        RPC_INVALID_TX, RPC_METHOD_NOT_FOUND, RPC_RATE_LIMITED, RPC_RESOURCE_UNAVAILABLE,
+        RPC_TX_NOT_FOUND,
+    };
+    let message = error.message.clone();
+    if error.message.starts_with("Unauthorized") {
+        return Status::unauthenticated(message);
+    }
+    match error.code {
+        RPC_INVALID_PARAMS | RPC_INVALID_ADDRESS | RPC_INVALID_TX | RPC_INVALID_REQUEST => {
+            Status::invalid_argument(message)
+        }
+        RPC_METHOD_NOT_FOUND => Status::unimplemented(message),
+        RPC_BLOCK_NOT_FOUND | RPC_TX_NOT_FOUND => Status::not_found(message),
+        RPC_RATE_LIMITED => Status::resource_exhausted(message),
+        RPC_RESOURCE_UNAVAILABLE => Status::unavailable(message),
+        _ => Status::internal(message),
+    }
+}
+
+/// A JSON-RPC string result, or its error as a gRPC status. These methods used to
+/// answer "0x0" or "0x" whatever went wrong, so a refused call (no API key, a bad
+/// address, a rate limit) looked like a real zero.
+#[allow(clippy::result_large_err)]
+fn string_result(response: crate::rpc::JsonRpcResponse) -> Result<String, Status> {
+    match (response.result, response.error) {
+        (_, Some(error)) => Err(rpc_status(&error)),
+        (Some(serde_json::Value::String(value)), None) => Ok(value),
+        (other, None) => Err(Status::internal(format!(
+            "unexpected JSON-RPC result: {:?}",
+            other
+        ))),
+    }
+}
+
 // Include generated protobuf code
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/irondag.rpc.rs"));
@@ -59,10 +99,7 @@ impl BlockchainService for BlockchainServiceImpl {
             .handle_request(json_request, api_key.as_deref(), client_ip)
             .await;
 
-        let block_number = json_response
-            .result
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "0x0".to_string());
+        let block_number = string_result(json_response)?;
 
         Ok(Response::new(GetBlockNumberResponse { block_number }))
     }
@@ -92,10 +129,7 @@ impl BlockchainService for BlockchainServiceImpl {
             .handle_request(json_request, api_key.as_deref(), client_ip)
             .await;
 
-        let balance = json_response
-            .result
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "0x0".to_string());
+        let balance = string_result(json_response)?;
 
         Ok(Response::new(GetBalanceResponse { balance }))
     }
@@ -125,10 +159,7 @@ impl BlockchainService for BlockchainServiceImpl {
             .handle_request(json_request, api_key.as_deref(), client_ip)
             .await;
 
-        let count = json_response
-            .result
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "0x0".to_string());
+        let count = string_result(json_response)?;
 
         Ok(Response::new(GetTransactionCountResponse { count }))
     }
@@ -157,12 +188,11 @@ impl BlockchainService for BlockchainServiceImpl {
             .result
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .ok_or_else(|| {
-                Status::internal(
-                    json_response
-                        .error
-                        .map(|e| e.message)
-                        .unwrap_or_else(|| "Unknown error".to_string()),
-                )
+                json_response
+                    .error
+                    .as_ref()
+                    .map(rpc_status)
+                    .unwrap_or_else(|| Status::internal("Unknown error"))
             })?;
 
         Ok(Response::new(SendRawTransactionResponse {
@@ -187,6 +217,9 @@ impl BlockchainService for BlockchainServiceImpl {
             .handle_request(json_request, api_key.as_deref(), client_ip)
             .await;
 
+        if let Some(error) = &json_response.error {
+            return Err(rpc_status(error));
+        }
         let stats_json = json_response
             .result
             .ok_or_else(|| Status::internal("Failed to get DAG stats".to_string()))?;
@@ -222,14 +255,11 @@ impl BlockchainService for BlockchainServiceImpl {
             .handle_request(json_request, api_key.as_deref(), client_ip)
             .await;
 
-        let peer_count_str = json_response
-            .result
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "0x0".to_string());
+        let peer_count_str = string_result(json_response)?;
 
         // Parse hex string to u32
-        let peer_count =
-            u32::from_str_radix(peer_count_str.trim_start_matches("0x"), 16).unwrap_or(0);
+        let peer_count = u32::from_str_radix(peer_count_str.trim_start_matches("0x"), 16)
+            .map_err(|e| Status::internal(format!("bad peer count {}: {}", peer_count_str, e)))?;
 
         Ok(Response::new(GetPeerCountResponse { peer_count }))
     }
@@ -260,13 +290,11 @@ impl BlockchainService for BlockchainServiceImpl {
             .await;
 
         let block_json = json_response.result.ok_or_else(|| {
-            Status::internal(
-                json_response
-                    .error
-                    .as_ref()
-                    .map(|e| e.message.clone())
-                    .unwrap_or_else(|| "Block not found".to_string()),
-            )
+            json_response
+                .error
+                .as_ref()
+                .map(rpc_status)
+                .unwrap_or_else(|| Status::internal("Block not found"))
         })?;
 
         // Handle null result (block not found)
@@ -303,13 +331,11 @@ impl BlockchainService for BlockchainServiceImpl {
             .await;
 
         let block_json = json_response.result.ok_or_else(|| {
-            Status::internal(
-                json_response
-                    .error
-                    .as_ref()
-                    .map(|e| e.message.clone())
-                    .unwrap_or_else(|| "Block not found".to_string()),
-            )
+            json_response
+                .error
+                .as_ref()
+                .map(rpc_status)
+                .unwrap_or_else(|| Status::internal("Block not found"))
         })?;
 
         // Handle null result (block not found)
@@ -343,13 +369,11 @@ impl BlockchainService for BlockchainServiceImpl {
             .await;
 
         let tx_json = json_response.result.ok_or_else(|| {
-            Status::internal(
-                json_response
-                    .error
-                    .as_ref()
-                    .map(|e| e.message.clone())
-                    .unwrap_or_else(|| "Transaction not found".to_string()),
-            )
+            json_response
+                .error
+                .as_ref()
+                .map(rpc_status)
+                .unwrap_or_else(|| Status::internal("Transaction not found"))
         })?;
 
         // Handle null result (transaction not found)
@@ -387,13 +411,11 @@ impl BlockchainService for BlockchainServiceImpl {
             .await;
 
         let receipt_json = json_response.result.ok_or_else(|| {
-            Status::internal(
-                json_response
-                    .error
-                    .as_ref()
-                    .map(|e| e.message.clone())
-                    .unwrap_or_else(|| "Transaction receipt not found".to_string()),
-            )
+            json_response
+                .error
+                .as_ref()
+                .map(rpc_status)
+                .unwrap_or_else(|| Status::internal("Transaction receipt not found"))
         })?;
 
         // Handle null result (receipt not found)
@@ -428,10 +450,7 @@ impl BlockchainService for BlockchainServiceImpl {
             .handle_request(json_request, api_key.as_deref(), client_ip)
             .await;
 
-        let gas_price = json_response
-            .result
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "0x0".to_string());
+        let gas_price = string_result(json_response)?;
 
         Ok(Response::new(GetGasPriceResponse { gas_price }))
     }
@@ -473,13 +492,11 @@ impl BlockchainService for BlockchainServiceImpl {
             .result
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .ok_or_else(|| {
-                Status::internal(
-                    json_response
-                        .error
-                        .as_ref()
-                        .map(|e| e.message.clone())
-                        .unwrap_or_else(|| "Call failed".to_string()),
-                )
+                json_response
+                    .error
+                    .as_ref()
+                    .map(rpc_status)
+                    .unwrap_or_else(|| Status::internal("Call failed"))
             })?;
 
         Ok(Response::new(CallResponse { result }))
@@ -520,13 +537,11 @@ impl BlockchainService for BlockchainServiceImpl {
             .result
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .ok_or_else(|| {
-                Status::internal(
-                    json_response
-                        .error
-                        .as_ref()
-                        .map(|e| e.message.clone())
-                        .unwrap_or_else(|| "Gas estimation failed".to_string()),
-                )
+                json_response
+                    .error
+                    .as_ref()
+                    .map(rpc_status)
+                    .unwrap_or_else(|| Status::internal("Gas estimation failed"))
             })?;
 
         Ok(Response::new(EstimateGasResponse { gas_estimate }))
@@ -557,10 +572,7 @@ impl BlockchainService for BlockchainServiceImpl {
             .handle_request(json_request, api_key.as_deref(), client_ip)
             .await;
 
-        let code = json_response
-            .result
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "0x".to_string());
+        let code = string_result(json_response)?;
 
         Ok(Response::new(GetCodeResponse { code }))
     }
@@ -755,4 +767,283 @@ pub async fn start_grpc_server(
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blockchain::{Block, BlockHeader, Blockchain};
+    use tokio::sync::RwLock;
+    use tonic::Code;
+
+    const KEY: &str = "grpc-test-key";
+    const ADDRESS: &str = "0x0000000000000000000000000000000000000001";
+
+    /// A chain with one block, behind a JSON-RPC server with or without an API key.
+    async fn service(api_key: Option<&str>) -> (BlockchainServiceImpl, String) {
+        let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+        let header = BlockHeader::new(
+            vec![],
+            0,
+            crate::types::StreamType::StreamA,
+            4,
+            crate::mining::BASE_FEE_INITIAL,
+        );
+        let block = Block::new(header, vec![]);
+        let hash = format!("0x{}", hex::encode(block.hash));
+        blockchain
+            .write()
+            .await
+            .add_block_unchecked(block)
+            .await
+            .unwrap();
+        let rpc = match api_key {
+            Some(key) => RpcServer::with_auth(blockchain, key.to_string()),
+            None => RpcServer::without_auth(blockchain),
+        };
+        (BlockchainServiceImpl::new(Arc::new(rpc)), hash)
+    }
+
+    fn with_key<T>(message: T, header: &str, key: &str) -> Request<T> {
+        let mut request = Request::new(message);
+        request.metadata_mut().insert(
+            header.parse::<tonic::metadata::MetadataKey<_>>().unwrap(),
+            key.parse().unwrap(),
+        );
+        request
+    }
+
+    fn balance(address: &str) -> GetBalanceRequest {
+        GetBalanceRequest {
+            address: address.to_string(),
+            block_number: String::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reads_answer_from_the_chain() {
+        let (service, _) = service(None).await;
+
+        let number = service
+            .get_block_number(Request::new(GetBlockNumberRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(number.block_number, "0x0");
+
+        let balance = service
+            .get_balance(Request::new(balance(ADDRESS)))
+            .await
+            .unwrap();
+        assert_eq!(balance.into_inner().balance, "0x0");
+
+        let count = service
+            .get_transaction_count(Request::new(GetTransactionCountRequest {
+                address: ADDRESS.to_string(),
+                block_number: "latest".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(count.into_inner().count, "0x0");
+
+        let stats = service
+            .get_dag_stats(Request::new(GetDagStatsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(stats.total_blocks >= 1, "{stats:?}");
+
+        let peers = service
+            .get_peer_count(Request::new(GetPeerCountRequest {}))
+            .await
+            .unwrap();
+        assert_eq!(peers.into_inner().peer_count, 0);
+
+        let gas = service
+            .get_gas_price(Request::new(GetGasPriceRequest {}))
+            .await
+            .unwrap();
+        assert!(gas.into_inner().gas_price.starts_with("0x"));
+
+        let code = service
+            .get_code(Request::new(GetCodeRequest {
+                address: ADDRESS.to_string(),
+                block_number: String::new(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(code.into_inner().code, "0x");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_blocks_by_number_and_hash() {
+        let (service, hash) = service(None).await;
+
+        let by_number = service
+            .get_block_by_number(Request::new(GetBlockByNumberRequest {
+                block_number: "0x0".to_string(),
+                include_transactions: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .block
+            .expect("block 0");
+        assert_eq!(by_number.hash, hash);
+        assert_eq!(by_number.block_number, 0);
+
+        let by_hash = service
+            .get_block_by_hash(Request::new(GetBlockByHashRequest {
+                hash: hash.clone(),
+                include_transactions: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .block
+            .expect("block by hash");
+        assert_eq!(by_hash.hash, hash);
+
+        // Missing is an empty answer, not an error.
+        let missing = service
+            .get_block_by_number(Request::new(GetBlockByNumberRequest {
+                block_number: "0x99".to_string(),
+                include_transactions: false,
+            }))
+            .await
+            .unwrap();
+        assert!(missing.into_inner().block.is_none());
+        let missing = service
+            .get_block_by_hash(Request::new(GetBlockByHashRequest {
+                hash: format!("0x{}", "ab".repeat(32)),
+                include_transactions: false,
+            }))
+            .await
+            .unwrap();
+        assert!(missing.into_inner().block.is_none());
+        let missing = service
+            .get_transaction_receipt(Request::new(GetTransactionReceiptRequest {
+                hash: format!("0x{}", "cd".repeat(32)),
+            }))
+            .await
+            .unwrap();
+        assert!(missing.into_inner().receipt.is_none());
+    }
+
+    /// The gRPC server applies the JSON-RPC key check. A refused call used to come
+    /// back as a successful "0x0" or "0x".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_the_api_key_is_required_and_read_from_metadata() {
+        let (service, _) = service(Some(KEY)).await;
+
+        let refused = service
+            .get_gas_price(Request::new(GetGasPriceRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+        let refused = service
+            .get_code(with_key(
+                GetCodeRequest {
+                    address: ADDRESS.to_string(),
+                    block_number: String::new(),
+                },
+                "x-api-key",
+                "wrong",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+
+        for header in ["x-api-key", "api-key"] {
+            let gas = service
+                .get_gas_price(with_key(GetGasPriceRequest {}, header, KEY))
+                .await;
+            assert!(gas.is_ok(), "{header}: {gas:?}");
+        }
+
+        // Public reads need no key, as over JSON-RPC.
+        assert!(service
+            .get_balance(Request::new(balance(ADDRESS)))
+            .await
+            .is_ok());
+    }
+
+    /// Bad input is InvalidArgument, never a made-up zero.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_bad_input_is_an_invalid_argument() {
+        let (service, _) = service(None).await;
+
+        for address in ["0xzz", "", "0x1234", "not an address"] {
+            let refused = service
+                .get_balance(Request::new(balance(address)))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.code(),
+                Code::InvalidArgument,
+                "{address:?}: {refused:?}"
+            );
+        }
+
+        let refused = service
+            .get_transaction_by_hash(Request::new(GetTransactionByHashRequest {
+                hash: "0xnothex".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+
+        let refused = service
+            .send_raw_transaction(Request::new(SendRawTransactionRequest {
+                raw_transaction: "0x00".to_string(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+
+        let refused = service
+            .call(Request::new(CallRequest {
+                call: None,
+                block_number: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+        let refused = service
+            .estimate_gas(Request::new(EstimateGasRequest { call: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+    }
+
+    #[test]
+    fn test_json_rpc_errors_map_to_grpc_codes() {
+        use crate::rpc::JsonRpcError;
+        let status = |code: i32, message: &str| {
+            rpc_status(&JsonRpcError {
+                code,
+                message: message.to_string(),
+                data: None,
+            })
+            .code()
+        };
+        assert_eq!(
+            status(-32001, "Unauthorized: Invalid or missing API key"),
+            Code::Unauthenticated
+        );
+        assert_eq!(status(-32001, "Block not found"), Code::NotFound);
+        assert_eq!(status(-32002, "Transaction not found"), Code::NotFound);
+        assert_eq!(status(-32602, "Invalid params"), Code::InvalidArgument);
+        assert_eq!(status(-32003, "Invalid address"), Code::InvalidArgument);
+        assert_eq!(status(-32004, "Invalid transaction"), Code::InvalidArgument);
+        assert_eq!(status(-32600, "Invalid request"), Code::InvalidArgument);
+        assert_eq!(status(-32601, "Method not found"), Code::Unimplemented);
+        assert_eq!(
+            status(-32005, "Rate limit exceeded"),
+            Code::ResourceExhausted
+        );
+        assert_eq!(status(-32006, "Busy"), Code::Unavailable);
+        assert_eq!(status(-32603, "Internal error"), Code::Internal);
+        assert_eq!(status(-32000, "Execution reverted"), Code::Internal);
+    }
 }
