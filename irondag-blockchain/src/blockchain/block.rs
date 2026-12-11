@@ -250,9 +250,6 @@ pub struct Transaction {
     /// Time-locked transaction: Execute at this Unix timestamp (0 = immediate)
     /// If set, transaction will only be processed when block timestamp >= execute_at_timestamp
     pub execute_at_timestamp: Option<u64>,
-    /// Gasless transaction: Address that sponsors (pays for) this transaction's fee
-    /// If set, the sponsor's balance is checked and debited instead of the sender's
-    pub sponsor: Option<Address>,
     /// Multi-signature support (for contract wallets)
     /// If present, this transaction requires multiple signatures
     /// Format: Vec<(signer_address, signature_bytes, public_key_bytes)>
@@ -292,7 +289,6 @@ impl Transaction {
             chain_id: None,                 // No chain ID (legacy transaction)
             execute_at_block: None,         // Immediate execution
             execute_at_timestamp: None,     // Immediate execution
-            sponsor: None,                  // No sponsor (sender pays fee)
             multisig_signatures: None,      // No multi-sig initially
             privacy_data: None,             // No privacy data initially
         };
@@ -315,7 +311,6 @@ impl Transaction {
             chain_id: None,                 // No chain ID (legacy transaction)
             execute_at_block: None,         // Immediate execution
             execute_at_timestamp: None,     // Immediate execution
-            sponsor: None,                  // No sponsor (sender pays fee)
             multisig_signatures: None,      // No multi-sig initially
         };
         tx.hash = tx.calculate_hash();
@@ -352,7 +347,6 @@ impl Transaction {
             chain_id: None,                 // No chain ID (legacy transaction)
             execute_at_block: None,         // Immediate execution
             execute_at_timestamp: None,     // Immediate execution
-            sponsor: None,                  // No sponsor (sender pays fee)
             multisig_signatures: None,      // No multi-sig initially
             privacy_data: None,             // No privacy data initially
         };
@@ -375,7 +369,6 @@ impl Transaction {
             chain_id: None,                 // No chain ID (legacy transaction)
             execute_at_block: None,         // Immediate execution
             execute_at_timestamp: None,     // Immediate execution
-            sponsor: None,                  // No sponsor (sender pays fee)
             multisig_signatures: None,      // No multi-sig initially
         };
         tx.hash = tx.calculate_hash();
@@ -789,13 +782,6 @@ impl Transaction {
         self
     }
 
-    /// Create a gasless transaction sponsored by another address
-    pub fn with_sponsor<S: Into<Address>>(mut self, sponsor: S) -> Self {
-        self.sponsor = Some(sponsor.into());
-        self.hash = self.calculate_hash();
-        self
-    }
-
     /// Add multi-signature support to transaction
     pub fn with_multisig_signatures(
         mut self,
@@ -837,10 +823,12 @@ impl Transaction {
     ///   || [max_priority_fee_per_gas u128] flag bit 1
     ///   || [execute_at_block u64]          flag bit 2
     ///   || [execute_at_timestamp u64]      flag bit 3
-    ///   || [sponsor 20 bytes]              flag bit 4
     /// ```
+    ///
+    /// Flag bit 4 once marked a gas sponsor's address; sponsorship was removed in
+    /// network era 4 and bits 4 to 7 are always 0.
     pub fn hash_input(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(112 + self.data.len() + 76);
+        let mut out = Vec::with_capacity(112 + self.data.len() + 56);
         out.extend_from_slice(TX_HASH_DOMAIN);
         out.push(TX_HASH_VERSION);
         out.extend_from_slice(&self.chain_id.unwrap_or(0).to_le_bytes());
@@ -856,8 +844,7 @@ impl Transaction {
         let flags = u8::from(self.max_fee_per_gas.is_some())
             | u8::from(self.max_priority_fee_per_gas.is_some()) << 1
             | u8::from(self.execute_at_block.is_some()) << 2
-            | u8::from(self.execute_at_timestamp.is_some()) << 3
-            | u8::from(self.sponsor.is_some()) << 4;
+            | u8::from(self.execute_at_timestamp.is_some()) << 3;
         out.push(flags);
         if let Some(v) = self.max_fee_per_gas {
             out.extend_from_slice(&v.to_le_bytes());
@@ -870,9 +857,6 @@ impl Transaction {
         }
         if let Some(v) = self.execute_at_timestamp {
             out.extend_from_slice(&v.to_le_bytes());
-        }
-        if let Some(sponsor) = self.sponsor {
-            out.extend_from_slice(&sponsor.0);
         }
         out
     }
@@ -1002,7 +986,6 @@ mod tests {
                 .map(|v| u128::from(int(v)));
             tx.execute_at_block = t.get("execute_at_block").map(int);
             tx.execute_at_timestamp = t.get("execute_at_timestamp").map(int);
-            tx.sponsor = t.get("sponsor").map(addr);
 
             let name = v["name"].as_str().unwrap();
             let input = tx.hash_input();
@@ -1485,7 +1468,6 @@ mod tests {
             chain_id: None,
             execute_at_block: None,
             execute_at_timestamp: None,
-            sponsor: None,
             multisig_signatures: None,
         };
 
@@ -1523,7 +1505,6 @@ mod tests {
             chain_id: None,
             execute_at_block: None,
             execute_at_timestamp: None,
-            sponsor: None,
             multisig_signatures: None,
         };
 

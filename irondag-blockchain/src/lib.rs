@@ -42,7 +42,6 @@ pub mod config;
 pub mod consensus;
 pub mod error;
 pub mod evm;
-pub mod gas_sponsorship;
 pub mod metrics;
 pub mod mining;
 pub mod network;
@@ -51,7 +50,6 @@ pub mod pow;
 pub mod pqc;
 #[cfg(feature = "privacy")]
 pub mod privacy;
-pub mod privacy_pool;
 pub mod quic_transport;
 pub mod rpc;
 pub mod security;

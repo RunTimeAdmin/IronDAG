@@ -270,11 +270,7 @@ pub struct Blockchain {
     /// by Shor's algorithm, so they are only accepted when a test or dev chain opts in.
     allow_classical_signatures: bool,
 
-    // Programmable gas sponsorship
-    pub(crate) sponsor_registry: Arc<crate::gas_sponsorship::SponsorRegistry>,
 
-    // Built-in Privacy Pool
-    pub(crate) privacy_pool: Arc<tokio::sync::RwLock<crate::privacy_pool::PrivacyPool>>,
 
     // Privacy Layer
     #[cfg(feature = "privacy")]
@@ -357,9 +353,8 @@ const STATE_DIGEST_TAG: &[u8] = b"IronDAG-state-v1";
 /// The state digest after a block (H-2): Keccak-256 of the tag, the digest before
 /// the block and what the block changed. That is each balance, nonce, code hash and
 /// storage slot whose value differs from before (in key order, as the overlay keeps
-/// them), each receipt, the fees burned, the privacy pool deposits and the sponsor
-/// spends. A write that
-/// leaves a value as it was is left out, so builds that touch more keys for the
+/// them), each receipt and the fees burned. A write that leaves a value as it was
+/// is left out, so builds that touch more keys for the
 /// same result agree. It is not a Merkle root: it shows that two nodes' states
 /// differ, but cannot prove one account's value.
 fn state_digest_after(
@@ -409,15 +404,6 @@ fn state_digest_after(
     }
     hasher.update(b"f");
     hasher.update(undo.burned_fees.to_be_bytes());
-    for commitment in &undo.pool_deposits {
-        hasher.update(b"p");
-        hasher.update(commitment.0);
-    }
-    for (sponsor, fee) in &undo.sponsor_spends {
-        hasher.update(b"x");
-        hasher.update(sponsor.0);
-        hasher.update(fee.to_be_bytes());
-    }
     Ok(crate::types::Hash(hasher.finalize().into()))
 }
 
@@ -510,11 +496,6 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             allow_classical_signatures: false,
-            sponsor_registry: Arc::new(crate::gas_sponsorship::SponsorRegistry::new()),
-            privacy_pool: Arc::new(tokio::sync::RwLock::new(
-                // 1 IDAG = 1_000_000_000_000_000_000 attoIDAG; require_proof=false (stub mode)
-                crate::privacy_pool::PrivacyPool::new(1_000_000_000_000_000_000, false),
-            )),
             #[cfg(feature = "privacy")]
             privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
@@ -548,11 +529,6 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             allow_classical_signatures: false,
-            sponsor_registry: Arc::new(crate::gas_sponsorship::SponsorRegistry::new()),
-            privacy_pool: Arc::new(tokio::sync::RwLock::new(
-                // 1 IDAG = 1_000_000_000_000_000_000 attoIDAG; require_proof=false (stub mode)
-                crate::privacy_pool::PrivacyPool::new(1_000_000_000_000_000_000, false),
-            )),
             #[cfg(feature = "privacy")]
             privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
@@ -607,11 +583,6 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             allow_classical_signatures: false,
-            sponsor_registry: Arc::new(crate::gas_sponsorship::SponsorRegistry::new()),
-            privacy_pool: Arc::new(tokio::sync::RwLock::new(
-                // 1 IDAG = 1_000_000_000_000_000_000 attoIDAG; require_proof=false (stub mode)
-                crate::privacy_pool::PrivacyPool::new(1_000_000_000_000_000_000, false),
-            )),
             #[cfg(feature = "privacy")]
             privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
@@ -666,11 +637,6 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             allow_classical_signatures: false,
-            sponsor_registry: Arc::new(crate::gas_sponsorship::SponsorRegistry::new()),
-            privacy_pool: Arc::new(tokio::sync::RwLock::new(
-                // 1 IDAG = 1_000_000_000_000_000_000 attoIDAG; require_proof=false (stub mode)
-                crate::privacy_pool::PrivacyPool::new(1_000_000_000_000_000_000, false),
-            )),
             #[cfg(feature = "privacy")]
             privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
@@ -1355,7 +1321,7 @@ impl Blockchain {
                 crate::error::BlockchainError::Storage(format!("No undo record for block {}", hash))
             })?;
             let block = self.get_block_by_hash(hash);
-            self.revert_block_state(hash, &undo, true).await?;
+            self.revert_block_state(hash, &undo).await?;
             if let Some(block) = block {
                 let applied: HashSet<&crate::types::Hash> = undo.tx_hashes.iter().collect();
                 self.reorged_transactions.extend(
@@ -1473,8 +1439,7 @@ impl Blockchain {
     }
 
     /// Execute a stored block on the current state and commit it: state, receipts,
-    /// undo record and applied-block log entry in one batch, then the in-memory side
-    /// effects (sponsor spend, privacy pool deposits). `blue` is the block's colour
+    /// undo record and applied-block log entry in one batch. `blue` is the block's colour
     /// in the order being applied (Fork 3): a red block mints nothing.
     async fn apply_block(
         &mut self,
@@ -1482,8 +1447,7 @@ impl Blockchain {
         blue: bool,
     ) -> crate::error::BlockchainResult<()> {
         let overlay = self.execute_block(block, blue).await?;
-        let (_undo, effects) = self.commit_block_state(block, overlay).await?;
-        self.apply_block_effects(block, effects);
+        self.commit_block_state(block, overlay).await?;
         Ok(())
     }
 
@@ -1597,30 +1561,9 @@ impl Blockchain {
         &mut self,
         block: &Block,
         overlay: overlay::BlockOverlay,
-    ) -> crate::error::BlockchainResult<(BlockUndo, overlay::BlockEffects)> {
+    ) -> crate::error::BlockchainResult<BlockUndo> {
         let burned_total = Arc::clone(&self.total_fees_burned);
         let mut burned_total = burned_total.write().await;
-        let privacy_pool = if overlay.pool_deposits.is_empty() {
-            None
-        } else {
-            Some(Arc::clone(&self.privacy_pool).write_owned().await)
-        };
-
-        // A commitment that is already in the pool, or twice in this block, is not
-        // registered again. The deposit's balance stays credited, as before.
-        let mut pool_deposits = Vec::new();
-        if let Some(pool) = &privacy_pool {
-            for commitment in &overlay.pool_deposits {
-                if pool.contains_commitment(commitment) || pool_deposits.contains(commitment) {
-                    warn!(
-                        commitment = %commitment,
-                        "Privacy pool deposit rejected: duplicate commitment (balance still credited)"
-                    );
-                } else {
-                    pool_deposits.push(*commitment);
-                }
-            }
-        }
 
         // Record what each key held before the block. Every transaction that applied
         // wrote a receipt; skipped ones wrote nothing.
@@ -1628,8 +1571,6 @@ impl Blockchain {
             tx_hashes: overlay.receipts.iter().map(|(hash, _)| *hash).collect(),
             applied_seq: self.applied.len() as u64,
             burned_fees: overlay.burned_fees,
-            pool_deposits: pool_deposits.clone(),
-            sponsor_spends: overlay.sponsor_spends.clone(),
             ..Default::default()
         };
         for (address, new) in &overlay.balances {
@@ -1746,41 +1687,7 @@ impl Blockchain {
         self.cached_total_tx_count
             .fetch_add(undo.tx_hashes.len() as u64, Ordering::Relaxed);
 
-        let effects = overlay::BlockEffects {
-            sponsor_spends: overlay.sponsor_spends,
-            pool_deposits,
-            pool: privacy_pool,
-        };
-        Ok((undo, effects))
-    }
-
-    /// Apply the in-memory side effects of a committed block: sponsor spend windows
-    /// and privacy pool deposits. Called once GhostDAG has accepted the block.
-    fn apply_block_effects(&self, block: &Block, mut effects: overlay::BlockEffects) {
-        for (sponsor, fee) in effects.sponsor_spends {
-            self.sponsor_registry
-                .record_spend(&sponsor, fee, block.header.block_number);
-        }
-        if let Some(pool) = effects.pool.as_mut() {
-            for commitment in effects.pool_deposits {
-                match pool.deposit(commitment, block.header.block_number) {
-                    Ok(leaf_index) => {
-                        info!(
-                            commitment = %commitment,
-                            leaf_index,
-                            "Privacy pool deposit registered"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            commitment = %commitment,
-                            error = %e,
-                            "Privacy pool deposit rejected (balance still credited)"
-                        );
-                    }
-                }
-            }
-        }
+        Ok(undo)
     }
 
     /// The block whose state was applied most recently and not undone, with its
@@ -1918,9 +1825,8 @@ impl Blockchain {
     ///
     /// Balances, nonces, contract code and storage go back to their values before
     /// the block. The block's receipts, its undo record and its applied-block log
-    /// entry are removed, and its fees come off the burned total. Its privacy pool
-    /// deposits are removed from the pool and its sponsor spends come off the
-    /// sponsors' windows. The block itself stays stored.
+    /// entry are removed, and its fees come off the burned total. The block itself
+    /// stays stored.
     ///
     /// Blocks must be undone newest first. The call fails, and changes nothing,
     /// unless the block is the last entry of the applied-block log and every key
@@ -1936,30 +1842,19 @@ impl Blockchain {
                 block_hash
             ))
         })?;
-        self.revert_block_state(block_hash, &undo, true).await
+        self.revert_block_state(block_hash, &undo).await
     }
 
     /// Apply an undo record. The caller holds the block processing lock.
-    ///
-    /// `effects_applied` says whether the block's in-memory side effects (privacy pool
-    /// deposits, sponsor spends) were applied and so have to be taken back too. It is
-    /// false only when GhostDAG rejected the block right after its state commit.
     ///
     /// Every lock is taken before anything is written and nothing awaits after that.
     async fn revert_block_state(
         &mut self,
         block_hash: &crate::types::Hash,
         undo: &BlockUndo,
-        effects_applied: bool,
     ) -> crate::error::BlockchainResult<()> {
         let burned_total = Arc::clone(&self.total_fees_burned);
         let mut burned_total = burned_total.write().await;
-        let privacy_pool = Arc::clone(&self.privacy_pool);
-        let mut privacy_pool = if effects_applied && !undo.pool_deposits.is_empty() {
-            Some(privacy_pool.write().await)
-        } else {
-            None
-        };
 
         // Refuse unless this is the most recently applied block (D3b-1) ...
         if self.last_applied_block()? != Some((undo.applied_seq, *block_hash)) {
@@ -2078,16 +1973,6 @@ impl Blockchain {
         }
         self.cached_total_tx_count
             .fetch_sub(undo.tx_hashes.len() as u64, Ordering::Relaxed);
-        if effects_applied {
-            if let Some(pool) = privacy_pool.as_mut() {
-                for commitment in &undo.pool_deposits {
-                    pool.remove_deposit(commitment);
-                }
-            }
-            for (sponsor, fee) in &undo.sponsor_spends {
-                self.sponsor_registry.revert_spend(sponsor, *fee);
-            }
-        }
 
         Ok(())
     }
@@ -3188,11 +3073,6 @@ impl Blockchain {
             }
         };
 
-        // The sponsor's rolling spend window is updated when the block commits.
-        if let Some(sponsor) = tx.sponsor {
-            self.with_overlay(|o| o.sponsor_spends.push((sponsor, charge.charged)));
-        }
-
         Ok(Some(charge))
     }
 
@@ -3203,7 +3083,7 @@ impl Blockchain {
         tx: &Transaction,
         block: &Block,
     ) -> crate::error::BlockchainResult<FeeCharge> {
-        self.validate_tx_stateful_only(tx, block.header.block_number)
+        self.validate_tx_stateful_only(tx)
             .await?;
         self.process_transaction(tx, block).await
     }
@@ -3330,22 +3210,6 @@ impl Blockchain {
             )));
         }
 
-        // Sponsored fees are disabled: the sponsor never signed, and the policy registry
-        // is node-local state, so nodes would disagree on validity.
-        if tx.sponsor.is_some() {
-            return Err(crate::error::BlockchainError::InvalidTransaction(
-                "Sponsored transactions are not supported".to_string(),
-            ));
-        }
-
-        // The privacy pool is closed: nothing can be withdrawn from it yet, so a
-        // transaction to it would lock the value for good.
-        if tx.to == crate::privacy_pool::PRIVACY_POOL_ADDRESS {
-            return Err(crate::error::BlockchainError::InvalidTransaction(
-                "The privacy pool is closed".to_string(),
-            ));
-        }
-
         // Every signed transaction must commit to this chain's ID, otherwise a signature
         // made for one IronDAG network replays on another.
         match tx.chain_id {
@@ -3384,27 +3248,7 @@ impl Blockchain {
     async fn validate_tx_stateful_only(
         &self,
         tx: &Transaction,
-        current_block: u64,
     ) -> crate::error::BlockchainResult<()> {
-        // Enforce the sponsor's registered policy before checking balances.
-        if let Some(ref sponsor) = tx.sponsor {
-            // What earlier transactions of this block charged the sponsor is still in
-            // the overlay, not in the registry's spend window. Count it against the cap.
-            let pending_spend = self
-                .block_overlay
-                .lock()
-                .as_ref()
-                .map_or(0, |o| o.sponsor_spend(sponsor));
-            self.sponsor_registry
-                .check(sponsor, &tx.from, tx.fee, pending_spend, current_block)
-                .map_err(|e| {
-                    crate::error::BlockchainError::InvalidTransaction(format!(
-                        "Sponsor policy violation: {}",
-                        e
-                    ))
-                })?;
-        }
-
         let current_nonce = self.get_nonce(tx.from);
 
         if tx.nonce != current_nonce {
@@ -3428,22 +3272,12 @@ impl Blockchain {
             )));
         }
 
-        if let Some(sponsor) = tx.sponsor {
-            let sponsor_balance = self.get_balance(sponsor);
-            if sponsor_balance < tx.fee {
-                return Err(crate::error::BlockchainError::InvalidTransaction(format!(
-                    "Insufficient sponsor balance: sponsor has {}, needs {} (fee)",
-                    sponsor_balance, tx.fee
-                )));
-            }
-        } else {
-            let total_required = tx.value.saturating_add(tx.fee);
-            if sender_balance < total_required {
-                return Err(crate::error::BlockchainError::InvalidTransaction(format!(
-                    "Insufficient balance: have {}, need {} (value: {} + fee: {})",
-                    sender_balance, total_required, tx.value, tx.fee
-                )));
-            }
+        let total_required = tx.value.saturating_add(tx.fee);
+        if sender_balance < total_required {
+            return Err(crate::error::BlockchainError::InvalidTransaction(format!(
+                "Insufficient balance: have {}, need {} (value: {} + fee: {})",
+                sender_balance, total_required, tx.value, tx.fee
+            )));
         }
 
         Ok(())
@@ -3552,8 +3386,7 @@ impl Blockchain {
             )));
         }
 
-        // Check balance: For gasless transactions, sponsor pays fee; sender pays value
-        // For regular transactions, sender pays both value and fee
+        // The sender pays the value and the fee.
         let sender_balance = self.get_balance(tx.from);
         let sender_required = tx.value; // Sender always pays the value
 
@@ -3564,24 +3397,12 @@ impl Blockchain {
             )));
         }
 
-        // Check sponsor balance for gasless transactions
-        if let Some(sponsor) = tx.sponsor {
-            let sponsor_balance = self.get_balance(sponsor);
-            if sponsor_balance < tx.fee {
-                return Err(crate::error::BlockchainError::InvalidTransaction(format!(
-                    "Insufficient sponsor balance: sponsor has {}, needs {} (fee)",
-                    sponsor_balance, tx.fee
-                )));
-            }
-        } else {
-            // Regular transaction: sender pays both value and fee
-            let total_required = tx.value.saturating_add(tx.fee);
-            if sender_balance < total_required {
-                return Err(crate::error::BlockchainError::InvalidTransaction(format!(
-                    "Insufficient balance: have {}, need {} (value: {} + fee: {})",
-                    sender_balance, total_required, tx.value, tx.fee
-                )));
-            }
+        let total_required = tx.value.saturating_add(tx.fee);
+        if sender_balance < total_required {
+            return Err(crate::error::BlockchainError::InvalidTransaction(format!(
+                "Insufficient balance: have {}, need {} (value: {} + fee: {})",
+                sender_balance, total_required, tx.value, tx.fee
+            )));
         }
 
         // Validate gas limit (must be reasonable)
@@ -3790,8 +3611,7 @@ impl Blockchain {
             debug!("EVM executor is None!");
         }
 
-        // Native transfer. The sender pays the value; the sponsor (gasless) or the
-        // sender pays 21,000 gas plus the signature surcharge (or the whole gas limit,
+        // Native transfer. The sender pays the value and 21,000 gas plus the signature surcharge (or the whole gas limit,
         // if lower; validation keeps a surcharged one from being lower) at the
         // effective gas price.
         let new_nonce = self.get_nonce(tx.from).saturating_add(1);
@@ -3811,41 +3631,17 @@ impl Blockchain {
             ));
         }
         let mut new_from_balance = from_balance - tx.value;
-
-        if let Some(sponsor) = tx.sponsor {
-            // Gasless transaction: sponsor pays fee
-            let sponsor_balance = self.get_balance(sponsor);
-            if sponsor_balance < charge.charged {
-                return Err(crate::error::BlockchainError::InvalidTransaction(
-                    "Insufficient sponsor balance for transaction fee".to_string(),
-                ));
-            }
-            self.with_overlay(|o| o.balances.insert(sponsor, sponsor_balance - charge.charged));
-        } else {
-            // Regular transaction: sender also pays fee
-            if new_from_balance < charge.charged {
-                return Err(crate::error::BlockchainError::InvalidTransaction(
-                    "Insufficient balance for transaction fee".to_string(),
-                ));
-            }
-            new_from_balance -= charge.charged;
+        if new_from_balance < charge.charged {
+            return Err(crate::error::BlockchainError::InvalidTransaction(
+                "Insufficient balance for transaction fee".to_string(),
+            ));
         }
+        new_from_balance -= charge.charged;
         self.with_overlay(|o| o.balances.insert(tx.from, new_from_balance));
 
         if tx.to != Address([0u8; 20]) {
             let new_to_balance = self.get_balance(tx.to) + tx.value;
             self.with_overlay(|o| o.balances.insert(tx.to, new_to_balance));
-        }
-
-        // Privacy pool: if the recipient is the pool address, register the commitment.
-        // The balance transfer above already credited the pool address; the commitment
-        // is registered, at this block's height, once the block is committed and
-        // accepted, so the depositor can withdraw later.
-        if tx.to == crate::privacy_pool::PRIVACY_POOL_ADDRESS && tx.data.len() == 32 {
-            let mut commitment_bytes = [0u8; 32];
-            commitment_bytes.copy_from_slice(&tx.data[0..32]);
-            let commitment = crate::types::Hash(commitment_bytes);
-            self.with_overlay(|o| o.pool_deposits.push(commitment));
         }
 
         // Update nonce (transaction was already validated to have correct nonce)
@@ -4008,17 +3804,6 @@ impl Blockchain {
     /// with the write lock already held.
     pub fn accounts_arc(&self) -> Arc<DashMap<Address, AccountState>> {
         Arc::clone(&self.accounts)
-    }
-
-    /// Shared handle to the gas sponsorship registry.
-    /// RPC server uses this to register/query policies without taking a write lock.
-    pub fn sponsor_registry(&self) -> Arc<crate::gas_sponsorship::SponsorRegistry> {
-        Arc::clone(&self.sponsor_registry)
-    }
-
-    /// Shared handle to the privacy pool.
-    pub fn privacy_pool(&self) -> Arc<tokio::sync::RwLock<crate::privacy_pool::PrivacyPool>> {
-        Arc::clone(&self.privacy_pool)
     }
 
     /// Set the chain ID for EIP-155 replay protection
