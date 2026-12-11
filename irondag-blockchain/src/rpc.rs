@@ -169,9 +169,13 @@ pub const RPC_INVALID_PARAMS: i32 = -32602;
 /// Internal error - Internal JSON-RPC error
 pub const RPC_INTERNAL_ERROR: i32 = -32603;
 
-// Application-specific error codes (-32000 to -32099)
-/// Block not found
-pub const RPC_BLOCK_NOT_FOUND: i32 = -32001;
+// Application-specific error codes (-32000 to -32099). Each code has one meaning.
+/// Missing or wrong API key. Nodes have always sent -32001 for this, and clients
+/// check for it, so it keeps the code.
+pub const RPC_UNAUTHORIZED: i32 = -32001;
+/// Block not found. It shared -32001 with unauthorized; no method sends it yet
+/// (a missing block is a `null` result), so it moved.
+pub const RPC_BLOCK_NOT_FOUND: i32 = -32007;
 /// Transaction not found
 pub const RPC_TX_NOT_FOUND: i32 = -32002;
 /// Invalid address format
@@ -1435,7 +1439,7 @@ impl RpcServer {
                     jsonrpc: "2.0".to_string(),
                     result: None,
                     error: Some(JsonRpcError {
-                        code: -32001,
+                        code: RPC_UNAUTHORIZED,
                         message: "Unauthorized: Invalid or missing API key".to_string(),
                         data: Some(Value::String(
                             "Provide API key via X-API-Key header".to_string(),
@@ -9372,7 +9376,7 @@ impl RpcServer {
             ) {
                 warn!("[AUDIT] Unauthorized attempt to restore snapshot");
                 return Err(JsonRpcError {
-                    code: -32001,
+                    code: RPC_UNAUTHORIZED,
                     message: "Unauthorized: Admin authentication required for snapshot restore"
                         .to_string(),
                     data: None,
@@ -9788,6 +9792,30 @@ mod tests {
     // =========================================================================
     // Error helper function tests
     // =========================================================================
+
+    /// Every error code means one thing. Unauthorized and block-not-found once
+    /// shared -32001, so a client could not tell them apart by code.
+    #[test]
+    fn test_error_codes_are_distinct() {
+        let codes = [
+            RPC_PARSE_ERROR,
+            RPC_INVALID_REQUEST,
+            RPC_METHOD_NOT_FOUND,
+            RPC_INVALID_PARAMS,
+            RPC_INTERNAL_ERROR,
+            RPC_UNAUTHORIZED,
+            RPC_BLOCK_NOT_FOUND,
+            RPC_TX_NOT_FOUND,
+            RPC_INVALID_ADDRESS,
+            RPC_INVALID_TX,
+            RPC_RATE_LIMITED,
+            RPC_RESOURCE_UNAVAILABLE,
+        ];
+        let unique: std::collections::HashSet<i32> = codes.iter().copied().collect();
+        assert_eq!(unique.len(), codes.len(), "{codes:?}");
+        // Clients check for -32001 on a missing or wrong key.
+        assert_eq!(RPC_UNAUTHORIZED, -32001);
+    }
 
     #[test]
     fn test_rpc_error() {

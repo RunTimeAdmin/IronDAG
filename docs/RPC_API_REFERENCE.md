@@ -1076,12 +1076,13 @@ Creates a test transaction.
 
 | Code | Message | Description |
 |------|---------|-------------|
-| -32001 | Block not found | Requested block does not exist |
+| -32001 | Unauthorized: Invalid or missing API key | Auth is on and `X-API-Key` is missing or wrong |
 | -32002 | Transaction not found | Requested transaction does not exist |
 | -32003 | Invalid address format | Address format is invalid |
 | -32004 | Invalid transaction | Transaction validation failed |
 | -32005 | Rate limit exceeded | Too many requests |
 | -32006 | Resource unavailable | Lock timeout, node busy |
+| -32007 | Block not found | Reserved; a missing block is currently a `null` result |
 
 ### Rate Limit Response
 

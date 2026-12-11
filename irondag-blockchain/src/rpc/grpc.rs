@@ -22,19 +22,16 @@ fn auth_from_request<T>(req: &Request<T>) -> (Option<String>, Option<std::net::I
 }
 
 /// The gRPC status for a JSON-RPC error, so a gRPC client sees the same refusal a
-/// JSON-RPC client does. Unauthorized is matched by message first: it shares code
-/// -32001 with block-not-found.
+/// JSON-RPC client does.
 fn rpc_status(error: &crate::rpc::JsonRpcError) -> Status {
     use crate::rpc::{
         RPC_BLOCK_NOT_FOUND, RPC_INVALID_ADDRESS, RPC_INVALID_PARAMS, RPC_INVALID_REQUEST,
         RPC_INVALID_TX, RPC_METHOD_NOT_FOUND, RPC_RATE_LIMITED, RPC_RESOURCE_UNAVAILABLE,
-        RPC_TX_NOT_FOUND,
+        RPC_TX_NOT_FOUND, RPC_UNAUTHORIZED,
     };
     let message = error.message.clone();
-    if error.message.starts_with("Unauthorized") {
-        return Status::unauthenticated(message);
-    }
     match error.code {
+        RPC_UNAUTHORIZED => Status::unauthenticated(message),
         RPC_INVALID_PARAMS | RPC_INVALID_ADDRESS | RPC_INVALID_TX | RPC_INVALID_REQUEST => {
             Status::invalid_argument(message)
         }
@@ -1031,7 +1028,7 @@ mod tests {
             status(-32001, "Unauthorized: Invalid or missing API key"),
             Code::Unauthenticated
         );
-        assert_eq!(status(-32001, "Block not found"), Code::NotFound);
+        assert_eq!(status(-32007, "Block not found"), Code::NotFound);
         assert_eq!(status(-32002, "Transaction not found"), Code::NotFound);
         assert_eq!(status(-32602, "Invalid params"), Code::InvalidArgument);
         assert_eq!(status(-32003, "Invalid address"), Code::InvalidArgument);
