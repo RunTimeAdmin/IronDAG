@@ -102,7 +102,7 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 
 ### Prerequisites
 
-- **Rust** 1.90+ ([install](https://rustup.rs))
+- **Rust** 1.100.1, pinned in `rust-toolchain.toml`; rustup picks it up ([install](https://rustup.rs))
 - **protoc** (Protocol Buffers compiler): [install on Windows](docs/INSTALL_PROTOC.md)
 - **Node.js** 20.19+ (optional, for the explorer and desktop wallet front ends)
 
@@ -248,6 +248,7 @@ IronDAG/
 | [Fork choice review](docs/D3C_FORK_CHOICE_REVIEW.md) | Fork 1 and Fork 3 design and measurements |
 | [QUIC sync operations](docs/QUIC_SYNC_OPERATIONS.md) | P2P transport and sync for node operators |
 | [Tokenomics](TOKENOMICS.md) | Supply, allocations, emission and fee burn |
+| [Reproducible builds](REPRODUCIBLE_BUILDS.md) | Rebuilding a release and checking its signature |
 | [Security Policy](SECURITY.md) | Reporting vulnerabilities |
 | [Wiki](wiki/Home.md) | Full documentation |
 

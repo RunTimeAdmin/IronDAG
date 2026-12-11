@@ -1,0 +1,9 @@
+# The Rust toolchain for every build of this repository: CI, releases, the
+# Docker image and local builds. A reproducible release needs the same compiler
+# every time (REPRODUCIBLE_BUILDS.md). To move to a newer Rust, change this file,
+# the `toolchain:` inputs in .github/workflows and the rust image in Dockerfile
+# together; the reproducible-build workflow checks that they agree.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
