@@ -18,7 +18,7 @@ The core blockchain implementation with fine-grained locking for high concurrenc
 |------|-------------|
 | `Blockchain` | Main blockchain struct with state management |
 | `Block` | Header, transactions, hash, optional `zk_proof` |
-| `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `coinbase`, `hash_version`, `miner_key_hash` (Keccak-256 of the miner's ML-DSA-65 key) and the miner's PQ signature |
+| `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `coinbase`, `hash_version`, `miner_key_hash` (Keccak-256 of the miner's ML-DSA-87 key) and the miner's PQ signature |
 | `Transaction` | Transfer or contract call with a PQ signature (`pq_signature`); optional multisig and time lock |
 
 #### Architecture
@@ -64,7 +64,7 @@ The undo record holds the value before and after for every key the block wrote. 
 
 #### Block Validation
 
-Blocks from peers must pass, in order: timestamp, parent hashes, block number, duplicate transactions, transaction root, proof of work, and the miner's post-quantum header signature. Every non-genesis block must be signed; nodes sign with ML-DSA-65 (`PqAccount::new_dilithium3`), and the key in the signature must hash to `miner_key_hash`. Stream C blocks are rejected, from peers and on the local path.
+Blocks from peers must pass, in order: timestamp, parent hashes, block number, duplicate transactions, transaction root, proof of work, and the miner's post-quantum header signature. Every non-genesis block must be signed; nodes sign with ML-DSA-87 (`PqAccount::new_ml_dsa_87`), the only scheme headers accept, and the key in the signature must hash to `miner_key_hash`. Stream C blocks are rejected, from peers and on the local path.
 
 Transactions without a post-quantum signature are rejected unless `allow_classical_signatures` is set, which only test builds can do: its setter exists under `cfg(test)` and the `test-support` feature (`Transaction::verify_signature_for_consensus`).
 
@@ -278,20 +278,21 @@ Quantum-resistant cryptographic operations, all pure Rust (RustCrypto crates).
 
 | Algorithm | FIPS Standard | Crate | Purpose |
 |-----------|--------------|-------|---------|
-| ML-DSA-65 | FIPS 204 | `ml-dsa` =0.1.2 | Block header signing, transaction auth, P2P auth. Secret keys are 32-byte seeds |
+| ML-DSA-87 | FIPS 204 | `ml-dsa` =0.1.2 | Block header signing, P2P auth, transaction auth (wallet default). NIST category 5, CNSA 2.0. Secret keys are 32-byte seeds |
+| ML-DSA-65 | FIPS 204 | `ml-dsa` =0.1.2 | Transaction auth. NIST category 3. Secret keys are 32-byte seeds |
 | SLH-DSA-SHA2-192s | FIPS 205 | `slh-dsa` =0.2.0-rc.5 | Hash-based transaction signatures |
 | SQIsign level III | NIST additional signatures, round 3 (not a standard) | `sqisign-rs`, `sqisign-verify` =0.6.1 | Compact opt-in transaction signatures (Fork 3): 129-byte keys, 306-byte signatures, about 80 times ML-DSA-65's verification work, paid for in gas (`PqAccountType::verification_gas`). Malleable, so blocks commit to signature bytes (`Transaction::witness_hash`) |
 
 All sign under a context string per purpose (SQIsign, which takes no context argument, signs the length-prefixed context in front of the message hash) (`SignaturePurpose`): `IronDAG-tx-v1` (transactions), `IronDAG-block-v1` (block headers), `IronDAG-peer-v1` (P2P auth) and `IronDAG-genesis-v1` (genesis allocations).
 
-The enum variants keep their old names for wire compatibility: `PqAccountType::Dilithium3` is ML-DSA-65 and `PqAccountType::SphincsPlus` is SLH-DSA-SHA2-192s. `PqAccountType::Ed25519` is never a valid PQ signature. `PqAccountType::SqiSign3` is SQIsign level III.
+The enum variants keep their old names for wire compatibility: `PqAccountType::Dilithium3` is ML-DSA-65 and `PqAccountType::SphincsPlus` is SLH-DSA-SHA2-192s. `PqAccountType::Ed25519` is never a valid PQ signature. `PqAccountType::SqiSign3` is SQIsign level III and `PqAccountType::MlDsa87` is ML-DSA-87.
 
 #### Key Types
 
 | Type | Description |
 |------|-------------|
-| `PqAccount` | Post-quantum account (ML-DSA-65, SLH-DSA or SQIsign level III) |
-| `PqSignature` | ML-DSA-65, SLH-DSA or SQIsign signature with public key |
+| `PqAccount` | Post-quantum account (ML-DSA-87, ML-DSA-65, SLH-DSA or SQIsign level III) |
+| `PqSignature` | ML-DSA, SLH-DSA or SQIsign signature with public key |
 
 ---
 
@@ -369,7 +370,7 @@ Ethereum-compatible JSON-RPC API, plus gRPC v1 (`rpc/grpc.rs`) and the optional 
 
 **Location**: `src/network.rs`, `src/network/`, `src/quic_transport.rs`
 
-Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768 key exchange only, no plaintext fallback). Peers are authenticated with ML-DSA-65 node keys on the first stream of each connection (type 0x04, ALPN `irondag/5`). Gossip and sync messages carry no signatures of their own (D5-5).
+Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768 key exchange only, no plaintext fallback). Peers are authenticated with ML-DSA-87 node keys on the first stream of each connection (type 0x04, ALPN `irondag/6`). Gossip and sync messages carry no signatures of their own (D5-5).
 
 #### Features
 

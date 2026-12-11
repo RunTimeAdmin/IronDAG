@@ -566,7 +566,7 @@ Returns the number of connected peers.
 
 ### irondag_sendRawTransaction
 
-Submits a transaction signed with ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III. Keys are generated and transactions are signed on the client (for example, the IronDAG desktop wallet). The node never holds account secrets.
+Submits a transaction signed with ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III. Keys are generated and transactions are signed on the client (for example, the IronDAG desktop wallet). The node never holds account secrets.
 
 **Parameters:**
 1. `transaction` - Signed transaction object
@@ -579,11 +579,11 @@ Submits a transaction signed with ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level 
 | `data` | Array of byte values |
 | `hash` | `0x`-prefixed 32-byte transaction hash that was signed |
 | `signature`, `public_key` | Empty arrays (classical signature fields, unused) |
-| `pq_signature` | `{"account_type": "Dilithium3", "SphincsPlus" or "SqiSign3", "signature": [...], "public_key": [...]}` |
+| `pq_signature` | `{"account_type": "MlDsa87", "Dilithium3", "SphincsPlus" or "SqiSign3", "signature": [...], "public_key": [...]}` |
 
-`Dilithium3` means ML-DSA-65 and `SphincsPlus` means SLH-DSA-SHA2-192s; the names are kept for wire compatibility. `SqiSign3` is SQIsign level III (round 3), opt-in, from Fork 3.
+`Dilithium3` means ML-DSA-65 and `SphincsPlus` means SLH-DSA-SHA2-192s; the names are kept for wire compatibility. `SqiSign3` is SQIsign level III (round 3), opt-in, from Fork 3. `MlDsa87` is ML-DSA-87, from era 4.
 
-**Signature gas:** the 21,000-gas base pays for one ML-DSA-65 check. Other schemes pay a surcharge on top of the gas they use, and `gas_limit` must be at least 21,000 plus it: SLH-DSA-SHA2-192s 54,000 (a plain transfer declares 75,000), SQIsign level III 790,000 (811,000). `fee` must still cover the base fee times `gas_limit`.
+**Signature gas:** the 21,000-gas base pays for one ML-DSA-65 check. Other schemes pay a surcharge on top of the gas they use, and `gas_limit` must be at least 21,000 plus it: SLH-DSA-SHA2-192s 54,000 (a plain transfer declares 75,000), SQIsign level III 790,000 (811,000), ML-DSA-87 6,000 (27,000). `fee` must still cover the base fee times `gas_limit`.
 
 **Transaction hash (v2):** `hash` is Keccak-256 of the bytes below, and the signature signs it. Integers are little-endian at the width shown. The flag byte sets bit 0 to 3 for each optional field present, and those fields follow in that order; a plain transfer has flag byte 0. Bits 4 to 7 are always 0 (bit 4 marked a gas sponsor until sponsorship was removed in network era 4).
 

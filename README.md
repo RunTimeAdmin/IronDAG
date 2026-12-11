@@ -29,8 +29,8 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 | **Chain ID** | 11569 (era 4; the testnet runs era 3, 11568, until its restart) |
 | **Consensus** | GHOSTDAG k-cluster colouring (Fork 3, k = 16): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
-| **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard; testnet only, see below) |
-| **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
+| **Signatures** | Post-quantum only: ML-DSA-87 (FIPS 204, CNSA 2.0, default from era 4), ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard; testnet only, see below) |
+| **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-87 node keys |
 | **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); BLOCKHASH and PREVRANDAO read the selected-parent chain, so they differ from Ethereum |
 | **Supply** | $IDAG, hard cap 10,000,000,000 in code; see [Tokenomics](#tokenomics) |
 
@@ -78,10 +78,10 @@ Since Fork 1 (6 December 2026), a node follows the branch with the most total wo
 
 ### Post-quantum security
 
-- **Transactions:** consensus accepts only ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III signatures; ECDSA and Ed25519 are rejected.
+- **Transactions:** consensus accepts only ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III signatures; ECDSA and Ed25519 are rejected.
 - **SQIsign is testnet only.** It stays off any mainnet until two things are true: NIST has standardized it, and a signing implementation is constant time. Its concrete security is still being revised (the v3.0 specification enlarged its primes after a 2026 attack), and wallets, the least controlled machines in the system, do its signing. Value-bearing accounts use ML-DSA-65 or SLH-DSA. See `docs/POST_QUANTUM_THREAT_MODEL.md`.
-- **Blocks:** every non-genesis block carries its miner's post-quantum signature (nodes sign with ML-DSA-65).
-- **Peers:** each node has a persistent ML-DSA-65 identity key and proves it on the first stream of every connection (D5-2).
+- **Blocks:** every non-genesis block carries its miner's post-quantum signature (nodes sign with ML-DSA-87, the only scheme headers accept).
+- **Peers:** each node has a persistent ML-DSA-87 identity key and proves it on the first stream of every connection (D5-2).
 - **Transport:** the TLS 1.3 key exchange is the hybrid X25519MLKEM768 (ML-KEM-768 is FIPS 203) with no classical fallback, so recorded P2P traffic stays protected against a future quantum computer (D5-3).
 - **Messages:** gossip and sync carry no signatures of their own; the authenticated connection covers them (D5-5).
 - **Not yet covered:** the optional Verkle state proofs are placeholders: no proof is checked cryptographically.
@@ -197,7 +197,7 @@ Run `irondagd --help` for the full reference.
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
 | Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (k = 16, red blocks mint nothing), live on the testnet since 9 December 2026. k is provisional until the 24-hour 3-node run |
 | EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
-| P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid key exchange (D5-3) and ML-DSA-65 peer authentication (D5-2), no Ed25519 left on the wire (D5-5), and peers can be pinned to their node ID (D5-4) |
+| P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid key exchange (D5-3) and ML-DSA-87 peer authentication (D5-2), no Ed25519 left on the wire (D5-5), and peers can be pinned to their node ID (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet and server-side key generation disabled |
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
