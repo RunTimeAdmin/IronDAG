@@ -17,7 +17,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 
 **Key Differentiators:**
 - BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered by GHOSTDAG (k-cluster colouring, live since Fork 3)
-- Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-1024), FIPS 204 (ML-DSA-65), FIPS 205 (SLH-DSA)
+- Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-1024), FIPS 204 (ML-DSA-87, ML-DSA-65), FIPS 205 (SLH-DSA)
 - Verkle trees for stateless validation (experimental, off by default)
 - Rule-Based Fraud Detection & Forensics
 - MEV-Aware Transaction Ordering
@@ -504,7 +504,7 @@ Sharding would raise the ceiling, but it is off by default and has not run on th
 
 ### Threat Resistance
 
-**Quantum Attacks:** Transaction signatures are post-quantum (ML-DSA-65, SLH-DSA-SHA2-192s, or the opt-in SQIsign level III from Fork 3), and block signatures are ML-DSA-65. P2P peers are authenticated with ML-DSA-65 node keys, and the TLS key exchange is the hybrid X25519MLKEM768, so recorded traffic stays confidential as long as either X25519 or ML-KEM-768 holds (D5-3). Gossip and sync messages no longer carry Ed25519 signatures (D5-5); the authenticated channel covers them. Other open items: the experimental Verkle/KZG and Groth16 features (pairing-based, off by default), and the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
+**Quantum Attacks:** Transaction signatures are post-quantum (ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s, or the opt-in SQIsign level III from Fork 3), and block signatures are ML-DSA-87. P2P peers are authenticated with ML-DSA-87 node keys, and the TLS key exchange is ML-KEM-1024 with AES-256-GCM, so recorded traffic stays confidential as long as ML-KEM-1024 holds (era 4; there is no classical second layer). Gossip and sync messages no longer carry Ed25519 signatures (D5-5); the authenticated channel covers them. Other open items: the experimental Verkle/KZG and Groth16 features (pairing-based, off by default), and the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
 **51% Attacks:** ✅ Mitigated (BraidCore)
 **MEV Exploitation:** ✅ Detected & mitigated
 **Front-Running:** ✅ Preventable (ordering policies)
