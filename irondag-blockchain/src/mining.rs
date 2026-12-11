@@ -1052,7 +1052,7 @@ impl MiningManager {
             last_update_time: AtomicU64::new(self.last_update_time.load(Ordering::Relaxed)),
             metrics: self.metrics.clone(),
             block_sender: self.block_sender.clone(), // Clone sender (receiver is shared)
-            network: self.network.clone(), // Clone network reference
+            network: self.network.clone(),           // Clone network reference
             mining_backend: self.mining_backend.clone(), // Clone the mining backend
             prune_interval_secs: self.prune_interval_secs,
             keep_red_blocks: self.keep_red_blocks,
