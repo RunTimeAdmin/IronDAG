@@ -83,7 +83,7 @@ Since Fork 1 (6 December 2026), a node follows the branch with the most total wo
 - **Peers:** each node has a persistent ML-DSA-65 identity key and proves it on the first stream of every connection (D5-2).
 - **Transport:** the TLS 1.3 key exchange is the hybrid X25519MLKEM768 (ML-KEM-768 is FIPS 203) with no classical fallback, so recorded P2P traffic stays protected against a future quantum computer (D5-3).
 - **Messages:** gossip and sync carry no signatures of their own; the authenticated connection covers them (D5-5).
-- **Not yet covered:** peer pinning is open (D5-4). The optional Verkle proofs and privacy layer use BN254 pairings, which are not quantum resistant.
+- **Not yet covered:** the optional Verkle proofs and privacy layer use BN254 pairings, which are not quantum resistant.
 
 The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is and is not covered.
 
@@ -196,7 +196,7 @@ Run `irondagd --help` for the full reference.
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
 | Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (k = 16, red blocks mint nothing), live on the testnet since 9 December 2026. k is provisional until the 24-hour 3-node run |
 | EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
-| P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid key exchange (D5-3) and ML-DSA-65 peer authentication (D5-2), no Ed25519 left on the wire (D5-5); peer pinning is open (D5-4) |
+| P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid key exchange (D5-3) and ML-DSA-65 peer authentication (D5-2), no Ed25519 left on the wire (D5-5), and peers can be pinned to their node ID (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet, sponsor-policy registration and server-side key generation disabled |
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |

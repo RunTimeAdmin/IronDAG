@@ -878,6 +878,14 @@ impl Node {
             }
         }
 
+        // Pin configured peers (`id@IP:PORT`, D5-4) before the network loads its
+        // saved peers, so a config pin wins over a saved one.
+        for peer in &self.config.bootstrap_peers {
+            if let Ok((addr, Some(node_id))) = crate::network::parse_peer(peer) {
+                self.network_manager.pin_peer(addr, node_id).await;
+            }
+        }
+
         // Start network layer
         self.network_manager
             .start()
@@ -887,6 +895,13 @@ impl Node {
 
         // Saved peers (peer persistence) are dialled with the bootstrap peers below.
         let saved_peers = load_peers(&self.config.data_dir).await.unwrap_or_default();
+        let mut saved_addrs = Vec::with_capacity(saved_peers.len());
+        for (addr, node_id) in saved_peers {
+            if let Some(node_id) = node_id {
+                self.network_manager.pin_saved_peer(addr, node_id).await;
+            }
+            saved_addrs.push(addr);
+        }
 
         // Start JSON-RPC server before bootstrap so RPC is immediately available
         // even if all bootstrap peers are unreachable or slow to respond.
@@ -969,7 +984,7 @@ impl Node {
         // try waits out the QUIC timeout, so one unreachable peer used to hold up
         // mining and the rest of startup for minutes. Starting to mine first is safe:
         // mining pauses while the node syncs from a peer whose tip has more work.
-        self.dial_startup_peers(saved_peers);
+        self.dial_startup_peers(saved_addrs);
 
         // Periodic peer discovery (request peers from connected peers every 5 minutes)
         let network_for_discovery = self.network_manager.clone();
@@ -1153,8 +1168,8 @@ impl Node {
     fn dial_startup_peers(&self, saved: Vec<SocketAddr>) {
         let mut bootstrap: Vec<SocketAddr> = Vec::new();
         for peer in &self.config.bootstrap_peers {
-            match peer.parse::<SocketAddr>() {
-                Ok(addr) if !bootstrap.contains(&addr) => bootstrap.push(addr),
+            match crate::network::parse_peer(peer) {
+                Ok((addr, _)) if !bootstrap.contains(&addr) => bootstrap.push(addr),
                 Ok(_) => {}
                 Err(e) => warn!("Invalid bootstrap peer address '{}': {}", peer, e),
             }
@@ -2345,8 +2360,11 @@ async fn start_rpc_server(
     }
 }
 
-/// Load peer addresses from data_dir/peers.json (peer persistence).
-async fn load_peers(data_dir: &str) -> Result<Vec<SocketAddr>, String> {
+/// Load peers from data_dir/peers.json (peer persistence), each with the node ID it
+/// proved when it was saved, if any (`id@IP:PORT`, D5-4).
+async fn load_peers(
+    data_dir: &str,
+) -> Result<Vec<(SocketAddr, Option<crate::quic_transport::NodeId>)>, String> {
     let path = PathBuf::from(data_dir).join("peers.json");
     if !path.exists() {
         return Ok(vec![]);
@@ -2355,7 +2373,10 @@ async fn load_peers(data_dir: &str) -> Result<Vec<SocketAddr>, String> {
         .await
         .map_err(|e| e.to_string())?;
     let list: Vec<String> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    let peers: Vec<SocketAddr> = list.into_iter().filter_map(|s| s.parse().ok()).collect();
+    let peers: Vec<_> = list
+        .iter()
+        .filter_map(|s| crate::network::parse_peer(s).ok())
+        .collect();
     if !peers.is_empty() {
         info!("Loaded {} peer(s) from {:?}", peers.len(), path);
     }
@@ -2372,7 +2393,13 @@ async fn save_peers(network: &Arc<NetworkManager>, data_dir: &str) -> Result<(),
     if let Err(e) = tokio::fs::create_dir_all(data_dir).await {
         return Err(e.to_string());
     }
-    let list: Vec<String> = peers.into_iter().map(|a| a.to_string()).collect();
+    let mut list = Vec::with_capacity(peers.len());
+    for addr in peers {
+        list.push(crate::network::format_peer(
+            addr,
+            network.peer_node_id(addr).await,
+        ));
+    }
     let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
     tokio::fs::write(&path, json)
         .await
