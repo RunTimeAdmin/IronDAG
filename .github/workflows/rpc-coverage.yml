@@ -1,0 +1,98 @@
+name: RPC coverage
+
+# Line coverage of the JSON-RPC and gRPC servers (roadmap 3.3). They are the
+# node's public attack surface, so coverage there may only go up: the job fails
+# when a file drops below its floor. Raise a floor in the same PR that adds tests.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'irondag-blockchain/src/**'
+      - 'irondag-blockchain/tests/rpc_*.rs'
+      - 'irondag-blockchain/Cargo.lock'
+      - '.github/workflows/rpc-coverage.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'irondag-blockchain/src/**'
+      - 'irondag-blockchain/tests/rpc_*.rs'
+      - 'irondag-blockchain/Cargo.lock'
+      - '.github/workflows/rpc-coverage.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: irondag-blockchain
+
+jobs:
+  coverage:
+    name: RPC line coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-llvm-cov
+
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          version: "25.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            irondag-blockchain/target
+          key: ${{ runner.os }}-rpccov-${{ hashFiles('irondag-blockchain/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-rpccov-
+
+      - name: Measure
+        run: >
+          cargo llvm-cov --lib
+          --test rpc_surface --test rpc_test --test rpc_auth_rate_limit
+          --json --summary-only --output-path coverage.json
+
+      - name: Compare with the floors
+        run: |
+          # file, lowest line coverage allowed (percent)
+          floors="
+          src/rpc.rs 0
+          src/rpc/grpc.rs 0
+          src/rpc/v2.rs 0
+          src/rpc/rate_limit.rs 0
+          "
+          echo "| File | Lines covered | Floor |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          bad=0
+          while read -r file floor; do
+            [ -z "$file" ] && continue
+            pct=$(jq -r --arg f "/irondag-blockchain/$file" \
+              '[.data[0].files[] | select(.filename | endswith($f)) | .summary.lines.percent][0] // "missing"' coverage.json)
+            echo "$file: $pct% (floor $floor%)"
+            echo "| \`$file\` | $pct% | $floor% |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$pct" = "missing" ] || awk -v p="$pct" -v f="$floor" 'BEGIN { exit !(p < f) }'; then
+              echo "::error::$file line coverage $pct% is below its floor of $floor%"
+              bad=1
+            fi
+          done <<< "$floors"
+          exit $bad
