@@ -86,7 +86,8 @@ Core Mining Tests: 17/17 passing (100%)
 ### Post-Quantum Cryptography (NIST FIPS 203 / 204 / 205)
 
 -   **ML-KEM-768 (FIPS 203)**: Key encapsulation. Used inside the hybrid X25519MLKEM768 key exchange of P2P TLS 1.3 (via `aws-lc-rs`), which encrypts all P2P traffic. Formerly known as Kyber-768.
--   **ML-DSA-65 (FIPS 204)**: Lattice-based digital signatures — block signing and transaction authentication. Formerly Dilithium3.
+-   **ML-DSA-87 (FIPS 204)**: Lattice-based digital signatures at NIST category 5: block signing, node identity and default transaction authentication (era 4).
+-   **ML-DSA-65 (FIPS 204)**: The same scheme at category 3, still accepted for transactions. Formerly Dilithium3.
 -   **SLH-DSA-SHA2-128f (FIPS 205)**: Stateless hash-based signatures — alternative account type for hash-security-only trust assumptions. Formerly SPHINCS+.
 -   **AES-256-GCM**: Authenticated encryption for the wallet keystore
 -   **BLAKE3**: Fast hashing for PoW and Merkle trees

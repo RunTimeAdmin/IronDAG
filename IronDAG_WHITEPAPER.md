@@ -7,7 +7,7 @@
 > **Status note (December 2026).** Parts of this whitepaper describe plans, not the code on the public testnet. Where it differs from the [README](README.md) status table, the README is current. Not true today:
 > - **GhostDAG:** the k-cluster rule (k = 16) and no reward for red blocks are live on the public testnet since the Fork 3 genesis restart on 9 December 2026. k = 16 is provisional: it rests on two readings taken before the Argon2d switch, and the 24-hour 3-node run that would confirm it has not been done yet.
 > - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BLOCKHASH reads the selected-parent chain and PREVRANDAO is derived from the selected parent's hash, so both differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
-> - **Signatures:** transactions are signed with ML-DSA-65, SLH-DSA-SHA2-192s or, from Fork 3, the opt-in SQIsign level III (isogeny based, smaller, not a NIST standard). Block headers and peer authentication use ML-DSA-65 only. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
+> - **Signatures:** transactions are signed with ML-DSA-87 (the wallet default from era 4), ML-DSA-65, SLH-DSA-SHA2-192s or, from Fork 3, the opt-in SQIsign level III (isogeny based, smaller, not a NIST standard). Block headers and peer authentication use ML-DSA-87 only (era 4; ML-DSA-65 before). There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
 > - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
 > - **Sharding:** off by default and not enabled in `irondagd`. No throughput figure has been measured on the testnet; section 13 gives a ceiling worked out from the block limits.
 
@@ -69,14 +69,16 @@ IronDAG implements all three finalized NIST post-quantum cryptography standards 
 - **ML-KEM-768 (FIPS 203)**: Used inside the P2P TLS 1.3 key exchange, the hybrid X25519MLKEM768 group (X25519 plus ML-KEM-768), implemented by `aws-lc-rs`. It protects all P2P traffic, gossip and sync streams alike, and there is no separate ML-KEM layer. Replaces pre-standard Kyber-768.
 
 **Signature Schemes:**
-- **ML-DSA-65 (FIPS 204)** — Lattice-based digital signatures. Mandatory for block signing and the default account type. Consensus accepts no classical (ECDSA or Ed25519) transaction signatures.
+- **ML-DSA-87 (FIPS 204)** — Lattice-based digital signatures, NIST category 5, the CNSA 2.0 signature. Mandatory for block signing and node identity, and the wallet default from era 4.
+- **ML-DSA-65 (FIPS 204)** — The same scheme at category 3. Still accepted for transactions; the default before era 4. Consensus accepts no classical (ECDSA or Ed25519) transaction signatures.
 - **SLH-DSA-SHA2-192s (FIPS 205)** — Stateless hash-based signatures. Alternative account type for holders who want security resting only on hash functions, independent of lattice hardness.
 - **Ed25519**: the account type still exists in the library, but consensus refuses Ed25519 transaction signatures.
 
 **Account Types:**
 
 ```rust
-PqAccount::new_dilithium3()   // ML-DSA-65 (FIPS 204) — recommended default
+PqAccount::new_ml_dsa_87()    // ML-DSA-87 (FIPS 204), recommended default
+PqAccount::new_dilithium3()   // ML-DSA-65 (FIPS 204)
 PqAccount::new_sphincsplus()  // SLH-DSA-SHA2-192s (FIPS 205), hash-only trust
 PqAccount::new_ed25519()      // Ed25519: library only, refused by consensus
 ```
@@ -481,7 +483,7 @@ No throughput figure has been measured on the testnet, and there has been no loa
 - A block holds at most 30,000,000 gas (`MAX_BLOCK_GAS`) and 4 MiB (`MAX_BLOCK_SIZE`).
 - An ML-DSA-65 transfer costs 21,000 gas and takes about 5 KB, so size binds first: about 800 transfers per block.
 - The streams target one block every 10 s (Stream A) and every 5 s (Stream B), 0.3 blocks a second together.
-- That puts the ceiling near 240 ML-DSA-65 transfers a second. SLH-DSA (about 16 KB a signature) and SQIsign (790,000 extra gas a check) transactions lower it.
+- That puts the ceiling near 240 ML-DSA-65 transfers a second. An ML-DSA-87 transfer takes about 7.4 KB and 27,000 gas, so about 560 fit a block, near 170 a second (estimated from key and signature sizes). SLH-DSA (about 16 KB a signature) and SQIsign (790,000 extra gas a check) transactions lower it.
 
 Sharding would raise the ceiling, but it is off by default and has not run on the testnet.
 
@@ -493,7 +495,7 @@ Sharding would raise the ceiling, but it is off by default and has not run on th
 ### Storage
 
 - **Block size:** at most 4 MiB.
-- **Transaction size:** about 5 KB for ML-DSA-65, 435 bytes for SQIsign level III.
+- **Transaction size:** about 7.4 KB for ML-DSA-87, 5 KB for ML-DSA-65, 435 bytes for SQIsign level III.
 - **Verkle proofs:** experimental, off by default.
 
 ---
@@ -513,7 +515,7 @@ Sharding would raise the ceiling, but it is off by default and has not run on th
 ### Cryptographic Primitives
 
 - **Hashing**: Blake3, SHA-256, Keccak-256
-- **Signatures**: ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205). Ed25519 and ECDSA are not accepted by consensus.
+- **Signatures**: ML-DSA-87 and ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205). Ed25519 and ECDSA are not accepted by consensus.
 - **Key Exchange**: hybrid X25519MLKEM768 (X25519 plus ML-KEM-768, FIPS 203) in QUIC/TLS 1.3, the only group P2P accepts
 - **Commitments**: KZG (for Verkle)
 
