@@ -1274,15 +1274,6 @@ impl RpcServer {
             "irondag_getRiskLabels" => self.irondag_get_risk_labels(request.params).await,
             "irondag_getTransactionRisk" => self.irondag_get_transaction_risk(request.params).await,
             "irondag_getFairnessMetrics" => self.irondag_get_fairness_metrics(request.params).await,
-            "irondag_getStateRoot" => self.irondag_get_state_root().await,
-            "irondag_getStateProof" => self.irondag_get_state_proof(request.params).await,
-            // Off: the check behind it is a placeholder that accepts any well-formed proof,
-            // and the caller supplies the state root it is checked against.
-            "irondag_verifyStateProof" => Err(JsonRpcError {
-                code: -32601,
-                message: "State proof verification is not available".to_string(),
-                data: None,
-            }),
             "irondag_getOrderingPolicy" => self.irondag_get_ordering_policy().await,
             "irondag_setOrderingPolicy" => self.irondag_set_ordering_policy(request.params).await,
             "irondag_getMevMetrics" => self.irondag_get_mev_metrics(request.params).await,
@@ -3575,87 +3566,6 @@ impl RpcServer {
         }
     }
 
-    /// irondag_getStateRoot - Get current state root (Verkle tree root hash)
-    async fn irondag_get_state_root(&self) -> Result<Value, JsonRpcError> {
-        let blockchain = self.acquire_blockchain_read().await?;
-
-        if !blockchain.is_verkle_enabled() {
-            return Err(JsonRpcError {
-                code: -32603,
-                message: "Verkle tree not enabled".to_string(),
-                data: None,
-            });
-        }
-
-        let state_root = blockchain.state_root().ok_or_else(|| JsonRpcError {
-            code: -32603,
-            message: "State root not available".to_string(),
-            data: None,
-        })?;
-
-        Ok(Value::String(format!("0x{}", hex::encode(state_root))))
-    }
-
-    /// irondag_getStateProof - Get state proof for an address (balance + nonce)
-    async fn irondag_get_state_proof(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let address_str = params
-            .as_array()
-            .and_then(|arr| arr.get(0))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid address parameter".to_string(),
-                data: None,
-            })?;
-
-        let address = parse_address(address_str)?;
-
-        let blockchain = self.acquire_blockchain_read().await?;
-
-        if !blockchain.is_verkle_enabled() {
-            return Err(JsonRpcError {
-                code: -32603,
-                message: "Verkle tree not enabled".to_string(),
-                data: None,
-            });
-        }
-
-        let (balance, proof) =
-            blockchain
-                .get_balance_with_proof(address)
-                .ok_or_else(|| JsonRpcError {
-                    code: -32603,
-                    message: "Failed to generate state proof".to_string(),
-                    data: None,
-                })?;
-
-        let (nonce, _) = blockchain
-            .get_nonce_with_proof(address)
-            .ok_or_else(|| JsonRpcError {
-                code: -32603,
-                message: "Failed to generate nonce proof".to_string(),
-                data: None,
-            })?;
-
-        // Serialize proof
-        let proof_bytes = proof.to_bytes();
-
-        Ok(serde_json::json!({
-            "address": format!("0x{}", hex::encode(address)),
-            "balance": format!("0x{:x}", balance),
-            "nonce": format!("0x{:x}", nonce),
-            "state_root": format!("0x{}", hex::encode(proof.state_root)),
-            "proof": format!("0x{}", hex::encode(&proof_bytes)),
-            "proof_path": proof.proof.iter().map(|h| format!("0x{}", hex::encode(h))).collect::<Vec<_>>(),
-        }))
-    }
-
     /// irondag_getPqAccountType - Get PQ account type from a transaction
     async fn irondag_get_pq_account_type(
         &self,
@@ -5197,8 +5107,7 @@ fn block_to_json(block: Option<Block>) -> Value {
                     .sum::<usize>();
 
             // Derive per-block-varying stateRoot from block hash
-            // TODO: Use the real Verkle/Merkle state root from blockchain.state_root()
-            //       once it is stored per-block rather than only at the chain level.
+            // TODO: report a real state root once one is stored per block.
             let state_root_value = {
                 use sha3::{Digest, Keccak256};
                 let mut hasher = Keccak256::new();

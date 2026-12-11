@@ -239,9 +239,6 @@ pub struct Blockchain {
     // Eliminates O(n) iteration in get_dag_stats() over the full block vec
     cached_total_tx_count: Arc<AtomicU64>,
 
-    // Verkle tree for stateless mode
-    verkle_state: Option<crate::verkle::VerkleState>,
-
     /// State written by the block being executed, not yet committed (D3a).
     /// `None` outside block execution.
     block_overlay: overlay::OverlaySlot,
@@ -472,35 +469,6 @@ impl Blockchain {
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
-            verkle_state: None,
-            block_overlay: overlay::OverlaySlot::default(),
-            applied: Default::default(),
-            memory_undo: HashMap::new(),
-            unchecked_blocks: HashSet::new(),
-            reorged_transactions: Vec::new(),
-            needs_resync: false,
-            evm_enabled: false,
-            evm_executor: None,
-            allow_classical_signatures: false,
-            chain_id: DEFAULT_CHAIN_ID_LOCAL,
-            total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
-            blockchain_ready: Arc::new(AtomicBool::new(false)),
-        };
-        // In-memory blockchain is immediately ready (no storage to load)
-        bc.set_ready();
-        bc
-    }
-
-    /// Create new blockchain with Verkle tree (stateless mode)
-    pub fn with_verkle() -> Self {
-        let bc = Self {
-            database: None,
-            ghostdag: Some(Arc::new(RwLock::new(GhostDAG::new()))),
-            blocks: Arc::new(RwLock::new(BlocksData::default())),
-            accounts: Arc::new(DashMap::new()),
-            cached_latest_block_number: Arc::new(AtomicU64::new(0)),
-            cached_total_tx_count: Arc::new(AtomicU64::new(0)),
-            verkle_state: Some(crate::verkle::VerkleState::new()),
             block_overlay: overlay::OverlaySlot::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
@@ -549,56 +517,6 @@ impl Blockchain {
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
-            verkle_state: None,
-            block_overlay: overlay::OverlaySlot::default(),
-            applied: Default::default(),
-            memory_undo: HashMap::new(),
-            unchecked_blocks: HashSet::new(),
-            reorged_transactions: Vec::new(),
-            needs_resync: false,
-            evm_enabled: false,
-            evm_executor: None,
-            allow_classical_signatures: false,
-            chain_id: DEFAULT_CHAIN_ID_LOCAL,
-            total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
-            blockchain_ready: Arc::new(AtomicBool::new(false)),
-        };
-
-        // Load existing blocks and state from storage
-        bc.load_from_storage()?;
-
-        // Signal that blockchain is ready for sync/mining
-        bc.set_ready();
-
-        Ok(bc)
-    }
-
-    /// Create new blockchain with storage and Verkle tree
-    pub fn with_storage_and_verkle(
-        database: Arc<Database>,
-    ) -> crate::error::BlockchainResult<Self> {
-        Self::with_storage_verkle_and_k(database, 4) // Default K=4
-    }
-
-    /// Create new blockchain with storage, Verkle tree, and specific GhostDAG K parameter
-    pub fn with_storage_verkle_and_k(
-        database: Arc<Database>,
-        ghostdag_k: usize,
-    ) -> crate::error::BlockchainResult<Self> {
-        // Create GhostDAG with database for hybrid storage
-        let ghostdag = Some(Arc::new(RwLock::new(GhostDAG::with_database_and_k(
-            database.clone(),
-            ghostdag_k,
-        ))));
-
-        let mut bc = Self {
-            database: Some(database),
-            ghostdag,
-            blocks: Arc::new(RwLock::new(BlocksData::default())),
-            accounts: Arc::new(DashMap::new()),
-            cached_latest_block_number: Arc::new(AtomicU64::new(0)),
-            cached_total_tx_count: Arc::new(AtomicU64::new(0)),
-            verkle_state: Some(crate::verkle::VerkleState::new()),
             block_overlay: overlay::OverlaySlot::default(),
             applied: Default::default(),
             memory_undo: HashMap::new(),
@@ -1415,20 +1333,11 @@ impl Blockchain {
     /// Set the cached balance and/or nonce of an account to a committed value.
     /// `None` leaves that field as it is.
     fn cache_account(&mut self, address: Address, balance: Option<u128>, nonce: Option<u64>) {
-        if let Some(ref mut verkle) = self.verkle_state {
-            if let Some(balance) = balance {
-                verkle.set_balance(address, balance);
-            }
-            if let Some(nonce) = nonce {
-                verkle.set_nonce(address, nonce);
-            }
-        } else {
-            let state = AccountState {
-                balance: balance.unwrap_or_else(|| self.base_balance(address)),
-                nonce: nonce.unwrap_or_else(|| self.base_nonce(address)),
-            };
-            self.accounts.insert(address, state);
-        }
+        let state = AccountState {
+            balance: balance.unwrap_or_else(|| self.base_balance(address)),
+            nonce: nonce.unwrap_or_else(|| self.base_nonce(address)),
+        };
+        self.accounts.insert(address, state);
         if let Some(ref executor) = self.evm_executor {
             if let Some(balance) = balance {
                 executor.state().set_balance(address, balance);
@@ -3772,18 +3681,12 @@ impl Blockchain {
         balance: u128,
     ) -> crate::error::BlockchainResult<()> {
         let address = address.into();
-        // If Verkle is enabled, it is the canonical source - update it first
-        if let Some(ref mut verkle) = self.verkle_state {
-            verkle.set_balance(address, balance);
-        } else {
-            // Verkle not enabled - use DashMap
-            // Get existing nonce or default to 0
-            let nonce = self.accounts.get(&address).map(|a| a.nonce).unwrap_or(0);
-            self.accounts
-                .insert(address, AccountState { balance, nonce });
-        }
+        // Get existing nonce or default to 0
+        let nonce = self.accounts.get(&address).map(|a| a.nonce).unwrap_or(0);
+        self.accounts
+            .insert(address, AccountState { balance, nonce });
 
-        // Persist balance (for recovery and non-Verkle mode)
+        // Persist balance (for recovery)
         if let Some(db) = &self.database {
             use crate::storage::StateStore;
             let state_store = StateStore::new(db);
@@ -3880,18 +3783,12 @@ impl Blockchain {
         address: Address,
         nonce: u64,
     ) -> crate::error::BlockchainResult<()> {
-        // If Verkle is enabled, it is the canonical source - update it first
-        if let Some(ref mut verkle) = self.verkle_state {
-            verkle.set_nonce(address, nonce);
-        } else {
-            // Verkle not enabled - use DashMap
-            // Get existing balance or default to 0
-            let balance = self.accounts.get(&address).map(|a| a.balance).unwrap_or(0);
-            self.accounts
-                .insert(address, AccountState { balance, nonce });
-        }
+        // Get existing balance or default to 0
+        let balance = self.accounts.get(&address).map(|a| a.balance).unwrap_or(0);
+        self.accounts
+            .insert(address, AccountState { balance, nonce });
 
-        // Persist nonce (for recovery and non-Verkle mode)
+        // Persist nonce (for recovery)
         if let Some(db) = &self.database {
             use crate::storage::StateStore;
             let state_store = StateStore::new(db);
@@ -3915,11 +3812,6 @@ impl Blockchain {
 
     /// Committed balance for an address, ignoring any executing block.
     fn base_balance(&self, address: Address) -> u128 {
-        // If Verkle is enabled, it is the canonical source of truth
-        if let Some(ref verkle) = self.verkle_state {
-            return verkle.get_balance(address);
-        }
-
         // NEW CACHE POLICY: Prefer database as authoritative source
         if let Some(db) = &self.database {
             use crate::storage::StateStore;
@@ -3963,11 +3855,6 @@ impl Blockchain {
 
     /// Committed nonce for an address, ignoring any executing block.
     fn base_nonce(&self, address: Address) -> u64 {
-        // If Verkle is enabled, it is the canonical source of truth
-        if let Some(ref verkle) = self.verkle_state {
-            return verkle.get_nonce(address);
-        }
-
         // NEW CACHE POLICY: Prefer database as authoritative source
         if let Some(db) = &self.database {
             use crate::storage::StateStore;
@@ -4017,15 +3904,7 @@ impl Blockchain {
     pub fn get_all_accounts(&self) -> std::collections::HashMap<Address, (u128, u64)> {
         let mut result = std::collections::HashMap::new();
 
-        // If Verkle is enabled, get from Verkle state
-        if let Some(ref verkle) = self.verkle_state {
-            for (addr, (balance, nonce)) in verkle.get_all_accounts() {
-                result.insert(addr, (balance, nonce));
-            }
-            return result;
-        }
-
-        // Otherwise, iterate through DashMap (in-memory accounts)
+        // Iterate through DashMap (in-memory accounts)
         for entry in self.accounts.iter() {
             result.insert(*entry.key(), (entry.value().balance, entry.value().nonce));
         }
@@ -4273,50 +4152,6 @@ impl Blockchain {
         } else {
             Ok(false)
         }
-    }
-
-    /// Get state root (Verkle tree root hash)
-    pub fn state_root(&self) -> Option<crate::types::Hash> {
-        self.verkle_state.as_ref().map(|v| v.state_root())
-    }
-
-    /// Get balance with proof (for light clients)
-    pub fn get_balance_with_proof(
-        &self,
-        address: Address,
-    ) -> Option<(u128, crate::verkle::StateProof)> {
-        self.verkle_state.as_ref().and_then(|verkle| {
-            let (balance, proof, root) = verkle.get_balance_with_proof(address);
-            let mut value = Vec::with_capacity(24);
-            value.extend_from_slice(&balance.to_le_bytes());
-            value.extend_from_slice(&verkle.get_nonce(address).to_le_bytes());
-            Some((
-                balance,
-                crate::verkle::StateProof::new(address, value, proof, root),
-            ))
-        })
-    }
-
-    /// Get nonce with proof (for light clients)
-    pub fn get_nonce_with_proof(
-        &self,
-        address: Address,
-    ) -> Option<(u64, crate::verkle::StateProof)> {
-        self.verkle_state.as_ref().and_then(|verkle| {
-            let (nonce, proof, root) = verkle.get_nonce_with_proof(address);
-            let mut value = Vec::with_capacity(24);
-            value.extend_from_slice(&verkle.get_balance(address).to_le_bytes());
-            value.extend_from_slice(&nonce.to_le_bytes());
-            Some((
-                nonce,
-                crate::verkle::StateProof::new(address, value, proof, root),
-            ))
-        })
-    }
-
-    /// Check if Verkle tree is enabled
-    pub fn is_verkle_enabled(&self) -> bool {
-        self.verkle_state.is_some()
     }
 
     /// Retrieve a persisted transaction receipt from sled.

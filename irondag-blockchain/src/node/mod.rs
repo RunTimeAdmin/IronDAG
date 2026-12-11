@@ -28,8 +28,6 @@ pub struct NodeConfig {
     pub data_dir: String,
     /// Chain ID for network identification and EIP-155
     pub chain_id: u64,
-    /// Enable Verkle tree (stateless mode)
-    pub enable_verkle: bool,
     /// Enable mining (set to false for RPC-only mode)
     pub enable_mining: bool,
     /// Single-stream mining mode (only Stream A)
@@ -109,7 +107,6 @@ impl Default for NodeConfig {
             miner_address: Address([1u8; 20]), // Default miner address
             data_dir: "data".to_string(),
             chain_id: DEFAULT_CHAIN_ID, // Changed from 1337 to force MetaMask reset
-            enable_verkle: false,       // Disabled by default
             enable_mining: true,        // Enabled by default
             single_stream: false,       // BraidCore by default; use --single-stream for reduced CPU
             bootstrap_peers: vec![],
@@ -204,78 +201,39 @@ impl Node {
             }
         };
 
-        // Create blockchain with or without storage and Verkle
+        // Create blockchain with or without storage
         let ghostdag_k = config.ghostdag_k;
         let mut storage_error: Option<String> = None;
-        let mut blockchain = if config.enable_verkle {
-            // Verkle mode (stateless)
-            if let Some(db) = database {
-                let db_for_blockchain = db.clone();
-                let db_for_evm = db.clone();
-                match Blockchain::with_storage_verkle_and_k(db_for_blockchain, ghostdag_k) {
-                    Ok(mut bc) => {
-                        bc.evm_enabled = true;
-                        bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::with_database(
-                            db_for_evm,
-                        ));
-                        info!("Loaded blockchain state from storage");
-                        info!("Verkle tree enabled (stateless mode)");
-                        info!("EVM enabled for smart contract support with persistent storage");
-                        info!("GhostDAG K={} for block selection", ghostdag_k);
-                        bc
-                    }
-                    Err(e) => {
-                        error!("Failed to load the stored chain: {}", e);
-                        storage_error = Some(e.to_string());
-                        let mut bc = Blockchain::with_verkle();
-                        bc.evm_enabled = true;
-                        bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
-                        info!("Verkle tree enabled (stateless mode)");
-                        info!("EVM enabled for smart contract support (in-memory only)");
-                        bc
-                    }
+        let mut blockchain = if let Some(db) = database {
+            let db_for_blockchain = db.clone();
+            let db_for_evm = db.clone();
+            match Blockchain::with_storage_and_k(db_for_blockchain, ghostdag_k) {
+                Ok(mut bc) => {
+                    bc.evm_enabled = true;
+                    bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::with_database(
+                        db_for_evm,
+                    ));
+                    info!("Loaded blockchain state from storage");
+                    info!("EVM enabled for smart contract support with persistent storage");
+                    info!("GhostDAG K={} for block selection", ghostdag_k);
+                    bc
                 }
-            } else {
-                let mut bc = Blockchain::with_verkle();
-                bc.evm_enabled = true;
-                bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
-                info!("Verkle tree enabled (stateless mode)");
-                info!("EVM enabled for smart contract support (in-memory only)");
-                bc
+                Err(e) => {
+                    error!("Failed to load the stored chain: {}", e);
+                    storage_error = Some(e.to_string());
+                    let mut bc = Blockchain::new();
+                    bc.evm_enabled = true;
+                    bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
+                    info!("EVM enabled for smart contract support (in-memory only)");
+                    bc
+                }
             }
         } else {
-            // Traditional mode (with storage)
-            if let Some(db) = database {
-                let db_for_blockchain = db.clone();
-                let db_for_evm = db.clone();
-                match Blockchain::with_storage_and_k(db_for_blockchain, ghostdag_k) {
-                    Ok(mut bc) => {
-                        bc.evm_enabled = true;
-                        bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::with_database(
-                            db_for_evm,
-                        ));
-                        info!("Loaded blockchain state from storage");
-                        info!("EVM enabled for smart contract support with persistent storage");
-                        info!("GhostDAG K={} for block selection", ghostdag_k);
-                        bc
-                    }
-                    Err(e) => {
-                        error!("Failed to load the stored chain: {}", e);
-                        storage_error = Some(e.to_string());
-                        let mut bc = Blockchain::new();
-                        bc.evm_enabled = true;
-                        bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
-                        info!("EVM enabled for smart contract support (in-memory only)");
-                        bc
-                    }
-                }
-            } else {
-                let mut bc = Blockchain::new();
-                bc.evm_enabled = true;
-                bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
-                info!("EVM enabled for smart contract support (in-memory only)");
-                bc
-            }
+            let mut bc = Blockchain::new();
+            bc.evm_enabled = true;
+            bc.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
+            info!("EVM enabled for smart contract support (in-memory only)");
+            bc
         };
 
         // Set chain_id from config
