@@ -11,6 +11,8 @@
 //!   can turn one valid signature into another. Transaction hashes leave signatures
 //!   out, and blocks commit to every signature byte through the witness root
 //!   (`Transaction::witness_hash`), so this changes no identifier and no stored block.
+//!   Testnet only: a mainnet refuses it until SQIsign is a NIST standard and signing
+//!   is constant time (docs/POST_QUANTUM_THREAT_MODEL.md, T8).
 //!
 //! All three are NIST security category 3.
 
