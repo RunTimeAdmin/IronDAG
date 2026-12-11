@@ -35,7 +35,7 @@
 │                           │                                             │
 │  ┌────────────────────────▼──────────────────────────────────────────┐  │
 │  │                     GhostDAG Consensus                            │  │
-│  │  - Blue/Red block classification (k-cluster, k = 16, Fork 3)      │  │
+│  │  - Blue/Red block classification (k-cluster, k = 24, era 4)       │  │
 │  │  - Block ordering by cumulative work (blue work)                  │  │
 │  │  - Hybrid storage (1,000-block hot cache + sled)                  │  │
 │  └────────────────────────┬──────────────────────────────────────────┘  │

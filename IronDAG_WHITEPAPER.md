@@ -5,7 +5,7 @@
 ## Executive Summary
 
 > **Status note (December 2026).** Parts of this whitepaper describe plans, not the code on the public testnet. Where it differs from the [README](README.md) status table, the README is current. Not true today:
-> - **GhostDAG:** the k-cluster rule (k = 16) and no reward for red blocks are live on the public testnet since the Fork 3 genesis restart on 9 December 2026. k = 16 is provisional: it rests on two readings taken before the Argon2d switch, and the 24-hour 3-node run that would confirm it has not been done yet.
+> - **GhostDAG:** the k-cluster rule (k = 16) and no reward for red blocks are live on the public testnet since the Fork 3 genesis restart on 9 December 2026. Era 4 raises k to 24, measured on the 24-hour 3-node run of 10 to 11 December 2026.
 > - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BLOCKHASH reads the selected-parent chain and PREVRANDAO is derived from the selected parent's hash, so both differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
 > - **Signatures:** transactions are signed with ML-DSA-65, SLH-DSA-SHA2-192s or, from Fork 3, the opt-in SQIsign level III (isogeny based, smaller, not a NIST standard). Block headers and peer authentication use ML-DSA-65 only. There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
 > - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
@@ -339,7 +339,7 @@ irondag_traceFunds(address)
 
 ### BlockDAG Architecture
 
-IronDAG orders its BlockDAG with GHOSTDAG's k-cluster rule (Fork 3, k = 16). A red block keeps its transactions but earns no reward and adds no work:
+IronDAG orders its BlockDAG with GHOSTDAG's k-cluster rule (Fork 3; k = 24 from era 4, 16 in era 3). A red block keeps its transactions but earns no reward and adds no work:
 
 **Features:**
 - Parallel block production
@@ -953,7 +953,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 | **MEV Protection** | ✅ Built-in | 🟡 External | ❌ | ❌ | ✅ |
 | **Verkle Trees** | 🟡 Experimental, off by default | 🟡 Planned | ❌ | ❌ | ❌ |
 | **Rule-Based Security** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
-| **DAG Consensus** | ✅ GHOSTDAG k-cluster (k = 16, Fork 3) | ❌ | ❌ | ❌ | ✅ |
+| **DAG Consensus** | ✅ GHOSTDAG k-cluster (k = 24 from era 4, Fork 3) | ❌ | ❌ | ❌ | ✅ |
 | **EVM Compatible** | 🟡 Precompiles 0x01-0x09; block context differs | ✅ | ❌ | ❌ | ❌ |
 | **Sharding** | 🟡 Code exists, off by default | 🟡 Planned | ❌ | ✅ | ❌ |
 | **TPS** | Not measured; ceiling about 240 (section 13) | 15-30 | 65,000 | 250 | 32,000+ |
@@ -1000,7 +1000,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 ### Phase 1: Core Implementation ✅
 - Core blockchain ✅
 - BraidCore mining ✅
-- GHOSTDAG k-cluster colouring ✅ (Fork 3, k = 16)
+- GHOSTDAG k-cluster colouring ✅ (Fork 3; k = 24 from era 4)
 - P2P networking ✅
 - Storage persistence ✅
 - JSON-RPC API (129 methods) ✅
