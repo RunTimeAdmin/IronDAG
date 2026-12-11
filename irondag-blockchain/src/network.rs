@@ -53,7 +53,7 @@ pub const CAP_ML_KEM_768: u32 = 1 << 2; // Retired: separate ML-KEM-768 layer, r
 pub const CAP_DILITHIUM3: u32 = 1 << 3; // Dilithium3 / ML-DSA-65 signatures
 pub const CAP_SPHINCS_PLUS: u32 = 1 << 4; // SPHINCS+-SHA256-128f signatures
 pub const CAP_COMPACT_BLOCKS: u32 = 1 << 5; // BIP-152 style compact block relay
-pub const CAP_SHARDING: u32 = 1 << 6; // Horizontal sharding protocol
+pub const CAP_SHARDING: u32 = 1 << 6; // Retired: sharding, removed in network era 4
 pub const CAP_ARGON2D_POW: u32 = 1 << 7; // Argon2d PoW (Stream B)
 /// Network era 3 (Fork 3): chain ID 11568, purpose-bound signatures. A node of an
 /// older era lacks it and is refused at the handshake with "missing capability"
@@ -951,7 +951,6 @@ enum PenaltyReason {
     InvalidMessage,
     Spam,
     Timeout,
-    ProtocolViolation,
     MalformedMessage,
 }
 
@@ -964,7 +963,6 @@ impl PenaltyReason {
             PenaltyReason::InvalidMessage => "invalid_message",
             PenaltyReason::Spam => "spam",
             PenaltyReason::Timeout => "timeout",
-            PenaltyReason::ProtocolViolation => "protocol_violation",
             PenaltyReason::MalformedMessage => "malformed_message",
         }
     }
@@ -1142,8 +1140,6 @@ pub enum NetworkMessage {
     NewBlock { block: Block },
     /// Announce a new block using compact format (BIP 152 style)
     NewCompactBlock { compact_block: sync::CompactBlock },
-    /// Announce a new block from a specific shard
-    NewShardBlock { block: Block, shard_id: usize },
     /// Announce a new transaction
     NewTransaction { transaction: Transaction },
     // Sync by block number (RequestBlocks) was removed in D3b-5: block numbers do
@@ -1152,16 +1148,8 @@ pub enum NetworkMessage {
     RequestBlocksByHash { hashes: Vec<Hash> },
     /// Request missing parent blocks (for orphan pool)
     RequestMissingParents { hashes: Vec<Hash> },
-    /// Request blocks from a specific shard
-    RequestShardBlocks {
-        shard_id: usize,
-        from_block: u64,
-        count: u64,
-    },
     /// Send blocks (response to RequestBlocksByHash and RequestMissingParents)
     Blocks { blocks: Vec<Block> },
-    /// Send blocks from a specific shard
-    ShardBlocks { shard_id: usize, blocks: Vec<Block> },
     /// Ping (keepalive with nonce for latency measurement)
     Ping { nonce: u64 },
     /// Pong (response to ping, echoes back nonce)
@@ -1214,8 +1202,6 @@ pub struct NetworkContext {
     pub peer_connect_tx: Option<mpsc::Sender<SocketAddr>>,
     /// Per-peer quality scores
     pub peer_scores: Arc<RwLock<PeerScores>>,
-    /// Shard manager for shard-aware propagation
-    pub shard_manager: Option<Arc<crate::sharding::ShardManager>>,
     /// Max peers limit
     pub max_peers: Option<u32>,
     /// Transaction hashes seen (deduplication)
@@ -1271,8 +1257,6 @@ pub struct NetworkManager {
     peer_quic_connections: Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
     /// Gossip streams for each peer (peer_addr -> (send_stream, recv_stream))
     peer_gossip_streams: Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
-    /// Shard manager for shard-aware block/transaction propagation
-    shard_manager: Option<Arc<crate::sharding::ShardManager>>,
     /// ML-DSA-65 node identity key, proven to every peer on connect (D5-1, D5-2)
     identity: Arc<crate::pqc::PqAccount>,
     // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
@@ -1466,7 +1450,6 @@ impl NetworkManager {
             mining_manager: None,
             peer_connect_tx: None,
             peer_scores: peer_scores.clone(),
-            shard_manager: None,
             max_peers: None,
             tx_seen: tx_seen.clone(),
             block_seen: block_seen.clone(),
@@ -1495,7 +1478,6 @@ impl NetworkManager {
             peer_quic_connections,
             peer_gossip_streams,
             identity,
-            shard_manager: None,
             // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
             orphan_pool,
             mining_manager: None,
@@ -1580,11 +1562,6 @@ impl NetworkManager {
     /// Returns the listen address (bind address).
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
-    }
-
-    /// Sets the shard manager for shard-aware block propagation.
-    pub fn set_shard_manager(&mut self, shard_manager: Arc<crate::sharding::ShardManager>) {
-        self.shard_manager = Some(shard_manager);
     }
 
     /// Get a QUIC connection for a peer (for sync operations)
@@ -1743,7 +1720,6 @@ impl NetworkManager {
         let peer_scores = self.peer_scores.clone();
         let max_peers = self.max_peers;
         let listen_addr = self.listen_addr;
-        let shard_manager = self.shard_manager.clone();
         let tx_seen = self.tx_seen.clone();
         let block_seen = self.block_seen.clone();
         let peer_count_atomic = self.peer_count_atomic.clone();
@@ -1934,7 +1910,6 @@ impl NetworkManager {
                                     mining_manager: mining_manager.clone(),
                                     peer_connect_tx: peer_connect_tx.clone(),
                                     peer_scores: peer_scores.clone(),
-                                    shard_manager: shard_manager.clone(),
                                     max_peers,
                                     tx_seen: tx_seen.clone(),
                                     block_seen: block_seen.clone(),
@@ -2730,24 +2705,8 @@ impl NetworkManager {
         // For own-mined blocks, send full block to all peers
         // For relayed blocks, try compact block format first
         if is_own_block {
-            // If sharding is enabled, try to determine shard ID from block transactions
-            let shard_id = self.shard_manager.as_ref().and_then(|shard_mgr| {
-                // Determine shard from first transaction (if any)
-                block
-                    .transactions
-                    .first()
-                    .map(|first_tx| shard_mgr.get_shard_for_address(&first_tx.from))
-            });
-
-            let message = if let Some(shard) = shard_id {
-                NetworkMessage::NewShardBlock {
-                    block: block.clone(),
-                    shard_id: shard,
-                }
-            } else {
-                NetworkMessage::NewBlock {
-                    block: block.clone(),
-                }
+            let message = NetworkMessage::NewBlock {
+                block: block.clone(),
             };
 
             let authenticated = timestamped(message);
@@ -2851,43 +2810,6 @@ impl NetworkManager {
             // Use send_to_peer which properly handles frame bytes
             if let Err(e) = self.send_to_peer(&peer_addr, &data).await {
                 warn!("Failed to send full block to {}: {}", peer_addr, e);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Broadcasts a block from a specific shard to all connected peers.
-    pub async fn broadcast_shard_block(
-        &self,
-        block: &Block,
-        shard_id: usize,
-    ) -> crate::error::BlockchainResult<()> {
-        let peers = self.peers.read().await;
-        if peers.is_empty() {
-            return Ok(());
-        }
-
-        let message = NetworkMessage::NewShardBlock {
-            block: block.clone(),
-            shard_id,
-        };
-        let authenticated = timestamped(message);
-        let data = bincode::serialize(&authenticated)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-
-        // Check message size
-        if data.len() > MAX_MESSAGE_SIZE {
-            return Err(crate::error::BlockchainError::Network(format!(
-                "Message size {} exceeds maximum {}",
-                data.len(),
-                MAX_MESSAGE_SIZE
-            )));
-        }
-
-        for &peer_addr in peers.iter() {
-            if let Err(e) = self.send_to_peer(&peer_addr, &data).await {
-                warn!("Failed to send shard block to {}: {}", peer_addr, e);
             }
         }
 
@@ -3398,26 +3320,6 @@ impl NetworkManager {
         Ok(())
     }
 
-    /// Requests shard blocks from a specific peer for catch-up sync.
-    pub async fn request_shard_blocks(
-        &self,
-        peer_addr: SocketAddr,
-        shard_id: usize,
-        from_block: u64,
-        count: u64,
-    ) -> crate::error::BlockchainResult<()> {
-        let request = NetworkMessage::RequestShardBlocks {
-            shard_id,
-            from_block,
-            count,
-        };
-        let authenticated = timestamped(request);
-        let data = bincode::serialize(&authenticated)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-
-        self.send_to_peer(&peer_addr, &data).await
-    }
-
     /// Send data to a peer using stored connection (BPR-003: connection reuse)
     ///
     /// Tries to use an existing connection from peer_connections first.
@@ -3769,7 +3671,6 @@ async fn handle_peer(
                         &ctx.gossip_streams,
                         ctx.peer_connect_tx.as_ref(),
                         ctx.listen_addr,
-                        ctx.shard_manager.as_ref(),
                         ctx.max_peers,
                         &ctx.tx_seen,
                         &ctx.block_seen,
@@ -4591,7 +4492,6 @@ async fn process_message_with_arc(
     gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
     peer_connect_tx: Option<&mpsc::Sender<SocketAddr>>,
     listen_addr: SocketAddr,
-    shard_manager: Option<&Arc<crate::sharding::ShardManager>>,
     max_peers: Option<u32>,
     tx_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
@@ -4620,7 +4520,6 @@ async fn process_message_with_arc(
         gossip_streams,
         peer_connect_tx,
         listen_addr,
-        shard_manager,
         max_peers,
         tx_seen,
         block_seen,
@@ -4635,64 +4534,6 @@ async fn process_message_with_arc(
         sync_wanted,
     )
     .await
-}
-
-/// Process incoming network message
-/// Most blocks one `ShardBlocks` message may carry. A larger message is refused
-/// whole and its sender penalized (N-1).
-const MAX_SHARD_BLOCKS_PER_MESSAGE: usize = 500;
-
-/// Add a peer's `ShardBlocks` to the shard's chain, or to the main chain when
-/// sharding is off. Each block passes `check_peer_block` first, as on every other
-/// path, so it spends the sender's verify budget and a bad one bans (N-1). Once the
-/// sender is banned, the rest of the message is dropped.
-async fn add_shard_blocks(
-    shard_id: usize,
-    blocks: Vec<Block>,
-    from_addr: SocketAddr,
-    blockchain: &RwLock<Blockchain>,
-    shard_manager: Option<&crate::sharding::ShardManager>,
-    block_seen: &RwLock<HashMap<Hash, Instant>>,
-    peer_scores: &RwLock<PeerScores>,
-) {
-    if blocks.len() > MAX_SHARD_BLOCKS_PER_MESSAGE {
-        warn!(
-            "Ignoring {} shard blocks from {} (max {})",
-            blocks.len(),
-            from_addr,
-            MAX_SHARD_BLOCKS_PER_MESSAGE
-        );
-        penalize_peer(
-            &mut *peer_scores.write().await,
-            &from_addr,
-            PenaltyReason::ProtocolViolation,
-        );
-        return;
-    }
-    // One block at a time, so the chain lock is never held for the whole message.
-    for block in blocks {
-        if is_peer_banned(&*peer_scores.read().await, &from_addr) {
-            break;
-        }
-        let Some(checked) = check_peer_block(&block, from_addr, block_seen, peer_scores).await
-        else {
-            continue;
-        };
-        match shard_manager {
-            Some(sm) => {
-                if let Err(e) = sm.add_block_to_shard(shard_id, checked).await {
-                    warn!("Failed to add block to shard {}: {}", shard_id, e);
-                }
-            }
-            None => {
-                if let Err(e) = blockchain.write().await.add_checked_block(checked).await {
-                    warn!("Failed to add shard block: {}", e);
-                }
-            }
-        }
-        // Yield to allow mining to run
-        tokio::task::yield_now().await;
-    }
 }
 
 /// Store a checked block whose parents are missing in the orphan pool. Orphans it
@@ -4852,7 +4693,6 @@ async fn process_message(
     _gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
     peer_connect_tx: Option<&mpsc::Sender<SocketAddr>>,
     listen_addr: SocketAddr,
-    shard_manager: Option<&Arc<crate::sharding::ShardManager>>,
     max_peers: Option<u32>,
     tx_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
@@ -5256,15 +5096,6 @@ async fn process_message(
                     .map_err(crate::error::BlockchainError::Network)?;
             }
         }
-        NetworkMessage::NewShardBlock { block, shard_id: _ } => {
-            if let Some(checked) =
-                check_peer_block(&block, from_addr, block_seen, peer_scores).await
-            {
-                if let Err(e) = blockchain.write().await.add_checked_block(checked).await {
-                    warn!("Failed to add shard block: {}", e);
-                }
-            }
-        }
         NetworkMessage::NewTransaction { transaction } => {
             // QUA-005: Transaction deduplication guard
             // Check if we've already seen this transaction (deduplication)
@@ -5393,34 +5224,6 @@ async fn process_message(
             let response = NetworkMessage::Blocks { blocks };
             let authenticated = timestamped(response);
             let data = bincode::serialize(&authenticated)?;
-
-            write_framed(&mut *send_stream.lock().await, &data)
-                .await
-                .map_err(crate::error::BlockchainError::Network)?;
-        }
-        NetworkMessage::RequestShardBlocks {
-            shard_id,
-            from_block,
-            count,
-        } => {
-            // Peer shard block request - query shard-specific blockchain if available.
-            // A peer picks `count`; serve at most one sync batch.
-            let count = count.min(crate::network::sync::MAX_BLOCKS_PER_REQUEST) as usize;
-            let blocks = if let Some(ref sm) = shard_manager {
-                // Query shard-specific blockchain
-                sm.get_shard_blocks(shard_id, from_block, count)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                // Fallback: query main chain (non-sharding mode), lowest numbers first
-                blockchain
-                    .read()
-                    .await
-                    .blocks_from_number(from_block, count)
-            };
-
-            let response = NetworkMessage::ShardBlocks { shard_id, blocks };
-            let data = bincode::serialize(&response)?;
 
             write_framed(&mut *send_stream.lock().await, &data)
                 .await
@@ -5581,24 +5384,6 @@ async fn process_message(
             if blocks_orphaned > 0 {
                 sync_wanted.lock().await.insert(from_addr);
             }
-        }
-        NetworkMessage::ShardBlocks { shard_id, blocks } => {
-            debug!(
-                "Received {} blocks from shard {} from {}",
-                blocks.len(),
-                shard_id,
-                from_addr
-            );
-            add_shard_blocks(
-                shard_id,
-                blocks,
-                from_addr,
-                blockchain,
-                shard_manager.map(|sm| sm.as_ref()),
-                block_seen,
-                peer_scores,
-            )
-            .await;
         }
         NetworkMessage::Ping { nonce } => {
             // Respond with authenticated Pong echoing the nonce back
@@ -8056,70 +7841,14 @@ mod peer_block_check_tests {
         assert!(scores.spend_verify_budget(&other, Instant::now()));
     }
 
-    /// N-1: shard blocks pass the same check as any peer block. Of 100 forged
-    /// Stream B blocks in one message, the first one hashed bans the sender and the
-    /// rest of the message is dropped, so the verify budget is not used up. A
-    /// message over the block cap is refused before anything is hashed.
-    #[tokio::test]
-    async fn shard_blocks_are_checked_like_any_peer_block() {
-        let _pool = STREAM_B_POOL_TESTS.lock().await;
-        let miner = crate::pqc::PqAccount::new_dilithium3();
-        let sm = crate::sharding::ShardManager::new(crate::sharding::ShardConfig {
-            shard_count: 1,
-            ..Default::default()
-        });
-        let blockchain = RwLock::new(Blockchain::new());
-        let block_seen = RwLock::new(HashMap::new());
-        let peer_scores = RwLock::new(PeerScores::default());
-        let from = SocketAddr::from(([10, 0, 0, 4], 9000));
-
-        let blocks: Vec<Block> = (0..100).map(|n| forged_stream_b_block(&miner, n)).collect();
-        add_shard_blocks(
-            0,
-            blocks,
-            from,
-            &blockchain,
-            Some(&sm),
-            &block_seen,
-            &peer_scores,
-        )
-        .await;
-        {
-            let scores = peer_scores.read().await;
-            assert!(scores.is_banned(&from));
-            assert!(scores.by_ip[&from.ip()].budget_at(Instant::now()) >= 1.0);
-        }
-
-        let other = SocketAddr::from(([10, 0, 0, 5], 9000));
-        let forged = forged_stream_b_block(&miner, 0);
-        let too_many = vec![forged; MAX_SHARD_BLOCKS_PER_MESSAGE + 1];
-        add_shard_blocks(
-            0,
-            too_many,
-            other,
-            &blockchain,
-            Some(&sm),
-            &block_seen,
-            &peer_scores,
-        )
-        .await;
-        let scores = peer_scores.read().await;
-        assert_eq!(scores[&other].failure_count, 1);
-        assert!(scores
-            .by_ip
-            .get(&other.ip())
-            .is_none_or(|limits| limits.budget_at(Instant::now()) >= VERIFY_BUDGET_MAX));
-    }
-
     /// A Stream B block that passes every cheap check (floor difficulty, a declared
     /// hash that meets it, a valid miner signature) but whose hash is made up, so
     /// refusing it costs a full Stream B hash.
     /// The Stream B pool is one per process, and a block that finds every permit
     /// taken is dropped unhashed and unpenalized. A test that fills the pool on
     /// purpose and a test that needs its blocks hashed take this lock, so they
-    /// never run at the same time. Run together, the shard test's first 64 blocks
-    /// (its whole verify budget) could all find the pool full, and the forger was
-    /// never banned.
+    /// never run at the same time. Run together, every block of the second test
+    /// could find the pool full and go unhashed.
     static STREAM_B_POOL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn forged_stream_b_block(miner: &crate::pqc::PqAccount, n: u64) -> Block {

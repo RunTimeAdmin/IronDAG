@@ -5,7 +5,6 @@ use crate::mining::MiningManager;
 use crate::network::NetworkManager;
 use crate::pow;
 use crate::rpc::RpcServer;
-use crate::sharding::{AssignmentStrategy, ShardConfig, ShardManager};
 use crate::storage::{Database, StorageConfig};
 use crate::types::{Address, GenesisConfig, DEFAULT_CHAIN_ID};
 use std::collections::HashSet;
@@ -29,12 +28,6 @@ pub struct NodeConfig {
     pub data_dir: String,
     /// Chain ID for network identification and EIP-155
     pub chain_id: u64,
-    /// Enable sharding
-    pub enable_sharding: bool,
-    /// Number of shards (if sharding enabled)
-    pub shard_count: usize,
-    /// Local shard ID for this node (when sharding enabled, defaults to 0)
-    pub local_shard_id: usize,
     /// Enable Verkle tree (stateless mode)
     pub enable_verkle: bool,
     /// Enable mining (set to false for RPC-only mode)
@@ -116,9 +109,6 @@ impl Default for NodeConfig {
             miner_address: Address([1u8; 20]), // Default miner address
             data_dir: "data".to_string(),
             chain_id: DEFAULT_CHAIN_ID, // Changed from 1337 to force MetaMask reset
-            enable_sharding: false,     // Disabled by default
-            shard_count: 10,            // 10 shards if enabled
-            local_shard_id: 0,          // Default to shard 0
             enable_verkle: false,       // Disabled by default
             enable_mining: true,        // Enabled by default
             single_stream: false,       // BraidCore by default; use --single-stream for reduced CPU
@@ -169,8 +159,6 @@ pub struct Node {
     mining_manager: Arc<MiningManager>,
     network_manager: Arc<NetworkManager>,
     rpc_server: Arc<RpcServer>,
-    #[allow(dead_code)]
-    shard_manager: Option<Arc<ShardManager>>,
     metrics: Option<crate::metrics::MetricsHandle>,
     shutdown_signal: Arc<tokio::sync::Notify>,
     ready: Arc<tokio::sync::RwLock<bool>>, // Ready flag for startup sequencing
@@ -205,12 +193,7 @@ impl Node {
         };
 
         // Create metrics collector
-        let shard_count_for_metrics = if config.enable_sharding {
-            config.shard_count
-        } else {
-            0
-        };
-        let metrics = match crate::metrics::create_metrics(shard_count_for_metrics) {
+        let metrics = match crate::metrics::create_metrics() {
             Ok(m) => {
                 info!("Metrics collection enabled");
                 Some(m)
@@ -220,29 +203,6 @@ impl Node {
                 None
             }
         };
-
-        // Create shard manager if enabled (needed before blockchain creation)
-        let shard_manager: Option<Arc<ShardManager>> =
-            if config.enable_sharding && config.shard_count > 0 {
-                let shard_config = ShardConfig {
-                    shard_count: config.shard_count,
-                    enable_cross_shard: true,
-                    assignment_strategy: AssignmentStrategy::ConsistentHashing,
-                    cross_shard_wal_path: None,
-                    ..Default::default()
-                };
-                info!("Sharding enabled with {} shards", config.shard_count);
-                let sm = Arc::new(ShardManager::new(shard_config));
-                sm.clone().start_cross_shard_retry_worker();
-                // Phase 6: Start receipt processing tasks for cross-shard message handling
-                let started = sm.clone().start_receipt_processing().await;
-                if started > 0 {
-                    info!("Started {} cross-shard receipt processing tasks", started);
-                }
-                Some(sm)
-            } else {
-                None
-            };
 
         // Create blockchain with or without storage and Verkle
         let ghostdag_k = config.ghostdag_k;
@@ -318,10 +278,6 @@ impl Node {
             }
         };
 
-        // Set shard manager in blockchain if sharding is enabled
-        // Note: We don't actually need to set it in blockchain for now since
-        // cross-shard transactions are handled at the shard manager level
-
         // Set chain_id from config
         blockchain.set_chain_id(config.chain_id);
 
@@ -336,17 +292,8 @@ impl Node {
 
         let blockchain_arc = Arc::new(RwLock::new(blockchain));
 
-        // Create mining manager (with sharding if enabled)
-        let mut mining_manager = if let Some(ref shard_mgr) = shard_manager {
-            MiningManager::with_sharding(
-                blockchain_arc.clone(),
-                config.miner_address,
-                shard_mgr.clone(),
-                config.local_shard_id,
-            )
-        } else {
-            MiningManager::new(blockchain_arc.clone(), config.miner_address)
-        };
+        // Create mining manager
+        let mut mining_manager = MiningManager::new(blockchain_arc.clone(), config.miner_address);
 
         // Configure mining backend for Stream B
         let backend_config = pow::MiningBackendConfig::from_str(&config.mining_backend);
@@ -407,10 +354,6 @@ impl Node {
         // Channel for peer exchange: when we receive Peers message we send addrs here; task calls connect_peer
         let (peer_connect_tx, mut peer_connect_rx) = mpsc::channel(64);
         network_manager.set_peer_connect_tx(peer_connect_tx);
-        // Set shard manager in network manager if sharding is enabled
-        if let Some(ref shard_mgr) = shard_manager {
-            network_manager.set_shard_manager(shard_mgr.clone());
-        }
 
         let network_manager = Arc::new(network_manager);
         let nm_for_peer = network_manager.clone();
@@ -425,14 +368,6 @@ impl Node {
         // Start periodic peer exchange task (every 5 minutes)
         network_manager.start_periodic_peer_exchange();
         info!("Started periodic peer exchange task (5 min interval)");
-
-        // Start shard sync task for catch-up protocol (if sharding enabled)
-        if let Some(ref shard_mgr) = shard_manager {
-            shard_mgr
-                .clone()
-                .start_shard_sync_task(network_manager.clone());
-            info!("Started shard sync catch-up task");
-        }
 
         // CRITICAL: Set network manager in mining manager for block broadcasting
         // This enables block propagation when blocks are mined
@@ -452,30 +387,14 @@ impl Node {
         ));
         info!("Forensic analyzer initialized");
 
-        // Create RPC server (with sharding if enabled)
-        // Use without_auth variants when rpc_no_auth is enabled (dev only)
+        // Create RPC server
+        // Use the without_auth variant when rpc_no_auth is enabled (dev only)
         let mut rpc_server: RpcServer = if config.rpc_no_auth {
             warn!("RPC authentication disabled. Do not use in production.");
-            if let Some(ref shard_mgr) = shard_manager {
-                RpcServer::without_auth_with_chain_id_and_sharding(
-                    blockchain_arc.clone(),
-                    config.chain_id,
-                    shard_mgr.clone(),
-                )
-            } else {
-                RpcServer::without_auth_with_chain_id(blockchain_arc.clone(), config.chain_id)
-            }
+            RpcServer::without_auth_with_chain_id(blockchain_arc.clone(), config.chain_id)
         } else {
             // Default: auth enabled (auto-generates API key)
-            if let Some(ref shard_mgr) = shard_manager {
-                RpcServer::with_chain_id_and_sharding(
-                    blockchain_arc.clone(),
-                    config.chain_id,
-                    shard_mgr.clone(),
-                )
-            } else {
-                RpcServer::new_with_chain_id(blockchain_arc.clone(), config.chain_id)
-            }
+            RpcServer::new_with_chain_id(blockchain_arc.clone(), config.chain_id)
         };
 
         // Apply static API key if configured (overrides auto-generated key, survives restarts)
@@ -539,7 +458,6 @@ impl Node {
             mining_manager,
             network_manager,
             rpc_server,
-            shard_manager,
             metrics,
             shutdown_signal: Arc::new(tokio::sync::Notify::new()),
             ready,

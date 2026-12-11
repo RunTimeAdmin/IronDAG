@@ -16,7 +16,7 @@
 //!   `RpcServer` struct with all its state fields.
 //!
 //! - **Server Construction** (lines 460-860): Factory methods for creating RPC server instances
-//!   with various configurations (with/without auth, sharding, rate limiting, etc.).
+//!   with various configurations (with/without auth, rate limiting, etc.).
 //!
 //! - **Request Handling Infrastructure** (lines 860-1100): Batch handling, timeouts, health
 //!   status, and the main request router.
@@ -25,7 +25,7 @@
 //!   eth_sendRawTransaction, etc. These provide Metamask/web3 compatibility.
 //!
 //! - **IronDAG Extension Methods** (lines 2400-8800): irondag_* methods for blockchain-specific
-//!   features: sharding, snapshots, mining, etc.
+//!   features: snapshots, mining, etc.
 //!
 //! - **Helper Functions** (parse_address, block_to_json, etc.): Utilities for parameter
 //!   extraction and response formatting.
@@ -478,7 +478,6 @@ pub struct RpcServer {
     per_ip_rate_limiter: Option<Arc<rate_limit::PerIpRateLimiter>>,
     /// Per-IP rate limiter specifically for transaction submission (100 tx/min per IP)
     tx_submission_rate_limiter: Option<Arc<rate_limit::PerIpRateLimiter>>,
-    shard_manager: Option<Arc<crate::sharding::ShardManager>>,
     metrics: Option<crate::metrics::MetricsHandle>,
     /// Security scorer for risk analysis
     security_scorer: Option<Arc<tokio::sync::RwLock<crate::security::RiskScorer>>>,
@@ -580,7 +579,6 @@ impl RpcServer {
             rate_limiter: None,
             per_ip_rate_limiter: None,
             tx_submission_rate_limiter: None,
-            shard_manager: None,
             metrics: None,
             security_scorer: None,
             mining_manager: None,
@@ -669,7 +667,6 @@ impl RpcServer {
             ))),
             per_ip_rate_limiter: None,
             tx_submission_rate_limiter: None,
-            shard_manager: None,
             metrics: None,
             security_scorer: None,
             mining_manager: None,
@@ -700,170 +697,6 @@ impl RpcServer {
         api_key: String,
     ) -> Self {
         let mut server = Self::with_rate_limit(blockchain, max_tokens, tokens_per_second);
-        server.api_key_hash = Some(hash_api_key(&api_key));
-        server
-    }
-
-    /// Create RPC server with sharding
-    pub fn with_sharding(
-        blockchain: Arc<RwLock<Blockchain>>,
-        shard_manager: Arc<crate::sharding::ShardManager>,
-    ) -> Self {
-        Self::with_chain_id_and_sharding(blockchain, DEFAULT_CHAIN_ID, shard_manager)
-    }
-
-    /// Create RPC server with chain ID and sharding
-    pub fn with_chain_id_and_sharding(
-        blockchain: Arc<RwLock<Blockchain>>,
-        chain_id: u64,
-        shard_manager: Arc<crate::sharding::ShardManager>,
-    ) -> Self {
-        // Get direct reference to blockchain's cached block number BEFORE moving blockchain
-        let (blockchain_cached_block_number, accounts_cache) = {
-            let bc = match blockchain.try_read() {
-                Ok(guard) => guard,
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to acquire blockchain lock during RPC server initialization: {}",
-                        e
-                    );
-                    panic!(
-                        "Failed to acquire blockchain lock during RPC server initialization: {}",
-                        e
-                    );
-                }
-            };
-            (bc.get_cached_block_number_arc(), bc.accounts_arc())
-        };
-
-        Self {
-            blockchain,
-            network_manager: None,
-            rate_limiter: None,
-            per_ip_rate_limiter: None,
-            tx_submission_rate_limiter: None,
-            shard_manager: Some(shard_manager),
-            metrics: None,
-            security_scorer: None,
-            mining_manager: None,
-            forensic_analyzer: None,
-            policy_manager: None,
-            security_hardening: None,
-            api_key_hash: None,
-            allow_unsigned_eth_send: false,
-            chain_id,
-            snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
-            miner_address: Address::zero(),
-            response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            _last_block_number: Arc::new(AtomicU64::new(0)),
-            cache_ttl_ms: 100, // 100ms cache TTL (very short for blockchain data)
-            blockchain_cached_block_number,
-            accounts_cache,
-            rpc_requests_total: Arc::new(AtomicU64::new(0)),
-            rpc_errors_total: Arc::new(AtomicU64::new(0)),
-            trace_id_counter: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    /// Create RPC server with chain ID and sharding WITHOUT authentication (for local development only).
-    /// WARNING: This disables all API key checks. Do not use in production.
-    pub fn without_auth_with_chain_id_and_sharding(
-        blockchain: Arc<RwLock<Blockchain>>,
-        chain_id: u64,
-        shard_manager: Arc<crate::sharding::ShardManager>,
-    ) -> Self {
-        // Just delegate to with_chain_id_and_sharding since it doesn't set auth by default
-        Self::with_chain_id_and_sharding(blockchain, chain_id, shard_manager)
-    }
-
-    /// Create RPC server with both rate limiting and sharding
-    pub fn with_rate_limit_and_sharding(
-        blockchain: Arc<RwLock<Blockchain>>,
-        max_tokens: u32,
-        tokens_per_second: f64,
-        shard_manager: Arc<crate::sharding::ShardManager>,
-    ) -> Self {
-        Self::with_chain_id_rate_limit_and_sharding(
-            blockchain,
-            0x4D534857,
-            max_tokens,
-            tokens_per_second,
-            shard_manager,
-        )
-    }
-
-    /// Create RPC server with chain ID, rate limiting, and sharding
-    pub fn with_chain_id_rate_limit_and_sharding(
-        blockchain: Arc<RwLock<Blockchain>>,
-        chain_id: u64,
-        max_tokens: u32,
-        tokens_per_second: f64,
-        shard_manager: Arc<crate::sharding::ShardManager>,
-    ) -> Self {
-        // Get direct reference to blockchain's cached block number BEFORE moving blockchain
-        let (blockchain_cached_block_number, accounts_cache) = {
-            let bc = match blockchain.try_read() {
-                Ok(guard) => guard,
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to acquire blockchain lock during RPC server initialization: {}",
-                        e
-                    );
-                    panic!(
-                        "Failed to acquire blockchain lock during RPC server initialization: {}",
-                        e
-                    );
-                }
-            };
-            (bc.get_cached_block_number_arc(), bc.accounts_arc())
-        };
-
-        Self {
-            blockchain,
-            network_manager: None,
-            rate_limiter: Some(Arc::new(rate_limit::RateLimiter::new(
-                max_tokens,
-                tokens_per_second,
-            ))),
-            per_ip_rate_limiter: None,
-            tx_submission_rate_limiter: None,
-            shard_manager: Some(shard_manager),
-            metrics: None,
-            security_scorer: None,
-            mining_manager: None,
-            forensic_analyzer: None,
-            policy_manager: None,
-            security_hardening: None,
-            api_key_hash: None,
-            allow_unsigned_eth_send: false,
-            chain_id,
-            snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
-            miner_address: Address::zero(),
-            response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            _last_block_number: Arc::new(AtomicU64::new(0)),
-            cache_ttl_ms: 100, // 100ms cache TTL (very short for blockchain data)
-            blockchain_cached_block_number,
-            accounts_cache,
-            rpc_requests_total: Arc::new(AtomicU64::new(0)),
-            rpc_errors_total: Arc::new(AtomicU64::new(0)),
-            trace_id_counter: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    /// Create RPC server with rate limiting, sharding, and authentication
-    pub fn with_rate_limit_sharding_and_auth(
-        blockchain: Arc<RwLock<Blockchain>>,
-        max_tokens: u32,
-        tokens_per_second: f64,
-        shard_manager: Arc<crate::sharding::ShardManager>,
-        api_key: String,
-    ) -> Self {
-        let mut server = Self::with_rate_limit_and_sharding(
-            blockchain,
-            max_tokens,
-            tokens_per_second,
-            shard_manager,
-        );
         server.api_key_hash = Some(hash_api_key(&api_key));
         server
     }
@@ -1437,10 +1270,6 @@ impl RpcServer {
             "eth_call" => self.eth_call(request.params).await,
             "eth_getStorageAt" => self.eth_get_storage_at(request.params).await,
             "eth_getTransactionReceipt" => self.eth_get_transaction_receipt(request.params).await,
-            "irondag_getShardStats" => self.irondag_get_shard_stats(request.params).await,
-            "irondag_getShardForAddress" => {
-                self.irondag_get_shard_for_address(request.params).await
-            }
             "irondag_getRiskScore" => self.irondag_get_risk_score(request.params).await,
             "irondag_getRiskLabels" => self.irondag_get_risk_labels(request.params).await,
             "irondag_getTransactionRisk" => self.irondag_get_transaction_risk(request.params).await,
@@ -1454,19 +1283,6 @@ impl RpcServer {
                 message: "State proof verification is not available".to_string(),
                 data: None,
             }),
-            "irondag_getCrossShardTransaction" => {
-                self.irondag_get_cross_shard_transaction(request.params)
-                    .await
-            }
-            "irondag_getCrossShardTransactions" => {
-                self.irondag_get_cross_shard_transactions(request.params)
-                    .await
-            }
-            "irondag_getShardBlock" => self.irondag_get_shard_block(request.params).await,
-            "irondag_getShardTransactions" => {
-                self.irondag_get_shard_transactions(request.params).await
-            }
-            "irondag_getShardBalance" => self.irondag_get_shard_balance(request.params).await,
             "irondag_getOrderingPolicy" => self.irondag_get_ordering_policy().await,
             "irondag_setOrderingPolicy" => self.irondag_set_ordering_policy(request.params).await,
             "irondag_getMevMetrics" => self.irondag_get_mev_metrics(request.params).await,
@@ -1698,16 +1514,7 @@ impl RpcServer {
         let blockchain = self.acquire_blockchain_read().await?;
 
         if let Some((block, tx, _idx)) = blockchain.get_transaction_by_hash(&hash) {
-            let shard_info = if let Some(shard_manager) = &self.shard_manager {
-                shard_manager.get_transaction_shards(&tx).await
-            } else {
-                None
-            };
-            return Ok(tx_to_json_with_shard(
-                &tx,
-                block.header.block_number,
-                shard_info,
-            ));
+            return Ok(tx_to_json(&tx, block.header.block_number));
         }
 
         Ok(Value::Null)
@@ -2343,7 +2150,6 @@ impl RpcServer {
     // These methods provide blockchain-specific functionality beyond the
     // standard Ethereum JSON-RPC API. They include:
     // - DAG/TPS statistics and monitoring
-    // - Sharding operations
     // - Mining control
     // - Snapshot management
     // =========================================================================
@@ -2475,10 +2281,9 @@ impl RpcServer {
         let filtered = blockchain.latest_stream_blocks(stream, count);
         drop(blockchain);
 
-        // Convert to JSON using the existing block_to_json_with_shard function
         let blocks_json: Vec<Value> = filtered
             .iter()
-            .map(|b| block_to_json_with_shard(Some(b.clone()), None))
+            .map(|b| block_to_json(Some(b.clone())))
             .collect();
 
         Ok(Value::Array(blocks_json))
@@ -3085,66 +2890,6 @@ impl RpcServer {
             }))
         } else {
             Ok(Value::Null)
-        }
-    }
-
-    /// irondag_getShardStats - Get statistics for all shards
-    async fn irondag_get_shard_stats(&self, _params: Option<Value>) -> Result<Value, JsonRpcError> {
-        if let Some(shard_manager) = &self.shard_manager {
-            let stats = shard_manager.get_all_shard_stats().await;
-            let shards_json: Vec<Value> = stats
-                .iter()
-                .map(|s| {
-                    serde_json::json!({
-                        "shard_id": s.shard_id,
-                        "block_count": s.block_count,
-                        "transaction_pool_size": s.transaction_pool_size,
-                        "cross_shard_outgoing": s.cross_shard_outgoing,
-                        "cross_shard_incoming": s.cross_shard_incoming,
-                    })
-                })
-                .collect();
-
-            Ok(serde_json::json!({
-                "shard_count": stats.len(),
-                "shards": shards_json
-            }))
-        } else {
-            Ok(serde_json::json!({
-                "shard_count": 0,
-                "shards": []
-            }))
-        }
-    }
-
-    /// irondag_getShardForAddress - Get shard ID for an address
-    async fn irondag_get_shard_for_address(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let address_str = params
-            .as_array()
-            .and_then(|arr| arr.get(0))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid address parameter".to_string(),
-                data: None,
-            })?;
-
-        let address = parse_address(address_str)?;
-
-        if let Some(shard_manager) = &self.shard_manager {
-            let shard_id = shard_manager.get_shard_for_address(&address);
-            Ok(Value::String(format!("0x{:x}", shard_id)))
-        } else {
-            Ok(Value::String("0x0".to_string()))
         }
     }
 
@@ -3942,281 +3687,6 @@ impl RpcServer {
             }
         }
         Ok(Value::Null)
-    }
-
-    /// irondag_getCrossShardTransaction - Get cross-shard transaction details
-    async fn irondag_get_cross_shard_transaction(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let hash_str = params
-            .as_array()
-            .and_then(|arr| arr.get(0))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid transaction hash parameter".to_string(),
-                data: None,
-            })?;
-
-        let tx_hash = parse_hash(hash_str)?;
-
-        if let Some(shard_manager) = &self.shard_manager {
-            if let Some(cross_tx) = shard_manager.get_cross_shard_transaction(tx_hash).await {
-                Ok(serde_json::json!({
-                    "transaction_hash": format!("0x{}", hex::encode(tx_hash)),
-                    "source_shard": cross_tx.source_shard,
-                    "target_shard": cross_tx.target_shard,
-                    "status": format!("{:?}", cross_tx.status),
-                    "from": format!("0x{}", hex::encode(cross_tx.tx.from)),
-                    "to": format!("0x{}", hex::encode(cross_tx.tx.to)),
-                    "value": format!("0x{:x}", cross_tx.tx.value),
-                    "is_cross_shard": true,
-                }))
-            } else {
-                // Not a cross-shard transaction
-                Ok(serde_json::json!({
-                    "transaction_hash": format!("0x{}", hex::encode(tx_hash)),
-                    "is_cross_shard": false,
-                }))
-            }
-        } else {
-            Ok(serde_json::json!({
-                "transaction_hash": format!("0x{}", hex::encode(tx_hash)),
-                "is_cross_shard": false,
-                "sharding_disabled": true,
-            }))
-        }
-    }
-
-    /// irondag_getCrossShardTransactions - Get all cross-shard transactions (with optional filters)
-    async fn irondag_get_cross_shard_transactions(
-        &self,
-        _params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        if let Some(shard_manager) = &self.shard_manager {
-            let cross_txs = shard_manager.get_all_cross_shard_transactions().await;
-            let mut results = Vec::new();
-
-            for cross_tx in cross_txs {
-                results.push(serde_json::json!({
-                    "transaction_hash": format!("0x{}", hex::encode(cross_tx.id)),
-                    "source_shard": cross_tx.source_shard,
-                    "target_shard": cross_tx.target_shard,
-                    "status": format!("{:?}", cross_tx.status),
-                    "from": format!("0x{}", hex::encode(cross_tx.tx.from)),
-                    "to": format!("0x{}", hex::encode(cross_tx.tx.to)),
-                    "value": format!("0x{:x}", cross_tx.tx.value),
-                }));
-            }
-
-            Ok(serde_json::json!({
-                "count": results.len(),
-                "transactions": results,
-            }))
-        } else {
-            Ok(serde_json::json!({
-                "count": 0,
-                "transactions": [],
-                "sharding_disabled": true,
-            }))
-        }
-    }
-
-    /// irondag_getShardBlock - Get block from a specific shard
-    async fn irondag_get_shard_block(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let params_array = params.as_array().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params format".to_string(),
-            data: None,
-        })?;
-
-        let shard_id_str = params_array
-            .get(0)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid shard_id parameter".to_string(),
-                data: None,
-            })?;
-
-        let shard_id = parse_hex_number(shard_id_str)? as usize;
-
-        let block_number_str = params_array
-            .get(1)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid block_number parameter".to_string(),
-                data: None,
-            })?;
-
-        let block_number = parse_hex_number(block_number_str)?;
-
-        if let Some(shard_manager) = &self.shard_manager {
-            if let Some(shard) = shard_manager.get_shard(shard_id) {
-                let shard_guard = shard.read().await;
-                let blockchain = shard_guard.blockchain.read().await;
-
-                if let Some(block) = blockchain.get_block_by_number(block_number) {
-                    Ok(serde_json::json!({
-                        "shard_id": shard_id,
-                        "block": block_to_json(Some(block)),
-                    }))
-                } else {
-                    Err(JsonRpcError {
-                        code: -32602,
-                        message: "Block not found in shard".to_string(),
-                        data: None,
-                    })
-                }
-            } else {
-                Err(JsonRpcError {
-                    code: -32602,
-                    message: format!("Invalid shard_id: {}", shard_id),
-                    data: None,
-                })
-            }
-        } else {
-            Err(JsonRpcError {
-                code: -32603,
-                message: "Sharding not enabled".to_string(),
-                data: None,
-            })
-        }
-    }
-
-    /// irondag_getShardTransactions - Get transactions from a specific shard's pool
-    async fn irondag_get_shard_transactions(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let params_array = params.as_array().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params format".to_string(),
-            data: None,
-        })?;
-
-        let shard_id_str = params_array
-            .get(0)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid shard_id parameter".to_string(),
-                data: None,
-            })?;
-
-        let shard_id = parse_hex_number(shard_id_str)? as usize;
-
-        let limit = params_array.get(1).and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-
-        if let Some(shard_manager) = &self.shard_manager {
-            let transactions = shard_manager.get_shard_transactions(shard_id, limit).await;
-
-            let txs_json: Vec<Value> = transactions
-                .iter()
-                .map(|tx| {
-                    tx_to_json(tx, 0) // Block number not available for pool transactions
-                })
-                .collect();
-
-            Ok(serde_json::json!({
-                "shard_id": shard_id,
-                "count": transactions.len(),
-                "transactions": txs_json,
-            }))
-        } else {
-            Err(JsonRpcError {
-                code: -32603,
-                message: "Sharding not enabled".to_string(),
-                data: None,
-            })
-        }
-    }
-
-    /// irondag_getShardBalance - Get balance for an address in a specific shard
-    async fn irondag_get_shard_balance(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let params_array = params.as_array().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params format".to_string(),
-            data: None,
-        })?;
-
-        let shard_id_str = params_array
-            .get(0)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid shard_id parameter".to_string(),
-                data: None,
-            })?;
-
-        let shard_id = parse_hex_number(shard_id_str)? as usize;
-
-        let address_str = params_array
-            .get(1)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid address parameter".to_string(),
-                data: None,
-            })?;
-
-        let address = parse_address(address_str)?;
-
-        if let Some(shard_manager) = &self.shard_manager {
-            if let Some(shard) = shard_manager.get_shard(shard_id) {
-                let shard_guard = shard.read().await;
-                let blockchain = shard_guard.blockchain.read().await;
-
-                let balance = blockchain.get_balance(address);
-
-                Ok(serde_json::json!({
-                    "shard_id": shard_id,
-                    "address": format!("0x{}", hex::encode(address)),
-                    "balance": format!("0x{:x}", balance),
-                }))
-            } else {
-                Err(JsonRpcError {
-                    code: -32602,
-                    message: format!("Invalid shard_id: {}", shard_id),
-                    data: None,
-                })
-            }
-        } else {
-            Err(JsonRpcError {
-                code: -32603,
-                message: "Sharding not enabled".to_string(),
-                data: None,
-            })
-        }
     }
 
     /// irondag_getOrderingPolicy - Get current transaction ordering policy
@@ -5687,13 +5157,8 @@ fn read_storage_slot0(executor: &crate::evm::EvmTransactionExecutor, address: Ad
     storage_value
 }
 
-/// Convert block to JSON (with optional shard information)
+/// Convert block to JSON
 fn block_to_json(block: Option<Block>) -> Value {
-    block_to_json_with_shard(block, None)
-}
-
-/// Convert block to JSON with shard information
-fn block_to_json_with_shard(block: Option<Block>, shard_id: Option<usize>) -> Value {
     match block {
         Some(b) => {
             // Map stream type to string
@@ -5792,11 +5257,6 @@ fn block_to_json_with_shard(block: Option<Block>, shard_id: Option<usize>) -> Va
                 "transactionCount": b.transactions.len(),
             });
 
-            // Add shard information if available
-            if let Some(shard) = shard_id {
-                json["shardId"] = Value::Number(shard.into());
-            }
-
             json
         }
         None => Value::Null,
@@ -5822,17 +5282,8 @@ fn compute_transactions_root(transactions: &[Transaction]) -> String {
     format!("0x{}", hex::encode(result))
 }
 
-/// Convert transaction to JSON (with optional shard information)
+/// Convert transaction to JSON
 fn tx_to_json(tx: &Transaction, block_number: u64) -> Value {
-    tx_to_json_with_shard(tx, block_number, None)
-}
-
-/// Convert transaction to JSON with shard information
-fn tx_to_json_with_shard(
-    tx: &Transaction,
-    block_number: u64,
-    shard_info: Option<(usize, usize)>,
-) -> Value {
     let mut json = serde_json::json!({
         "hash": format!("0x{}", hex::encode(tx.hash)),
         "from": format!("0x{}", hex::encode(tx.from)),
@@ -5844,13 +5295,6 @@ fn tx_to_json_with_shard(
         "blockNumber": format!("0x{:x}", block_number),
         "input": format!("0x{}", hex::encode(&tx.data)),
     });
-
-    // Add shard information if available
-    if let Some((from_shard, to_shard)) = shard_info {
-        json["fromShard"] = Value::Number(from_shard.into());
-        json["toShard"] = Value::Number(to_shard.into());
-        json["isCrossShard"] = Value::Bool(from_shard != to_shard);
-    }
 
     // Add time-lock information if available
     if let Some(execute_at_block) = tx.execute_at_block {

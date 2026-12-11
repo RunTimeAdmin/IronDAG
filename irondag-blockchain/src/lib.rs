@@ -1,6 +1,6 @@
 //! IronDAG Blockchain
 //!
-//! High-performance sharded blockchain with BraidCore mining architecture
+//! High-performance blockchain with BraidCore mining architecture
 //! and GhostDAG consensus.
 //!
 //! Copyright (c) 2024-2025 IronDAG Contributors
@@ -51,7 +51,6 @@ pub mod pqc;
 pub mod quic_transport;
 pub mod rpc;
 pub mod security;
-pub mod sharding;
 pub mod storage;
 pub mod types;
 pub mod verkle;

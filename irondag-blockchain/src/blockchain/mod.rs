@@ -4181,18 +4181,6 @@ impl Blockchain {
         std::array::from_fn(|slot| blocks_data.by_stream[slot].len() as u64)
     }
 
-    /// Up to `count` blocks numbered `from_block` or higher, lowest number first
-    /// (ties in the order they were added). Reads only the blocks it returns.
-    pub fn blocks_from_number(&self, from_block: u64, count: usize) -> Vec<Block> {
-        let blocks_data = self.blocks_read();
-        blocks_data
-            .by_number
-            .range((from_block, 0)..)
-            .take(count)
-            .map(|&(_, idx)| blocks_data.blocks[idx].clone())
-            .collect()
-    }
-
     /// Up to `count` blocks of a stream, highest block number first (ties in the
     /// order they were added).
     pub fn latest_stream_blocks(&self, stream: StreamType, count: usize) -> Vec<Block> {

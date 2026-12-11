@@ -19,7 +19,6 @@ use crate::blockchain::{
 };
 use crate::consensus::GhostDAG;
 use crate::pow;
-use crate::sharding::ShardManager;
 use crate::types::{Address, Hash, StreamType};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -416,27 +415,19 @@ fn split_for_template(
 }
 
 /// Give the transactions of a block that was not added back to where the stream
-/// loops draw from: the shard manager when sharding is on, otherwise the pool of the
-/// stream that drew them. No stream loop reads the legacy tx_pool, so transactions
+/// loops draw from: the pool of the stream that drew them. No stream loop reads the legacy tx_pool, so transactions
 /// put there are never mined.
 async fn return_to_pool<'a>(
     txs: impl Iterator<Item = &'a Transaction>,
     stream_type: StreamType,
-    shard_manager: &Option<Arc<ShardManager>>,
     stream_pools: &StreamPools,
     pool_tx_hashes: &RwLock<HashSet<Hash>>,
 ) {
     for tx in txs {
-        if let Some(sm) = shard_manager {
-            if let Err(err) = sm.add_transaction(tx.clone()).await {
-                debug!("Failed to return tx to shard: {:?}", err);
-            }
-        } else {
-            pool_tx_hashes.write().await.insert(tx.hash);
-            stream_pools
-                .push(stream_type, PooledTransaction::new(tx.clone()))
-                .await;
-        }
+        pool_tx_hashes.write().await.insert(tx.hash);
+        stream_pools
+            .push(stream_type, PooledTransaction::new(tx.clone()))
+            .await;
     }
 }
 
@@ -627,8 +618,6 @@ pub struct MiningManager {
     mining_generation: Arc<AtomicU64>,
     // Mining loops (stream and pruning tasks) running now.
     mining_tasks: Arc<AtomicUsize>,
-    shard_manager: Option<Arc<ShardManager>>, // Optional shard manager
-    local_shard_id: Option<usize>, // Shard ID this node is assigned to (when sharding enabled)
     fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>, // Fairness metrics
     ordering_policy: Arc<RwLock<ordering::OrderingPolicy>>, // Transaction ordering policy
     ordering_context: Arc<RwLock<ordering::OrderingContext>>, // Ordering context
@@ -744,7 +733,6 @@ impl MiningManager {
                 metrics_processor,
                 network_processor,
                 parent_coordinator_processor,
-                None, // No shard manager
                 in_flight_txs_processor,
                 pool_tx_hashes_processor,
                 future_txs_processor,
@@ -771,8 +759,6 @@ impl MiningManager {
             is_mining: Arc::new(RwLock::new(false)),
             mining_generation: Arc::new(AtomicU64::new(0)),
             mining_tasks: Arc::new(AtomicUsize::new(0)),
-            shard_manager: None,
-            local_shard_id: None, // No sharding
             fairness_analyzer: Arc::new(
                 tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()),
             ),
@@ -809,8 +795,6 @@ impl MiningManager {
         }
     }
 
-    // TODO: QUA-003 — Extract shared initialization logic from new() and with_sharding()
-
     /// Set the Dilithium3 keypair for post-quantum block header signing
     /// When set, all blocks mined by this node will include a Dilithium3 signature
     pub fn set_dilithium_keypair(&mut self, keypair: crate::pqc::PqAccount) {
@@ -820,143 +804,6 @@ impl MiningManager {
     /// Generate and set a new Dilithium3 keypair for block signing
     pub fn generate_dilithium_keypair(&mut self) {
         self.dilithium_keypair = Some(crate::pqc::PqAccount::new_dilithium3());
-    }
-
-    /// Create mining manager with sharding
-    pub fn with_sharding(
-        blockchain: Arc<RwLock<Blockchain>>,
-        miner_address: Address,
-        shard_manager: Arc<ShardManager>,
-        local_shard_id: usize,
-    ) -> Self {
-        // Create channel for block submissions
-        let (block_sender, block_receiver) = mpsc::unbounded_channel();
-
-        // Start block processor task
-        let blockchain_processor = blockchain.clone();
-        let fairness_analyzer_processor =
-            Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
-        let metrics_processor = None::<crate::metrics::MetricsHandle>;
-        let tx_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let tx_pool_size = Arc::new(AtomicUsize::new(0));
-
-        // Initialize per-stream transaction pools (Task 50)
-        // QUA-004: Changed from SegQueue to RwLock<Vec> for non-destructive iteration
-        let stream_a_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let stream_b_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let stream_c_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let stream_a_pool_size = Arc::new(AtomicUsize::new(0));
-        let stream_b_pool_size = Arc::new(AtomicUsize::new(0));
-        let stream_c_pool_size = Arc::new(AtomicUsize::new(0));
-        let tx_distribution_counter = Arc::new(AtomicU64::new(0));
-
-        // SEC-015: Initialize in-flight transaction set for inter-stream deduplication
-        let in_flight_txs = Arc::new(RwLock::new(HashSet::<Hash>::new()));
-
-        // QUA-003: Initialize pool membership set for pool-level deduplication
-        let pool_tx_hashes = Arc::new(RwLock::new(HashSet::<Hash>::new()));
-
-        // QUA-009: Initialize future-nonce transaction queue
-        let future_txs = Arc::new(RwLock::new(HashMap::<
-            Address,
-            BTreeMap<u64, PooledTransaction>,
-        >::new()));
-
-        let parent_coordinator = Arc::new(ParentHashCoordinator::new());
-        let parent_coordinator_processor = parent_coordinator.clone();
-
-        // Create network Arc (initially None, set later via set_network())
-        let network = Arc::new(RwLock::new(None));
-        let network_processor = network.clone();
-        let shard_manager_processor = Some(shard_manager.clone());
-
-        // SEC-015: Clone in_flight_txs for process_blocks
-        let in_flight_txs_processor = in_flight_txs.clone();
-
-        // QUA-003: Clone pool_tx_hashes for process_blocks
-        let pool_tx_hashes_processor = pool_tx_hashes.clone();
-
-        // QUA-009: Clone future_txs for process_blocks
-        let future_txs_processor = future_txs.clone();
-
-        // Stream pools for process_blocks: where returned and promoted transactions go
-        let stream_pools_processor = StreamPools {
-            a: (stream_a_pool.clone(), stream_a_pool_size.clone()),
-            b: (stream_b_pool.clone(), stream_b_pool_size.clone()),
-            c: (stream_c_pool.clone(), stream_c_pool_size.clone()),
-        };
-
-        tokio::spawn(async move {
-            process_blocks(
-                block_receiver,
-                blockchain_processor,
-                fairness_analyzer_processor,
-                metrics_processor,
-                network_processor,
-                parent_coordinator_processor,
-                shard_manager_processor,
-                in_flight_txs_processor,
-                pool_tx_hashes_processor,
-                future_txs_processor,
-                stream_pools_processor,
-            )
-            .await;
-        });
-
-        Self {
-            blockchain,
-            tx_pool,
-            tx_pool_size,
-            stream_a_pool,
-            stream_b_pool,
-            stream_c_pool,
-            stream_a_pool_size,
-            stream_b_pool_size,
-            stream_c_pool_size,
-            tx_distribution_counter,
-            single_stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            mining_streams: Arc::new(std::sync::atomic::AtomicU8::new(0b11)),
-            parent_coordinator,
-            miner_address,
-            is_mining: Arc::new(RwLock::new(false)),
-            mining_generation: Arc::new(AtomicU64::new(0)),
-            mining_tasks: Arc::new(AtomicUsize::new(0)),
-            shard_manager: Some(shard_manager),
-            local_shard_id: Some(local_shard_id),
-            fairness_analyzer: Arc::new(
-                tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()),
-            ),
-            ordering_policy: Arc::new(RwLock::new(ordering::OrderingPolicy::default())),
-            ordering_context: Arc::new(RwLock::new(ordering::OrderingContext::new())),
-            last_update_time: AtomicU64::new(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-            ),
-            metrics: None,
-            block_sender,
-            network, // Use the SAME Arc that was passed to spawned task
-            mining_backend: Arc::new(pow::CpuBackend::new()), // Default to CPU backend
-            prune_interval_secs: 60, // Default: prune every 60 seconds
-            keep_red_blocks: false, // Default: prune red blocks
-            prune_batch_size: 200, // Default: 200 blocks per batch
-            ghostdag: None, // GhostDAG set via set_ghostdag() after construction
-            // BPR-004: Initialize shutdown token
-            shutdown_token: Arc::new(AtomicBool::new(false)),
-            // SYNC-001: Initialize syncing flag (not syncing by default)
-            syncing: Arc::new(SyncPause::default()),
-            // SEC-015: Initialize in-flight transaction set
-            in_flight_txs,
-            // QUA-003: Initialize pool membership set
-            pool_tx_hashes,
-            // QUA-009: Initialize future-nonce transaction queue
-            future_txs,
-            // Dilithium3 keypair for PQ block signing
-            // ML-DSA-65 key for block signing. Always present: consensus rejects
-            // unsigned blocks.
-            dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),
-        }
     }
 
     /// Set network manager for block broadcasting
@@ -1021,8 +868,6 @@ impl MiningManager {
             is_mining: self.is_mining.clone(),
             mining_generation: self.mining_generation.clone(),
             mining_tasks: self.mining_tasks.clone(),
-            shard_manager: self.shard_manager.clone(),
-            local_shard_id: self.local_shard_id,
             fairness_analyzer: self.fairness_analyzer.clone(),
             ordering_policy: self.ordering_policy.clone(),
             ordering_context: self.ordering_context.clone(),
@@ -1115,7 +960,6 @@ impl MiningManager {
         return_to_pool(
             txs.iter(),
             stream_type,
-            &self.shard_manager,
             &pools,
             &self.pool_tx_hashes,
         )
@@ -1383,15 +1227,7 @@ impl MiningManager {
                 // (it will be re-added by add_to_pool_inner via dedup check)
                 self.pool_tx_hashes.write().await.remove(&pooled_tx.tx.hash);
 
-                // Phase 6 Gap 5: Route promoted transactions to shard_manager when sharding is enabled
-                if let Some(shard_manager) = &self.shard_manager {
-                    // Ignore error on promotion - just log and continue
-                    if let Err(e) = shard_manager.add_transaction(pooled_tx.tx.clone()).await {
-                        debug!("Failed to add promoted tx to shard: {:?}", e);
-                    }
-                } else {
-                    self.add_to_pool_inner(pooled_tx).await;
-                }
+                self.add_to_pool_inner(pooled_tx).await;
                 promoted += 1;
                 next_nonce += 1;
             }
@@ -1503,14 +1339,8 @@ impl MiningManager {
 
         if tx.nonce == expected_nonce {
             // Ready to execute - add to pool and promote any unblocked future txs
-            // Phase 6 Gap 5: Route transactions to shard_manager when sharding is enabled
-            if let Some(shard_manager) = &self.shard_manager {
-                // Route to the appropriate shard based on sender address
-                shard_manager.add_transaction(tx.clone()).await?;
-            } else {
-                self.add_to_pool_inner(PooledTransaction::new(tx.clone()))
-                    .await;
-            }
+            self.add_to_pool_inner(PooledTransaction::new(tx.clone()))
+                .await;
             // Check if any future txs are now unblocked
             self.promote_future_txs(sender).await;
             return Ok(());
@@ -1975,46 +1805,8 @@ impl MiningManager {
 
             // eprintln!("🔄 Stream Loop iteration");
 
-            // Extract transactions from shard manager (when sharding) or tx_pool (fallback)
-            let mut txs = if let (Some(shard_manager), Some(local_shard_id)) =
-                (&self.shard_manager, self.local_shard_id)
-            {
-                // Task #215: Pull from shard-assigned pools when sharding is enabled
-                let shard_txs = shard_manager
-                    .get_shard_transactions(local_shard_id, STREAM_A_MAX_TXS)
-                    .await;
-
-                if shard_txs.is_empty() {
-                    // No transactions available, wait and retry
-                    sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-
-                // Remove transactions from the local shard
-                let _ = shard_manager
-                    .remove_shard_transactions(local_shard_id, shard_txs.len())
-                    .await;
-
-                let mut txs: Vec<Transaction> =
-                    shard_txs.into_iter().take(STREAM_A_MAX_TXS).collect();
-
-                // Apply ordering policy
-                let policy = *self.ordering_policy.read().await;
-                // PER-003: Update atomic timestamp without lock
-                self.last_update_time.store(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64,
-                    Ordering::Relaxed,
-                );
-                let mut context = self.ordering_context.write().await;
-                txs = ordering::order_transactions(txs, policy, &mut context);
-                drop(context);
-
-                txs
-            } else {
-                // Task 50: Pop transactions from Stream A's dedicated pool (no sharding)
+            let mut txs = {
+                // Task 50: Pop transactions from Stream A's dedicated pool
                 // ERR-005: Check TTL at dequeue time
                 // QUA-004: Use write lock to drain transactions from front of Vec
                 // BPR-005: Sort by fee descending (highest fee first) for priority ordering
@@ -2436,54 +2228,8 @@ impl MiningManager {
 
             debug!("Stream B: Loop iteration (checking for txs)");
             let _mining_start = Instant::now();
-            let mut txs = if let Some(shard_manager) = &self.shard_manager {
-                // Get transactions from all shards
-                let mut all_txs = Vec::new();
-                let shard_count = shard_manager.shard_count();
-                let txs_per_shard = STREAM_B_MAX_TXS / shard_count.max(1);
-
-                for shard_id in 0..shard_count {
-                    let shard_txs = shard_manager
-                        .get_shard_transactions(shard_id, txs_per_shard)
-                        .await;
-                    all_txs.extend(shard_txs);
-                    if all_txs.len() >= STREAM_B_MAX_TXS {
-                        break;
-                    }
-                }
-
-                if all_txs.is_empty() {
-                    sleep(Duration::from_secs(pow::STREAM_B_TARGET_TIME)).await;
-                    continue;
-                }
-
-                // Remove transactions from shards
-                for shard_id in 0..shard_count {
-                    let _ = shard_manager
-                        .remove_shard_transactions(shard_id, txs_per_shard)
-                        .await;
-                }
-
-                let mut txs: Vec<Transaction> =
-                    all_txs.into_iter().take(STREAM_B_MAX_TXS).collect();
-
-                // Apply ordering policy
-                let policy = *self.ordering_policy.read().await;
-                // PER-003: Update atomic timestamp without lock
-                self.last_update_time.store(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64,
-                    Ordering::Relaxed,
-                );
-                let mut context = self.ordering_context.write().await;
-                txs = ordering::order_transactions(txs, policy, &mut context);
-                drop(context);
-
-                txs
-            } else {
-                // Task 50: Pop transactions from Stream B's dedicated pool (no sharding)
+            let mut txs = {
+                // Task 50: Pop transactions from Stream B's dedicated pool
                 // ERR-005: Check TTL at dequeue time
                 // QUA-004: Use write lock to drain transactions from front of Vec
                 // BPR-005: Sort by fee descending (highest fee first) for priority ordering
@@ -2855,15 +2601,13 @@ async fn process_blocks(
     metrics: Option<crate::metrics::MetricsHandle>,
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>,
     _parent_coordinator: Arc<ParentHashCoordinator>,
-    shard_manager: Option<Arc<ShardManager>>,
     in_flight_txs: Arc<RwLock<HashSet<Hash>>>, // SEC-015: In-flight transactions to clear on commit
     pool_tx_hashes: Arc<RwLock<HashSet<Hash>>>, // QUA-003: Pool membership set to clear on commit
     future_txs: Arc<RwLock<HashMap<Address, BTreeMap<u64, PooledTransaction>>>>, // QUA-009: Future-nonce queue
     stream_pools: StreamPools, // Where returned and promoted transactions go
 ) {
     // Transactions of a block that is not added, and future-nonce transactions that
-    // become executable, go back to the shard manager or the stream pools
-    // (return_to_pool), never to the legacy tx_pool, which no stream loop reads.
+    // become executable, go back to the stream pools (return_to_pool), never to the legacy tx_pool, which no stream loop reads.
 
     while let Some(submission) = receiver.recv().await {
         let BlockSubmission {
@@ -2889,7 +2633,6 @@ async fn process_blocks(
             return_to_pool(
                 block.transactions.iter(),
                 stream_type,
-                &shard_manager,
                 &stream_pools,
                 &pool_tx_hashes,
             )
@@ -2943,7 +2686,6 @@ async fn process_blocks(
                 return_to_pool(
                     block.transactions.iter(),
                     stream_type,
-                    &shard_manager,
                     &stream_pools,
                     &pool_tx_hashes,
                 )
@@ -2994,7 +2736,6 @@ async fn process_blocks(
                             .iter()
                             .filter(|tx| Some(tx.hash) != failed_tx),
                         stream_type,
-                        &shard_manager,
                         &stream_pools,
                         &pool_tx_hashes,
                     )
@@ -3038,7 +2779,6 @@ async fn process_blocks(
             return_to_pool(
                 block.transactions.iter(),
                 stream_type,
-                &shard_manager,
                 &stream_pools,
                 &pool_tx_hashes,
             )
@@ -3100,17 +2840,9 @@ async fn process_blocks(
                     let mut promoted = 0;
 
                     while let Some(pooled_tx) = sender_queue.remove(&next_nonce) {
-                        // Into a pool the stream loops read: the shard manager, or
-                        // the pool of the stream that mined this block.
-                        if let Some(ref sm) = shard_manager {
-                            if let Err(err) = sm.add_transaction(pooled_tx.tx.clone()).await {
-                                debug!("Failed to add promoted tx to shard: {:?}", err);
-                            }
-                        } else {
-                            // Add back to pool_tx_hashes
-                            pool_tx_hashes.write().await.insert(pooled_tx.tx.hash);
-                            stream_pools.push(stream_type, pooled_tx).await;
-                        }
+                        // Into the pool of the stream that mined this block.
+                        pool_tx_hashes.write().await.insert(pooled_tx.tx.hash);
+                        stream_pools.push(stream_type, pooled_tx).await;
 
                         promoted += 1;
                         next_nonce += 1;
@@ -3126,67 +2858,6 @@ async fn process_blocks(
 
                     if sender_queue.is_empty() {
                         futures.remove(&sender);
-                    }
-                }
-            }
-        }
-
-        // Phase 6: Notify shards of new block height (StateSync) for cross-shard consistency
-        // Broadcast ALL shard block heights, not just shard 0
-        if let Some(ref sm) = shard_manager {
-            sm.broadcast_all_shard_block_heights().await;
-        }
-
-        // Cross-Shard Execution Bridge: Process cross-shard transactions in the mined block
-        // For each transaction, check if it's cross-shard and process accordingly.
-        // Only transactions the block applied count: a skipped one, or one in a block
-        // on a losing branch, moved nothing (D3b-4).
-        if let Some(ref sm) = shard_manager {
-            let applied_txs: Vec<Transaction> = {
-                let bc = blockchain.read().await;
-                block
-                    .transactions
-                    .iter()
-                    .filter(|tx| bc.transaction_applied_in(&tx.hash, &block.hash))
-                    .cloned()
-                    .collect()
-            };
-            for tx in &applied_txs {
-                // Determine if this is a cross-shard transaction
-                let from_shard = sm.get_shard_for_address(&tx.from);
-                let to_shard = if !tx.to.is_zero() {
-                    sm.get_shard_for_address(&tx.to)
-                } else {
-                    from_shard // Contract deployment stays on sender's shard
-                };
-
-                // Process cross-shard transaction
-                if from_shard != to_shard {
-                    let tx_hash = tx.hash;
-
-                    // Ensure transaction is registered in cross_shard_txs
-                    // (may already be registered via add_transaction, but register if not)
-                    if !sm.has_cross_shard_transaction(tx_hash).await {
-                        sm.register_cross_shard_transaction(tx.clone(), from_shard, to_shard)
-                            .await;
-                    }
-
-                    // Process the cross-shard transaction (create receipt, send to target shard)
-                    match sm.process_cross_shard_transaction(tx_hash).await {
-                        Ok(()) => {
-                            debug!(
-                                "Cross-shard receipt created: shard {} -> shard {}",
-                                from_shard, to_shard
-                            );
-                        }
-                        Err(e) => {
-                            // Log error but continue - don't halt mining
-                            warn!(
-                                "Failed to process cross-shard tx {}: {}",
-                                hex::encode(tx_hash),
-                                e
-                            );
-                        }
                     }
                 }
             }

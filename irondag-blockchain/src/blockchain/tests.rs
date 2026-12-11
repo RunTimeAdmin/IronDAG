@@ -3949,45 +3949,6 @@ mod tests {
         assert!(chain.get_tps(1000) > 0.0, "the window holds transactions");
     }
 
-    /// A peer's RequestShardBlocks is served from the number index. It must return
-    /// what sorting every block at or above `from_block` and taking `count` gave,
-    /// with blocks added out of order and several blocks sharing a number.
-    #[test]
-    fn test_blocks_from_number_matches_a_sorted_scan() {
-        let chain = Blockchain::new();
-        let mut all = Vec::new();
-        for i in 0..50u64 {
-            let mut header = BlockHeader::new(
-                vec![],
-                (i * 29) % 17,
-                StreamType::StreamA,
-                1,
-                crate::blockchain::MIN_BASE_FEE_PER_GAS,
-            );
-            header.timestamp = 1_000 + i;
-            let block = Block::new(header, vec![]);
-            all.push(block.clone());
-            chain.blocks_write().push(block);
-        }
-        for from_block in [0, 5, 16, 17, 100] {
-            for count in [0, 1, 3, 50, 500] {
-                let mut expected: Vec<&Block> = all
-                    .iter()
-                    .filter(|b| b.header.block_number >= from_block)
-                    .collect();
-                expected.sort_by_key(|b| b.header.block_number);
-                expected.truncate(count);
-                let expected: Vec<_> = expected.iter().map(|b| b.hash).collect();
-                let got: Vec<_> = chain
-                    .blocks_from_number(from_block, count)
-                    .iter()
-                    .map(|b| b.hash)
-                    .collect();
-                assert_eq!(got, expected, "from {from_block}, count {count}");
-            }
-        }
-    }
-
     // ============================================================================
     // SQISIGN: WITNESS COMMITMENT AND SIGNATURE GAS (Fork 3)
     // ============================================================================

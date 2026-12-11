@@ -43,7 +43,6 @@
 //! This makes state proofs practical for:
 //!
 //! - Light client verification without full state sync
-//! - Cross-shard state proofs in future sharding scenarios
 //! - ZK circuit integration where constraint count is at a premium
 //!
 //! The KZG types are placeholders: the pairing-based code was removed in network
