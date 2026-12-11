@@ -328,7 +328,6 @@ mod tests {
             header: BlockHeader::new(vec![], 0, StreamType::StreamA, 100, 1_000_000_000),
             transactions: vec![],
             hash: Hash([0u8; 32]),
-            zk_proof: None,
         };
 
         let metrics = analyzer.analyze_block(&block);
@@ -350,7 +349,6 @@ mod tests {
             header: BlockHeader::new(vec![], 0, StreamType::StreamA, 100, 1_000_000_000),
             transactions: vec![tx1.clone(), tx2.clone(), tx3.clone()],
             hash: Hash([0u8; 32]),
-            zk_proof: None,
         };
 
         // Record arrival times

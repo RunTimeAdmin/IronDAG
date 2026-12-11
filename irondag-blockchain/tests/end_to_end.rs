@@ -3,7 +3,6 @@
 use ed25519_dalek::SigningKey;
 use irondag::blockchain::{Block, Blockchain, Transaction};
 use irondag::consensus::GhostDAG;
-use irondag::node::pool::TransactionPool;
 use irondag::storage::{BlockStore, Database, StateStore};
 use irondag::types::Address;
 use tempfile::TempDir;
@@ -36,7 +35,6 @@ async fn test_complete_transaction_flow() {
     // This flow signs with Ed25519; production chains accept only post-quantum signatures.
     blockchain.set_allow_classical_signatures(true);
     let mut consensus = GhostDAG::new();
-    let mut tx_pool = TransactionPool::new(100);
 
     // 1. Set balance for sender
     let sender_secret = [1u8; 32];
@@ -52,10 +50,7 @@ async fn test_complete_transaction_flow() {
         .with_chain_id(irondag::types::DEFAULT_CHAIN_ID)
         .sign(&sender_secret);
 
-    // 3. Add to pool
-    tx_pool.add(tx.clone()).unwrap();
-
-    // 4. Create block with transaction
+    // 3. Create block with transaction
     use irondag::blockchain::BlockHeader;
     use irondag::types::StreamType;
 
@@ -73,24 +68,20 @@ async fn test_complete_transaction_flow() {
     let block = Block::new(with_work(&blockchain, block_header), vec![tx.clone()]);
     let block_hash = block.hash;
 
-    // 5. Add block to blockchain
+    // 4. Add block to blockchain
     blockchain.add_block_unchecked(block.clone()).await.unwrap();
 
-    // 6. Add to consensus
+    // 5. Add to consensus
     consensus.add_block(&block.clone()).unwrap();
 
-    // 7. Store in database
+    // 6. Store in database
     block_store.put(&block).unwrap();
-
-    // 8. Remove transaction from pool
-    tx_pool.remove(&tx.hash);
 
     // Verify everything
     assert_eq!(blockchain.get_blocks().len(), 2); // genesis + block
                                                   // Verify block is in consensus (check ordered blocks)
     let ordered = consensus.get_ordered_blocks().unwrap();
     assert!(ordered.iter().any(|b| b.hash == block_hash));
-    assert_eq!(tx_pool.len(), 0);
 
     // Verify block in database
     let retrieved = block_store.get(&block_hash).unwrap();

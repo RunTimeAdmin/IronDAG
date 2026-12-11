@@ -49,7 +49,7 @@ pub struct BlockHeader {
     /// which algorithm to use. Must be HASH_VERSION_BLAKE3 (0x01).
     #[serde(default = "default_hash_version")]
     pub hash_version: u8,
-    /// Keccak-256 of the miner's ML-DSA-65 public key (`miner_key_hash_for`). Committed
+    /// Keccak-256 of the miner's ML-DSA-87 public key (`miner_key_hash_for`). Committed
     /// in the proof-of-work hash and the signed header, so a relayer cannot re-sign the
     /// block with another key. Zero in genesis, which is not signed.
     #[serde(default)]
@@ -62,7 +62,7 @@ pub struct BlockHeader {
     /// proof-of-work hash and the signed header.
     #[serde(default)]
     pub cumulative_work: u128,
-    /// The miner's ML-DSA-65 signature over `calculate_signing_hash`. It carries the
+    /// The miner's ML-DSA-87 signature over `calculate_signing_hash`. It carries the
     /// public key, whose hash must equal `miner_key_hash`. Required in every
     /// non-genesis block.
     #[serde(default)]
@@ -163,7 +163,7 @@ impl BlockHeader {
 
     /// Calculate signing hash for PQ signature
     /// This excludes the pq_signature field, which carries the signature itself.
-    /// Used when signing/verifying the block header with ML-DSA-65
+    /// Used when signing/verifying the block header with ML-DSA-87
     pub fn calculate_signing_hash(&self) -> Hash {
         let mut hasher = Keccak256::new();
         for parent in &self.parent_hashes {
@@ -235,7 +235,7 @@ pub struct Transaction {
     /// Classical public key: Ed25519 (32 bytes) or ECDSA (64 bytes uncompressed, or
     /// 33 compressed). Empty for PQ transactions and the unsigned genesis transaction.
     pub public_key: PublicKey,
-    /// Post-quantum signature (ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III).
+    /// Post-quantum signature (ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-192s or SQIsign level III).
     /// Consensus requires it on every signed transaction.
     pub pq_signature: Option<crate::pqc::PqSignature>,
     /// ECDSA/secp256k1 signature components. Refused by consensus like `signature`.
@@ -250,17 +250,10 @@ pub struct Transaction {
     /// Time-locked transaction: Execute at this Unix timestamp (0 = immediate)
     /// If set, transaction will only be processed when block timestamp >= execute_at_timestamp
     pub execute_at_timestamp: Option<u64>,
-    /// Gasless transaction: Address that sponsors (pays for) this transaction's fee
-    /// If set, the sponsor's balance is checked and debited instead of the sender's
-    pub sponsor: Option<Address>,
     /// Multi-signature support (for contract wallets)
     /// If present, this transaction requires multiple signatures
     /// Format: Vec<(signer_address, signature_bytes, public_key_bytes)>
     pub multisig_signatures: Option<Vec<(Address, Vec<u8>, Vec<u8>)>>,
-    /// Privacy transaction: zk-SNARK proof and privacy data
-    /// If present, this is a private transaction (hidden sender, receiver, amount)
-    #[cfg(feature = "privacy")]
-    pub privacy_data: Option<crate::privacy::PrivacyTransaction>,
 }
 
 impl Transaction {
@@ -273,7 +266,6 @@ impl Transaction {
     ) -> Self {
         let from = from.into();
         let to = to.into();
-        #[cfg(feature = "privacy")]
         let mut tx = Self {
             from,
             to,
@@ -292,30 +284,6 @@ impl Transaction {
             chain_id: None,                 // No chain ID (legacy transaction)
             execute_at_block: None,         // Immediate execution
             execute_at_timestamp: None,     // Immediate execution
-            sponsor: None,                  // No sponsor (sender pays fee)
-            multisig_signatures: None,      // No multi-sig initially
-            privacy_data: None,             // No privacy data initially
-        };
-        #[cfg(not(feature = "privacy"))]
-        let mut tx = Self {
-            from,
-            to,
-            value,
-            fee,
-            nonce,
-            data: Vec::new(),
-            gas_limit: 21_000,
-            hash: Hash::zero(),
-            max_fee_per_gas: None,          // Legacy transaction by default
-            max_priority_fee_per_gas: None, // Legacy transaction by default
-            signature: vec![0; 64],         // Unsigned - must be signed before use
-            public_key: vec![],             // No public key for unsigned transactions
-            pq_signature: None,             // No PQ signature initially
-            ecdsa_signature: None,          // No ECDSA signature initially
-            chain_id: None,                 // No chain ID (legacy transaction)
-            execute_at_block: None,         // Immediate execution
-            execute_at_timestamp: None,     // Immediate execution
-            sponsor: None,                  // No sponsor (sender pays fee)
             multisig_signatures: None,      // No multi-sig initially
         };
         tx.hash = tx.calculate_hash();
@@ -333,7 +301,6 @@ impl Transaction {
     ) -> Self {
         let from = from.into();
         let to = to.into();
-        #[cfg(feature = "privacy")]
         let mut tx = Self {
             from,
             to,
@@ -352,30 +319,6 @@ impl Transaction {
             chain_id: None,                 // No chain ID (legacy transaction)
             execute_at_block: None,         // Immediate execution
             execute_at_timestamp: None,     // Immediate execution
-            sponsor: None,                  // No sponsor (sender pays fee)
-            multisig_signatures: None,      // No multi-sig initially
-            privacy_data: None,             // No privacy data initially
-        };
-        #[cfg(not(feature = "privacy"))]
-        let mut tx = Self {
-            from,
-            to,
-            value,
-            fee,
-            nonce,
-            data,
-            gas_limit,
-            hash: Hash::zero(),
-            max_fee_per_gas: None,          // Legacy transaction by default
-            max_priority_fee_per_gas: None, // Legacy transaction by default
-            signature: vec![0; 64],         // Unsigned - must be signed before use
-            public_key: vec![],             // No public key for unsigned transactions
-            pq_signature: None,             // No PQ signature initially
-            ecdsa_signature: None,          // No ECDSA signature initially
-            chain_id: None,                 // No chain ID (legacy transaction)
-            execute_at_block: None,         // Immediate execution
-            execute_at_timestamp: None,     // Immediate execution
-            sponsor: None,                  // No sponsor (sender pays fee)
             multisig_signatures: None,      // No multi-sig initially
         };
         tx.hash = tx.calculate_hash();
@@ -449,7 +392,7 @@ impl Transaction {
     /// `true` if signature is valid, `false` otherwise
     ///
     /// Consensus accepts:
-    /// 1. Post-quantum signatures (ML-DSA-65, SLH-DSA-SHA2-192s, SQIsign level III)
+    /// 1. Post-quantum signatures (ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-192s, SQIsign level III)
     /// 2. The unsigned system transaction at genesis (block 0, from = zero address)
     ///
     /// ECDSA and Ed25519 signatures are refused unless `allow_classical` is true,
@@ -789,13 +732,6 @@ impl Transaction {
         self
     }
 
-    /// Create a gasless transaction sponsored by another address
-    pub fn with_sponsor<S: Into<Address>>(mut self, sponsor: S) -> Self {
-        self.sponsor = Some(sponsor.into());
-        self.hash = self.calculate_hash();
-        self
-    }
-
     /// Add multi-signature support to transaction
     pub fn with_multisig_signatures(
         mut self,
@@ -827,7 +763,7 @@ impl Transaction {
     /// length in front, and a flag byte that says which optional fields follow. Every
     /// field boundary comes from the encoding alone, so two different transactions never
     /// share an input. All integers are little-endian. A missing chain ID encodes as 0,
-    /// which consensus refuses anyway. Signatures, `multisig_signatures` and privacy data
+    /// which consensus refuses anyway. Signatures and `multisig_signatures`
     /// are not included: the signature signs this hash.
     ///
     /// ```text
@@ -837,10 +773,12 @@ impl Transaction {
     ///   || [max_priority_fee_per_gas u128] flag bit 1
     ///   || [execute_at_block u64]          flag bit 2
     ///   || [execute_at_timestamp u64]      flag bit 3
-    ///   || [sponsor 20 bytes]              flag bit 4
     /// ```
+    ///
+    /// Flag bit 4 once marked a gas sponsor's address; sponsorship was removed in
+    /// network era 4 and bits 4 to 7 are always 0.
     pub fn hash_input(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(112 + self.data.len() + 76);
+        let mut out = Vec::with_capacity(112 + self.data.len() + 56);
         out.extend_from_slice(TX_HASH_DOMAIN);
         out.push(TX_HASH_VERSION);
         out.extend_from_slice(&self.chain_id.unwrap_or(0).to_le_bytes());
@@ -856,8 +794,7 @@ impl Transaction {
         let flags = u8::from(self.max_fee_per_gas.is_some())
             | u8::from(self.max_priority_fee_per_gas.is_some()) << 1
             | u8::from(self.execute_at_block.is_some()) << 2
-            | u8::from(self.execute_at_timestamp.is_some()) << 3
-            | u8::from(self.sponsor.is_some()) << 4;
+            | u8::from(self.execute_at_timestamp.is_some()) << 3;
         out.push(flags);
         if let Some(v) = self.max_fee_per_gas {
             out.extend_from_slice(&v.to_le_bytes());
@@ -870,9 +807,6 @@ impl Transaction {
         }
         if let Some(v) = self.execute_at_timestamp {
             out.extend_from_slice(&v.to_le_bytes());
-        }
-        if let Some(sponsor) = self.sponsor {
-            out.extend_from_slice(&sponsor.0);
         }
         out
     }
@@ -896,7 +830,6 @@ impl Transaction {
     ///   || 0 | 1 || [account type u8 || len u32 || signature || len u32 || public key]
     ///   || 0 | 1 || [r 32 || s 32 || v u64]                               (ECDSA)
     ///   || 0 | 1 || [count u32 || (signer 20 || len u32 || sig || len u32 || key)*]
-    ///   || 0 | 1 || [len u32 || bincode(privacy data)]    (with feature `privacy`)
     /// ```
     pub fn witness_hash(&self) -> Hash {
         fn bytes(hasher: &mut Keccak256, data: &[u8]) {
@@ -915,6 +848,7 @@ impl Transaction {
                     crate::pqc::PqAccountType::SphincsPlus => 1,
                     crate::pqc::PqAccountType::Ed25519 => 2,
                     crate::pqc::PqAccountType::SqiSign3 => 3,
+                    crate::pqc::PqAccountType::MlDsa87 => 4,
                 };
                 hasher.update([1u8, account_type]);
                 bytes(&mut hasher, &pq.signature);
@@ -940,15 +874,6 @@ impl Transaction {
                     bytes(&mut hasher, sig);
                     bytes(&mut hasher, key);
                 }
-            }
-            None => hasher.update([0u8]),
-        }
-        #[cfg(feature = "privacy")]
-        match &self.privacy_data {
-            Some(data) => {
-                hasher.update([1u8]);
-                // bincode's encoding of a fixed struct is deterministic.
-                bytes(&mut hasher, &bincode::serialize(data).unwrap_or_default());
             }
             None => hasher.update([0u8]),
         }
@@ -1002,7 +927,6 @@ mod tests {
                 .map(|v| u128::from(int(v)));
             tx.execute_at_block = t.get("execute_at_block").map(int);
             tx.execute_at_timestamp = t.get("execute_at_timestamp").map(int);
-            tx.sponsor = t.get("sponsor").map(addr);
 
             let name = v["name"].as_str().unwrap();
             let input = tx.hash_input();
@@ -1485,7 +1409,6 @@ mod tests {
             chain_id: None,
             execute_at_block: None,
             execute_at_timestamp: None,
-            sponsor: None,
             multisig_signatures: None,
         };
 
@@ -1523,7 +1446,6 @@ mod tests {
             chain_id: None,
             execute_at_block: None,
             execute_at_timestamp: None,
-            sponsor: None,
             multisig_signatures: None,
         };
 
@@ -1588,13 +1510,14 @@ mod tests {
         assert_eq!(forged.verify_signature_for_consensus(1, false), Ok(false));
     }
 
-    /// The legitimate owner of a PQ address can sign, with either algorithm.
+    /// The legitimate owner of a PQ address can sign, with any of the algorithms.
     #[test]
     fn test_pq_signature_from_owner_is_accepted() {
         use crate::pqc::PqAccount;
 
         for owner in [
             PqAccount::new_dilithium3(),
+            PqAccount::new_ml_dsa_87(),
             PqAccount::new_sphincsplus().expect("SLH-DSA keygen"),
         ] {
             let tx = Transaction::new(owner.address(), [0x22u8; 20], 1_000, 21_000, 0)
@@ -1631,10 +1554,6 @@ pub struct Block {
     pub header: BlockHeader,
     pub transactions: Vec<Transaction>,
     pub hash: Hash,
-    /// ZK proof for state transition (Stream C blocks)
-    /// If present, proves that the transactions in this block preserve balance conservation
-    #[serde(default)]
-    pub zk_proof: Option<Vec<u8>>,
 }
 
 impl Block {
@@ -1643,7 +1562,6 @@ impl Block {
             header,
             transactions,
             hash: Hash::zero(),
-            zk_proof: None,
         };
         block.hash = block.calculate_hash();
         block
@@ -1657,7 +1575,6 @@ impl Block {
             header,
             transactions,
             hash,
-            zk_proof: None,
         }
     }
 

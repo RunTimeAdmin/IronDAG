@@ -1,4 +1,4 @@
-//! Unit tests for quick win features: Time-Locked Transactions, Gasless Transactions, Reputation System
+//! Unit tests for quick win features: time-locked transactions
 
 #[cfg(test)]
 mod tests {
@@ -13,9 +13,7 @@ mod tests {
         let guard = crate::blockchain::overlay::OverlayGuard::begin(&blockchain.block_overlay);
         futures::executor::block_on(blockchain.process_transaction(tx, &block)).unwrap();
         let overlay = guard.finish();
-        let (_undo, effects) =
-            futures::executor::block_on(blockchain.commit_block_state(&block, overlay)).unwrap();
-        blockchain.apply_block_effects(&block, effects);
+        futures::executor::block_on(blockchain.commit_block_state(&block, overlay)).unwrap();
     }
 
     #[test]
@@ -82,49 +80,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gasless_transaction() {
-        let from = Address([1u8; 20]);
-        let to = Address([2u8; 20]);
-        let sponsor = Address([3u8; 20]);
-        let value = 1000u128;
-        let fee = 100u128;
-        let nonce = 0u64;
-
-        let tx = Transaction::new(from, to, value, fee, nonce).with_sponsor(sponsor);
-
-        assert!(tx.sponsor.is_some());
-        assert_eq!(tx.sponsor, Some(sponsor));
-    }
-
-    #[test]
-    fn test_gasless_transaction_processing() {
-        let mut blockchain = Blockchain::new();
-
-        // Set up balances
-        blockchain.set_balance(Address([1u8; 20]), 2000).unwrap(); // Sender has enough for value
-        blockchain.set_balance(Address([3u8; 20]), 21_500).unwrap(); // Sponsor has enough for fee
-        blockchain.set_balance(Address([2u8; 20]), 0).unwrap(); // Receiver starts at 0
-
-        let from = Address([1u8; 20]);
-        let to = Address([2u8; 20]);
-        let sponsor = Address([3u8; 20]);
-        let value = 1000u128;
-        // 1 per gas: a transfer is charged 21,000.
-        let fee = 21_000u128;
-        let nonce = 0u64;
-
-        let tx = Transaction::new(from, to, value, fee, nonce).with_sponsor(sponsor);
-
-        // Process transaction
-        process_in_block(&mut blockchain, &tx);
-
-        // Check balances
-        assert_eq!(blockchain.get_balance(from), 1000); // Value deducted
-        assert_eq!(blockchain.get_balance(sponsor), 500); // Fee deducted
-        assert_eq!(blockchain.get_balance(to), 1000); // Value received
-    }
-
-    #[test]
     fn test_regular_transaction_processing() {
         let mut blockchain = Blockchain::new();
 
@@ -147,68 +102,5 @@ mod tests {
         // Check balances
         assert_eq!(blockchain.get_balance(from), 1_000); // Value + fee deducted
         assert_eq!(blockchain.get_balance(to), 1000); // Value received
-    }
-
-    #[test]
-    fn test_reputation_calculation() {
-        use crate::reputation::ReputationManager;
-
-        let mut manager = ReputationManager::new();
-        let address = Address([1u8; 20]);
-
-        // New address should start at neutral
-        let reputation = manager.get_reputation(&address);
-        assert!(reputation.value() >= 45.0 && reputation.value() <= 55.0);
-
-        // Record successful transactions
-        for _ in 0..10 {
-            manager.record_successful_tx(&address, 1000, &Address([2u8; 20]));
-        }
-
-        let reputation = manager.get_reputation(&address);
-        assert!(reputation.value() > 50.0); // Should be higher after successful txs
-        assert!(reputation.value() <= 100.0); // Should not exceed 100
-    }
-
-    #[test]
-    fn test_reputation_penalties() {
-        use crate::reputation::ReputationManager;
-
-        let mut manager = ReputationManager::new();
-        let address = Address([1u8; 20]);
-
-        // Record many failed transactions
-        for _ in 0..20 {
-            manager.record_failed_tx(&address);
-        }
-
-        let reputation = manager.get_reputation(&address);
-        assert!(reputation.value() < 50.0); // Should be lower after failures
-
-        // Record suspicious activity
-        manager.record_suspicious_activity(&address);
-        let reputation = manager.get_reputation(&address);
-        assert!(reputation.value() < 50.0); // Should be even lower
-    }
-
-    #[test]
-    fn test_reputation_factors() {
-        use crate::reputation::ReputationManager;
-
-        let mut manager = ReputationManager::new();
-        let address = Address([1u8; 20]);
-
-        // Record some activity
-        manager.record_successful_tx(&address, 1000, &Address([2u8; 20]));
-        manager.record_successful_tx(&address, 2000, &Address([3u8; 20]));
-        manager.record_failed_tx(&address);
-
-        let factors = manager.get_factors(&address);
-        assert!(factors.is_some());
-
-        let factors = factors.unwrap();
-        assert_eq!(factors.successful_txs, 2);
-        assert_eq!(factors.failed_txs, 1);
-        assert_eq!(factors.total_value_transacted, 3000);
     }
 }

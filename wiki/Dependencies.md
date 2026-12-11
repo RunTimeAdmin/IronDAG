@@ -48,7 +48,7 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
-| `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signatures (FIPS 204); replaced `pqcrypto-mldsa`. Same pin as the desktop wallet |
+| `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-87 and ML-DSA-65 signatures (FIPS 204); replaced `pqcrypto-mldsa`. Same pin as the desktop wallet |
 | `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signatures (FIPS 205); replaced pre-standard SPHINCS+ `pqcrypto-sphincsplus` |
 | `sqisign-rs` | =0.6.1 | 0.6.1 | SQIsign round 3 key generation and signing (opt-in accounts, Fork 3). Apache-2.0 OR MIT, not audited |
 | `sqisign-verify` | =0.6.1 | 0.6.1 | SQIsign round 3 verification (`no_std`, no allocation). Apache-2.0 OR MIT, not audited |
@@ -60,22 +60,6 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | `evm` | 0.41 | 0.41.1 | SputnikVM, Rust EVM implementation (run with `Config::shanghai()`) |
 | `primitive-types` | 0.12 | 0.12.2 | H160, H256, U256 for SputnikVM |
 | `alloy-primitives` | 0.8 | 0.8.26 | Declared; no direct use in `src/` |
-
-### Zero-Knowledge Proofs (arkworks)
-
-All optional, enabled only by the `privacy` feature. Pairing-based, so not post-quantum; replacement is design item D6 in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md).
-
-| Crate | Requirement | Locked | Purpose |
-|-------|-------------|--------|---------|
-| `ark-bn254` | 0.5 | 0.5.0 | BN254 curve |
-| `ark-groth16` | 0.5 | 0.5.0 | Groth16 proof system |
-| `ark-relations` | 0.5 | 0.5.1 | Constraint relations |
-| `ark-ec` | 0.5 | 0.5.0 | Elliptic curves |
-| `ark-ff` | 0.5 | 0.5.0 | Finite fields |
-| `ark-std` | 0.5 | 0.5.0 | Standard utilities |
-| `ark-poly` | 0.5 | 0.5.0 | Polynomials (KZG) |
-| `ark-serialize` | 0.5 | 0.5.0 | Serialization |
-| `ark-snark` | 0.5 | 0.5.1 | SNARK traits |
 
 ### Storage
 
@@ -91,7 +75,7 @@ All optional, enabled only by the `privacy` feature. Pairing-based, so not post-
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `dashmap` | 6.0 | 6.2.1 | Lock-free concurrent HashMap |
-| `parking_lot` | 0.12 | 0.12.5 | Locks in the sharding module |
+| `parking_lot` | 0.12 | 0.12.5 | Block overlay lock |
 | `scopeguard` | 1.2 | 1.2.0 | Resume mining when sync exits on error |
 | `crossbeam-queue` | 0.3 | 0.3.14 | Declared; no direct use in `src/` |
 
@@ -210,10 +194,6 @@ irondag-blockchain (crate name: irondag)
 ├── tonic (gRPC)
 │   ├── prost
 │   └── h2 0.4
-├── ark-* (zk-SNARKs, privacy feature only)
-│   ├── ark-bn254
-│   ├── ark-groth16
-│   └── ...
 └── tracing (logging)
 ```
 
@@ -225,11 +205,9 @@ irondag-blockchain (crate name: irondag)
 
 ```toml
 [features]
-privacy = ["ark-groth16", "ark-bn254", "ark-ff", "ark-relations", "ark-serialize", "ark-std", "ark-snark", "ark-ec", "ark-poly"]
 gpu = ["ocl"]
 ```
 
-- `privacy` (off): `privacy` module, Groth16 state-transition proofs, real KZG in `verkle`, and the `zk_setup` binary
 - `gpu` (off): pulls in `ocl`; the GPU mining backend still falls back to CPU
 
 ---
@@ -275,11 +253,6 @@ name = "irondagd"
 path = "src/bin/node.rs"
 
 [[bin]]
-name = "zk_setup"
-path = "src/bin/zk_setup.rs"
-required-features = ["privacy"]
-
-[[bin]]
 name = "load_test"
 path = "src/bin/load_test.rs"
 
@@ -300,7 +273,6 @@ strip = "symbols"
 |---------|-------|
 | `ml-dsa`, `slh-dsa` | Pinned with `=` so the node and wallet produce and verify identical signatures. Both are pre-1.0 (`slh-dsa` is a release candidate) |
 | `k256`, `ed25519-dalek` | Kept for verification code paths and tests only; consensus rejects classical transaction signatures |
-| `arkworks` | Optional (`privacy` feature); pairing-based, not post-quantum |
 | `evm` (SputnikVM) | Pinned to 0.41 |
 
 ### Supply Chain Security

@@ -28,7 +28,7 @@ This document defines the complete specification for IronDAG Blockchain v1.0, in
 
 ### **Excluded Features**
 - ❌ Full sharding (metrics-only)
-- ❌ Post-quantum cryptography (superseded: consensus now accepts only post-quantum transaction signatures, ML-DSA-65, SLH-DSA-SHA2-192s and from Fork 3 the opt-in SQIsign level III; block headers use ML-DSA-65)
+- ❌ Post-quantum cryptography (superseded: consensus now accepts only post-quantum transaction signatures, ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s and from Fork 3 the opt-in SQIsign level III; block headers use ML-DSA-87)
 - ❌ Verkle trees
 - ❌ Advanced MEV/fairness logic
 
@@ -181,7 +181,7 @@ enum NetworkMessage {
 
 ### **Message Authentication**
 
-- Messages are authenticated by the connection: TLS 1.3 with the hybrid X25519MLKEM768 key exchange, then each peer proves its ML-DSA-65 node key over a secret of that session (D5-2). Messages carry no signature of their own (D5-5)
+- Messages are authenticated by the connection: TLS 1.3 with the hybrid X25519MLKEM768 key exchange, then each peer proves its ML-DSA-87 node key over a secret of that session (D5-2). Messages carry no signature of their own (D5-5)
 - Each message carries the sender's clock; one more than 5 minutes off is refused
 
 ### **Peer Discovery**

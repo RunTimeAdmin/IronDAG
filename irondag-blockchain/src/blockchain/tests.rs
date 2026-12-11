@@ -55,9 +55,9 @@ mod tests {
     }
 
     /// Mine a nonce that meets the header's difficulty, then sign the header with a
-    /// new ML-DSA-65 key. The header's other fields are taken as they are.
+    /// new ML-DSA-87 key. The header's other fields are taken as they are.
     fn mine_and_sign(mut block: Block) -> Block {
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         block.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         loop {
             block.hash = block.calculate_hash();
@@ -492,7 +492,7 @@ mod tests {
             BlockHeader::new(vec![b1], 4, StreamType::StreamA, 512, 1_000_000_000),
             vec![],
         );
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         easy.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         loop {
             easy.hash = easy.calculate_hash();
@@ -534,7 +534,7 @@ mod tests {
             BlockHeader::new(vec![a2, unknown], 3, StreamType::StreamA, 1, 1_000_000_000),
             vec![],
         );
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         block.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         block.hash = block.calculate_hash();
         block.header.pq_signature = Some(
@@ -1009,44 +1009,6 @@ mod tests {
         assert!(futures::executor::block_on(chain.add_block_unchecked(block)).is_err());
     }
 
-    /// The privacy pool has no working withdrawal, so a transaction to it is refused
-    /// at the mempool and in blocks, with or without value, and the sender keeps the
-    /// balance.
-    #[test]
-    fn test_transactions_to_the_privacy_pool_are_refused() {
-        use crate::blockchain::MIN_BASE_FEE_PER_GAS as BASE_FEE;
-        use crate::privacy_pool::PRIVACY_POOL_ADDRESS;
-        let secret = [1u8; 32];
-        let deposit = signed_transaction(&secret, PRIVACY_POOL_ADDRESS, 1, MIN_FEE, 0);
-        let free = signed_transaction(&secret, PRIVACY_POOL_ADDRESS, 0, MIN_FEE, 0);
-        let genesis = Block::new(
-            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE),
-            vec![],
-        );
-        let mut chain = classical_test_chain();
-        futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
-        let balance = 1_000_000 * MIN_FEE;
-        chain.set_balance(deposit.from, balance).unwrap();
-
-        for tx in [&deposit, &free] {
-            let err = chain.precheck_transaction(tx).unwrap_err();
-            assert!(err.to_string().contains("privacy pool is closed"), "{err}");
-        }
-
-        let block = with_work(
-            &chain,
-            Block::new(
-                BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE),
-                vec![deposit],
-            ),
-        );
-        let sender = block.transactions[0].from;
-        let err = futures::executor::block_on(chain.add_block_unchecked(block)).unwrap_err();
-        assert!(err.to_string().contains("privacy pool is closed"), "{err}");
-        assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
-        assert_eq!(chain.get_balance(sender), balance);
-    }
-
     /// The base fee is fixed by the block's past (EIP-1559 over the newest block of its
     /// stream, floor 1 gwei), and every transaction pays it for its declared gas.
     #[test]
@@ -1213,26 +1175,31 @@ mod tests {
         let block = seal(&blockchain, Block::new(header, vec![]));
         assert!(blockchain.validate_block_enhanced(&block).is_ok());
 
-        // The same block re-signed with a valid SLH-DSA key. The scheme is checked
-        // before the committed key hash, so the scheme is what it is refused for.
-        let slh = crate::pqc::PqAccount::new_sphincsplus().expect("SLH-DSA keygen");
+        // The same block re-signed with a valid SLH-DSA or ML-DSA-65 key. The scheme
+        // is checked before the committed key hash, so the scheme is what it is
+        // refused for.
         let signing_hash = block.header.calculate_signing_hash();
-        let slh_sig = slh
-            .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
-            .expect("SLH-DSA signing");
-        assert!(crate::pqc::PqAccount::verify_signature(
-            crate::pqc::SignaturePurpose::BlockHeader,
-            &signing_hash,
-            &slh_sig
-        ));
-        let mut resigned = block.clone();
-        resigned.header.pq_signature = Some(slh_sig);
-        assert_eq!(
-            blockchain.validate_block_enhanced(&resigned),
-            Err(BlockValidationError::InvalidMinerSignature(
-                "header signatures must be ML-DSA-65".to_string()
-            ))
-        );
+        for other in [
+            crate::pqc::PqAccount::new_sphincsplus().expect("SLH-DSA keygen"),
+            crate::pqc::PqAccount::new_dilithium3(),
+        ] {
+            let sig = other
+                .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
+                .expect("signing");
+            assert!(crate::pqc::PqAccount::verify_signature(
+                crate::pqc::SignaturePurpose::BlockHeader,
+                &signing_hash,
+                &sig
+            ));
+            let mut resigned = block.clone();
+            resigned.header.pq_signature = Some(sig);
+            assert_eq!(
+                blockchain.validate_block_enhanced(&resigned),
+                Err(BlockValidationError::InvalidMinerSignature(
+                    "header signatures must be ML-DSA-87".to_string()
+                ))
+            );
+        }
     }
 
     /// A relayer cannot re-sign a block with its own ML-DSA key: the header commits to
@@ -1251,7 +1218,7 @@ mod tests {
         let block = seal(&blockchain, Block::new(header, vec![]));
         assert!(blockchain.validate_block_enhanced(&block).is_ok());
 
-        let relayer = crate::pqc::PqAccount::new_dilithium3();
+        let relayer = crate::pqc::PqAccount::new_ml_dsa_87();
         let mut resigned = block.clone();
         resigned.header.pq_signature = Some(
             relayer
@@ -2087,7 +2054,7 @@ mod tests {
         chain.set_ready();
         let chain = std::sync::Arc::new(tokio::sync::RwLock::new(chain));
         let mut manager = crate::mining::MiningManager::new(chain.clone(), Address([9u8; 20]));
-        manager.set_dilithium_keypair(crate::pqc::PqAccount::new_dilithium3());
+        manager.set_dilithium_keypair(crate::pqc::PqAccount::new_ml_dsa_87());
         manager.start_mining().await;
 
         // Wait for a mined block of each stream, at most two minutes.
@@ -2125,10 +2092,8 @@ mod tests {
     /// execute identically.
     mod atomic_blocks {
         use super::*;
-        use crate::blockchain::overlay::OverlayGuard;
         use crate::error::BlockchainError;
         use crate::evm::EvmTransactionExecutor;
-        use crate::privacy_pool::PRIVACY_POOL_ADDRESS;
         use crate::storage::{BlockStore, Database};
         use crate::types::Hash;
         use futures::executor::block_on;
@@ -3832,8 +3797,7 @@ mod tests {
 
             // Apply the block's state again.
             let overlay = block_on(chain.execute_block(&block, true)).unwrap();
-            let (_undo, effects) = block_on(chain.commit_block_state(&block, overlay)).unwrap();
-            chain.apply_block_effects(&block, effects);
+            block_on(chain.commit_block_state(&block, overlay)).unwrap();
             assert_eq!(snapshot(&chain, &watched), after);
             assert_eq!(slot_0(&chain, counter), Some(word(1)));
             for tx in &txs {
@@ -3898,246 +3862,6 @@ mod tests {
                     miner_node.get_block_undo(&block.hash)
                 );
             }
-        }
-
-        /// A recurring payment registered on a node is not executed by blocks: the
-        /// schedule is node-local, so executing it would make nodes disagree.
-        #[test]
-        fn test_recurring_payments_are_not_executed_in_blocks() {
-            let genesis = genesis_block();
-            let mut chain = test_chain(None, &genesis);
-            let (bob, carol) = (address_of(&BOB), address_of(&CAROL));
-            chain.set_balance(bob, 1_000).unwrap();
-            // Bob pays Carol 50 every hour, due from the first block on.
-            let recurring = chain
-                .recurring_manager
-                .as_ref()
-                .unwrap()
-                .try_write()
-                .unwrap()
-                .create_recurring(
-                    bob,
-                    carol,
-                    50,
-                    crate::recurring::Schedule::Custom {
-                        interval_seconds: 3600,
-                    },
-                    1,
-                    None,
-                    None,
-                    1,
-                );
-
-            block_on(chain.add_block_unchecked(block_on_top(genesis.hash, 1, vec![]))).unwrap();
-
-            assert_eq!(chain.get_balance(bob), 1_000);
-            assert_eq!(chain.get_nonce(bob), 0);
-            assert_eq!(chain.get_balance(carol), 0);
-            let manager = chain
-                .recurring_manager
-                .as_ref()
-                .unwrap()
-                .try_read()
-                .unwrap();
-            let schedule = manager.get(&recurring.recurring_tx_id).unwrap();
-            assert_eq!(schedule.execution_count, 0);
-            assert_eq!(schedule.failure_count, 0);
-        }
-
-        /// A sponsored transfer of 100 from `secret`, fee paid by `sponsor`. Not
-        /// signed: these tests run it below the stateless checks, which reject every
-        /// sponsored transaction until sponsors sign (D4).
-        fn sponsored(secret: &[u8; 32], sponsor: Address) -> Transaction {
-            Transaction::new(address_of(secret), RECEIVER, 100, FEE, 0)
-                .with_sponsor(sponsor)
-                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
-        }
-
-        /// A sponsor's daily cap counts what earlier transactions of the same block
-        /// charged it. Two sponsored transactions that each fit the cap, and together
-        /// exceed it, cannot both apply in one block: the second is skipped.
-        #[test]
-        fn test_sponsor_cap_counts_spends_earlier_in_the_block() {
-            let genesis = genesis_block();
-            let mut chain = test_chain(None, &genesis);
-            let sponsor = Address([5u8; 20]);
-            chain.set_balance(address_of(&ALICE), 1_000).unwrap();
-            chain.set_balance(address_of(&BOB), 1_000).unwrap();
-            chain.set_balance(sponsor, 10 * FEE).unwrap();
-            // Room for one fee, not for two.
-            chain.sponsor_registry.register(
-                sponsor,
-                crate::gas_sponsorship::SponsorPolicy {
-                    active: true,
-                    allowed_senders: None,
-                    max_fee_per_tx: None,
-                    expires_at_block: None,
-                    daily_spend_limit: Some(FEE + FEE / 2),
-                    window_start_block: 0,
-                    spent_in_window: 0,
-                },
-            );
-            let (first, second) = (sponsored(&ALICE, sponsor), sponsored(&BOB, sponsor));
-            let block = block_on_top(genesis.hash, 1, vec![first.clone(), second.clone()]);
-
-            // Each one alone is within the cap.
-            for tx in [&first, &second] {
-                let _guard = OverlayGuard::begin(&chain.block_overlay);
-                assert!(block_on(chain.execute_transaction_in_block(tx, &block))
-                    .unwrap()
-                    .is_some());
-            }
-
-            // In one block the second would pass the cap, so it is skipped: only the
-            // first fee is charged and Bob's nonce does not move.
-            let guard = OverlayGuard::begin(&chain.block_overlay);
-            assert!(block_on(chain.execute_transaction_in_block(&first, &block))
-                .unwrap()
-                .is_some());
-            assert!(
-                block_on(chain.execute_transaction_in_block(&second, &block))
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(chain.get_balance(sponsor), 10 * FEE - TRANSFER_CHARGE);
-            assert_eq!(chain.get_nonce(address_of(&BOB)), 0);
-            drop(guard);
-            assert_eq!(chain.get_balance(sponsor), 10 * FEE);
-            let spent = |chain: &Blockchain| {
-                chain
-                    .sponsor_registry
-                    .get(&sponsor)
-                    .unwrap()
-                    .spent_in_window
-            };
-            assert_eq!(spent(&chain), 0);
-
-            // A block with only the first: its spend reaches the sponsor's window once
-            // the block is committed and accepted, and undoing the block takes it off.
-            let block = block_on_top(genesis.hash, 1, vec![first.clone()]);
-            let guard = OverlayGuard::begin(&chain.block_overlay);
-            assert!(block_on(chain.execute_transaction_in_block(&first, &block))
-                .unwrap()
-                .is_some());
-            let (undo, effects) =
-                block_on(chain.commit_block_state(&block, guard.finish())).unwrap();
-            assert_eq!(spent(&chain), 0);
-            chain.apply_block_effects(&block, effects);
-            assert_eq!(spent(&chain), TRANSFER_CHARGE);
-            assert_eq!(chain.get_balance(sponsor), 10 * FEE - TRANSFER_CHARGE);
-            assert_eq!(undo.sponsor_spends, vec![(sponsor, TRANSFER_CHARGE)]);
-
-            block_on(chain.revert_block_state(&block.hash, &undo, true)).unwrap();
-            assert_eq!(spent(&chain), 0);
-            assert_eq!(chain.get_balance(sponsor), 10 * FEE);
-        }
-
-        /// A privacy pool deposit of 1,000 with the given commitment.
-        fn pool_deposit(secret: &[u8; 32], commitment: Hash, nonce: u64) -> Transaction {
-            Transaction::with_data(
-                address_of(secret),
-                PRIVACY_POOL_ADDRESS,
-                1_000,
-                FEE,
-                nonce,
-                commitment.0.to_vec(),
-                21_000,
-            )
-            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
-            .sign(secret)
-        }
-
-        /// A chain where pool deposits work: with the EVM on, a transaction carrying
-        /// data is routed to the EVM and never reaches the pool.
-        fn pool_chain(dir: &std::path::Path, genesis: &Block) -> Blockchain {
-            let mut chain = test_chain(Some(dir), genesis);
-            chain.evm_enabled = false;
-            chain.set_balance(address_of(&ALICE), 10 * FEE).unwrap();
-            chain
-        }
-
-        fn pool_commitments(chain: &Blockchain) -> Vec<(Hash, u64)> {
-            let pool = chain.privacy_pool.try_read().unwrap();
-            pool.deposits()
-                .iter()
-                .map(|d| (d.commitment, d.block_number))
-                .collect()
-        }
-
-        /// Execute, commit and accept a block the way add_block does once its arrival
-        /// checks pass. Those checks refuse transactions to the closed pool, so the
-        /// deposit tests start here to keep the pool's bookkeeping covered.
-        fn accept_block(chain: &mut Blockchain, block: &Block) -> crate::blockchain::BlockUndo {
-            let overlay = block_on(chain.execute_block(block, true)).unwrap();
-            let (undo, effects) = block_on(chain.commit_block_state(block, overlay)).unwrap();
-            chain.apply_block_effects(block, effects);
-            undo
-        }
-
-        /// A pool deposit is registered at the height of its block, and undoing the
-        /// block removes the commitment together with the deposited balance.
-        #[test]
-        fn test_pool_deposit_is_registered_at_block_height_and_undone() {
-            let dir = tempfile::tempdir().unwrap();
-            let genesis = genesis_block();
-            let mut chain = pool_chain(dir.path(), &genesis);
-            let alice = address_of(&ALICE);
-            let commitment = Hash([0xc1u8; 32]);
-
-            let empty = block_on_top(genesis.hash, 1, vec![]);
-            block_on(chain.add_block_unchecked(empty.clone())).unwrap();
-            let block = block_on_top(empty.hash, 2, vec![pool_deposit(&ALICE, commitment, 0)]);
-            let undo = accept_block(&mut chain, &block);
-
-            assert_eq!(pool_commitments(&chain), vec![(commitment, 2)]);
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
-            assert_eq!(undo.pool_deposits, vec![commitment]);
-
-            block_on(chain.revert_block_state(&block.hash, &undo, true)).unwrap();
-            assert!(pool_commitments(&chain).is_empty());
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
-            assert_eq!(chain.get_balance(alice), 10 * FEE);
-        }
-
-        /// The commitment is registered only once GhostDAG has accepted the block. If
-        /// GhostDAG rejects it after the state commit, the revert returns the deposit
-        /// and no commitment exists. The same commitment sent again in a later block
-        /// is not registered twice, and undoing that block leaves the first one alone.
-        #[test]
-        fn test_pool_deposit_waits_for_block_acceptance() {
-            let dir = tempfile::tempdir().unwrap();
-            let genesis = genesis_block();
-            let mut chain = pool_chain(dir.path(), &genesis);
-            let alice = address_of(&ALICE);
-            let commitment = Hash([0xc2u8; 32]);
-            let block = block_on_top(genesis.hash, 1, vec![pool_deposit(&ALICE, commitment, 0)]);
-
-            // Execute and commit, as execute_and_store_block does before GhostDAG.
-            let overlay = block_on(chain.execute_block(&block, true)).unwrap();
-            let (undo, effects) = block_on(chain.commit_block_state(&block, overlay)).unwrap();
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
-            drop(effects);
-            assert!(pool_commitments(&chain).is_empty());
-
-            // What it does when GhostDAG rejects the block.
-            block_on(chain.revert_block_state(&block.hash, &undo, false)).unwrap();
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
-            assert_eq!(chain.get_balance(alice), 10 * FEE);
-            assert!(pool_commitments(&chain).is_empty());
-
-            // The accepted path registers it.
-            accept_block(&mut chain, &block);
-            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
-
-            // The same commitment again: balance credited, nothing registered, and the
-            // undo of that block does not remove the first deposit's commitment.
-            let again = block_on_top(block.hash, 2, vec![pool_deposit(&ALICE, commitment, 1)]);
-            let undo = accept_block(&mut chain, &again);
-            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
-            assert!(undo.pool_deposits.is_empty());
-            block_on(chain.revert_block_state(&again.hash, &undo, true)).unwrap();
-            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
         }
     }
 
@@ -4230,51 +3954,12 @@ mod tests {
         assert!(chain.get_tps(1000) > 0.0, "the window holds transactions");
     }
 
-    /// A peer's RequestShardBlocks is served from the number index. It must return
-    /// what sorting every block at or above `from_block` and taking `count` gave,
-    /// with blocks added out of order and several blocks sharing a number.
-    #[test]
-    fn test_blocks_from_number_matches_a_sorted_scan() {
-        let chain = Blockchain::new();
-        let mut all = Vec::new();
-        for i in 0..50u64 {
-            let mut header = BlockHeader::new(
-                vec![],
-                (i * 29) % 17,
-                StreamType::StreamA,
-                1,
-                crate::blockchain::MIN_BASE_FEE_PER_GAS,
-            );
-            header.timestamp = 1_000 + i;
-            let block = Block::new(header, vec![]);
-            all.push(block.clone());
-            chain.blocks_write().push(block);
-        }
-        for from_block in [0, 5, 16, 17, 100] {
-            for count in [0, 1, 3, 50, 500] {
-                let mut expected: Vec<&Block> = all
-                    .iter()
-                    .filter(|b| b.header.block_number >= from_block)
-                    .collect();
-                expected.sort_by_key(|b| b.header.block_number);
-                expected.truncate(count);
-                let expected: Vec<_> = expected.iter().map(|b| b.hash).collect();
-                let got: Vec<_> = chain
-                    .blocks_from_number(from_block, count)
-                    .iter()
-                    .map(|b| b.hash)
-                    .collect();
-                assert_eq!(got, expected, "from {from_block}, count {count}");
-            }
-        }
-    }
-
     // ============================================================================
     // SQISIGN: WITNESS COMMITMENT AND SIGNATURE GAS (Fork 3)
     // ============================================================================
 
-    /// A SQIsign-signed transfer of `value` to `to` that declares `gas_limit` and pays
-    /// the minimum base fee for all of it.
+    /// A PQ-signed transfer of `value` to `to` that declares `gas_limit` and pays the
+    /// minimum base fee for all of it.
     fn sqisign_transfer(
         account: &crate::pqc::PqAccount,
         to: [u8; 20],
@@ -4286,7 +3971,7 @@ mod tests {
         Transaction::with_data(account.address(), to, value, fee, nonce, vec![], gas_limit)
             .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign_pq(account)
-            .expect("SQIsign signing")
+            .expect("PQ signing")
     }
 
     #[test]
@@ -4311,6 +3996,23 @@ mod tests {
             .expect("ML-DSA signing");
         assert_eq!(crate::blockchain::signature_surcharge(&tx), 0);
         assert!(blockchain.precheck_transaction(&tx).is_ok());
+
+        // ML-DSA-87 pays what its verification costs above the base, and must
+        // declare it.
+        let l87 = crate::pqc::PqAccount::new_ml_dsa_87();
+        let surcharge = crate::pqc::PqAccountType::MlDsa87.verification_gas()
+            - crate::pqc::SIGNATURE_GAS_IN_BASE;
+        let cheap = sqisign_transfer(&l87, [2u8; 20], 1, 21_000, 0);
+        assert_eq!(crate::blockchain::signature_surcharge(&cheap), surcharge);
+        assert!(blockchain.precheck_transaction(&cheap).is_err());
+        let paid = sqisign_transfer(
+            &l87,
+            [2u8; 20],
+            1,
+            crate::blockchain::NATIVE_TRANSFER_GAS + surcharge,
+            0,
+        );
+        assert!(blockchain.precheck_transaction(&paid).is_ok());
     }
 
     #[test]
@@ -4397,6 +4099,8 @@ mod tests {
         c.pq_signature.as_mut().unwrap().account_type = crate::pqc::PqAccountType::SqiSign3;
         let mut d = tx.clone();
         d.pq_signature = None;
+        let mut h = tx.clone();
+        h.pq_signature.as_mut().unwrap().account_type = crate::pqc::PqAccountType::MlDsa87;
         let mut e = tx.clone();
         e.signature = vec![1];
         let mut f = tx.clone();
@@ -4416,6 +4120,7 @@ mod tests {
             e.witness_hash(),
             f.witness_hash(),
             g.witness_hash(),
+            h.witness_hash(),
         ];
         for (i, x) in hashes.iter().enumerate() {
             for y in &hashes[i + 1..] {
@@ -4423,7 +4128,7 @@ mod tests {
             }
         }
         // The transaction hash leaves all of it out.
-        for t in [&a, &b, &c, &d, &e, &f, &g] {
+        for t in [&a, &b, &c, &d, &e, &f, &g, &h] {
             assert_eq!(t.calculate_hash(), tx.hash);
         }
     }

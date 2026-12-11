@@ -30,7 +30,7 @@
 │  │  │              │  │  64 MiB, 5s  │  │  are refused         │     │  │
 │  │  └──────┬───────┘  └──────┬───────┘  └──────────────────────┘     │  │
 │  │         └─────────────────┘                                       │  │
-│  │  Header signed by the miner's ML-DSA-65 key                       │  │
+│  │  Header signed by the miner's ML-DSA-87 key                       │  │
 │  └────────────────────────┬──────────────────────────────────────────┘  │
 │                           │                                             │
 │  ┌────────────────────────▼──────────────────────────────────────────┐  │
@@ -113,7 +113,7 @@ Transaction → Pool → Mining → Block → Consensus → Blockchain → Stora
               │             │             │
               ▼             ▼             ▼
          ┌────────┐    ┌─────────┐    ┌────────┐
-         │sharding│    │ network │    │  rpc   │
+         │security│    │ network │    │  rpc   │
          └────────┘    └─────────┘    └────────┘
 ```
 
@@ -125,11 +125,11 @@ These rules are enforced on every block received from a peer (`validate_block_en
 
 - **Proof of work.** Stream A blocks hash with Blake3 (10 s target), Stream B blocks with Argon2d, 64 MiB per hash (5 s target). Stream C blocks have no proof of work; the node does not mine them and refuses them on every path.
 - **Difficulty.** `difficulty` is the expected number of hashes: the target is `(2^256 - 1) / difficulty`. The required value is a linearly weighted moving average (LWMA) over the 61 most recent same-stream blocks in the block's own ancestry (`Blockchain::expected_difficulty`, `pow::lwma_next_difficulty`). Miners cannot choose it; a block declaring any other value is rejected.
-- **Header signature.** Every non-genesis block must carry the miner's post-quantum signature over the header (ML-DSA-65 only; any other scheme is refused by name, `validate_pq_signature`), and the signing key must hash to the header's `miner_key_hash`, which the proof-of-work hash covers.
+- **Header signature.** Every non-genesis block must carry the miner's post-quantum signature over the header (ML-DSA-87 only; any other scheme is refused by name, `validate_pq_signature`), and the signing key must hash to the header's `miner_key_hash`, which the proof-of-work hash covers.
 - **Transaction root.** The Merkle root is domain separated (interior nodes and the root use distinct prefixes, odd nodes are carried up without duplication) and commits to the leaf count (`pow::calculate_transactions_root`). From Fork 3 the proof of work covers the hash of two such roots, one over transaction hashes and one over transaction witnesses (signatures and keys, `Transaction::witness_hash`), so a block fixes every signature byte (`pow::transactions_commitment`).
-- **Transaction signatures.** Consensus accepts only post-quantum signatures (ML-DSA-65, SLH-DSA-SHA2-192s, or from Fork 3 the opt-in SQIsign level III). ECDSA and Ed25519 verification code remains, but transactions signed only with them are rejected. Only test builds can allow them (`set_allow_classical_signatures` exists under `cfg(test)` and the `test-support` feature, not in node builds).
+- **Transaction signatures.** Consensus accepts only post-quantum signatures (ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s, or from Fork 3 the opt-in SQIsign level III). ECDSA and Ed25519 verification code remains, but transactions signed only with them are rejected. Only test builds can allow them (`set_allow_classical_signatures` exists under `cfg(test)` and the `test-support` feature, not in node builds).
 
-Open design items are tracked in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md): sync fetching competing branches (rest of D8), the remaining DAG-order execution items (D3b-4; blocks already execute atomically in the best tip's order and switch branch by undo, D3a to D3b-3), authenticated hybrid P2P (D5), and replacing KZG/Groth16 behind the `privacy` feature (D6).
+Open design items are tracked in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md): sync fetching competing branches (rest of D8), the remaining DAG-order execution items (D3b-4; blocks already execute atomically in the best tip's order and switch branch by undo, D3a to D3b-3) and authenticated hybrid P2P (D5).
 
 ---
 
@@ -209,7 +209,7 @@ A block's balances, nonces, contract code, contract storage, receipts and undo r
 ### P2P Protocol
 
 - **Transport**: QUIC (`quinn` 0.11, rustls 0.23 on the `aws-lc-rs` provider) with TLS 1.3 only. The only key-exchange group is the hybrid X25519MLKEM768 (X25519 plus ML-KEM-768); a peer offering only classical groups fails the handshake, with no plaintext fallback. Certificates are self-signed and only their structure and validity period are checked; identity is proven on the auth stream instead
-- **Authentication**: each node has a persistent ML-DSA-65 key in `{data_dir}/node_pq_key`, and its node ID is the Keccak-256 of the public key. The first stream of every connection (type 0x04) is the auth stream: each side signs Keccak-256(label || role || TLS exporter secret), dialer first, and a peer that fails is closed. ALPN is `irondag/5`
+- **Authentication**: each node has a persistent ML-DSA-87 key in `{data_dir}/node_pq_key`, and its node ID is the Keccak-256 of the public key. The first stream of every connection (type 0x04) is the auth stream: each side signs Keccak-256(label || role || TLS exporter secret), dialer first, and a peer that fails is closed. ALPN is `irondag/6`
 - **Encryption**: all P2P traffic, gossip and sync streams alike, is encrypted by the TLS 1.3 session, which stays confidential as long as either X25519 or ML-KEM-768 holds. Because the exporter secret comes from the hybrid key exchange, the auth stream binding also holds against a quantum attacker. Gossip and sync messages carry no signatures of their own (D5-5). Planned: peer pinning (D5-4)
 - **Discovery**: bootstrap peers plus `RequestPeers` / `Peers` exchange; optional STUN lookup of the public IP. Private and loopback addresses are exchanged only between peers that are themselves on private addresses, so a node behind NAT does not spread an address that public peers cannot reach
 - **Gossip**: full blocks, compact blocks (6-byte short IDs), and transactions

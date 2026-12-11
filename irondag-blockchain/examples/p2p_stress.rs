@@ -52,7 +52,7 @@ async fn main() {
 
 async fn victim(addr: SocketAddr) {
     let endpoint = create_endpoint(addr, 30).expect("endpoint");
-    let identity = Arc::new(PqAccount::new_dilithium3());
+    let identity = Arc::new(PqAccount::new_ml_dsa_87());
     let mut accepted = spawn_acceptor(endpoint.clone(), identity);
     println!(
         "victim listening on {} (pid {})",
@@ -117,7 +117,7 @@ struct Attack {
 
 async fn attack_one(addr: SocketAddr) -> Option<Attack> {
     let endpoint = create_endpoint("127.0.0.1:0".parse().unwrap(), 30).ok()?;
-    let identity = PqAccount::new_dilithium3();
+    let identity = PqAccount::new_ml_dsa_87();
     let (connection, _) = connect_to_peer(&endpoint, addr, &identity).await.ok()?;
     let written = Arc::new(AtomicU64::new(0));
     let mut writers = Vec::new();

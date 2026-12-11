@@ -1,7 +1,8 @@
 //! Post-quantum signature verification cost.
 //!
 //! Measures what a validating node pays to check signatures:
-//! 1. One verify for each transaction scheme (ML-DSA-65, SLH-DSA-SHA2-192s).
+//! 1. One verify for each transaction scheme (ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-192s).
+//!    `PqAccountType::verification_gas` prices each at 60 gas per microsecond of this.
 //! 2. The full consensus check of one transaction (address binding plus verify).
 //! 3. A block filled to `MAX_BLOCK_SIZE` with transactions of one scheme, checked
 //!    serially and in parallel with rayon, the way block validation's pre-pass runs.
@@ -77,6 +78,8 @@ fn bench_scheme(c: &mut Criterion, name: &str, account: &PqAccount) {
 fn pq_verify(c: &mut Criterion) {
     let ml_dsa = PqAccount::new_dilithium3();
     bench_scheme(c, "ml_dsa_65", &ml_dsa);
+    let ml_dsa_87 = PqAccount::new_ml_dsa_87();
+    bench_scheme(c, "ml_dsa_87", &ml_dsa_87);
     let slh_dsa = PqAccount::new_sphincsplus().expect("SLH-DSA keygen");
     bench_scheme(c, "slh_dsa_sha2_192s", &slh_dsa);
 }
