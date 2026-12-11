@@ -208,7 +208,8 @@ NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (December 2026) t
 - Block headers and node identities accept ML-DSA-87 only. ML-DSA-87 is a new transaction account type (`PqAccountType::MlDsa87`) and the wallet default; ML-DSA-65 stays accepted for transactions, so existing keys keep working.
 - SLH-DSA-SHA2-192s and SQIsign level III stay as opt-in category 3 schemes. CNSA 2.0 lists neither, so full compliance is not the goal.
 - Keccak-256 and 20-byte addresses stay: EVM compatibility fixes them (D9).
-- The ML-DSA-87 verification gas (16,000) is an estimate until measured on the reference machine. **Open:** NIST ACVP vectors for ML-DSA-87 (the ML-DSA-65 ones are in `tests/vectors/nist-acvp`).
+- The ML-DSA-87 verification gas (16,000) is an estimate until measured on the reference machine.
+- ML-DSA-87 passes NIST's ACVP vectors (key generation through the node's seed path, signing and verification; `src/pqc/nist_acvp.rs`), trimmed the same way as the ML-DSA-65 set in `tests/vectors/nist-acvp`.
 
 ## 4. Did we do a good job?
 
