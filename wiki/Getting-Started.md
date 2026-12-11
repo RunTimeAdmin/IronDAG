@@ -154,7 +154,7 @@ Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG
 
 ### Genesis Allocations
 
-The default genesis pre-funds no one. To pre-fund accounts, pass `--genesis-file` with a JSON (`.json`) or TOML file containing `chain_id`, `timestamp` (0 for the fixed IronDAG genesis time) and `allocations`. Each allocation must prove its address belongs to a post-quantum key: it lists the owner's ML-DSA-65 or SLH-DSA public key and a signature over the chain ID, address and balance. The node refuses to start if any allocation fails that check, if the file does not parse, or if its `chain_id` differs from `--chain-id`. The genesis block commits to the allocations, so nodes with different allocations do not peer.
+The default genesis pre-funds no one. To pre-fund accounts, pass `--genesis-file` with a JSON (`.json`) or TOML file containing `chain_id`, `timestamp` (0 for the fixed IronDAG genesis time) and `allocations`. Each allocation must prove its address belongs to a post-quantum key: it lists the owner's ML-DSA-65, ML-DSA-87 or SLH-DSA public key and a signature over the chain ID, address and balance. The node refuses to start if any allocation fails that check, if the file does not parse, or if its `chain_id` differs from `--chain-id`. The genesis block commits to the allocations, so nodes with different allocations do not peer.
 
 Create an entry with the `genesis_alloc` tool. It reads the account's 32-byte ML-DSA seed as hex on stdin and prints the allocation as JSON. Pass `--scheme ml-dsa-87` for an ML-DSA-87 wallet key; the default is ml-dsa-65, and the same seed gives a different address under each:
 
