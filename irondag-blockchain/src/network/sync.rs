@@ -523,7 +523,7 @@ impl OrphanPool {
 // SECURITY FEATURES:
 // 1. Block integrity validation - PoW and hash verification before acceptance
 // 2. Authentication - sync runs on the peer's QUIC connection: TLS 1.3 with
-//    hybrid ML-KEM key exchange, and the ML-DSA-65 identity proof (D5-2)
+//    hybrid ML-KEM key exchange, and the ML-DSA-87 identity proof (D5-2)
 // 3. Rate limiting - Max requests per second per IP
 // 4. Connection timeout - Prevents slow-loris attacks
 // 5. Size limits - DoS protection against oversized responses

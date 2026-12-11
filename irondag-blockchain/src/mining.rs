@@ -648,8 +648,8 @@ pub struct MiningManager {
     /// QUA-009: Future-nonce transactions waiting to become executable.
     /// Key: sender address, Value: BTreeMap of nonce -> transaction (sorted by nonce)
     future_txs: Arc<RwLock<HashMap<Address, BTreeMap<u64, PooledTransaction>>>>,
-    /// Dilithium3 keypair for post-quantum block header signing
-    /// When present, blocks mined by this node will include a Dilithium3 signature
+    /// ML-DSA-87 key for block header signing (the only scheme headers accept).
+    /// Blocks mined by this node carry its signature.
     dilithium_keypair: Option<crate::pqc::PqAccount>,
 }
 
@@ -788,22 +788,21 @@ impl MiningManager {
             pool_tx_hashes,
             // QUA-009: Initialize future-nonce transaction queue
             future_txs,
-            // Dilithium3 keypair for PQ block signing (None by default, set via set_dilithium_keypair)
-            // ML-DSA-65 key for block signing. Always present: consensus rejects
+            // ML-DSA-87 key for block signing. Always present: consensus rejects
             // unsigned blocks.
-            dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),
+            dilithium_keypair: Some(crate::pqc::PqAccount::new_ml_dsa_87()),
         }
     }
 
-    /// Set the Dilithium3 keypair for post-quantum block header signing
-    /// When set, all blocks mined by this node will include a Dilithium3 signature
+    /// Set the block header signing key. It must be ML-DSA-87: peers refuse headers
+    /// signed with any other scheme.
     pub fn set_dilithium_keypair(&mut self, keypair: crate::pqc::PqAccount) {
         self.dilithium_keypair = Some(keypair);
     }
 
-    /// Generate and set a new Dilithium3 keypair for block signing
+    /// Generate and set a new ML-DSA-87 key for block signing
     pub fn generate_dilithium_keypair(&mut self) {
-        self.dilithium_keypair = Some(crate::pqc::PqAccount::new_dilithium3());
+        self.dilithium_keypair = Some(crate::pqc::PqAccount::new_ml_dsa_87());
     }
 
     /// Set network manager for block broadcasting
@@ -890,7 +889,7 @@ impl MiningManager {
             pool_tx_hashes: self.pool_tx_hashes.clone(),
             // QUA-009: Clone future-nonce transaction queue (shared across all mining streams)
             future_txs: self.future_txs.clone(),
-            // Dilithium3 keypair for PQ block signing (shared across all mining streams)
+            // ML-DSA-87 block signing key (shared across all mining streams)
             dilithium_keypair: self.dilithium_keypair.clone(),
         }
     }
@@ -2110,7 +2109,7 @@ impl MiningManager {
                     // This ensures the hash matches what was actually mined
                     block.hash = block_hash;
 
-                    // PQ Signature: Sign block header with Dilithium3 if keypair is available
+                    // PQ Signature: sign the block header with the ML-DSA-87 key
                     if let Some(ref dilithium_keypair) = self.dilithium_keypair {
                         let signing_hash = block.header.calculate_signing_hash();
                         match dilithium_keypair
@@ -2119,12 +2118,12 @@ impl MiningManager {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
                                 debug!(
-                                    "Stream A: Block {} signed with Dilithium3 PQ signature",
+                                    "Stream A: Block {} signed with ML-DSA-87",
                                     block_number
                                 );
                             }
                             Err(e) => {
-                                error!("SEC: Failed to sign block with Dilithium3: {}", e);
+                                error!("SEC: Failed to sign block with ML-DSA-87: {}", e);
                             }
                         }
                     }
@@ -2509,7 +2508,7 @@ impl MiningManager {
                     // The mined hash: recomputing it would cost another Stream B hash.
                     let mut block = Block::with_hash(header, txs.clone(), block_hash);
 
-                    // PQ Signature: Sign block header with Dilithium3 if keypair is available
+                    // PQ Signature: sign the block header with the ML-DSA-87 key
                     if let Some(ref dilithium_keypair) = self.dilithium_keypair {
                         let signing_hash = block.header.calculate_signing_hash();
                         match dilithium_keypair
@@ -2518,12 +2517,12 @@ impl MiningManager {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
                                 debug!(
-                                    "Stream B: Block {} signed with Dilithium3 PQ signature",
+                                    "Stream B: Block {} signed with ML-DSA-87",
                                     block_number
                                 );
                             }
                             Err(e) => {
-                                error!("SEC: Failed to sign block with Dilithium3: {}", e);
+                                error!("SEC: Failed to sign block with ML-DSA-87: {}", e);
                             }
                         }
                     }

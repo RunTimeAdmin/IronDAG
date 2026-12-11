@@ -266,7 +266,7 @@ pub struct Blockchain {
     pub evm_executor: Option<crate::evm::EvmTransactionExecutor>,
 
     /// Consensus rule: when false (the default), only post-quantum signatures
-    /// (ML-DSA-65 or SLH-DSA) authorize transactions. ECDSA and Ed25519 are broken
+    /// (ML-DSA, SLH-DSA or SQIsign) authorize transactions. ECDSA and Ed25519 are broken
     /// by Shor's algorithm, so they are only accepted when a test or dev chain opts in.
     allow_classical_signatures: bool,
 
@@ -2762,9 +2762,9 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Validate the miner's ML-DSA-65 signature on the header.
+    /// Validate the miner's ML-DSA-87 signature on the header.
     ///
-    /// Mandatory for every non-genesis block. The signature must be ML-DSA-65, it must
+    /// Mandatory for every non-genesis block. The signature must be ML-DSA-87, it must
     /// verify, and its key must hash to the `miner_key_hash` the header commits to.
     /// Other schemes are refused by name, so a scheme added for transactions is never
     /// accepted in headers by accident.
@@ -2775,9 +2775,9 @@ impl Blockchain {
         let pq_sig = block.header.pq_signature.as_ref().ok_or_else(|| {
             BlockValidationError::InvalidMinerSignature("block is not signed".to_string())
         })?;
-        if pq_sig.account_type != crate::pqc::PqAccountType::Dilithium3 {
+        if pq_sig.account_type != crate::pqc::PqAccountType::MlDsa87 {
             return Err(BlockValidationError::InvalidMinerSignature(
-                "header signatures must be ML-DSA-65".to_string(),
+                "header signatures must be ML-DSA-87".to_string(),
             ));
         }
         if BlockHeader::miner_key_hash_for(&pq_sig.public_key) != block.header.miner_key_hash {
@@ -3041,7 +3041,7 @@ impl Blockchain {
         {
             return Err(crate::error::BlockchainError::InvalidTransaction(
                 if tx.pq_signature.is_none() && !allow_classical {
-                    "Only post-quantum (ML-DSA-65, SLH-DSA or SQIsign) signatures are accepted"
+                    "Only post-quantum (ML-DSA, SLH-DSA or SQIsign) signatures are accepted"
                         .to_string()
                 } else {
                     "Invalid transaction signature".to_string()
