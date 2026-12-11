@@ -1063,11 +1063,6 @@ async fn get_tps(state: State<'_, RpcConfig>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn get_shard_stats(state: State<'_, RpcConfig>) -> Result<Value, String> {
-    call_rpc(&state, "irondag_getShardStats", None).await
-}
-
-#[tauri::command]
 async fn get_mining_dashboard(state: State<'_, RpcConfig>) -> Result<Value, String> {
     call_rpc(&state, "irondag_getMiningDashboard", None).await
 }
@@ -1428,205 +1423,6 @@ fn get_accounts(
 }
 
 // ----------------------------------------------------------------------------
-// Account Abstraction Commands
-// ----------------------------------------------------------------------------
-
-#[tauri::command]
-async fn create_wallet(
-    rpc: State<'_, RpcConfig>,
-    wallet_type: String,
-    owner: String,
-    config: Value,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "wallet_type": wallet_type,
-        "owner": owner,
-        "config": config
-    }));
-    call_rpc(&rpc, "irondag_createWallet", params).await
-}
-
-#[tauri::command]
-async fn get_wallet(rpc: State<'_, RpcConfig>, address: String) -> Result<Value, String> {
-    let params = Some(serde_json::json!([address]));
-    call_rpc(&rpc, "irondag_getWallet", params).await
-}
-
-#[tauri::command]
-async fn get_owner_wallets(rpc: State<'_, RpcConfig>, owner: String) -> Result<Value, String> {
-    let params = Some(serde_json::json!([owner]));
-    call_rpc(&rpc, "irondag_getOwnerWallets", params).await
-}
-
-#[tauri::command]
-async fn is_contract_wallet(rpc: State<'_, RpcConfig>, address: String) -> Result<bool, String> {
-    let params = Some(serde_json::json!([address]));
-    let result = call_rpc(&rpc, "irondag_isContractWallet", params).await?;
-    result.as_bool().ok_or("Invalid response".to_string())
-}
-
-#[tauri::command]
-async fn create_multisig_transaction(
-    rpc: State<'_, RpcConfig>,
-    wallet_address: String,
-    to: String,
-    value: String,
-    data: Option<String>,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "wallet_address": wallet_address,
-        "to": to,
-        "value": value,
-        "data": data
-    }));
-    call_rpc(&rpc, "irondag_createMultisigTransaction", params).await
-}
-
-#[tauri::command]
-async fn add_multisig_signature(
-    rpc: State<'_, RpcConfig>,
-    tx_hash: String,
-    signer: String,
-    signature: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "tx_hash": tx_hash,
-        "signer": signer,
-        "signature": signature
-    }));
-    call_rpc(&rpc, "irondag_addMultisigSignature", params).await
-}
-
-#[tauri::command]
-async fn get_pending_multisig_transactions(
-    rpc: State<'_, RpcConfig>,
-    wallet_address: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([wallet_address]));
-    call_rpc(&rpc, "irondag_getPendingMultisigTransactions", params).await
-}
-
-#[tauri::command]
-async fn initiate_recovery(
-    rpc: State<'_, RpcConfig>,
-    wallet_address: String,
-    new_owner: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "wallet_address": wallet_address,
-        "new_owner": new_owner
-    }));
-    call_rpc(&rpc, "irondag_initiateRecovery", params).await
-}
-
-#[tauri::command]
-async fn approve_recovery(
-    rpc: State<'_, RpcConfig>,
-    request_id: String,
-    guardian_address: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "request_id": request_id,
-        "guardian_address": guardian_address
-    }));
-    call_rpc(&rpc, "irondag_approveRecovery", params).await
-}
-
-#[tauri::command]
-async fn get_recovery_status(
-    rpc: State<'_, RpcConfig>,
-    request_id: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([request_id]));
-    call_rpc(&rpc, "irondag_getRecoveryStatus", params).await
-}
-
-#[tauri::command]
-async fn complete_recovery(
-    rpc: State<'_, RpcConfig>,
-    request_id: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([request_id]));
-    call_rpc(&rpc, "irondag_completeRecovery", params).await
-}
-
-#[tauri::command]
-async fn cancel_recovery(
-    rpc: State<'_, RpcConfig>,
-    request_id: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([request_id]));
-    call_rpc(&rpc, "irondag_cancelRecovery", params).await
-}
-
-#[tauri::command]
-async fn create_batch_transaction(
-    rpc: State<'_, RpcConfig>,
-    wallet_address: String,
-    operations: Value,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "wallet_address": wallet_address,
-        "operations": operations
-    }));
-    call_rpc(&rpc, "irondag_createBatchTransaction", params).await
-}
-
-#[tauri::command]
-async fn execute_batch_transaction(
-    rpc: State<'_, RpcConfig>,
-    batch_id: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([batch_id]));
-    call_rpc(&rpc, "irondag_executeBatchTransaction", params).await
-}
-
-#[tauri::command]
-async fn get_batch_status(
-    rpc: State<'_, RpcConfig>,
-    batch_id: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([batch_id]));
-    call_rpc(&rpc, "irondag_getBatchStatus", params).await
-}
-
-#[tauri::command]
-async fn estimate_batch_gas(
-    rpc: State<'_, RpcConfig>,
-    operations: Value,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([operations]));
-    call_rpc(&rpc, "irondag_estimateBatchGas", params).await
-}
-
-// ----------------------------------------------------------------------------
-// Parallel EVM Commands
-// ----------------------------------------------------------------------------
-
-#[tauri::command]
-async fn enable_parallel_evm(
-    rpc: State<'_, RpcConfig>,
-    enabled: bool,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({"enabled": enabled}));
-    call_rpc(&rpc, "irondag_enableParallelEVM", params).await
-}
-
-#[tauri::command]
-async fn get_parallel_evm_stats(rpc: State<'_, RpcConfig>) -> Result<Value, String> {
-    call_rpc(&rpc, "irondag_getParallelEVMStats", None).await
-}
-
-#[tauri::command]
-async fn estimate_parallel_improvement(
-    rpc: State<'_, RpcConfig>,
-    transactions: Value,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([transactions]));
-    call_rpc(&rpc, "irondag_estimateParallelImprovement", params).await
-}
-
-// ----------------------------------------------------------------------------
 // Quick Wins Commands
 // ----------------------------------------------------------------------------
 
@@ -1661,147 +1457,6 @@ async fn get_time_locked_transactions(rpc: State<'_, RpcConfig>) -> Result<Value
     call_rpc(&rpc, "irondag_getTimeLockedTransactions", None).await
 }
 
-#[tauri::command]
-async fn create_gasless_transaction(
-    rpc: State<'_, RpcConfig>,
-    from: String,
-    to: String,
-    value: String,
-    fee: String,
-    sponsor: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "from": from,
-        "to": to,
-        "value": value,
-        "fee": fee,
-        "sponsor": sponsor
-    }));
-    call_rpc(&rpc, "irondag_createGaslessTransaction", params).await
-}
-
-#[tauri::command]
-async fn get_sponsored_transactions(
-    rpc: State<'_, RpcConfig>,
-    sponsor: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!([sponsor]));
-    call_rpc(&rpc, "irondag_getSponsoredTransactions", params).await
-}
-
-#[tauri::command]
-async fn get_reputation(rpc: State<'_, RpcConfig>, address: String) -> Result<Value, String> {
-    let params = Some(serde_json::json!([address]));
-    call_rpc(&rpc, "irondag_getReputation", params).await
-}
-
-#[tauri::command]
-async fn get_reputation_factors(rpc: State<'_, RpcConfig>, address: String) -> Result<Value, String> {
-    let params = Some(serde_json::json!([address]));
-    call_rpc(&rpc, "irondag_getReputationFactors", params).await
-}
-
-// ----------------------------------------------------------------------------
-// Privacy, Oracles, Randomness, Automations
-// ----------------------------------------------------------------------------
-
-#[tauri::command]
-async fn irondag_get_privacy_stats(rpc: State<'_, RpcConfig>) -> Result<Value, String> {
-    call_rpc(&rpc, "irondag_getPrivacyStats", None).await
-}
-
-#[tauri::command]
-async fn irondag_create_private_transaction(
-    rpc: State<'_, RpcConfig>,
-    from: String,
-    to: String,
-    amount: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "from": from,
-        "to": to,
-        "amount": amount
-    }));
-    call_rpc(&rpc, "irondag_createPrivateTransaction", params).await
-}
-
-#[tauri::command]
-async fn irondag_get_price_feeds(rpc: State<'_, RpcConfig>) -> Result<Value, String> {
-    call_rpc(&rpc, "irondag_getPriceFeeds", None).await
-}
-
-#[tauri::command]
-async fn irondag_get_price(rpc: State<'_, RpcConfig>, feed_id: String) -> Result<Value, String> {
-    let params = Some(serde_json::json!({ "feed_id": feed_id }));
-    call_rpc(&rpc, "irondag_getPrice", params).await
-}
-
-#[tauri::command]
-async fn irondag_get_randomness(
-    rpc: State<'_, RpcConfig>,
-    request_id: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({ "request_id": request_id }));
-    call_rpc(&rpc, "irondag_getRandomness", params).await
-}
-
-#[tauri::command]
-async fn irondag_request_randomness(rpc: State<'_, RpcConfig>) -> Result<Value, String> {
-    call_rpc(&rpc, "irondag_requestRandomness", None).await
-}
-
-#[tauri::command]
-async fn irondag_get_recurring_transactions(
-    rpc: State<'_, RpcConfig>,
-    address: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({ "address": address }));
-    call_rpc(&rpc, "irondag_getRecurringTransactions", params).await
-}
-
-#[tauri::command]
-async fn irondag_create_recurring_transaction(
-    rpc: State<'_, RpcConfig>,
-    from: String,
-    to: String,
-    value: String,
-    interval_seconds: u64,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "from": from,
-        "to": to,
-        "value": value,
-        "interval_seconds": interval_seconds
-    }));
-    call_rpc(&rpc, "irondag_createRecurringTransaction", params).await
-}
-
-#[tauri::command]
-async fn irondag_get_stop_loss_orders(
-    rpc: State<'_, RpcConfig>,
-    address: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({ "address": address }));
-    call_rpc(&rpc, "irondag_getStopLossOrders", params).await
-}
-
-#[tauri::command]
-async fn irondag_create_stop_loss(
-    rpc: State<'_, RpcConfig>,
-    token_symbol: String,
-    amount: String,
-    trigger_price: String,
-    order_type: String,
-) -> Result<Value, String> {
-    let params = Some(serde_json::json!({
-        "token_symbol": token_symbol,
-        "amount": amount,
-        "trigger_price": trigger_price,
-        "order_type": order_type
-    }));
-    call_rpc(&rpc, "irondag_createStopLoss", params).await
-}
-
 // ----------------------------------------------------------------------------
 // Transaction Signing & Sending
 // ----------------------------------------------------------------------------
@@ -1824,7 +1479,7 @@ struct Transaction {
 
 impl Transaction {
     /// Same encoding (v2) as the node's `Transaction::hash_input` and `calculate_hash`.
-    /// This wallet sets no EIP-1559 fields, time locks or sponsor, so the flag byte is 0.
+    /// This wallet sets no EIP-1559 fields or time locks, so the flag byte is 0.
     fn calculate_hash(&self) -> [u8; 32] {
         use sha3::{Digest, Keccak256};
         let mut hasher = Keccak256::new();
@@ -2198,7 +1853,6 @@ pub fn run() {
             get_latest_blocks,
             get_dag_stats,
             get_tps,
-            get_shard_stats,
             get_address_transactions,
             add_contact,
             remove_contact,
@@ -2207,45 +1861,9 @@ pub fn run() {
             remove_account,
             get_accounts,
             get_mining_dashboard,
-            // Account Abstraction
-            create_wallet,
-            get_wallet,
-            get_owner_wallets,
-            is_contract_wallet,
-            create_multisig_transaction,
-            add_multisig_signature,
-            get_pending_multisig_transactions,
-            initiate_recovery,
-            approve_recovery,
-            get_recovery_status,
-            complete_recovery,
-            cancel_recovery,
-            create_batch_transaction,
-            execute_batch_transaction,
-            get_batch_status,
-            estimate_batch_gas,
-            // Parallel EVM
-            enable_parallel_evm,
-            get_parallel_evm_stats,
-            estimate_parallel_improvement,
-            // Privacy / Oracles / Automations
-            irondag_get_privacy_stats,
-            irondag_create_private_transaction,
-            irondag_get_price_feeds,
-            irondag_get_price,
-            irondag_get_randomness,
-            irondag_request_randomness,
-            irondag_get_recurring_transactions,
-            irondag_create_recurring_transaction,
-            irondag_get_stop_loss_orders,
-            irondag_create_stop_loss,
             // Quick Wins
             create_time_locked_transaction,
             get_time_locked_transactions,
-            create_gasless_transaction,
-            get_sponsored_transactions,
-            get_reputation,
-            get_reputation_factors,
             // Settings
             get_settings,
             update_setting,

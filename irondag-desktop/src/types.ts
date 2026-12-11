@@ -36,17 +36,6 @@ export type DagStats = {
   avg_txs_per_block: number;
 };
 
-export type ShardStats = {
-  shard_count: number;
-  shards: Array<{
-    shard_id: number;
-    block_count: number;
-    transaction_pool_size: number;
-    cross_shard_outgoing: number;
-    cross_shard_incoming: number;
-  }>;
-};
-
 export type NodeProcessInfo = {
   id: string;
   pid: number;
@@ -85,29 +74,6 @@ export type Account = {
   address: string;
 };
 
-export type WalletType = "basic" | "multisig" | "social" | "spending" | "combined";
-
-export type SmartWallet = {
-  address: string;
-  wallet_type: string;
-  owner: string;
-  nonce?: number;
-};
-
-export type Reputation = {
-  score: number;
-  level: "High" | "Medium" | "Low";
-};
-
-export type ReputationFactors = {
-  successful_txs: number;
-  failed_txs: number;
-  blocks_mined: number;
-  account_age_days: number;
-  total_value_transacted: number;
-  unique_contacts: number;
-};
-
 export type Transaction = {
   hash: string;
   from: string;
@@ -116,37 +82,6 @@ export type Transaction = {
   block_number: string;
   timestamp: string;
   direction?: "incoming" | "outgoing";
-};
-
-export type PrivacyStats = {
-  total_private_txs: number;
-  nullifier_count: number;
-  enabled: boolean;
-};
-
-export type PriceFeed = {
-  feed_id?: string;
-  symbol?: string;
-  price?: string;
-};
-
-export type RecurringTransaction = {
-  recurring_tx_id: string;
-  from: string;
-  to: string;
-  value: string;
-  status: string;
-  execution_count: number;
-};
-
-export type StopLossOrder = {
-  stop_loss_id: string;
-  token_symbol?: string;
-  amount: string;
-  trigger_price: string;
-  order_type?: "sell" | "buy";
-  status?: string;
-  owner?: string;
 };
 
 export type MiningDashboard = {
@@ -172,15 +107,6 @@ export type MiningDashboard = {
   };
 };
 
-export type ParallelEVMStats = {
-  enabled: boolean;
-  maxParallel?: number;
-  stats?: {
-    avgSpeedup?: number;
-    parallelRate?: number;
-  };
-};
-
 export type ConfirmDialogState = {
   title: string;
   message: string;
@@ -194,10 +120,5 @@ export type TabType =
   | "history" 
   | "explorer" 
   | "metrics" 
-  | "account-abstraction" 
-  | "privacy" 
-  | "oracles" 
-  | "recurring" 
-  | "stop-loss"
   | "settings";
 

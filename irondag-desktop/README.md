@@ -23,11 +23,11 @@
 
 ✅ **Integrated Wallet** — Create wallets, check balances, and send transactions with post-quantum signatures (ML-DSA-65 by default; SLH-DSA-SHA2-192s or, experimentally, SQIsign level III optional)
 
-✅ **One-Click Mining** — Start/stop BraidCore Mining (ASIC, CPU, ZK proofs) with a single button (GPU planned)
+✅ **One-Click Mining** — Start/stop BraidCore Mining (ASIC and CPU streams) with a single button (GPU planned)
 
 ✅ **Live Explorer** — Browse recent blocks, view DAG statistics (blue/red blocks), and monitor network performance
 
-✅ **Performance Metrics** — Real-time TPS tracking, DAG consensus metrics, and per-shard statistics
+✅ **Performance Metrics** — Real-time TPS tracking and DAG consensus metrics
 
 ✅ **Address Book** — Save and manage frequently used addresses with names and notes
 
@@ -35,15 +35,7 @@
 
 ✅ **Transaction History** — View transaction history for any address with detailed information
 
-✅ **Account Abstraction** — Create and manage smart contract wallets (multi-sig, social recovery, spending limits)
-
-✅ **Parallel EVM** — Enable/disable parallel execution and view performance statistics
-
 ✅ **Time-Locked Transactions** — Schedule transactions to execute at a future block or timestamp
-
-✅ **Gasless Transactions** — Send transactions with a sponsor paying the fees
-
-✅ **Reputation System** — View on-chain reputation scores and factors for any address
 
 ✅ **Native Desktop** — Built with Tauri (Rust + React) for Windows, macOS, and Linux
 
@@ -107,8 +99,6 @@ The desktop window will open automatically.
 ### Metrics Tab
 - Real-time TPS (60-second window)
 - Network performance metrics
-- Per-shard statistics (if sharding enabled)
-- Cross-shard transaction flows
 
 ### History Tab
 - View transaction history for any address
@@ -129,27 +119,8 @@ The desktop window will open automatically.
 - **Account Overview**: View all accounts and their balances at a glance
 - Data persisted to `accounts.json` in app directory
 
-### Account Abstraction Tab (NEW!)
-- **Create Smart Contract Wallets**: Basic, multi-sig, social recovery, spending limits, or combined
-- **Wallet Management**: View all owned wallets, check details, and manage configurations
-- **Multi-Signature Support**: Create wallets requiring n-of-m signatures for transactions
-- **Social Recovery**: Set up guardian-based recovery for lost wallets
-- **Spending Limits**: Configure daily spending limits for enhanced security
-
-### Parallel EVM (Metrics Tab)
-- **Enable/Disable**: Toggle parallel EVM execution for performance boost
-- **Statistics**: View parallel execution rate, average speedup, and batch metrics
-- **Performance Monitoring**: Track improvements from parallel execution
-
-### Time-Locked & Gasless Transactions (Send Tab)
+### Time-Locked Transactions (Send Tab)
 - **Time-Locked**: Schedule transactions to execute at a specific block number or timestamp
-- **Gasless**: Send transactions with a sponsor address paying the fees
-- **Combined Options**: Use both features together for advanced transaction scenarios
-
-### Reputation Display (Wallet Tab)
-- **Reputation Score**: View 0-100 reputation score with level (High/Medium/Low)
-- **Detailed Factors**: See successful/failed transactions, blocks mined, account age, value transacted, and more
-- **On-Chain Verification**: All reputation data comes directly from the blockchain
 
 ---
 
