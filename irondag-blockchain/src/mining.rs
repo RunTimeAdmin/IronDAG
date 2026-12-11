@@ -621,7 +621,7 @@ pub struct MiningManager {
     fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>, // Fairness metrics
     ordering_policy: Arc<RwLock<ordering::OrderingPolicy>>, // Transaction ordering policy
     ordering_context: Arc<RwLock<ordering::OrderingContext>>, // Ordering context
-    last_update_time: AtomicU64,   // Unix millis - atomic timestamp for ordering (PER-003)
+    last_update_time: AtomicU64, // Unix millis - atomic timestamp for ordering (PER-003)
     metrics: Option<crate::metrics::MetricsHandle>, // Optional metrics
     block_sender: mpsc::UnboundedSender<BlockSubmission>, // Channel sender for block submissions
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>, // Network manager for block broadcasting (set after construction)
@@ -957,13 +957,7 @@ impl MiningManager {
             b: (self.stream_b_pool.clone(), self.stream_b_pool_size.clone()),
             c: (self.stream_c_pool.clone(), self.stream_c_pool_size.clone()),
         };
-        return_to_pool(
-            txs.iter(),
-            stream_type,
-            &pools,
-            &self.pool_tx_hashes,
-        )
-        .await;
+        return_to_pool(txs.iter(), stream_type, &pools, &self.pool_tx_hashes).await;
         let mut in_flight = self.in_flight_txs.write().await;
         for tx in txs {
             in_flight.remove(&tx.hash);
