@@ -270,22 +270,8 @@ pub struct Blockchain {
     /// by Shor's algorithm, so they are only accepted when a test or dev chain opts in.
     allow_classical_signatures: bool,
 
-
-
-    // Privacy Layer
-    #[cfg(feature = "privacy")]
-    privacy_manager: Option<Arc<tokio::sync::RwLock<crate::privacy::PrivacyManager>>>,
-
     /// Chain ID for EIP-155 replay protection
     chain_id: u64,
-
-    /// ZK verifying key for state transition proof verification (Stream C blocks)
-    #[cfg(feature = "privacy")]
-    zk_verifying_key: Option<Arc<ark_groth16::VerifyingKey<ark_bn254::Bn254>>>,
-
-    /// Whether to enforce ZK proof validation (hard rejection on invalid/missing proofs)
-    /// Default: false (soft enforcement - log warnings only during rollout)
-    zk_enforce: bool,
 
     /// Total fees burned (50% of transaction fees are burned per TOKENOMICS.md)
     /// This tracks the cumulative amount of IDAG removed from circulation via fee burning.
@@ -496,12 +482,7 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             allow_classical_signatures: false,
-            #[cfg(feature = "privacy")]
-            privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
-            #[cfg(feature = "privacy")]
-            zk_verifying_key: None,
-            zk_enforce: false,
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
         };
@@ -529,12 +510,7 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             allow_classical_signatures: false,
-            #[cfg(feature = "privacy")]
-            privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
-            #[cfg(feature = "privacy")]
-            zk_verifying_key: None,
-            zk_enforce: false,
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
         };
@@ -583,12 +559,7 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             allow_classical_signatures: false,
-            #[cfg(feature = "privacy")]
-            privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
-            #[cfg(feature = "privacy")]
-            zk_verifying_key: None,
-            zk_enforce: false,
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
         };
@@ -637,12 +608,7 @@ impl Blockchain {
             evm_enabled: false,
             evm_executor: None,
             allow_classical_signatures: false,
-            #[cfg(feature = "privacy")]
-            privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
-            #[cfg(feature = "privacy")]
-            zk_verifying_key: None,
-            zk_enforce: false,
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
         };
@@ -1005,80 +971,7 @@ impl Blockchain {
             }
         }
 
-        // 3. ZK proof verification for Stream C blocks (privacy feature)
-        #[cfg(feature = "privacy")]
-        {
-            if block.header.stream_type == StreamType::StreamC {
-                if let Some(ref proof_bytes) = block.zk_proof {
-                    if let Some(ref vk) = self.zk_verifying_key {
-                        use crate::types::keccak256;
-                        use crate::zk::verify_state_transition;
-                        use ark_bn254::Fr;
-                        use ark_ff::PrimeField;
-
-                        // Reconstruct public inputs (same as prover side in mining.rs)
-                        let tx_hashes: Vec<[u8; 32]> =
-                            block.transactions.iter().map(|tx| tx.hash).collect();
-                        let transactions_root = crate::pow::calculate_transactions_root(&tx_hashes);
-
-                        // Create placeholder state hashes (hash of "pre" and "post" strings)
-                        let pre_state_hash = keccak256(b"pre");
-                        let post_state_hash = keccak256(b"post");
-
-                        // Convert hashes to field elements
-                        let pre_state_fr = Fr::from_be_bytes_mod_order(&pre_state_hash);
-                        let post_state_fr = Fr::from_be_bytes_mod_order(&post_state_hash);
-                        let tx_root_fr = Fr::from_be_bytes_mod_order(&transactions_root);
-                        let public_inputs = vec![pre_state_fr, post_state_fr, tx_root_fr];
-
-                        match verify_state_transition(vk, proof_bytes, &public_inputs) {
-                            Ok(true) => {
-                                tracing::debug!(
-                                    "ZK proof verified for block {}",
-                                    block.header.block_number
-                                );
-                            }
-                            Ok(false) => {
-                                tracing::warn!(
-                                    "ZK proof INVALID for block {}",
-                                    block.header.block_number
-                                );
-                                if self.zk_enforce {
-                                    return Err(crate::error::BlockchainError::InvalidBlock(
-                                        "ZK proof verification failed".to_string(),
-                                    ));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("ZK verification error: {}", e);
-                                if self.zk_enforce {
-                                    return Err(crate::error::BlockchainError::InvalidBlock(
-                                        format!("ZK verification error: {}", e),
-                                    ));
-                                }
-                            }
-                        }
-                    } else {
-                        tracing::debug!(
-                            "No ZK verifying key loaded, skipping proof verification for block {}",
-                            block.header.block_number
-                        );
-                    }
-                } else {
-                    tracing::warn!(
-                        "Stream C block {} missing ZK proof",
-                        block.header.block_number
-                    );
-                    if self.zk_enforce {
-                        return Err(crate::error::BlockchainError::InvalidBlock(
-                            "Stream C block missing ZK proof".to_string(),
-                        ));
-                    }
-                }
-            }
-        }
-
-        // 4. Check for duplicate block (read lock)
+        // 3. Check for duplicate block (read lock)
         {
             let blocks_data = self.blocks_read();
             if blocks_data.block_hashes.contains(&block.hash) {
@@ -2940,8 +2833,8 @@ impl Blockchain {
     /// arrives (D3b-3). The block may execute later, or more than once if the best
     /// tip changes branch, so whatever makes it invalid is found here, before it is
     /// stored: a transaction's signature, chain ID and bounds, a time lock the block
-    /// has not reached, and multisig and privacy transactions, which this network
-    /// does not accept in blocks. A failure is reported as `TransactionFailed`.
+    /// has not reached, and multisig transactions, which this network does not
+    /// accept in blocks. A failure is reported as `TransactionFailed`.
     fn check_block_transactions(&self, block: &Block) -> crate::error::BlockchainResult<()> {
         use rayon::prelude::*;
         let chain_id = self.chain_id;
@@ -2967,20 +2860,9 @@ impl Blockchain {
             .par_iter()
             .enumerate()
             .try_for_each(|(index, tx)| {
-                let special = tx.multisig_signatures.is_some() || {
-                    #[cfg(feature = "privacy")]
-                    {
-                        tx.privacy_data.is_some()
-                    }
-                    #[cfg(not(feature = "privacy"))]
-                    {
-                        false
-                    }
-                };
-                let checked = if special {
+                let checked = if tx.multisig_signatures.is_some() {
                     Err(crate::error::BlockchainError::InvalidTransaction(
-                        "Multisig and privacy transactions are not accepted in blocks"
-                            .to_string(),
+                        "Multisig transactions are not accepted in blocks".to_string(),
                     ))
                 } else if !tx.is_ready_to_execute(number, timestamp) {
                     Err(crate::error::BlockchainError::InvalidTransaction(format!(
@@ -3033,21 +2915,11 @@ impl Blockchain {
             ));
         }
 
-        // Privacy/multisig txs: full validation (stateless + stateful), any failure
-        // fatal. Blocks carrying them are refused on arrival, so only direct callers
+        // Multisig txs: full validation (stateless + stateful), any failure fatal. Blocks carrying them are refused on arrival, so only direct callers
         // reach this.
         // Regular txs: stateful-only, the stateless checks ran when the block arrived.
         // They run in a layer of their own and are skipped if they fail.
-        let is_special = tx.multisig_signatures.is_some() || {
-            #[cfg(feature = "privacy")]
-            {
-                tx.privacy_data.is_some()
-            }
-            #[cfg(not(feature = "privacy"))]
-            {
-                false
-            }
-        };
+        let is_special = tx.multisig_signatures.is_some();
 
         let charge = if is_special {
             self.validate_transaction(tx, current_block, current_timestamp)
@@ -3135,7 +3007,7 @@ impl Blockchain {
         }
     }
 
-    /// Stateless checks for a regular (non-privacy, non-multisig) transaction.
+    /// Stateless checks for a regular (non-multisig) transaction.
     /// All checks here are pure functions of the tx fields — no blockchain state needed.
     /// Called in parallel by validate_and_process_transactions before the write lock.
     fn verify_tx_stateless(
@@ -3290,14 +3162,6 @@ impl Blockchain {
         _current_block: u64,
         _current_timestamp: u64,
     ) -> crate::error::BlockchainResult<()> {
-        // For privacy transactions, validate zk-SNARK proof instead of signature
-        #[cfg(feature = "privacy")]
-        {
-            if let Some(ref privacy_tx) = tx.privacy_data {
-                return self.validate_privacy_transaction(tx, privacy_tx).await;
-            }
-        }
-
         if tx.multisig_signatures.is_some() {
             return Err(multisig_unsupported());
         }
@@ -3424,88 +3288,6 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Validate privacy transaction (zk-SNARK proof)
-    #[cfg(feature = "privacy")]
-    async fn validate_privacy_transaction(
-        &self,
-        _tx: &Transaction,
-        privacy_tx: &crate::privacy::PrivacyTransaction,
-    ) -> crate::error::BlockchainResult<()> {
-        // Check if privacy manager is available
-        let privacy_manager = self.privacy_manager.as_ref().ok_or_else(|| {
-            crate::error::BlockchainError::InvalidTransaction(
-                "Privacy manager not available".to_string(),
-            )
-        })?;
-
-        // Verify zk-SNARK proof
-        if privacy_tx.proof.is_empty() {
-            return Err(crate::error::BlockchainError::InvalidTransaction(
-                "Privacy transaction missing proof".to_string(),
-            ));
-        }
-
-        // Deserialize proof from transaction
-        let proof =
-            crate::privacy::PrivacyVerifier::deserialize_proof(&privacy_tx.proof).map_err(|e| {
-                crate::error::BlockchainError::InvalidTransaction(format!(
-                    "Failed to deserialize privacy proof: {}",
-                    e
-                ))
-            })?;
-
-        // Parse public inputs from transaction (convert bytes to field elements)
-        use ark_bn254::Fr;
-        use ark_ff::PrimeField;
-        let public_inputs: Vec<Fr> = privacy_tx
-            .public_inputs
-            .iter()
-            .map(|input_bytes| {
-                let mut bytes = [0u8; 32];
-                if input_bytes.len() >= 32 {
-                    bytes.copy_from_slice(&input_bytes[..32]);
-                } else {
-                    bytes[..input_bytes.len()].copy_from_slice(input_bytes);
-                }
-                Fr::from_le_bytes_mod_order(&bytes)
-            })
-            .collect();
-
-        // Verify the proof using the privacy manager
-        let proof_valid = {
-            let manager = privacy_manager.read().await;
-            manager.verify_proof(&proof, &public_inputs).await
-        };
-
-        if !proof_valid {
-            return Err(crate::error::BlockchainError::InvalidTransaction(
-                "Privacy proof verification failed".to_string(),
-            ));
-        }
-
-        // Extract nullifier from public inputs
-        let nullifier =
-            crate::privacy::PrivacyManager::extract_nullifier(privacy_tx).ok_or_else(|| {
-                crate::error::BlockchainError::InvalidTransaction(
-                    "Could not extract nullifier from privacy transaction".to_string(),
-                )
-            })?;
-
-        // Check if nullifier is already spent (prevent double-spending)
-        let nullifier_spent = {
-            let manager = privacy_manager.read().await;
-            manager.is_nullifier_spent(&nullifier).await
-        };
-
-        if nullifier_spent {
-            return Err(crate::error::BlockchainError::InvalidTransaction(
-                "Nullifier already spent (double-spend attempt)".to_string(),
-            ));
-        }
-
-        Ok(())
-    }
-
     /// Process a transaction of `block` and write its effects to the block overlay.
     /// The payer is charged gas used times the effective gas price, not `tx.fee`
     /// (roadmap 1.7); the charge is returned for the coinbase credit.
@@ -3516,18 +3298,6 @@ impl Blockchain {
     ) -> crate::error::BlockchainResult<FeeCharge> {
         // Replay protection is the nonce: a transaction applies only at its sender's
         // current nonce, which then advances, and its hash commits to the chain ID.
-
-        // Handle privacy transactions differently
-        #[cfg(feature = "privacy")]
-        {
-            if let Some(ref privacy_tx) = tx.privacy_data {
-                // Privacy transactions pay no fee.
-                return self
-                    .process_privacy_transaction(tx, privacy_tx)
-                    .await
-                    .map(|()| FeeCharge::default());
-            }
-        }
 
         // Handle EVM transactions (deployments + calls)
         if !tx.data.is_empty() && self.evm_enabled {
@@ -3721,38 +3491,6 @@ impl Blockchain {
         )
     }
 
-    /// Process privacy transaction
-    #[cfg(feature = "privacy")]
-    async fn process_privacy_transaction(
-        &mut self,
-        _tx: &Transaction,
-        privacy_tx: &crate::privacy::PrivacyTransaction,
-    ) -> crate::error::BlockchainResult<()> {
-        // Privacy transactions hide sender, receiver, and amount
-        // We only process the nullifier (mark as spent) and commitment (add to tree)
-
-        if let Some(ref privacy_manager) = self.privacy_manager {
-            // Extract nullifier from public inputs
-            if let Some(nullifier) = crate::privacy::PrivacyManager::extract_nullifier(privacy_tx) {
-                // Use tokio runtime to handle async call from sync context
-                {
-                    // Add nullifier to nullifier set (mark as spent to prevent double-spend)
-                    let _ = {
-                        let manager = privacy_manager.read().await;
-                        manager.add_nullifier(nullifier).await
-                    };
-                    // Note: If adding nullifier fails, validation already passed
-                    // This could indicate a race condition which should be rare
-                }
-            }
-
-            // Privacy transactions don't update balances directly
-            // Balances are managed through commitments and nullifiers
-        }
-
-        Ok(())
-    }
-
     /// Get the latest block number (lock-free via atomic cache)
     pub fn latest_block_number(&self) -> u64 {
         self.cached_latest_block_number.load(Ordering::Acquire)
@@ -3784,10 +3522,6 @@ impl Blockchain {
         if tx.multisig_signatures.is_some() {
             return Err(multisig_unsupported());
         }
-        #[cfg(feature = "privacy")]
-        if tx.privacy_data.is_some() {
-            return Ok(());
-        }
         // Height 1: a mempool transaction is never a genesis system transaction.
         Self::verify_tx_stateless(
             tx,
@@ -3809,17 +3543,6 @@ impl Blockchain {
     /// Set the chain ID for EIP-155 replay protection
     pub fn set_chain_id(&mut self, chain_id: u64) {
         self.chain_id = chain_id;
-    }
-
-    /// Set the ZK verifying key for state transition proof verification
-    #[cfg(feature = "privacy")]
-    pub fn set_zk_verifying_key(&mut self, vk: Arc<ark_groth16::VerifyingKey<ark_bn254::Bn254>>) {
-        self.zk_verifying_key = Some(vk);
-    }
-
-    /// Set whether to enforce ZK proof validation (hard rejection on invalid/missing proofs)
-    pub fn set_zk_enforce(&mut self, enforce: bool) {
-        self.zk_enforce = enforce;
     }
 
     /// Flush the database to disk (for graceful shutdown)
@@ -4149,16 +3872,6 @@ impl Blockchain {
         }
 
         keccak256(&hasher_data).0
-    }
-
-    /// Set nonce for an address
-    /// Set privacy manager
-    #[cfg(feature = "privacy")]
-    pub fn set_privacy_manager(
-        &mut self,
-        manager: Arc<tokio::sync::RwLock<crate::privacy::PrivacyManager>>,
-    ) {
-        self.privacy_manager = Some(manager);
     }
 
     /// Set nonce for an address (uses DashMap for lock-free writes)

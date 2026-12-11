@@ -565,7 +565,7 @@ pub enum StreamType {
     StreamA,
     /// Stream B: CPU mining (Argon2d, 5s blocks); GPU via OpenCL planned
     StreamB,
-    /// Stream C: ZK proofs (100ms blocks)
+    /// Stream C: no blocks accepted (its ZK proof design was removed in era 4)
     StreamC,
 }
 

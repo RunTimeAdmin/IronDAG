@@ -254,10 +254,6 @@ pub struct Transaction {
     /// If present, this transaction requires multiple signatures
     /// Format: Vec<(signer_address, signature_bytes, public_key_bytes)>
     pub multisig_signatures: Option<Vec<(Address, Vec<u8>, Vec<u8>)>>,
-    /// Privacy transaction: zk-SNARK proof and privacy data
-    /// If present, this is a private transaction (hidden sender, receiver, amount)
-    #[cfg(feature = "privacy")]
-    pub privacy_data: Option<crate::privacy::PrivacyTransaction>,
 }
 
 impl Transaction {
@@ -270,29 +266,6 @@ impl Transaction {
     ) -> Self {
         let from = from.into();
         let to = to.into();
-        #[cfg(feature = "privacy")]
-        let mut tx = Self {
-            from,
-            to,
-            value,
-            fee,
-            nonce,
-            data: Vec::new(),
-            gas_limit: 21_000,
-            hash: Hash::zero(),
-            max_fee_per_gas: None,          // Legacy transaction by default
-            max_priority_fee_per_gas: None, // Legacy transaction by default
-            signature: vec![0; 64],         // Unsigned - must be signed before use
-            public_key: vec![],             // No public key for unsigned transactions
-            pq_signature: None,             // No PQ signature initially
-            ecdsa_signature: None,          // No ECDSA signature initially
-            chain_id: None,                 // No chain ID (legacy transaction)
-            execute_at_block: None,         // Immediate execution
-            execute_at_timestamp: None,     // Immediate execution
-            multisig_signatures: None,      // No multi-sig initially
-            privacy_data: None,             // No privacy data initially
-        };
-        #[cfg(not(feature = "privacy"))]
         let mut tx = Self {
             from,
             to,
@@ -328,29 +301,6 @@ impl Transaction {
     ) -> Self {
         let from = from.into();
         let to = to.into();
-        #[cfg(feature = "privacy")]
-        let mut tx = Self {
-            from,
-            to,
-            value,
-            fee,
-            nonce,
-            data,
-            gas_limit,
-            hash: Hash::zero(),
-            max_fee_per_gas: None,          // Legacy transaction by default
-            max_priority_fee_per_gas: None, // Legacy transaction by default
-            signature: vec![0; 64],         // Unsigned - must be signed before use
-            public_key: vec![],             // No public key for unsigned transactions
-            pq_signature: None,             // No PQ signature initially
-            ecdsa_signature: None,          // No ECDSA signature initially
-            chain_id: None,                 // No chain ID (legacy transaction)
-            execute_at_block: None,         // Immediate execution
-            execute_at_timestamp: None,     // Immediate execution
-            multisig_signatures: None,      // No multi-sig initially
-            privacy_data: None,             // No privacy data initially
-        };
-        #[cfg(not(feature = "privacy"))]
         let mut tx = Self {
             from,
             to,
@@ -813,7 +763,7 @@ impl Transaction {
     /// length in front, and a flag byte that says which optional fields follow. Every
     /// field boundary comes from the encoding alone, so two different transactions never
     /// share an input. All integers are little-endian. A missing chain ID encodes as 0,
-    /// which consensus refuses anyway. Signatures, `multisig_signatures` and privacy data
+    /// which consensus refuses anyway. Signatures and `multisig_signatures`
     /// are not included: the signature signs this hash.
     ///
     /// ```text
@@ -880,7 +830,6 @@ impl Transaction {
     ///   || 0 | 1 || [account type u8 || len u32 || signature || len u32 || public key]
     ///   || 0 | 1 || [r 32 || s 32 || v u64]                               (ECDSA)
     ///   || 0 | 1 || [count u32 || (signer 20 || len u32 || sig || len u32 || key)*]
-    ///   || 0 | 1 || [len u32 || bincode(privacy data)]    (with feature `privacy`)
     /// ```
     pub fn witness_hash(&self) -> Hash {
         fn bytes(hasher: &mut Keccak256, data: &[u8]) {
@@ -924,15 +873,6 @@ impl Transaction {
                     bytes(&mut hasher, sig);
                     bytes(&mut hasher, key);
                 }
-            }
-            None => hasher.update([0u8]),
-        }
-        #[cfg(feature = "privacy")]
-        match &self.privacy_data {
-            Some(data) => {
-                hasher.update([1u8]);
-                // bincode's encoding of a fixed struct is deterministic.
-                bytes(&mut hasher, &bincode::serialize(data).unwrap_or_default());
             }
             None => hasher.update([0u8]),
         }
@@ -1612,10 +1552,6 @@ pub struct Block {
     pub header: BlockHeader,
     pub transactions: Vec<Transaction>,
     pub hash: Hash,
-    /// ZK proof for state transition (Stream C blocks)
-    /// If present, proves that the transactions in this block preserve balance conservation
-    #[serde(default)]
-    pub zk_proof: Option<Vec<u8>>,
 }
 
 impl Block {
@@ -1624,7 +1560,6 @@ impl Block {
             header,
             transactions,
             hash: Hash::zero(),
-            zk_proof: None,
         };
         block.hash = block.calculate_hash();
         block
@@ -1638,7 +1573,6 @@ impl Block {
             header,
             transactions,
             hash,
-            zk_proof: None,
         }
     }
 

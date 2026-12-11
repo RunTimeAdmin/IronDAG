@@ -27,22 +27,12 @@
 //! (via Keccak-based proofs) and advanced ZK proving (via KZG commitments) from
 //! the same Verkle tree structure.
 //!
-//! ## Stream C Integration
-//!
-//! Stream C (ZK proof mining) uses **Verkle state roots as public inputs** for
-//! zero-knowledge proofs. The integration follows these principles:
-//!
-//! 1. Pre-state and post-state roots are wired into the ZK circuit as public inputs
-//! 2. Balance proofs authenticate sender/receiver state via Verkle proofs
-//! 3. In-circuit Verkle proof verification uses MiMC-based hash gadgets
-//! 4. KZG-based Verkle proofs provide succinct (32-byte) commitments
-//!
 //! ## Key Components
 //!
 //! - [`VerkleTree`] / [`VerkleState`]: Core tree structure and state management
 //! - [`KzgCommitment`] / [`KzgProof`]: KZG polynomial commitment primitives
 //! - [`StateProof`] / [`ProofVerifier`]: Proof generation and verification
-//! - [`DualCommitment`]: Keccak + KZG dual commitment (privacy feature)
+//! - [`DualCommitment`]: Keccak commitment (placeholder for a KZG dual commitment)
 //! - [`KzgVerkleProof`]: KZG-based Verkle proof structure
 //!
 //! ## Proof Efficiency
@@ -56,10 +46,8 @@
 //! - Cross-shard state proofs in future sharding scenarios
 //! - ZK circuit integration where constraint count is at a premium
 //!
-//! # Feature Flags
-//!
-//! - `privacy`: Enables `DualCommitment` and KZG-specific encoding functions
-//!   for zero-knowledge proof integration
+//! The KZG types are placeholders: the pairing-based code was removed in network
+//! era 4, so no proof here is checked cryptographically.
 
 pub mod kzg;
 pub mod proof;
@@ -69,10 +57,4 @@ pub use kzg::{KzgCommitment, KzgProof};
 pub use proof::{ProofVerifier, StateProof};
 pub use tree::{VerkleState, VerkleTree};
 
-// Export KZG Verkle proof types (available in both privacy and non-privacy modes)
 pub use tree::{KzgVerkleProof, KzgVerkleProofStep};
-
-#[cfg(feature = "privacy")]
-pub use tree::DualCommitment;
-#[cfg(feature = "privacy")]
-pub use tree::{compute_kzg_commitment, field_element_to_bytes, hash_to_field_element};

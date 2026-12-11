@@ -32,15 +32,6 @@ use tokio::time::{sleep, Duration, Instant};
 // QUA-004: Removed unused SegQueue import - pools now use RwLock<Vec>
 use tracing::{debug, error, info, warn};
 
-#[cfg(feature = "privacy")]
-use crate::zk::{prove_state_transition, StateTransitionCircuit, VerklePathWitness};
-#[cfg(feature = "privacy")]
-use ark_bn254::Fr;
-#[cfg(feature = "privacy")]
-use ark_ff::PrimeField;
-#[cfg(feature = "privacy")]
-use sha3::{Digest, Keccak256};
-
 /// Block rewards for each stream (in base units, 1 IDAG = 1_000_000_000_000_000_000 base units)
 pub const STREAM_A_REWARD: u128 = 50_000_000_000_000_000_000; // 50 IDAG
 pub const STREAM_B_REWARD: u128 = 25_000_000_000_000_000_000; // 25 IDAG
@@ -463,7 +454,7 @@ struct BlockSubmission {
 pub enum StreamPriority {
     StreamA = 3, // Highest (ASIC, 50 IDAG)
     StreamB = 2, // Medium (CPU, 25 IDAG) — GPU planned
-    StreamC = 1, // Lowest (ZK, fee-based)
+    StreamC = 1, // Lowest (no blocks accepted)
 }
 
 impl StreamPriority {
@@ -655,9 +646,6 @@ pub struct MiningManager {
     prune_batch_size: usize,
     // GhostDAG consensus engine for parent selection
     ghostdag: Option<Arc<RwLock<GhostDAG>>>,
-    // ZK proving key for Stream C state transition proofs
-    #[cfg(feature = "privacy")]
-    zk_proving_key: Option<Arc<ark_groth16::ProvingKey<ark_bn254::Bn254>>>,
     // BPR-004: Shutdown token for graceful shutdown
     shutdown_token: Arc<AtomicBool>,
     /// SYNC-001: when mining pauses for sync (`SyncPause`). While paused, mining
@@ -804,8 +792,6 @@ impl MiningManager {
             keep_red_blocks: false, // Default: prune red blocks
             prune_batch_size: 200, // Default: 200 blocks per batch
             ghostdag: None, // GhostDAG set via set_ghostdag() after construction
-            #[cfg(feature = "privacy")]
-            zk_proving_key: None,
             // BPR-004: Initialize shutdown token
             shutdown_token: Arc::new(AtomicBool::new(false)),
             // SYNC-001: Initialize syncing flag (not syncing by default)
@@ -956,8 +942,6 @@ impl MiningManager {
             keep_red_blocks: false, // Default: prune red blocks
             prune_batch_size: 200, // Default: 200 blocks per batch
             ghostdag: None, // GhostDAG set via set_ghostdag() after construction
-            #[cfg(feature = "privacy")]
-            zk_proving_key: None,
             // BPR-004: Initialize shutdown token
             shutdown_token: Arc::new(AtomicBool::new(false)),
             // SYNC-001: Initialize syncing flag (not syncing by default)
@@ -1016,13 +1000,6 @@ impl MiningManager {
         info!("GhostDAG consensus engine set for mining parent selection");
     }
 
-    /// Set ZK proving key for Stream C state transition proofs
-    #[cfg(feature = "privacy")]
-    pub fn set_zk_proving_key(&mut self, pk: Arc<ark_groth16::ProvingKey<ark_bn254::Bn254>>) {
-        self.zk_proving_key = Some(pk);
-        info!("ZK proving key set for Stream C block production");
-    }
-
     /// Clone for mining (internal use)
     /// Clone mining manager for parallel stream mining
     fn clone_for_mining(&self) -> Self {
@@ -1058,8 +1035,6 @@ impl MiningManager {
             keep_red_blocks: self.keep_red_blocks,
             prune_batch_size: self.prune_batch_size,
             ghostdag: self.ghostdag.clone(), // Clone GhostDAG reference
-            #[cfg(feature = "privacy")]
-            zk_proving_key: self.zk_proving_key.clone(), // Clone ZK proving key for Stream C
             // BPR-004: Clone shutdown token (shared across all mining streams)
             shutdown_token: self.shutdown_token.clone(),
             // SYNC-001: Clone syncing flag (shared across all mining streams)

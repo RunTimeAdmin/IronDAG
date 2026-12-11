@@ -25,7 +25,7 @@
 //!   eth_sendRawTransaction, etc. These provide Metamask/web3 compatibility.
 //!
 //! - **IronDAG Extension Methods** (lines 2400-8800): irondag_* methods for blockchain-specific
-//!   features: sharding, privacy, snapshots, mining, etc.
+//!   features: sharding, snapshots, mining, etc.
 //!
 //! - **Helper Functions** (parse_address, block_to_json, etc.): Utilities for parameter
 //!   extraction and response formatting.
@@ -488,12 +488,6 @@ pub struct RpcServer {
     forensic_analyzer: Option<Arc<tokio::sync::RwLock<crate::security::ForensicAnalyzer>>>,
     /// Security policy manager for opt-in behavior gating
     policy_manager: Option<Arc<tokio::sync::RwLock<crate::security::SecurityPolicyManager>>>,
-    /// Privacy manager
-    #[cfg(feature = "privacy")]
-    privacy_manager: RwLock<Option<Arc<tokio::sync::RwLock<crate::privacy::PrivacyManager>>>>,
-    /// Privacy prover (for generating proofs)
-    #[cfg(feature = "privacy")]
-    privacy_prover: RwLock<Option<Arc<crate::privacy::PrivacyProver>>>,
     /// Security hardening (DoS protection, IP filtering, rate limiting)
     security_hardening: Option<Arc<tokio::sync::RwLock<crate::security::SecurityHardening>>>,
     /// API key hash for authentication (only hash is stored; key never kept in memory). If None, auth disabled.
@@ -592,10 +586,6 @@ impl RpcServer {
             mining_manager: None,
             forensic_analyzer: None,
             policy_manager: None,
-            #[cfg(feature = "privacy")]
-            privacy_manager: RwLock::new(None),
-            #[cfg(feature = "privacy")]
-            privacy_prover: RwLock::new(None),
             security_hardening: None,
             api_key_hash: None,
             allow_unsigned_eth_send: false,
@@ -685,10 +675,6 @@ impl RpcServer {
             mining_manager: None,
             forensic_analyzer: None,
             policy_manager: None,
-            #[cfg(feature = "privacy")]
-            privacy_manager: RwLock::new(None),
-            #[cfg(feature = "privacy")]
-            privacy_prover: RwLock::new(None),
             security_hardening: None,
             api_key_hash: None,
             allow_unsigned_eth_send: false,
@@ -762,10 +748,6 @@ impl RpcServer {
             mining_manager: None,
             forensic_analyzer: None,
             policy_manager: None,
-            #[cfg(feature = "privacy")]
-            privacy_manager: RwLock::new(None),
-            #[cfg(feature = "privacy")]
-            privacy_prover: RwLock::new(None),
             security_hardening: None,
             api_key_hash: None,
             allow_unsigned_eth_send: false,
@@ -851,10 +833,6 @@ impl RpcServer {
             mining_manager: None,
             forensic_analyzer: None,
             policy_manager: None,
-            #[cfg(feature = "privacy")]
-            privacy_manager: RwLock::new(None),
-            #[cfg(feature = "privacy")]
-            privacy_prover: RwLock::new(None),
             security_hardening: None,
             api_key_hash: None,
             allow_unsigned_eth_send: false,
@@ -1569,66 +1547,6 @@ impl RpcServer {
                 message: "Multisig is not supported pending a post-quantum design".to_string(),
                 data: None,
             }),
-            // Privacy Operations
-            "irondag_createPrivateTransaction" => {
-                #[cfg(feature = "privacy")]
-                {
-                    self.irondag_create_private_transaction(request.params)
-                        .await
-                }
-                #[cfg(not(feature = "privacy"))]
-                {
-                    Err(JsonRpcError { code: RPC_METHOD_NOT_FOUND, message: "Method not found: irondag_createPrivateTransaction (privacy feature not enabled)".to_string(), data: None })
-                }
-            }
-            "irondag_verifyPrivacyProof" => {
-                #[cfg(feature = "privacy")]
-                {
-                    self.irondag_verify_privacy_proof(request.params).await
-                }
-                #[cfg(not(feature = "privacy"))]
-                {
-                    Err(JsonRpcError {
-                        code: RPC_METHOD_NOT_FOUND,
-                        message:
-                            "Method not found: irondag_verifyPrivacyProof (privacy feature not enabled)"
-                                .to_string(),
-                        data: None,
-                    })
-                }
-            }
-            "irondag_proveBalance" => {
-                #[cfg(feature = "privacy")]
-                {
-                    self.irondag_prove_balance(request.params).await
-                }
-                #[cfg(not(feature = "privacy"))]
-                {
-                    Err(JsonRpcError {
-                        code: RPC_METHOD_NOT_FOUND,
-                        message:
-                            "Method not found: irondag_proveBalance (privacy feature not enabled)"
-                                .to_string(),
-                        data: None,
-                    })
-                }
-            }
-            "irondag_getPrivacyStats" => {
-                #[cfg(feature = "privacy")]
-                {
-                    self.irondag_get_privacy_stats().await
-                }
-                #[cfg(not(feature = "privacy"))]
-                {
-                    Err(JsonRpcError {
-                        code: RPC_METHOD_NOT_FOUND,
-                        message:
-                            "Method not found: irondag_getPrivacyStats (privacy feature not enabled)"
-                                .to_string(),
-                        data: None,
-                    })
-                }
-            }
             // Snapshot Operations
             "irondag_createSnapshot" => self.irondag_create_snapshot(request.params).await,
             "irondag_listSnapshots" => self.irondag_list_snapshots(request.params).await,
@@ -2426,9 +2344,6 @@ impl RpcServer {
     // standard Ethereum JSON-RPC API. They include:
     // - DAG/TPS statistics and monitoring
     // - Sharding operations
-    // - Privacy features
-    // - Oracle integration
-    // - Account abstraction (wallets, multisig, social recovery)
     // - Mining control
     // - Snapshot management
     // =========================================================================
@@ -5382,381 +5297,6 @@ impl RpcServer {
             "timeLockedTransactions": time_locked,
             "count": time_locked.len(),
         }))
-    }
-
-    // ========== Privacy RPC Methods ==========
-
-    /// irondag_createPrivateTransaction - Create a private transaction
-    #[cfg(feature = "privacy")]
-    async fn irondag_create_private_transaction(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let _privacy_manager = self.privacy_manager.as_ref().ok_or_else(|| JsonRpcError {
-            code: -32603,
-            message: "Privacy manager not available".to_string(),
-            data: None,
-        })?;
-
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        // Extract parameters
-        let amount_str = params
-            .as_object()
-            .and_then(|obj| obj.get("amount"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing amount parameter".to_string(),
-                data: None,
-            })?;
-
-        let amount = parse_hex_u128(amount_str)?;
-
-        // Generate blinding factor
-        let mut blinding = [0u8; 32];
-        use rand::RngCore;
-        rand::thread_rng().fill_bytes(&mut blinding);
-
-        // Create commitment
-        let commitment = crate::privacy::PedersenCommitment::commit(amount, &blinding);
-
-        // Generate nullifier (simplified - would use receiver secret in production)
-        let receiver = params
-            .as_object()
-            .and_then(|obj| obj.get("receiver"))
-            .and_then(|v| v.as_str())
-            .map(|s| parse_address(s))
-            .transpose()?
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing receiver parameter".to_string(),
-                data: None,
-            })?;
-
-        let nullifier = crate::privacy::Nullifier::generate(&receiver, &blinding);
-
-        // Create privacy transaction
-        let privacy_tx = crate::privacy::PrivacyTransaction::new(
-            crate::privacy::PrivacyTxType::PrivateTransfer,
-            vec![], // Proof would be generated here
-            vec![nullifier.to_bytes().to_vec(), commitment.to_bytes()],
-        );
-
-        Ok(json!({
-            "privacy_tx_hash": format!("0x{}", hex::encode(privacy_tx.hash)),
-            "nullifier": format!("0x{}", hex::encode(nullifier.to_bytes())),
-            "commitment": format!("0x{}", hex::encode(commitment.to_bytes())),
-            "message": "Privacy transaction created (proof generation pending)"
-        }))
-    }
-
-    /// irondag_verifyPrivacyProof - Verify a privacy proof
-    #[cfg(feature = "privacy")]
-    async fn irondag_verify_privacy_proof(
-        &self,
-        params: Option<Value>,
-    ) -> Result<Value, JsonRpcError> {
-        let privacy_manager =
-            self.privacy_manager
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| JsonRpcError {
-                    code: -32603,
-                    message: "Privacy manager not available".to_string(),
-                    data: None,
-                })?;
-
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let proof_str = params
-            .as_object()
-            .and_then(|obj| obj.get("proof"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing proof parameter".to_string(),
-                data: None,
-            })?;
-
-        let proof_bytes =
-            hex::decode(proof_str.strip_prefix("0x").unwrap_or(proof_str)).map_err(|_| {
-                JsonRpcError {
-                    code: -32602,
-                    message: "Invalid proof format".to_string(),
-                    data: None,
-                }
-            })?;
-
-        // Deserialize proof and verify using PrivacyVerifier
-        use crate::privacy::PrivacyVerifier;
-        let proof = PrivacyVerifier::deserialize_proof(&proof_bytes).map_err(|e| JsonRpcError {
-            code: -32602,
-            message: format!("Failed to deserialize proof: {}", e),
-            data: None,
-        })?;
-
-        // Get public inputs from params
-        let public_inputs_str = params
-            .as_object()
-            .and_then(|obj| obj.get("publicInputs"))
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing publicInputs parameter".to_string(),
-                data: None,
-            })?;
-
-        // Parse public inputs as field elements
-        use ark_bn254::Fr;
-        use ark_ff::PrimeField;
-        let mut public_inputs = Vec::new();
-        for input_str in public_inputs_str {
-            let input_hex = input_str.as_str().ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid public input format".to_string(),
-                data: None,
-            })?;
-            let input_bytes = hex::decode(input_hex.strip_prefix("0x").unwrap_or(input_hex))
-                .map_err(|_| JsonRpcError {
-                    code: -32602,
-                    message: "Invalid hex in public input".to_string(),
-                    data: None,
-                })?;
-            if input_bytes.len() >= 32 {
-                let mut bytes = [0u8; 32];
-                bytes.copy_from_slice(&input_bytes[..32]);
-                let fr = Fr::from_le_bytes_mod_order(&bytes);
-                public_inputs.push(fr);
-            }
-        }
-
-        // Verify proof using privacy manager's verifier
-        let verified = privacy_manager
-            .read()
-            .await
-            .verify_proof(&proof, &public_inputs)
-            .await;
-
-        Ok(json!({
-            "verified": verified,
-            "message": if verified { "Proof verified successfully" } else { "Proof verification failed" }
-        }))
-    }
-
-    /// irondag_proveBalance - Prove balance without revealing amount
-    #[cfg(feature = "privacy")]
-    async fn irondag_prove_balance(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
-        let _privacy_manager =
-            self.privacy_manager
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| JsonRpcError {
-                    code: -32603,
-                    message: "Privacy manager not available".to_string(),
-                    data: None,
-                })?;
-
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let address_str = params
-            .as_object()
-            .and_then(|obj| obj.get("address"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing address parameter".to_string(),
-                data: None,
-            })?;
-
-        let address = parse_address(address_str)?;
-
-        // Get optional threshold parameter (minimum balance to prove)
-        let threshold = params
-            .as_object()
-            .and_then(|obj| obj.get("threshold"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| hex::decode(s.strip_prefix("0x").unwrap_or(s)).ok())
-            .and_then(|bytes| {
-                if bytes.len() <= 16 {
-                    let mut balance_bytes = [0u8; 16];
-                    balance_bytes[..bytes.len()].copy_from_slice(&bytes);
-                    Some(u128::from_le_bytes(balance_bytes))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0u128);
-
-        // Get balance from blockchain
-        let blockchain = self.acquire_blockchain_read().await?;
-        let balance = blockchain.get_balance(address);
-
-        // Check if privacy prover is available
-        let privacy_prover =
-            self.privacy_prover
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| JsonRpcError {
-                    code: -32603,
-                    message: "Privacy prover not available".to_string(),
-                    data: None,
-                })?;
-
-        // Generate zk-SNARK proof that balance >= threshold
-        // For now, we'll create a simplified proof using the existing circuit
-        // In production, this would use a dedicated range proof circuit
-        use crate::privacy::circuit::PrivateTransferCircuit;
-        use crate::privacy::PrivacyProver;
-        use ark_bn254::Fr;
-        use ark_ff::PrimeField;
-        use rand::thread_rng;
-
-        // Create a proof that demonstrates balance exists and is >= threshold
-        // We'll use a simplified approach: prove balance = balance (always true, but demonstrates mechanism)
-        // In production, use proper range proof circuit for balance >= threshold
-        let mut rng = thread_rng();
-
-        // Generate nullifier from address
-        use sha3::Digest;
-        use sha3::Keccak256;
-        let mut hasher = Keccak256::new();
-        hasher.update(&address);
-        let nullifier_hash = hasher.finalize();
-        let nullifier = Fr::from_le_bytes_mod_order(&nullifier_hash[..32]);
-
-        // Generate commitment from balance
-        let mut hasher = Keccak256::new();
-        hasher.update(&balance.to_le_bytes());
-        let commitment_hash = hasher.finalize();
-        let commitment = Fr::from_le_bytes_mod_order(&commitment_hash[..32]);
-
-        // Validate that balance >= threshold before generating proof
-        if balance < threshold {
-            return Err(JsonRpcError {
-                code: -32602,
-                message: format!("Balance {} is less than threshold {}", balance, threshold),
-                data: None,
-            });
-        }
-
-        // Create circuit to prove balance >= threshold
-        // We prove: old_balance - amount = new_balance where amount = threshold
-        // This demonstrates that balance - threshold >= 0, i.e., balance >= threshold
-        let circuit = PrivateTransferCircuit {
-            old_balance: Some(balance),
-            amount: Some(threshold), // Prove we can subtract threshold from balance
-            new_balance: Some(balance - threshold), // Result should be >= 0
-            nullifier,
-            commitment: Some(commitment),
-        };
-
-        // Generate proof
-        match privacy_prover.prove(circuit, &mut rng) {
-            Ok(proof) => {
-                // Serialize proof
-                let proof_bytes =
-                    PrivacyProver::serialize_proof(&proof).map_err(|e| JsonRpcError {
-                        code: -32603,
-                        message: format!("Failed to serialize proof: {}", e),
-                        data: None,
-                    })?;
-
-                // Get public inputs (serialize field elements to bytes)
-                use ark_serialize::CanonicalSerialize;
-                let mut nullifier_bytes = Vec::new();
-                nullifier
-                    .serialize_uncompressed(&mut nullifier_bytes)
-                    .map_err(|e| JsonRpcError {
-                        code: -32603,
-                        message: format!("Failed to serialize nullifier: {:?}", e),
-                        data: None,
-                    })?;
-
-                let mut commitment_bytes = Vec::new();
-                commitment
-                    .serialize_uncompressed(&mut commitment_bytes)
-                    .map_err(|e| JsonRpcError {
-                        code: -32603,
-                        message: format!("Failed to serialize commitment: {:?}", e),
-                        data: None,
-                    })?;
-
-                let public_inputs = vec![
-                    format!("0x{}", hex::encode(&nullifier_bytes)),
-                    format!("0x{}", hex::encode(&commitment_bytes)),
-                ];
-
-                Ok(json!({
-                    "proof": format!("0x{}", hex::encode(&proof_bytes)),
-                    "publicInputs": public_inputs,
-                    "balance": format!("0x{:x}", balance),
-                    "threshold": format!("0x{:x}", threshold),
-                    "verified": true,
-                    "message": "Balance proof generated successfully"
-                }))
-            }
-            Err(e) => Err(JsonRpcError {
-                code: -32603,
-                message: format!("Failed to generate proof: {}", e),
-                data: None,
-            }),
-        }
-    }
-
-    /// irondag_getPrivacyStats - Get privacy layer statistics
-    #[cfg(feature = "privacy")]
-    async fn irondag_get_privacy_stats(&self) -> Result<Value, JsonRpcError> {
-        let privacy_manager =
-            self.privacy_manager
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| JsonRpcError {
-                    code: -32603,
-                    message: "Privacy manager not available".to_string(),
-                    data: None,
-                })?;
-
-        let manager = privacy_manager.read().await;
-        let nullifier_count = manager.nullifier_count().await;
-        let enabled = manager.is_enabled();
-
-        Ok(json!({
-            "enabled": enabled,
-            "nullifier_count": nullifier_count,
-            "message": "Privacy layer statistics"
-        }))
-    }
-
-    /// Set privacy manager (async, safe for Arc<RpcServer>)
-    #[cfg(feature = "privacy")]
-    pub async fn set_privacy_manager(
-        &self,
-        manager: Arc<tokio::sync::RwLock<crate::privacy::PrivacyManager>>,
-    ) {
-        *self.privacy_manager.write().await = Some(manager);
-    }
-
-    /// Set privacy prover (async, safe for Arc<RpcServer>)
-    #[cfg(feature = "privacy")]
-    pub async fn set_privacy_prover(&self, prover: Arc<crate::privacy::PrivacyProver>) {
-        *self.privacy_prover.write().await = Some(prover);
     }
 
     // ========== Snapshot RPC Methods ==========

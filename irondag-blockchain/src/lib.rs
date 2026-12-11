@@ -48,8 +48,6 @@ pub mod network;
 pub mod node;
 pub mod pow;
 pub mod pqc;
-#[cfg(feature = "privacy")]
-pub mod privacy;
 pub mod quic_transport;
 pub mod rpc;
 pub mod security;
@@ -57,4 +55,3 @@ pub mod sharding;
 pub mod storage;
 pub mod types;
 pub mod verkle;
-pub mod zk; // 3 arkworks 0.4 API errors - optional module, doesn't block core functionality
