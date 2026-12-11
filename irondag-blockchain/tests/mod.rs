@@ -9,4 +9,3 @@ mod mining_blockchain;
 mod network_blockchain;
 mod rpc_auth_rate_limit;
 mod storage_blockchain;
-mod transaction_pool;
