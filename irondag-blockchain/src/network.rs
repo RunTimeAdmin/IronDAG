@@ -6275,7 +6275,7 @@ mod tests {
         let accepting = async { listener.accept().await.unwrap().await };
         let (dialed, _accepted) = tokio::join!(connecting, accepting);
         // The listener never accepts or reads the stream, so its window fills.
-        let send = dialed.unwrap().open_uni().await.unwrap();
+        let (send, _recv) = dialed.unwrap().open_bi().await.unwrap();
 
         let streams: Arc<Mutex<HashMap<SocketAddr, GossipStream>>> = Arc::new(Mutex::new(
             HashMap::from([(peer, Arc::new(Mutex::new(send)))]),
@@ -6339,7 +6339,7 @@ mod tests {
             }
         };
 
-        // Stalled: never accepts the stream, so the 1.25 MB window fills.
+        // Stalled: never accepts the stream, so its receive window fills.
         let stalled_listener = crate::quic_transport::create_endpoint(any, 30).unwrap();
         let (stalled, stalled_conn, _stalled_accepted) = connect(&stalled_listener).await;
         // Healthy: reads the whole frame.
@@ -6350,18 +6350,18 @@ mod tests {
         let streams: Mutex<HashMap<SocketAddr, GossipStream>> = Mutex::new(HashMap::from([
             (
                 stalled,
-                Arc::new(Mutex::new(stalled_conn.open_uni().await.unwrap())),
+                Arc::new(Mutex::new(stalled_conn.open_bi().await.unwrap().0)),
             ),
             (
                 healthy,
-                Arc::new(Mutex::new(healthy_conn.open_uni().await.unwrap())),
+                Arc::new(Mutex::new(healthy_conn.open_bi().await.unwrap().0)),
             ),
         ]));
 
         let timeout = std::time::Duration::from_secs(3);
         let started = Instant::now();
         let reader = tokio::spawn(async move {
-            let mut recv = healthy_accepted.accept_uni().await.unwrap();
+            let (_send, mut recv) = healthy_accepted.accept_bi().await.unwrap();
             let mut frame = vec![0u8; 4 + 1 + 4 * 1024 * 1024];
             recv.read_exact(&mut frame).await.unwrap();
             started.elapsed()
