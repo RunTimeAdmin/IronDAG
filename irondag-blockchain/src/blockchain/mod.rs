@@ -2864,8 +2864,7 @@ impl Blockchain {
         tx: &Transaction,
         block: &Block,
     ) -> crate::error::BlockchainResult<FeeCharge> {
-        self.validate_tx_stateful_only(tx)
-            .await?;
+        self.validate_tx_stateful_only(tx).await?;
         self.process_transaction(tx, block).await
     }
 
