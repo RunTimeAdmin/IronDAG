@@ -8062,6 +8062,7 @@ mod peer_block_check_tests {
     /// message over the block cap is refused before anything is hashed.
     #[tokio::test]
     async fn shard_blocks_are_checked_like_any_peer_block() {
+        let _pool = STREAM_B_POOL_TESTS.lock().await;
         let miner = crate::pqc::PqAccount::new_dilithium3();
         let sm = crate::sharding::ShardManager::new(crate::sharding::ShardConfig {
             shard_count: 1,
@@ -8113,6 +8114,14 @@ mod peer_block_check_tests {
     /// A Stream B block that passes every cheap check (floor difficulty, a declared
     /// hash that meets it, a valid miner signature) but whose hash is made up, so
     /// refusing it costs a full Stream B hash.
+    /// The Stream B pool is one per process, and a block that finds every permit
+    /// taken is dropped unhashed and unpenalized. A test that fills the pool on
+    /// purpose and a test that needs its blocks hashed take this lock, so they
+    /// never run at the same time. Run together, the shard test's first 64 blocks
+    /// (its whole verify budget) could all find the pool full, and the forger was
+    /// never banned.
+    static STREAM_B_POOL_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn forged_stream_b_block(miner: &crate::pqc::PqAccount, n: u64) -> Block {
         let mut header = BlockHeader::new(
             vec![[7u8; 32].into()],
@@ -8138,6 +8147,7 @@ mod peer_block_check_tests {
     /// has workers: blocks that find every permit taken are dropped unhashed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fifty_peers_flooding_stream_b_cannot_outgrow_the_pool() {
+        let _pool = STREAM_B_POOL_TESTS.lock().await;
         let pool = crate::pow::stream_b_pool();
         let miner = crate::pqc::PqAccount::new_dilithium3();
         let block_seen = Arc::new(RwLock::new(HashMap::new()));
