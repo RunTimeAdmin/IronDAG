@@ -584,7 +584,9 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         let bc = self.acquire_read().await?;
 
         let mut blocks = Vec::with_capacity(count as usize);
-        for block_num in req.start_block..(req.start_block + count) {
+        // Saturating: `start_block + count` overflowed near u64::MAX, and release
+        // builds check overflow, so such a request panicked the handler.
+        for block_num in req.start_block..req.start_block.saturating_add(count) {
             if let Some(block) = bc.get_block_by_number(block_num) {
                 blocks.push(Self::block_to_proto(&block, req.include_transactions));
             } else {
@@ -679,5 +681,330 @@ mod tests {
         assert_eq!(executor.state().get_balance(victim), 1_000_000);
         assert_eq!(executor.state().get_balance(contract), 0);
         assert_eq!(executor.get_contract_storage(contract, &[0u8; 32]), None);
+    }
+
+    /// A chain with one block and one funded account, without EVM.
+    async fn one_block_service() -> (BlockchainServiceV2Impl, Block, Address) {
+        let mut chain = Blockchain::new();
+        let funded = Address([0x33; 20]);
+        chain.set_balance(funded, 5_000).unwrap();
+        let header = crate::blockchain::BlockHeader::new(
+            vec![],
+            0,
+            crate::types::StreamType::StreamA,
+            4,
+            crate::mining::BASE_FEE_INITIAL,
+        );
+        let block = Block::new(header, vec![]);
+        chain.add_block_unchecked(block.clone()).await.unwrap();
+        (
+            BlockchainServiceV2Impl::new(Arc::new(RwLock::new(chain))),
+            block,
+            funded,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reads_answer_from_the_chain() {
+        let (service, block, funded) = one_block_service().await;
+
+        let number = service
+            .get_block_number(Request::new(GetBlockNumberRequest {}))
+            .await
+            .unwrap();
+        assert_eq!(number.into_inner().block_number, 0);
+
+        for use_latest in [false, true] {
+            let found = service
+                .get_block_by_number(Request::new(GetBlockByNumberRequest {
+                    block_number: 0,
+                    use_latest,
+                    include_transactions: true,
+                }))
+                .await
+                .unwrap()
+                .into_inner()
+                .block
+                .expect("block 0");
+            assert_eq!(found.hash, block.hash.to_vec());
+        }
+        let by_hash = service
+            .get_block_by_hash(Request::new(GetBlockByHashRequest {
+                hash: block.hash.to_vec(),
+                include_transactions: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .block
+            .expect("block by hash");
+        assert_eq!(by_hash.block_number, 0);
+
+        let balance = service
+            .get_balance(Request::new(GetBalanceRequest {
+                address: funded.0.to_vec(),
+                block_number: 0,
+                use_latest: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .balance;
+        assert_eq!(balance.len(), 32);
+        assert_eq!(
+            u128::from_be_bytes(balance[16..].try_into().unwrap()),
+            5_000
+        );
+        assert!(balance[..16].iter().all(|b| *b == 0));
+
+        let count = service
+            .get_transaction_count(Request::new(GetTransactionCountRequest {
+                address: funded.0.to_vec(),
+                block_number: 0,
+                use_latest: true,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(count.into_inner().count, 0);
+
+        let stats = service
+            .get_dag_stats(Request::new(GetDagStatsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(stats.total_blocks >= 1, "{stats:?}");
+        let peers = service
+            .get_peer_count(Request::new(GetPeerCountRequest {}))
+            .await
+            .unwrap();
+        assert_eq!(peers.into_inner().peer_count, 0);
+
+        // Without EVM: no code, and a zero storage word.
+        let code = service
+            .get_code(Request::new(GetCodeRequest {
+                address: funded.0.to_vec(),
+                block_number: 0,
+                use_latest: true,
+            }))
+            .await
+            .unwrap();
+        assert!(code.into_inner().code.is_empty());
+        let word = service
+            .get_storage_at(Request::new(GetStorageAtRequest {
+                address: funded.0.to_vec(),
+                slot: vec![0u8; 32],
+                block_number: 0,
+                use_latest: true,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(word.into_inner().value, vec![0u8; 32]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_missing_things_are_empty_answers() {
+        let (service, _, _) = one_block_service().await;
+        let unknown = vec![0xab; 32];
+
+        let block = service
+            .get_block_by_number(Request::new(GetBlockByNumberRequest {
+                block_number: 99,
+                use_latest: false,
+                include_transactions: false,
+            }))
+            .await
+            .unwrap();
+        assert!(block.into_inner().block.is_none());
+        let block = service
+            .get_block_by_hash(Request::new(GetBlockByHashRequest {
+                hash: unknown.clone(),
+                include_transactions: false,
+            }))
+            .await
+            .unwrap();
+        assert!(block.into_inner().block.is_none());
+        let tx = service
+            .get_transaction_by_hash(Request::new(GetTransactionByHashRequest {
+                hash: unknown.clone(),
+            }))
+            .await
+            .unwrap();
+        assert!(tx.into_inner().transaction.is_none());
+        let receipt = service
+            .get_transaction_receipt(Request::new(GetTransactionReceiptRequest { hash: unknown }))
+            .await
+            .unwrap();
+        assert!(receipt.into_inner().receipt.is_none());
+    }
+
+    /// Addresses must be 20 bytes and hashes 32: anything else is InvalidArgument.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_wrong_length_addresses_and_hashes_are_refused() {
+        let (service, _, _) = one_block_service().await;
+
+        for len in [0usize, 19, 21, 32] {
+            let refused = service
+                .get_balance(Request::new(GetBalanceRequest {
+                    address: vec![1; len],
+                    block_number: 0,
+                    use_latest: true,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.code(),
+                tonic::Code::InvalidArgument,
+                "address of {len}"
+            );
+            let refused = service
+                .get_code(Request::new(GetCodeRequest {
+                    address: vec![1; len],
+                    block_number: 0,
+                    use_latest: true,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.code(),
+                tonic::Code::InvalidArgument,
+                "address of {len}"
+            );
+        }
+        for len in [0usize, 20, 31, 33] {
+            let hash = vec![1; len];
+            let codes = [
+                service
+                    .get_block_by_hash(Request::new(GetBlockByHashRequest {
+                        hash: hash.clone(),
+                        include_transactions: false,
+                    }))
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code(),
+                service
+                    .get_transaction_by_hash(Request::new(GetTransactionByHashRequest {
+                        hash: hash.clone(),
+                    }))
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code(),
+                service
+                    .get_transaction_receipt(Request::new(GetTransactionReceiptRequest {
+                        hash: hash.clone(),
+                    }))
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code(),
+                service
+                    .get_storage_at(Request::new(GetStorageAtRequest {
+                        address: vec![1; 20],
+                        slot: hash,
+                        block_number: 0,
+                        use_latest: true,
+                    }))
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code(),
+            ];
+            assert!(
+                codes.iter().all(|c| *c == tonic::Code::InvalidArgument),
+                "hash of {len}: {codes:?}"
+            );
+        }
+    }
+
+    /// Empty, non-JSON and unsigned transactions are refused before the pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_bad_raw_transactions_are_refused() {
+        let (service, _, funded) = one_block_service().await;
+        let unsigned =
+            serde_json::to_vec(&BlockchainTx::new(funded, Address([0x44; 20]), 1, 1, 0)).unwrap();
+
+        for raw in [Vec::new(), b"not json".to_vec(), b"{}".to_vec(), unsigned] {
+            let refused = service
+                .send_raw_transaction(Request::new(SendRawTransactionRequest {
+                    raw_transaction: raw.clone(),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                refused.code(),
+                tonic::Code::InvalidArgument,
+                "{:?}: {refused:?}",
+                String::from_utf8_lossy(&raw)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_blocks_batch_is_capped_and_cannot_overflow() {
+        let (service, block, _) = one_block_service().await;
+        let batch = |start_block: u64, count: u32| GetBlocksBatchRequest {
+            start_block,
+            count,
+            include_transactions: false,
+        };
+
+        let blocks = service
+            .get_blocks_batch(Request::new(batch(0, 5)))
+            .await
+            .unwrap()
+            .into_inner()
+            .blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].hash, block.hash.to_vec());
+
+        let blocks = service
+            .get_blocks_batch(Request::new(batch(0, u32::MAX)))
+            .await
+            .unwrap()
+            .into_inner()
+            .blocks;
+        assert_eq!(blocks.len(), 1);
+
+        // Used to overflow `start_block + count` and panic.
+        for start in [u64::MAX, u64::MAX - 1, u64::MAX - 99] {
+            let blocks = service
+                .get_blocks_batch(Request::new(batch(start, 100)))
+                .await
+                .unwrap()
+                .into_inner()
+                .blocks;
+            assert!(blocks.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_estimate_gas_and_gas_price() {
+        let service = BlockchainServiceV2Impl::new(Arc::new(RwLock::new(Blockchain::new())));
+        let estimate = |to: Vec<u8>, data: Vec<u8>| EstimateGasRequest {
+            call: Some(TransactionCall {
+                from: vec![],
+                to,
+                value: vec![],
+                data,
+                gas_price: 0,
+                gas_limit: 0,
+            }),
+        };
+        let transfer = service
+            .estimate_gas(Request::new(estimate(vec![1; 20], vec![])))
+            .await
+            .unwrap();
+        assert_eq!(transfer.into_inner().gas_estimate, 21_000);
+        let create = service
+            .estimate_gas(Request::new(estimate(vec![], vec![0; 10])))
+            .await
+            .unwrap();
+        assert_eq!(create.into_inner().gas_estimate, 21_000 + 160 + 32_000);
+        let price = service
+            .get_gas_price(Request::new(GetGasPriceRequest {}))
+            .await
+            .unwrap();
+        assert_eq!(price.into_inner().gas_price, 20_000_000_000);
     }
 }
