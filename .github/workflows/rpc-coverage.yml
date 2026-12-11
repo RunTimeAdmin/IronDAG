@@ -77,7 +77,7 @@ jobs:
           # file, lowest line coverage allowed (percent)
           floors="
           src/rpc.rs 42
-          src/rpc/grpc.rs 0
+          src/rpc/grpc.rs 66
           src/rpc/v2.rs 30
           src/rpc/rate_limit.rs 99
           "
