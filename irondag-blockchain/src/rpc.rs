@@ -528,6 +528,8 @@ pub struct RpcServer {
     allow_unsigned_eth_send: bool,
     /// Chain ID for EIP-155 and network identification
     chain_id: u64,
+    /// The only folder the snapshot methods read or write.
+    snapshot_dir: std::path::PathBuf,
     /// This node's miner address (reported as coinbase in eth_getBlock*).
     miner_address: Address,
     /// Response cache for read-only methods (TTL + block-based invalidation)
@@ -636,6 +638,7 @@ impl RpcServer {
             api_key_hash: None,
             allow_unsigned_eth_send: false,
             chain_id,
+            snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
             miner_address: Address::zero(),
             response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             _last_block_number: Arc::new(AtomicU64::new(0)),
@@ -740,6 +743,7 @@ impl RpcServer {
             api_key_hash: None,
             allow_unsigned_eth_send: false,
             chain_id,
+            snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
             miner_address: Address::zero(),
             response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             _last_block_number: Arc::new(AtomicU64::new(0)),
@@ -828,6 +832,7 @@ impl RpcServer {
             api_key_hash: None,
             allow_unsigned_eth_send: false,
             chain_id,
+            snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
             miner_address: Address::zero(),
             response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             _last_block_number: Arc::new(AtomicU64::new(0)),
@@ -928,6 +933,7 @@ impl RpcServer {
             api_key_hash: None,
             allow_unsigned_eth_send: false,
             chain_id,
+            snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
             miner_address: Address::zero(),
             response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             _last_block_number: Arc::new(AtomicU64::new(0)),
@@ -9136,6 +9142,7 @@ impl RpcServer {
 
     /// irondag_createSnapshot - Create a state snapshot
     async fn irondag_create_snapshot(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
+        refuse_snapshot_directory(&params)?;
         let blockchain = self.acquire_blockchain_read().await?;
 
         // Get current block info
@@ -9183,13 +9190,7 @@ impl RpcServer {
             blocks: recent_blocks,
         };
 
-        // Get snapshot directory from params or use default
-        let snapshot_dir = params
-            .as_ref()
-            .and_then(|p| p.as_object())
-            .and_then(|obj| obj.get("directory"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("snapshots");
+        let snapshot_dir = &self.snapshot_dir;
 
         // Create directory if it doesn't exist
         std::fs::create_dir_all(snapshot_dir).map_err(|e| JsonRpcError {
@@ -9200,7 +9201,7 @@ impl RpcServer {
 
         // Generate filename
         let filename = crate::storage::SnapshotManager::snapshot_filename(block_number);
-        let filepath = std::path::Path::new(snapshot_dir).join(&filename);
+        let filepath = snapshot_dir.join(&filename);
 
         // Save snapshot
         snapshot.save_to_file(&filepath).map_err(|e| JsonRpcError {
@@ -9224,15 +9225,11 @@ impl RpcServer {
 
     /// irondag_listSnapshots - List available snapshots
     async fn irondag_list_snapshots(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
-        let snapshot_dir = params
-            .as_ref()
-            .and_then(|p| p.as_object())
-            .and_then(|obj| obj.get("directory"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("snapshots");
+        refuse_snapshot_directory(&params)?;
+        let snapshot_dir = &self.snapshot_dir;
 
         // Check if directory exists
-        if !std::path::Path::new(snapshot_dir).exists() {
+        if !snapshot_dir.exists() {
             return Ok(json!({
                 "snapshots": [],
                 "count": 0,
@@ -9267,7 +9264,7 @@ impl RpcServer {
         Ok(json!({
             "snapshots": snapshot_list,
             "count": snapshots.len(),
-            "directory": snapshot_dir
+            "directory": snapshot_dir.to_string_lossy()
         }))
     }
 
@@ -9282,18 +9279,21 @@ impl RpcServer {
             data: None,
         })?;
 
-        let filepath = params
+        // `filename`, as listSnapshots returns it. `path` is the old name and is
+        // held to the same rule: a bare file name in the snapshots folder.
+        let name = params
             .as_object()
-            .and_then(|obj| obj.get("path"))
+            .and_then(|obj| obj.get("filename").or_else(|| obj.get("path")))
             .and_then(|v| v.as_str())
             .ok_or_else(|| JsonRpcError {
                 code: -32602,
-                message: "Missing path parameter".to_string(),
+                message: "Missing filename parameter".to_string(),
                 data: None,
             })?;
+        let filepath = self.snapshot_dir.join(snapshot_file_name(name)?);
 
         let snapshot =
-            crate::storage::BlockchainSnapshot::load_from_file(filepath).map_err(|e| {
+            crate::storage::BlockchainSnapshot::load_from_file(&filepath).map_err(|e| {
                 JsonRpcError {
                     code: -32603,
                     message: format!("Failed to load snapshot: {}", e),
@@ -9394,6 +9394,54 @@ impl RpcServer {
 
 // Note: parse_address and parse_hash are now defined at the top of this file
 // with full validation support
+
+/// Folder, relative to the node's working directory, that holds snapshots.
+const SNAPSHOT_DIR: &str = "snapshots";
+
+/// The snapshot methods only ever use the node's own snapshots folder. A caller
+/// once chose the folder (createSnapshot, listSnapshots) or the file
+/// (getSnapshotInfo), which let an API key holder write, list and open files
+/// anywhere the node process could.
+fn refuse_snapshot_directory(params: &Option<Value>) -> Result<(), JsonRpcError> {
+    let asks_for_directory = params
+        .as_ref()
+        .and_then(|p| p.as_object())
+        .is_some_and(|obj| obj.contains_key("directory"));
+    if asks_for_directory {
+        return Err(JsonRpcError {
+            code: RPC_INVALID_PARAMS,
+            message: "Snapshots are always kept in the node's snapshots folder; \
+                      the directory parameter is not accepted"
+                .to_string(),
+            data: None,
+        });
+    }
+    Ok(())
+}
+
+/// A snapshot file name as listSnapshots returns it: letters, digits, `_`, `-`
+/// and `.`, ending in `.snapshot`, not starting with `.`. No folders, drive
+/// letters or `..`, so joining it to the snapshots folder stays inside it.
+fn snapshot_file_name(name: &str) -> Result<&str, JsonRpcError> {
+    let valid = name.len() <= 128
+        && name.ends_with(".snapshot")
+        && name.len() > ".snapshot".len()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if valid {
+        Ok(name)
+    } else {
+        Err(JsonRpcError {
+            code: RPC_INVALID_PARAMS,
+            message: "Expected a snapshot file name from irondag_listSnapshots, \
+                      such as snapshot_block_12_time_1700000000.snapshot"
+                .to_string(),
+            data: None,
+        })
+    }
+}
 
 /// Parse hex number string to u64
 fn parse_hex_number(s: &str) -> Result<u64, JsonRpcError> {
@@ -10625,5 +10673,144 @@ mod tests {
         block.header.cumulative_work = (1u128 << 64) + 0xab;
         let json = block_to_json(Some(block));
         assert_eq!(json["cumulativeWork"], "0x100000000000000ab");
+    }
+
+    // =========================================================================
+    // Snapshot methods stay inside the snapshots folder
+    // =========================================================================
+
+    /// A server with one block, so createSnapshot has something to save.
+    async fn snapshot_server(dir: &std::path::Path) -> RpcServer {
+        let blockchain = create_test_blockchain();
+        blockchain
+            .write()
+            .await
+            .add_block_unchecked(create_test_block(0, vec![]))
+            .await
+            .unwrap();
+        let mut server = RpcServer::without_auth(blockchain);
+        server.snapshot_dir = dir.to_path_buf();
+        server
+    }
+
+    async fn call(server: &RpcServer, method: &str, params: Value) -> JsonRpcResponse {
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: method.to_string(),
+            params: Some(params),
+            id: Some(json!(1)),
+        };
+        server.handle_request(request, None, None).await
+    }
+
+    #[test]
+    fn test_snapshot_file_names() {
+        assert!(snapshot_file_name("snapshot_block_12_time_1700000000.snapshot").is_ok());
+        for bad in [
+            "",
+            ".snapshot",
+            "..snapshot",
+            "x.txt",
+            "../x.snapshot",
+            "..\\x.snapshot",
+            "a/b.snapshot",
+            "/etc/x.snapshot",
+            "C:\\x.snapshot",
+            "C:x.snapshot",
+            "%2e%2e%2fx.snapshot",
+            "x.snapshot\0",
+            "x y.snapshot",
+        ] {
+            assert!(snapshot_file_name(bad).is_err(), "{bad:?} was accepted");
+        }
+        assert!(snapshot_file_name(&format!("{}.snapshot", "a".repeat(200))).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_snapshot_methods_refuse_a_directory() {
+        let dir = tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        let server = snapshot_server(&dir.path().join("snapshots")).await;
+
+        for method in ["irondag_createSnapshot", "irondag_listSnapshots"] {
+            let response = call(
+                &server,
+                method,
+                json!({"directory": elsewhere.to_string_lossy()}),
+            )
+            .await;
+            let error = response.error.expect("directory must be refused");
+            assert_eq!(
+                error.code, RPC_INVALID_PARAMS,
+                "{method}: {}",
+                error.message
+            );
+        }
+        assert!(
+            !elsewhere.exists(),
+            "a folder was created outside the snapshots folder"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_snapshot_info_opens_only_snapshot_names() {
+        let dir = tempdir().unwrap();
+        let server = snapshot_server(&dir.path().join("snapshots")).await;
+        // A real snapshot outside the folder: refused by path all the same.
+        let outside = snapshot_server(dir.path()).await;
+        let made = call(&outside, "irondag_createSnapshot", json!({})).await;
+        let name = made.result.expect("snapshot created")["filename"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let absolute = dir.path().join(&name);
+
+        for key in ["filename", "path"] {
+            for bad in [
+                absolute.to_string_lossy().to_string(),
+                format!("../{name}"),
+                "../Cargo.toml".to_string(),
+                "Cargo.toml".to_string(),
+            ] {
+                let response = call(&server, "irondag_getSnapshotInfo", json!({ key: bad })).await;
+                let error = response.error.expect("path must be refused");
+                assert_eq!(
+                    error.code, RPC_INVALID_PARAMS,
+                    "{key}={bad}: {}",
+                    error.message
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_snapshot_create_list_and_info() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("snapshots");
+        let server = snapshot_server(&folder).await;
+
+        let made = call(&server, "irondag_createSnapshot", json!({})).await;
+        let made = made.result.expect("snapshot created");
+        let name = made["filename"].as_str().unwrap().to_string();
+        assert!(folder.join(&name).is_file());
+
+        let listed = call(&server, "irondag_listSnapshots", json!({})).await;
+        let listed = listed.result.expect("snapshots listed");
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["snapshots"][0]["filename"], name.as_str());
+
+        // `filename`, and the old `path` key with a bare file name, both work.
+        for key in ["filename", "path"] {
+            let info = call(
+                &server,
+                "irondag_getSnapshotInfo",
+                json!({ key: name.clone() }),
+            )
+            .await;
+            let info = info
+                .result
+                .unwrap_or_else(|| panic!("{key}: {:?}", info.error));
+            assert_eq!(info["metadata"]["blockNumber"], made["blockNumber"]);
+        }
     }
 }
