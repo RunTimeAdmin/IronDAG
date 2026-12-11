@@ -4,7 +4,7 @@
 //! added there is covered here without editing this file.
 
 use irondag::blockchain::Blockchain;
-use irondag::rpc::{JsonRpcRequest, JsonRpcResponse, RpcServer};
+use irondag::rpc::{JsonRpcRequest, JsonRpcResponse, RpcServer, RPC_UNAUTHORIZED};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -34,8 +34,6 @@ const PUBLIC_METHODS: &[&str] = &[
 /// Writes a snapshot file under the working directory when it succeeds, so the
 /// malformed-input sweep leaves it out.
 const WRITES_FILES: &[&str] = &["irondag_createSnapshot"];
-
-const UNAUTHORIZED: i32 = -32001;
 
 /// Every method name in the dispatch table of `RpcServer::handle_request`.
 fn dispatched_methods() -> BTreeSet<String> {
@@ -78,7 +76,7 @@ fn is_unauthorized(response: &JsonRpcResponse) -> bool {
     response
         .error
         .as_ref()
-        .is_some_and(|e| e.code == UNAUTHORIZED && e.message.starts_with("Unauthorized"))
+        .is_some_and(|e| e.code == RPC_UNAUTHORIZED && e.message.starts_with("Unauthorized"))
 }
 
 #[test]
