@@ -166,7 +166,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
               onClick={() => createNewKey("sqisign-iii")}
               disabled={keystoreLoading}
               aria-label="Create compact SQIsign wallet"
-              title="SQIsign level III: about 435 bytes per transaction instead of about 5 KB. Experimental and testnet only: not a NIST standard yet and not audited. Each send costs more gas (811,000 for a transfer) and signing takes a moment."
+              title="SQIsign level III: about 435 bytes per transaction instead of about 7.4 KB. Experimental and testnet only: not a NIST standard yet and not audited. Each send costs more gas (811,000 for a transfer) and signing takes a moment."
               style={{
                 padding: "0.65rem 1.5rem",
                 borderRadius: 8,

@@ -1092,7 +1092,7 @@ fn create_new_key(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     scheme: Option<String>,
 ) -> Result<String, String> {
-    let key = WalletKey::generate(Scheme::parse(scheme.as_deref())?);
+    let key = WalletKey::generate(Scheme::for_new_key(scheme.as_deref())?);
     let address = key.address();
 
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
@@ -1902,7 +1902,7 @@ mod node_compat_tests {
     #[test]
     fn wallet_transactions_pass_node_consensus() {
         let chain = irondag::blockchain::Blockchain::new();
-        for scheme in [Scheme::MlDsa65, Scheme::SlhDsaSha2_192s, Scheme::SqiSign3] {
+        for scheme in [Scheme::MlDsa87, Scheme::MlDsa65, Scheme::SlhDsaSha2_192s, Scheme::SqiSign3] {
             let key = match scheme {
                 Scheme::SqiSign3 => WalletKey::generate(scheme),
                 _ => WalletKey::from_secret(scheme, &[42u8; 32]).unwrap(),
@@ -1941,6 +1941,7 @@ mod node_compat_tests {
     fn key_backup_round_trip_keeps_scheme_and_address() {
         for key in [
             WalletKey::from_secret(Scheme::SlhDsaSha2_192s, &[5u8; 32]).unwrap(),
+            WalletKey::from_secret(Scheme::MlDsa87, &[5u8; 32]).unwrap(),
             WalletKey::generate(Scheme::SqiSign3),
         ] {
             let backup = format!("{}:0x{}", key.scheme().name(), hex::encode(key.secret()));

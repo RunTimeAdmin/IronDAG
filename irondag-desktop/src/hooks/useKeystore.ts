@@ -97,9 +97,9 @@ export function useKeystore() {
     }
   }, []);
 
-  // scheme: "ml-dsa-65" (default), "slh-dsa-sha2-192s" (hash-based, slower signing) or
-  // "sqisign-iii" (compact, experimental: not a NIST standard yet)
-  const createNewKey = useCallback(async (scheme?: "ml-dsa-65" | "slh-dsa-sha2-192s" | "sqisign-iii") => {
+  // scheme: "ml-dsa-87" (default), "ml-dsa-65", "slh-dsa-sha2-192s" (hash-based, slower
+  // signing) or "sqisign-iii" (compact, experimental: not a NIST standard yet)
+  const createNewKey = useCallback(async (scheme?: "ml-dsa-87" | "ml-dsa-65" | "slh-dsa-sha2-192s" | "sqisign-iii") => {
     setLoading(true);
     setError(null);
     try {
