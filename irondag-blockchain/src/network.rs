@@ -1063,13 +1063,63 @@ fn timestamped(message: NetworkMessage) -> TimestampedMessage {
     TimestampedMessage { message, timestamp }
 }
 
-/// Refuse a message whose timestamp is more than 5 minutes from this node's clock.
-fn check_message_time(msg: &TimestampedMessage) -> crate::error::BlockchainResult<()> {
-    let current_time = std::time::SystemTime::now()
+/// How far a message's timestamp may be from this node's clock, in seconds.
+const MESSAGE_TIME_WINDOW_SECS: u64 = 300;
+
+/// Seconds since the Unix epoch by this node's clock.
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if msg.timestamp > current_time + 300 || msg.timestamp < current_time.saturating_sub(300) {
+        .unwrap_or(0)
+}
+
+/// Where a gossip message's timestamp falls against this node's clock.
+#[derive(Debug, PartialEq, Eq)]
+enum GossipTime {
+    /// Within the window.
+    InWindow,
+    /// Older than the window. A node that fell behind reads its queued messages
+    /// late, so this says as much about this node as about the sender: the message
+    /// is dropped, and the sender is not penalized. On 2026-12-09 a node starved of
+    /// CPU penalized its peers for exactly this, banned them and split the testnet.
+    Stale,
+    /// Ahead of the window: the sender's clock is fast. Falling behind cannot cause
+    /// this, so the sender is penalized.
+    Ahead,
+}
+
+fn gossip_time(timestamp: u64, now: u64) -> GossipTime {
+    if timestamp > now + MESSAGE_TIME_WINDOW_SECS {
+        GossipTime::Ahead
+    } else if timestamp < now.saturating_sub(MESSAGE_TIME_WINDOW_SECS) {
+        GossipTime::Stale
+    } else {
+        GossipTime::InWindow
+    }
+}
+
+/// Reputation docked for a gossip timestamp ahead of this node's clock by more than
+/// 2 minutes. Timestamps behind it are not docked, for the reason under
+/// `GossipTime::Stale`; the handshake still refuses a peer whose clock is more
+/// than 5 minutes off either way.
+fn clock_drift_penalty(timestamp: u64, now: u64) -> Option<f64> {
+    let ahead = timestamp.saturating_sub(now);
+    if ahead > 240 {
+        Some(15.0)
+    } else if ahead > 180 {
+        Some(10.0)
+    } else if ahead > 120 {
+        Some(5.0)
+    } else {
+        None
+    }
+}
+
+/// Refuse a message whose timestamp is more than 5 minutes from this node's clock.
+/// Used for the handshake, which is read as soon as the peer connects.
+fn check_message_time(msg: &TimestampedMessage) -> crate::error::BlockchainResult<()> {
+    if gossip_time(msg.timestamp, unix_now_secs()) != GossipTime::InWindow {
         return Err(crate::error::BlockchainError::Network(
             "Message timestamp out of acceptable range".to_string(),
         ));
@@ -3645,40 +3695,44 @@ async fn handle_peer(
 
                 if let Ok(authenticated) = bincode::deserialize::<TimestampedMessage>(message_bytes)
                 {
-                    if let Err(e) = check_message_time(&authenticated) {
-                        warn!("Message verification failed from {}: {}", addr, e);
-                        // BPR-008: Penalize peer for invalid message (may result in ban)
-                        if penalize_and_disconnect_if_banned(
-                            &ctx,
-                            addr,
-                            conn_id,
-                            PenaltyReason::InvalidMessage,
-                        )
-                        .await
-                        {
-                            break;
+                    let current_time = unix_now_secs();
+                    match gossip_time(authenticated.timestamp, current_time) {
+                        GossipTime::InWindow => {}
+                        GossipTime::Stale => {
+                            debug!(
+                                "Dropping a message from {} sent {}s ago",
+                                addr,
+                                current_time - authenticated.timestamp
+                            );
+                            continue;
                         }
-                        continue;
+                        GossipTime::Ahead => {
+                            warn!(
+                                "Message from {} is {}s ahead of this node's clock",
+                                addr,
+                                authenticated.timestamp - current_time
+                            );
+                            // BPR-008: Penalize peer for invalid message (may result in ban)
+                            if penalize_and_disconnect_if_banned(
+                                &ctx,
+                                addr,
+                                conn_id,
+                                PenaltyReason::InvalidMessage,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                     }
 
                     // Clock drift reputation docking (P2P Hardening Priority 1)
                     {
-                        let current_time = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
                         let drift_secs = authenticated.timestamp.abs_diff(current_time);
-
-                        if drift_secs > 120 {
-                            // >2 minutes drift
-                            let penalty = if drift_secs > 240 {
-                                15.0 // 4-5 minutes: heavy penalty
-                            } else if drift_secs > 180 {
-                                10.0 // 3-4 minutes: moderate penalty
-                            } else {
-                                5.0 // 2-3 minutes: light penalty
-                            };
-
+                        if let Some(penalty) =
+                            clock_drift_penalty(authenticated.timestamp, current_time)
+                        {
                             let mut scores = ctx.peer_scores.write().await;
                             if let Some(score) = scores.get_mut(&addr) {
                                 // Rate-limit clock drift penalties to once per 60-second window
@@ -6475,6 +6529,26 @@ mod tests {
         network.pin_peer(addr, config).await;
         network.pin_saved_peer(addr, saved).await;
         assert_eq!(network.pinned_node_id(addr).await, Some(config));
+    }
+
+    /// Gossip that arrives late is dropped without a penalty (the receiver may be the
+    /// one behind); gossip from a fast clock is still penalized, and only a fast
+    /// clock is docked for drift.
+    #[test]
+    fn test_late_gossip_is_not_the_senders_fault() {
+        let now = 1_800_000_000;
+        assert_eq!(gossip_time(now, now), GossipTime::InWindow);
+        assert_eq!(gossip_time(now - 300, now), GossipTime::InWindow);
+        assert_eq!(gossip_time(now + 300, now), GossipTime::InWindow);
+        assert_eq!(gossip_time(now - 301, now), GossipTime::Stale);
+        assert_eq!(gossip_time(now - 5_640, now), GossipTime::Stale);
+        assert_eq!(gossip_time(now + 301, now), GossipTime::Ahead);
+
+        assert_eq!(clock_drift_penalty(now - 290, now), None);
+        assert_eq!(clock_drift_penalty(now + 120, now), None);
+        assert_eq!(clock_drift_penalty(now + 121, now), Some(5.0));
+        assert_eq!(clock_drift_penalty(now + 200, now), Some(10.0));
+        assert_eq!(clock_drift_penalty(now + 290, now), Some(15.0));
     }
 
     // Tests for global peer limit constant
