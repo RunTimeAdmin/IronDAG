@@ -457,32 +457,6 @@ Sets transaction ordering policy (governance only).
 
 **Returns**: `Object` - Success status
 
-### State Methods
-
-#### irondag_getStateRoot
-Returns current state root hash.
-
-**Parameters**: None
-
-**Returns**: `String` - Hex state root
-
-#### irondag_getStateProof
-Returns state proof for an address.
-
-**Parameters**:
-- `address`: String
-- `slots`: Array of strings (storage slots)
-
-**Returns**: `Object` - State proof
-
-#### irondag_verifyStateProof
-Verifies a state proof.
-
-**Parameters**:
-- `proof`: Object (state proof)
-
-**Returns**: `Boolean` - Validity
-
 ### Post-Quantum Account Methods
 
 The node does not generate, store, export, import or sign with account keys. `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey` and `irondag_createPqTransaction` return error `-32601`. Generate keys and sign in the IronDAG desktop wallet, then submit with `irondag_sendRawTransaction`.
@@ -547,6 +521,8 @@ Removed. `irondag_createMultisigTransaction`, `irondag_addMultisigSignature`, `i
 These were removed in December 2026 with the modules behind them, which the node never started: account abstraction (wallets, social recovery, batches), oracles (prices, randomness), stop-loss, recurring transactions, governance (node registry, longevity), reputation, the light client, parallel EVM and `irondag_getStateRootHistory`. They return `-32601` (method not found).
 
 Network era 4 removed the privacy layer, the privacy pool, gas sponsorship and sharding, none of which a node build switched on. Their methods return `-32601` too: `irondag_createPrivateTransaction`, `irondag_verifyPrivacyProof`, `irondag_proveBalance`, `irondag_getPrivacyStats`, `irondag_getPoolInfo`, `irondag_getPoolDepositParams`, `irondag_poolWithdraw`, `irondag_isNullifierSpent`, `irondag_createGaslessTransaction`, `irondag_getSponsoredTransactions`, `irondag_registerSponsorPolicy`, `irondag_deregisterSponsorPolicy`, `irondag_getSponsorPolicy`, `irondag_getShardStats`, `irondag_getShardForAddress`, `irondag_getShardBlock`, `irondag_getShardTransactions`, `irondag_getShardBalance`, `irondag_getCrossShardTransaction` and `irondag_getCrossShardTransactions`.
+
+Verkle state mode, which no node build switched on, is removed with `irondag_getStateRoot`, `irondag_getStateProof` and `irondag_verifyStateProof`. They return `-32601`.
 
 ### Snapshot Methods
 

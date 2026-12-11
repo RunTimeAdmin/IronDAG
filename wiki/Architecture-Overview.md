@@ -152,7 +152,7 @@ The blockchain uses a fine-grained locking strategy to maximize concurrency:
 // Account balance reads take no lock. With a database attached, sled is the
 // source of truth and the DashMap is refreshed from it.
 pub fn get_balance<A: Into<Address>>(&self, address: A) -> u128 {
-    // Verkle state (if enabled) → sled → DashMap cache → 0
+    // sled → DashMap cache → 0
 }
 
 // Block height is atomic (no lock needed)

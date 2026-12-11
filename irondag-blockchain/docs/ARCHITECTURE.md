@@ -18,7 +18,6 @@ graph TB
             BC["Blockchain<br/>blocks: RwLock&lt;BlocksData&gt;<br/>accounts: DashMap&lt;Addr, AccountState&gt;"]
             GHOST["GhostDAG Consensus<br/>K=4 (configurable)<br/>blue_set / red_set / blue_score"]
             STORE["Storage (Sled)<br/>Versioned binary keys<br/>Zstd compression"]
-            VERKLE["Verkle State<br/>(off, placeholder proofs)"]
         end
         
         subgraph "Execution Layer"
@@ -58,8 +57,6 @@ graph TB
     BC --> GHOST
     BC --> STORE
     BC --> EVM
-    
-    STORE --> VERKLE
     
     MM --> SA
     MM --> SB
@@ -336,15 +333,6 @@ graph TB
     DB --> FLUSH
     DB --> LOCK
 ```
-
----
-
-## Diagram 7: Verkle State Proofs
-
-Verkle mode (`enable_verkle`, off by default) keeps account state in a 256-wide tree
-with a Keccak commitment. Its KZG types are 32-byte placeholders: the pairing-based
-code, the zk circuit that took Verkle roots as public inputs and Stream C were removed,
-so no proof is checked cryptographically and `irondag_verifyStateProof` is off.
 
 ---
 
