@@ -991,28 +991,29 @@ Returns privacy layer statistics.
 
 ### Snapshot Methods
 
+All three need the API key. Snapshots live only in the `snapshots` folder under the node's working directory: the methods refuse a `directory` parameter, and `irondag_getSnapshotInfo` takes a bare file name, never a path.
+
 #### irondag_createSnapshot
-Creates a state snapshot.
-
-**Parameters**:
-- `blockNumber`: Number (optional, defaults to latest)
-
-**Returns**: `Object` - Snapshot ID
-
-#### irondag_listSnapshots
-Lists available snapshots.
+Saves the accounts and the last 100 blocks at the latest block.
 
 **Parameters**: None
 
-**Returns**: `Array` - Snapshot metadata
+**Returns**: `Object` - `filename`, `path`, `blockNumber`, `blockHash`, `accountCount`, `blockCount`, `createdAt`
+
+#### irondag_listSnapshots
+Lists the snapshots in the snapshots folder, newest first.
+
+**Parameters**: None
+
+**Returns**: `Object` - `snapshots` (each with `filename` and metadata), `count`, `directory`
 
 #### irondag_getSnapshotInfo
-Returns snapshot information.
+Returns one snapshot's metadata and its ten largest accounts.
 
 **Parameters**:
-- `snapshotId`: String
+- `{"filename": String}`: a file name from `irondag_listSnapshots`, such as `snapshot_block_12_time_1700000000.snapshot`. The older key `path` is accepted and held to the same rule.
 
-**Returns**: `Object` - Snapshot details
+**Returns**: `Object` - `metadata`, `topAccounts`, `storageEntryCount`
 
 #### irondag_restoreSnapshot
 Restores from a snapshot.
