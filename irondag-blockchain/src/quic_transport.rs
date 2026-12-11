@@ -63,10 +63,13 @@ static QUIC_CLIENT_CONFIG: OnceLock<quinn::ClientConfig> = OnceLock::new();
 pub(crate) fn get_or_init_client_config() -> quinn::ClientConfig {
     QUIC_CLIENT_CONFIG
         .get_or_init(|| {
-            ClientConfig::new(Arc::new(
+            let mut config = ClientConfig::new(Arc::new(
                 quinn::crypto::rustls::QuicClientConfig::try_from(p2p_client_tls_config())
                     .expect("Failed to create QUIC client config"),
-            ))
+            ));
+            // A peer this node dials gets the same limits as one that dials it.
+            config.transport_config(Arc::new(p2p_transport_limits()));
+            config
         })
         .clone()
 }
@@ -97,6 +100,36 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AUTH_MESSAGE: usize = 8 * 1024;
 /// Inbound connections that may be in the TLS handshake or authentication at once.
 const MAX_PENDING_INBOUND: usize = 64;
+
+/// Streams a peer may have open to this node at once. A connection uses one for
+/// authentication, one for gossip and a few for sync requests.
+pub const MAX_PEER_STREAMS: u32 = 16;
+/// Unread bytes a peer may have in flight on one stream.
+pub const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+/// Unread bytes a peer may have in flight on all its streams together: the most
+/// one connection can make this node buffer.
+pub const CONNECTION_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
+/// Datagram buffer. Datagrams are never read; the only one sent is the 64-byte
+/// probe for a stale connection (`network::probe_kept_connection`).
+const DATAGRAM_BUFFER: usize = 4 * 1024;
+
+/// Transport limits for P2P connections (roadmap 3.2), on both the dialing and the
+/// listening side. quinn's defaults allow 100 bidirectional and 100 unidirectional
+/// streams with no limit on the connection's receive window, so one peer could make
+/// a node buffer hundreds of megabytes it never reads: the node does not accept
+/// unidirectional streams at all. The protocol uses only bidirectional streams.
+fn p2p_transport_limits() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(MAX_PEER_STREAMS.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .stream_receive_window(STREAM_RECEIVE_WINDOW.into())
+        .receive_window(CONNECTION_RECEIVE_WINDOW.into())
+        .send_window(u64::from(CONNECTION_RECEIVE_WINDOW))
+        .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER))
+        .datagram_send_buffer_size(DATAGRAM_BUFFER);
+    transport
+}
 
 /// A node's identity on the P2P network: Keccak-256 of its ML-DSA-65 public key.
 pub type NodeId = Hash;
@@ -348,7 +381,7 @@ fn build_endpoint(
     ));
 
     // Configure transport parameters
-    let mut transport_config = quinn::TransportConfig::default();
+    let mut transport_config = p2p_transport_limits();
     transport_config.max_idle_timeout(Some(Duration::from_secs(idle_timeout_secs).try_into()?));
     transport_config.keep_alive_interval(Some(Duration::from_secs(10)));
     quinn_server_config.transport_config(Arc::new(transport_config));
@@ -659,6 +692,87 @@ mod tests {
         let accepting = async { listener.accept().await.expect("incoming").await };
         let (dialed, accepted) = tokio::join!(connecting, accepting);
         (dialed.expect("dialed"), accepted.expect("accepted"))
+    }
+
+    /// A peer can open at most `MAX_PEER_STREAMS` streams and no unidirectional
+    /// ones, whichever side dialled (roadmap 3.2).
+    #[tokio::test]
+    async fn test_a_peer_cannot_open_streams_past_the_limit() {
+        let (a, b) = (test_endpoint(), test_endpoint());
+        let (dialed, accepted) = raw_pair(&a, &b).await;
+        for (opener, label) in [(&dialed, "dialer"), (&accepted, "listener")] {
+            let mut open = Vec::new();
+            for _ in 0..MAX_PEER_STREAMS {
+                let (mut send, recv) =
+                    tokio::time::timeout(Duration::from_secs(2), opener.open_bi())
+                        .await
+                        .expect("a stream within the limit opens")
+                        .unwrap();
+                send.write_all(&[0]).await.unwrap();
+                open.push((send, recv));
+            }
+            let past_limit =
+                tokio::time::timeout(Duration::from_millis(500), opener.open_bi()).await;
+            assert!(
+                past_limit.is_err(),
+                "{} opened a stream past the limit",
+                label
+            );
+            let uni = tokio::time::timeout(Duration::from_millis(500), opener.open_uni()).await;
+            assert!(uni.is_err(), "{} opened a unidirectional stream", label);
+        }
+    }
+
+    /// A peer whose streams are never read can make a node buffer at most the
+    /// connection's receive window, however many streams it writes to (roadmap 3.2).
+    /// quinn's default window is unlimited.
+    #[tokio::test]
+    async fn test_unread_data_is_capped_by_the_connection_window() {
+        let (a, b) = (test_endpoint(), test_endpoint());
+        let (dialed, accepted) = raw_pair(&a, &b).await;
+        for (writer, label) in [(&dialed, "dialer"), (&accepted, "listener")] {
+            let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut tasks = Vec::new();
+            for _ in 0..8 {
+                let (mut send, _recv) = writer.open_bi().await.unwrap();
+                let written = written.clone();
+                tasks.push(tokio::spawn(async move {
+                    let chunk = vec![1u8; 64 * 1024];
+                    while let Ok(n) = send.write(&chunk).await {
+                        written.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    drop(_recv);
+                }));
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            for task in &tasks {
+                task.abort();
+            }
+            let total = written.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                total <= u64::from(CONNECTION_RECEIVE_WINDOW),
+                "{} got {} unread bytes past a {} byte window",
+                label,
+                total,
+                CONNECTION_RECEIVE_WINDOW
+            );
+            assert!(
+                total >= u64::from(CONNECTION_RECEIVE_WINDOW) / 2,
+                "{} wrote only {} bytes; the window was not reached",
+                label,
+                total
+            );
+        }
+    }
+
+    /// The stale-connection probe is a 64-byte datagram; it must still be sendable
+    /// with the small datagram buffer, both ways.
+    #[tokio::test]
+    async fn test_the_stale_connection_probe_still_fits() {
+        let (a, b) = (test_endpoint(), test_endpoint());
+        let (dialed, accepted) = raw_pair(&a, &b).await;
+        assert!(dialed.send_datagram(vec![0u8; 64].into()).is_ok());
+        assert!(accepted.send_datagram(vec![0u8; 64].into()).is_ok());
     }
 
     #[tokio::test]
