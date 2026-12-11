@@ -181,7 +181,7 @@ enum NetworkMessage {
 
 ### **Message Authentication**
 
-- Messages are authenticated by the connection: TLS 1.3 with the hybrid X25519MLKEM768 key exchange, then each peer proves its ML-DSA-87 node key over a secret of that session (D5-2). Messages carry no signature of their own (D5-5)
+- Messages are authenticated by the connection: TLS 1.3 with the ML-KEM-1024 key exchange and AES-256-GCM, then each peer proves its ML-DSA-87 node key over a secret of that session (D5-2). Messages carry no signature of their own (D5-5)
 - Each message carries the sender's clock; one more than 5 minutes off is refused
 
 ### **Peer Discovery**

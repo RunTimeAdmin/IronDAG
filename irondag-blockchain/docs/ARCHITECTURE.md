@@ -44,7 +44,7 @@ graph TB
         end
         
         subgraph "Cryptography"
-            PQC["Post-Quantum (FIPS 203/204/205)<br/>ML-DSA-87 / ML-DSA-65 signatures<br/>ML-KEM-768 in hybrid TLS*<br/>SLH-DSA alt signatures"]
+            PQC["Post-Quantum (FIPS 203/204/205)<br/>ML-DSA-87 / ML-DSA-65 signatures<br/>ML-KEM-1024 in P2P TLS*<br/>SLH-DSA alt signatures"]
             ECDSA["ECDSA secp256k1<br/>parsed at the RPC; consensus<br/>rejects ECDSA signatures"]
         end
     end
@@ -80,7 +80,7 @@ graph TB
     NET --> PQC
 ```
 
-> **Note:** * ML-KEM-768 (FIPS 203) is part of the hybrid X25519MLKEM768 key exchange of the P2P QUIC TLS 1.3 session, implemented by `aws-lc-rs`. It is the only accepted group (no downgrade, no plaintext fallback) and protects gossip and sync streams alike. Peers are authenticated on the first stream (type 0x04) with ML-DSA-65 node keys.
+> **Note:** * ML-KEM-1024 (FIPS 203) is the key exchange of the P2P QUIC TLS 1.3 session, implemented by `aws-lc-rs`, with AES-256-GCM as the only cipher suite. It is the only accepted group (no downgrade, no plaintext fallback) and protects gossip and sync streams alike. Peers are authenticated on the first stream (type 0x04) with ML-DSA-87 node keys.
 
 ---
 
@@ -361,7 +361,7 @@ so no proof is checked cryptographically and `irondag_verifyStateProof` is off.
 ## Known Limitations
 
 - **DAG Finality**: No BFT finality gadget; deep reorgs possible with sufficient hashrate
-- **PQ Crypto**: P2P TLS uses the hybrid X25519MLKEM768 key exchange and ML-DSA-87 peer authentication; gossip and sync messages carry no Ed25519 signatures (D5-5). Peer pinning (D5-4) is open
+- **PQ Crypto**: P2P TLS uses the ML-KEM-1024 key exchange with AES-256-GCM and ML-DSA-87 peer authentication; gossip and sync messages carry no Ed25519 signatures (D5-5). Peer pinning (D5-4) is open
 - **EVM Revision**: SputnikVM 0.41 with `Config::shanghai()`; PUSH0 (EIP-3855) verified; other Shanghai/Cancun changes untested
 
 ---

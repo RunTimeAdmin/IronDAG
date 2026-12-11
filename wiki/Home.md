@@ -56,7 +56,7 @@ irondag-blockchain/
 - **MetaMask Read-Only**: Standard JSON-RPC reads work, but transactions need a post-quantum signature, so MetaMask cannot send
 
 ### Advanced Features
-- **Post-Quantum Cryptography**: ML-DSA-87 (FIPS 204, CNSA 2.0) signatures by default and for block headers, ML-DSA-65 still accepted, SLH-DSA-SHA2-192s (FIPS 205) hash-based signatures, ML-KEM-768 (FIPS 203) inside the hybrid X25519MLKEM768 P2P TLS key exchange, and ML-DSA-87 peer authentication. ECDSA and Ed25519 transaction signatures are rejected.
+- **Post-Quantum Cryptography**: ML-DSA-87 (FIPS 204, CNSA 2.0) signatures by default and for block headers, ML-DSA-65 still accepted, SLH-DSA-SHA2-192s (FIPS 205) hash-based signatures, ML-KEM-1024 (FIPS 203) as the P2P TLS key exchange with AES-256-GCM, and ML-DSA-87 peer authentication. ECDSA and Ed25519 transaction signatures are rejected.
 - **Rule-Based Security**: Fraud detection, risk scoring, forensic analysis
 
 ---

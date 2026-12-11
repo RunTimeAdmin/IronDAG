@@ -1,7 +1,8 @@
 //! QUIC Transport Module for P2P Communication
 //!
 //! Provides QUIC-based transport with TLS 1.3 for encrypted P2P connections.
-//! The TLS key exchange is the hybrid X25519MLKEM768 only (D5-3).
+//! The TLS key exchange is ML-KEM-1024 only and the cipher suite AES-256-GCM only
+//! (era 4, the CNSA 2.0 profile; D5-3 used the hybrid X25519MLKEM768).
 //! Uses self-signed certificates; each node then proves its ML-DSA-87 identity over the session (D5-2).
 //!
 //! Copyright (c) 2024-2026 IronDAG Project
@@ -30,21 +31,37 @@ pub fn init_crypto_provider() {
     }
 }
 
-/// The rustls crypto provider for P2P connections: aws-lc-rs with the hybrid
-/// X25519MLKEM768 key exchange as the only group (D5-3). Every node offers it, so
-/// a peer that cannot agree on it fails the handshake instead of falling back to
-/// a classical key exchange.
+/// The rustls crypto provider for P2P connections (era 4): aws-lc-rs with
+/// ML-KEM-1024 as the only key exchange group and TLS_AES_256_GCM_SHA384 as the
+/// only cipher suite, the CNSA 2.0 key establishment and encryption. Every node
+/// offers exactly these, so a peer that cannot agree fails the handshake instead
+/// of falling back to a weaker group or suite. Plain ML-KEM-1024, not a hybrid:
+/// rustls has no hybrid at that level, and ML-KEM-1024 alone is what CNSA 2.0 names.
 fn p2p_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024];
+    provider.cipher_suites =
+        vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
     Arc::new(provider)
 }
 
-/// TLS client config for dialing peers: TLS 1.3, hybrid key exchange, no CA check.
+/// The suite QUIC protects Initial packets with. RFC 9001 (section 5.2) fixes it
+/// as AES-128-GCM under keys derived from the public connection ID, so anyone on
+/// the path can remove it; it hides nothing, and the handshake keys after it come
+/// from ML-KEM-1024 and use AES-256-GCM. quinn finds this suite in the provider
+/// unless it is given separately, and the provider no longer lists it.
+fn quic_initial_suite() -> rustls::quic::Suite {
+    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .and_then(|suite| suite.quic_suite())
+        .expect("aws-lc-rs supports the QUIC initial suite")
+}
+
+/// TLS client config for dialing peers: TLS 1.3, ML-KEM-1024, AES-256-GCM, no CA check.
 fn p2p_client_tls_config() -> rustls::ClientConfig {
     let mut client_config = rustls::ClientConfig::builder_with_provider(p2p_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3 with X25519MLKEM768 is supported by aws-lc-rs")
+        .expect("TLS 1.3 with ML-KEM-1024 and AES-256-GCM is supported by aws-lc-rs")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
         .with_no_client_auth();
@@ -64,8 +81,11 @@ pub(crate) fn get_or_init_client_config() -> quinn::ClientConfig {
     QUIC_CLIENT_CONFIG
         .get_or_init(|| {
             let mut config = ClientConfig::new(Arc::new(
-                quinn::crypto::rustls::QuicClientConfig::try_from(p2p_client_tls_config())
-                    .expect("Failed to create QUIC client config"),
+                quinn::crypto::rustls::QuicClientConfig::with_initial(
+                    Arc::new(p2p_client_tls_config()),
+                    quic_initial_suite(),
+                )
+                .expect("Failed to create QUIC client config"),
             ));
             // A peer this node dials gets the same limits as one that dials it.
             config.transport_config(Arc::new(p2p_transport_limits()));
@@ -87,8 +107,9 @@ pub const STREAM_TYPE_AUTH: u8 = 0x04;
 /// Fork 1: block headers commit cumulative work and fork choice counts the whole
 /// past, so a version 3 node would follow a different chain. Version 5 (D5-5)
 /// drops the per-message Ed25519 signatures on gossip and sync. Version 6 moves
-/// node identity keys and block header signatures to ML-DSA-87. Older nodes fail
-/// the TLS handshake instead of timing out.
+/// node identity keys and block header signatures to ML-DSA-87, and (same era)
+/// the TLS key exchange to ML-KEM-1024 with AES-256-GCM. Older nodes fail the TLS
+/// handshake instead of timing out.
 const ALPN: &[u8] = b"irondag/6";
 /// TLS exporter label of the secret each node signs to prove its identity.
 const AUTH_EXPORTER_LABEL: &[u8] = b"EXPORTER-irondag-p2p-auth-v1";
@@ -360,25 +381,32 @@ pub fn create_endpoint_with_reset_key(
     build_endpoint(listen_addr, idle_timeout_secs, endpoint_config)
 }
 
+/// TLS server config for accepting peers: TLS 1.3, ML-KEM-1024, AES-256-GCM, and a
+/// fresh self-signed certificate (the node key, not the certificate, authenticates).
+fn p2p_server_tls_config() -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
+    let (cert_chain, key) = generate_self_signed_cert()?;
+    let mut server_config = rustls::ServerConfig::builder_with_provider(p2p_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key)?;
+    // ALPN must match on both sides.
+    server_config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(server_config)
+}
+
 fn build_endpoint(
     listen_addr: SocketAddr,
     idle_timeout_secs: u64,
     endpoint_config: quinn::EndpointConfig,
 ) -> Result<Endpoint, Box<dyn std::error::Error>> {
-    let (cert_chain, key) = generate_self_signed_cert()?;
-
-    // Create server TLS config: TLS 1.3, hybrid key exchange only
-    let mut server_config = rustls::ServerConfig::builder_with_provider(p2p_crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)?;
-
-    // Configure ALPN protocols for QUIC (must match on both sides)
-    server_config.alpn_protocols = vec![ALPN.to_vec()];
+    let server_config = p2p_server_tls_config()?;
 
     // Create QUIC server config
     let mut quinn_server_config = ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(server_config)?,
+        quinn::crypto::rustls::QuicServerConfig::with_initial(
+            Arc::new(server_config),
+            quic_initial_suite(),
+        )?,
     ));
 
     // Configure transport parameters
@@ -819,14 +847,18 @@ mod tests {
         assert!(verify_proof(&proof, &auth_transcript(&dialed, ROLE_LISTENER).unwrap()).is_err());
     }
 
-    /// A peer that offers only a classical key exchange cannot connect: the
-    /// listener accepts nothing but X25519MLKEM768, so there is no downgrade.
-    #[tokio::test]
-    async fn test_classical_key_exchange_is_refused() {
+    /// Dials a P2P listener over QUIC from a client that offers only `groups` and
+    /// `suites`, and asserts that neither side completes the handshake.
+    async fn assert_dialer_refused(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+        suites: Vec<rustls::SupportedCipherSuite>,
+        what: &str,
+    ) {
         let (dialer, listener) = (test_endpoint(), test_endpoint());
-        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
-        classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(classical))
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = groups;
+        provider.cipher_suites = suites;
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()
@@ -834,7 +866,11 @@ mod tests {
             .with_no_client_auth();
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let config = ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+            quinn::crypto::rustls::QuicClientConfig::with_initial(
+                Arc::new(tls),
+                quic_initial_suite(),
+            )
+            .unwrap(),
         ));
 
         let connecting = dialer
@@ -846,22 +882,105 @@ mod tests {
         })
         .await
         .expect("handshake ends");
-        assert!(dialed.is_err(), "classical dialer connected");
-        assert!(
-            accepted.is_err(),
-            "listener accepted a classical key exchange"
-        );
+        assert!(dialed.is_err(), "a dialer offering {what} connected");
+        assert!(accepted.is_err(), "the listener accepted {what}");
     }
 
-    /// The P2P configs offer the hybrid group and nothing else.
+    /// A peer that offers only a classical key exchange cannot connect, so there is
+    /// no downgrade.
+    #[tokio::test]
+    async fn test_classical_key_exchange_is_refused() {
+        use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
+        assert_dialer_refused(
+            vec![kx_group::X25519],
+            vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
+            "only X25519",
+        )
+        .await;
+    }
+
+    /// The D5-3 hybrid at ML-KEM-768 strength is refused too: a node from before
+    /// era 4 cannot hold a connection at the weaker level.
+    #[tokio::test]
+    async fn test_ml_kem_768_hybrid_is_refused() {
+        use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
+        assert_dialer_refused(
+            vec![kx_group::X25519MLKEM768, kx_group::MLKEM768],
+            vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
+            "only ML-KEM-768 groups",
+        )
+        .await;
+    }
+
+    /// Traffic is AES-256-GCM only: a peer offering AES-128-GCM or ChaCha20-Poly1305
+    /// alone cannot connect, even with the right key exchange.
+    #[tokio::test]
+    async fn test_cipher_suites_other_than_aes_256_are_refused() {
+        use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
+        for (suite, what) in [
+            (cipher_suite::TLS13_AES_128_GCM_SHA256, "only AES-128-GCM"),
+            (
+                cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                "only ChaCha20-Poly1305",
+            ),
+        ] {
+            assert_dialer_refused(vec![kx_group::MLKEM1024], vec![suite], what).await;
+        }
+    }
+
+    /// The P2P configs offer ML-KEM-1024 and AES-256-GCM and nothing else.
     #[test]
-    fn test_p2p_tls_offers_only_hybrid_key_exchange() {
-        let groups: Vec<_> = p2p_crypto_provider()
-            .kx_groups
-            .iter()
-            .map(|g| g.name())
-            .collect();
-        assert_eq!(groups, vec![rustls::NamedGroup::X25519MLKEM768]);
+    fn test_p2p_tls_offers_only_cnsa2_algorithms() {
+        let provider = p2p_crypto_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, vec![rustls::NamedGroup::MLKEM1024]);
+        let suites: Vec<_> = provider.cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(suites, vec![rustls::CipherSuite::TLS13_AES_256_GCM_SHA384]);
+    }
+
+    /// Two nodes' configs agree on ML-KEM-1024 and AES-256-GCM. QUIC does not
+    /// report what it negotiated, so this runs the same configs as plain TLS in memory.
+    #[test]
+    fn test_p2p_tls_negotiates_ml_kem_1024_and_aes_256() {
+        init_crypto_provider();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(p2p_client_tls_config()),
+            ServerName::try_from("irondag").unwrap(),
+        )
+        .unwrap();
+        let mut server =
+            rustls::ServerConnection::new(Arc::new(p2p_server_tls_config().unwrap())).unwrap();
+        for _ in 0..10 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            server.read_tls(&mut wire.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            let mut wire = Vec::new();
+            server.write_tls(&mut wire).unwrap();
+            client.read_tls(&mut wire.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        for (group, suite) in [
+            (
+                client.negotiated_key_exchange_group(),
+                client.negotiated_cipher_suite(),
+            ),
+            (
+                server.negotiated_key_exchange_group(),
+                server.negotiated_cipher_suite(),
+            ),
+        ] {
+            assert_eq!(group.unwrap().name(), rustls::NamedGroup::MLKEM1024);
+            assert_eq!(
+                suite.unwrap().suite(),
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+            );
+        }
+        assert_eq!(client.alpn_protocol(), Some(ALPN));
     }
 
     /// Valid proofs from any other scheme, ML-DSA-65 included, are refused by name.

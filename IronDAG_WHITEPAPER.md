@@ -17,7 +17,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 
 **Key Differentiators:**
 - BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered by GHOSTDAG (k-cluster colouring, live since Fork 3)
-- Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-768), FIPS 204 (ML-DSA-65), FIPS 205 (SLH-DSA)
+- Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-1024), FIPS 204 (ML-DSA-65), FIPS 205 (SLH-DSA)
 - Verkle trees for stateless validation (experimental, off by default)
 - Rule-Based Fraud Detection & Forensics
 - MEV-Aware Transaction Ordering
@@ -66,7 +66,7 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 IronDAG implements all three finalized NIST post-quantum cryptography standards natively at the protocol layer, not as an add-on:
 
 **Key Encapsulation:**
-- **ML-KEM-768 (FIPS 203)**: Used inside the P2P TLS 1.3 key exchange, the hybrid X25519MLKEM768 group (X25519 plus ML-KEM-768), implemented by `aws-lc-rs`. It protects all P2P traffic, gossip and sync streams alike, and there is no separate ML-KEM layer. Replaces pre-standard Kyber-768.
+- **ML-KEM-1024 (FIPS 203)**: The P2P TLS 1.3 key exchange, implemented by `aws-lc-rs`, with AES-256-GCM traffic encryption (the CNSA 2.0 profile, era 4). It protects all P2P traffic, gossip and sync streams alike, and there is no separate ML-KEM layer. Replaces the X25519MLKEM768 hybrid used before era 4.
 
 **Signature Schemes:**
 - **ML-DSA-65 (FIPS 204)** — Lattice-based digital signatures. Mandatory for block signing and the default account type. Consensus accepts no classical (ECDSA or Ed25519) transaction signatures.
@@ -514,7 +514,7 @@ Sharding would raise the ceiling, but it is off by default and has not run on th
 
 - **Hashing**: Blake3, SHA-256, Keccak-256
 - **Signatures**: ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205). Ed25519 and ECDSA are not accepted by consensus.
-- **Key Exchange**: hybrid X25519MLKEM768 (X25519 plus ML-KEM-768, FIPS 203) in QUIC/TLS 1.3, the only group P2P accepts
+- **Key Exchange**: ML-KEM-1024 (FIPS 203) in QUIC/TLS 1.3, the only group P2P accepts, with AES-256-GCM the only cipher suite
 - **Commitments**: KZG (for Verkle)
 
 ---
@@ -1248,7 +1248,7 @@ IronDAG/
 │   │   ├── evm/                     # SputnikVM integration, precompiles
 │   │   ├── pqc/                     # Post-quantum accounts and signatures
 │   │   ├── network.rs, network/     # P2P, sync, orphan pool
-│   │   ├── quic_transport.rs        # QUIC with hybrid X25519MLKEM768 TLS
+│   │   ├── quic_transport.rs        # QUIC with ML-KEM-1024 TLS
 │   │   ├── rpc.rs, rpc/             # JSON-RPC API
 │   │   ├── storage.rs               # Sled persistence
 │   │   ├── security/                # Risk scoring, forensics, policies
