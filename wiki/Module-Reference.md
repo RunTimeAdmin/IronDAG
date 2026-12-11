@@ -19,7 +19,7 @@ The core blockchain implementation with fine-grained locking for high concurrenc
 | `Blockchain` | Main blockchain struct with state management |
 | `Block` | Header, transactions, hash, optional `zk_proof` |
 | `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `coinbase`, `hash_version`, `miner_key_hash` (Keccak-256 of the miner's ML-DSA-65 key) and the miner's PQ signature |
-| `Transaction` | Transfer or contract call with a PQ signature (`pq_signature`); optional sponsor, multisig, time lock and (with `privacy`) privacy data |
+| `Transaction` | Transfer or contract call with a PQ signature (`pq_signature`); optional multisig and time lock |
 
 #### Architecture
 
@@ -52,15 +52,15 @@ pub struct Blockchain {
 
 State is the canonical order of the best tip (design item D3b-3). When a block arrives (`accept_block`):
 
-1. Its transactions are checked for what makes the block invalid on its own: signature, chain ID, bounds, a time lock the block has not reached, and multisig or privacy transactions, which blocks may not carry. A failure rejects the block with `BlockchainError::TransactionFailed { index, tx_hash, reason }` before anything is stored. The miner drops that transaction from its pool and returns the rest.
+1. Its transactions are checked for what makes the block invalid on its own: signature, chain ID, bounds, a time lock the block has not reached, and multisig transactions, which blocks may not carry. A failure rejects the block with `BlockchainError::TransactionFailed { index, tx_hash, reason }` before anything is stored. The miner drops that transaction from its pool and returns the rest.
 2. The block joins the canonical order's DAG and GhostDAG and is stored. `CanonicalDag::transition` says which applied blocks to undo and which to apply: usually just this block and any it merges. A block on a losing branch is only stored until a later block merges it. A block that makes another branch best undoes the blocks after the fork, newest first, and applies the new branch. A switch that would undo more than `MAX_REORG_UNDO` (200) blocks is refused.
-3. Each block applied executes atomically (design item D3a, `src/blockchain/overlay.rs`): transactions run against a `BlockOverlay` that reads fall through to committed state, and the coinbase credit goes through it too. Each regular transaction writes to a layer of its own; one that fails against the state (wrong nonce, balance too low, an EVM error) is skipped, with no state change, no fee, no receipt and no index entry (D3b-1). State, receipts, a `BlockUndo` record and an applied-block log entry then go to sled in one batch, and sponsor spend and privacy pool deposits are applied. The coinbase is paid fees only for applied transactions.
+3. Each block applied executes atomically (design item D3a, `src/blockchain/overlay.rs`): transactions run against a `BlockOverlay` that reads fall through to committed state, and the coinbase credit goes through it too. Each regular transaction writes to a layer of its own; one that fails against the state (wrong nonce, balance too low, an EVM error) is skipped, with no state change, no fee, no receipt and no index entry (D3b-1). State, receipts, a `BlockUndo` record and an applied-block log entry then go to sled in one batch. The coinbase is paid fees only for applied transactions.
 
 The miner returns a skipped transaction to its future-nonce queue if it ran before an earlier nonce of its sender, and drops it otherwise. It also takes back transactions a branch switch undid (`take_reorged_transactions`), and its own block's if that block lands on a losing branch.
 
 A contract call that reverts or runs out of gas does not fail the block: it gets a receipt with `success: false`, pays its fee and advances the sender's nonce.
 
-The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the receipts and index entries of the transactions the block applied and takes back its pool deposits and sponsor spend. It refuses any block but the last applied one (`last_applied_block`), so blocks are undone newest first. `applied_blocks()` lists the applied order; it is reloaded from the applied-block log at startup, where `resume()` then applies any stored blocks the state is behind on (D3b-4). A stored chain that fails to load stops the node instead of starting it on an empty chain. `get_latest_block()` is the tip the state is applied to.
+The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values and removes the receipts and index entries of the transactions the block applied. It refuses any block but the last applied one (`last_applied_block`), so blocks are undone newest first. `applied_blocks()` lists the applied order; it is reloaded from the applied-block log at startup, where `resume()` then applies any stored blocks the state is behind on (D3b-4). A stored chain that fails to load stops the node instead of starting it on an empty chain. `get_latest_block()` is the tip the state is applied to.
 
 #### Block Validation
 
@@ -176,41 +176,6 @@ Blocks are applied atomically (design item D3a), in the canonical DAG order of t
 
 ---
 
-### `sharding` - Horizontal Sharding
-
-**Location**: `src/sharding/`
-
-Horizontal sharding with cross-shard transaction support. Off by default.
-
-#### Key Types
-
-| Type | Description |
-|------|-------------|
-| `ShardManager` | Manages all shards |
-| `Shard` | Individual shard with its own blockchain |
-| `ShardConfig` | Shard count, strategy, optional WAL path, pending-tx timeout |
-| `CrossShardTransaction` | Cross-shard transaction data |
-| `AssignmentStrategy` | How addresses map to shards |
-
-#### Assignment Strategies
-
-| Strategy | Description |
-|----------|-------------|
-| `ConsistentHashing` | Blake3 hash of address mod shard count |
-| `RoundRobin` | Currently uses the same Blake3 hashing as `ConsistentHashing` |
-| `AddressBased` | First 8 address bytes mod shard count |
-
-#### Cross-Shard Flow
-
-```
-1. Source shard validates and deducts funds
-2. Message sent via async channel (optionally logged to a WAL and replayed on startup)
-3. Target shard credits funds once the source block is confirmed
-4. Pending transactions that time out are marked Failed and refunded
-```
-
----
-
 ### `mining` - BraidCore Mining
 
 **Location**: `src/mining.rs`, `src/mining/`
@@ -303,41 +268,6 @@ pub fn get_contract_code(&self, address: &Address) -> BlockchainResult<Option<Ve
 
 ## Advanced Modules
 
-### `gas_sponsorship` - Sponsored Fees
-
-**Location**: `src/gas_sponsorship.rs`
-
-`SponsorRegistry` holds `SponsorPolicy` entries (which senders, how much per transaction, for how long). The registry is node-local; a consensus-checked sponsorship field is design item D4.
-
----
-
-### `privacy` - zk-SNARK Privacy Layer
-
-**Location**: `src/privacy/`
-
-Compiled only with the off-by-default `privacy` feature. The pairing-based primitives below are not post-quantum and are due to be replaced (design item D6 in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md)).
-
-#### Components
-
-| Component | Purpose |
-|-----------|---------|
-| `PrivacyManager` | Coordinate privacy operations |
-| `PrivacyProver` | Generate zk-SNARK proofs |
-| `PrivacyVerifier` | Verify proofs |
-| `NullifierSet` | Prevent double-spending |
-| `PedersenCommitment` | Hide transaction amounts |
-
-#### Cryptographic Primitives
-
-- **Curve**: BN254 (arkworks 0.5)
-- **Proof System**: Groth16
-- **Commitment**: Pedersen
-- **Merkle Tree**: 20 levels (about 1M notes)
-
-Related modules: `zk` (`src/zk/`, Groth16 state-transition circuit, gated on `privacy`) and `privacy_pool` (`src/privacy_pool.rs`, fixed-denomination pool that runs in stub mode with no proof and no on-chain privacy).
-
----
-
 ### `pqc` - Post-Quantum Cryptography
 
 **Location**: `src/pqc/`
@@ -369,7 +299,7 @@ The enum variants keep their old names for wire compatibility: `PqAccountType::D
 
 **Location**: `src/verkle/`
 
-Verkle tree implementation for stateless clients. Off by default (`enable_verkle`). Real KZG commitments need the `privacy` feature; without it `KzgCommitment` and `KzgProof` are 32-byte placeholders.
+Verkle tree implementation for stateless clients. Off by default (`enable_verkle`). `KzgCommitment` and `KzgProof` are 32-byte placeholders: the pairing-based code was removed in network era 4, so no proof is checked cryptographically.
 
 #### Key Types
 

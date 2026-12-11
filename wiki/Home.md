@@ -27,7 +27,6 @@ irondag-blockchain/
 │   ├── blockchain/          # Core blockchain (blocks, transactions)
 │   ├── consensus/           # GhostDAG consensus engine
 │   ├── evm/                 # Ethereum Virtual Machine integration
-│   ├── sharding/            # Horizontal sharding
 │   ├── mining.rs            # BraidCore Mining (Stream A + B)
 │   ├── pow.rs               # Blake3 and Argon2d proof of work
 │   ├── mining/              # Mining fairness and transaction ordering
@@ -35,7 +34,6 @@ irondag-blockchain/
 │   ├── rpc.rs               # JSON-RPC server
 │   ├── rpc/                 # gRPC servers and rate limiting
 │   ├── security/            # Rule-based security & fraud detection
-│   ├── privacy/             # zk-SNARK privacy layer
 │   ├── pqc/                 # Post-quantum cryptography
 │   ├── verkle/              # Verkle trees for stateless clients
 │   ├── storage.rs           # Persistent storage (sled)
@@ -52,14 +50,12 @@ irondag-blockchain/
 ### Core Blockchain
 - **GHOSTDAG ordering**: DAG-based ordering for parallel block production; from Fork 3 the k-cluster rule (k = 16) colours late parallel blocks red, and red blocks mint nothing
 - **BraidCore Mining**: Two parallel mining streams, Stream A (Blake3, 10s target) and Stream B (Argon2d, 64 MiB, 5s target). Block difficulty is set by consensus, not by the miner.
-- **Horizontal Sharding**: Multiple shards and cross-shard transactions (off by default)
 
 ### Smart Contracts
 - **EVM**: Deploy Solidity contracts via SputnikVM (evm 0.41, Shanghai opcodes, precompiles 0x01 to 0x09)
 - **MetaMask Read-Only**: Standard JSON-RPC reads work, but transactions need a post-quantum signature, so MetaMask cannot send
 
 ### Advanced Features
-- **Privacy Layer**: zk-SNARKs for private transfers (Groth16 on BN254; experimental, off by default, not quantum resistant)
 - **Post-Quantum Cryptography**: ML-DSA-65 (FIPS 204) signatures by default, SLH-DSA-SHA2-192s (FIPS 205) hash-based signatures, ML-KEM-768 (FIPS 203) inside the hybrid X25519MLKEM768 P2P TLS key exchange, and ML-DSA-65 peer authentication. ECDSA and Ed25519 transaction signatures are rejected.
 - **Rule-Based Security**: Fraud detection, risk scoring, forensic analysis
 

@@ -113,7 +113,7 @@ Transaction → Pool → Mining → Block → Consensus → Blockchain → Stora
               │             │             │
               ▼             ▼             ▼
          ┌────────┐    ┌─────────┐    ┌────────┐
-         │sharding│    │ network │    │  rpc   │
+         │security│    │ network │    │  rpc   │
          └────────┘    └─────────┘    └────────┘
 ```
 

@@ -158,7 +158,6 @@ Once Grafana is running:
 1. **Explore Dashboards:**
    - IronDAG Blockchain Overview
    - IronDAG Mining Metrics
-   - IronDAG Sharding Metrics
    - IronDAG Network Metrics
    - IronDAG Transaction Metrics
 

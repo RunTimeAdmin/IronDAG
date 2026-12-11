@@ -364,41 +364,6 @@ IronDAG-native raw transaction submission.
 
 **Rate limit**: 100 transactions/minute per IP
 
-### Sharding Methods
-
-#### irondag_getShardStats
-Returns sharding statistics.
-
-**Parameters**:
-- `shardId`: Number (optional, returns all shards if omitted)
-
-**Returns**: `Object` - Shard statistics
-
-#### irondag_getShardForAddress
-Returns which shard an address belongs to.
-
-**Parameters**:
-- `address`: String (hex address)
-
-**Returns**: `Number` - Shard ID
-
-#### irondag_getCrossShardTransaction
-Returns cross-shard transaction details.
-
-**Parameters**:
-- `txHash`: String
-
-**Returns**: `Object` - Cross-shard transaction data
-
-#### irondag_getCrossShardTransactions
-Lists cross-shard transactions for an address.
-
-**Parameters**:
-- `address`: String
-- `limit`: Number (optional, default 100)
-
-**Returns**: `Array` - Transaction objects
-
 ### Security & Risk Methods
 
 #### irondag_getRiskScore
@@ -581,50 +546,7 @@ Removed. `irondag_createMultisigTransaction`, `irondag_addMultisigSignature`, `i
 
 These were removed in December 2026 with the modules behind them, which the node never started: account abstraction (wallets, social recovery, batches), oracles (prices, randomness), stop-loss, recurring transactions, governance (node registry, longevity), reputation, the light client, parallel EVM and `irondag_getStateRootHistory`. They return `-32601` (method not found).
 
-### Privacy Methods (requires `privacy` feature)
-
-#### irondag_createPrivateTransaction
-Creates a private (shielded) transaction.
-
-**Parameters**:
-- `to`: String
-- `value`: String
-- `zkProof`: String
-
-**Returns**: `Object` - Transaction hash
-
-**Note**: Requires `privacy` feature enabled
-
-#### irondag_verifyPrivacyProof
-Verifies a privacy proof.
-
-**Parameters**:
-- `proof`: String
-- `publicInputs`: Array
-
-**Returns**: `Boolean` - Validity
-
-**Note**: Requires `privacy` feature enabled
-
-#### irondag_proveBalance
-Creates a zero-knowledge balance proof.
-
-**Parameters**:
-- `address`: String
-- `minBalance`: String
-
-**Returns**: `Object` - Proof data
-
-**Note**: Requires `privacy` feature enabled
-
-#### irondag_getPrivacyStats
-Returns privacy layer statistics.
-
-**Parameters**: None
-
-**Returns**: `Object` - Privacy metrics
-
-**Note**: Requires `privacy` feature enabled
+Network era 4 removed the privacy layer, the privacy pool, gas sponsorship and sharding, none of which a node build switched on. Their methods return `-32601` too: `irondag_createPrivateTransaction`, `irondag_verifyPrivacyProof`, `irondag_proveBalance`, `irondag_getPrivacyStats`, `irondag_getPoolInfo`, `irondag_getPoolDepositParams`, `irondag_poolWithdraw`, `irondag_isNullifierSpent`, `irondag_createGaslessTransaction`, `irondag_getSponsoredTransactions`, `irondag_registerSponsorPolicy`, `irondag_deregisterSponsorPolicy`, `irondag_getSponsorPolicy`, `irondag_getShardStats`, `irondag_getShardForAddress`, `irondag_getShardBlock`, `irondag_getShardTransactions`, `irondag_getShardBalance`, `irondag_getCrossShardTransaction` and `irondag_getCrossShardTransactions`.
 
 ### Snapshot Methods
 
