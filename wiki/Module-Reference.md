@@ -58,8 +58,6 @@ State is the canonical order of the best tip (design item D3b-3). When a block a
 
 The miner returns a skipped transaction to its future-nonce queue if it ran before an earlier nonce of its sender, and drops it otherwise. It also takes back transactions a branch switch undid (`take_reorged_transactions`), and its own block's if that block lands on a losing branch.
 
-Recurring payments (`src/recurring/`) are not executed by blocks. Their schedules are registered over RPC on one node only, so they stay a registry until they become signed on-chain transactions.
-
 A contract call that reverts or runs out of gas does not fail the block: it gets a receipt with `success: false`, pays its fee and advances the sender's nonce.
 
 The undo record holds the value before and after for every key the block wrote. `undo_block` restores the old values, removes the receipts and index entries of the transactions the block applied and takes back its pool deposits and sponsor spend. It refuses any block but the last applied one (`last_applied_block`), so blocks are undone newest first. `applied_blocks()` lists the applied order; it is reloaded from the applied-block log at startup, where `resume()` then applies any stored blocks the state is behind on (D3b-4). A stored chain that fails to load stops the node instead of starting it on an empty chain. `get_latest_block()` is the tip the state is applied to.
@@ -136,7 +134,6 @@ EVM integration using SputnikVM (`evm` 0.41) with `Config::shanghai()` (PUSH0 su
 | `EvmTransactionExecutor` | Main EVM executor |
 | `EvmState` | In-memory EVM state |
 | `ExecutionResult` | Result of EVM execution |
-| `ParallelEvmExecutor` | Groups independent transactions into parallel batches (`evm/parallel.rs`) |
 
 #### Supported Operations
 
@@ -306,65 +303,11 @@ pub fn get_contract_code(&self, address: &Address) -> BlockchainResult<Option<Ve
 
 ## Advanced Modules
 
-### `account_abstraction` - Smart Contract Wallets
-
-**Location**: `src/account_abstraction/`
-
-ERC-4337 style account abstraction with smart contract wallets.
-
-#### Features
-
-- **Multi-signature wallets**: M-of-N signing
-- **Social recovery**: Guardian-based account recovery
-- **Spending limits**: Daily/transaction limits
-- **Batch transactions**: Multiple operations in one tx
-
-#### Key Types
-
-| Type | Description |
-|------|-------------|
-| `SmartContractWallet` | Main wallet struct |
-| `WalletFactory` | Creates new wallets |
-| `WalletRegistry` | Tracks all wallets |
-| `MultiSigManager` | Multi-sig transaction handling |
-| `SocialRecoveryManager` | Recovery operations |
-| `BatchManager` | Batch transaction handling |
-
----
-
 ### `gas_sponsorship` - Sponsored Fees
 
 **Location**: `src/gas_sponsorship.rs`
 
 `SponsorRegistry` holds `SponsorPolicy` entries (which senders, how much per transaction, for how long). The registry is node-local; a consensus-checked sponsorship field is design item D4.
-
----
-
-### `oracles` - Built-In Oracle Network
-
-**Location**: `src/oracles/`
-
-Native oracle system for price feeds and randomness.
-
-#### Components
-
-| Component | Purpose |
-|-----------|---------|
-| `OracleRegistry` | Register and manage oracle nodes |
-| `PriceFeedManager` | Aggregate price data |
-| `VrfManager` | Verifiable random function |
-| `OracleStaking` | Stake management and slashing |
-
-#### Configuration
-
-```rust
-pub struct OracleConfig {
-    pub min_stake: u128,              // 1 IDAG default
-    pub min_oracles_per_feed: usize,  // 3 default
-    pub slashing_percentage: f64,     // 10% default
-    pub price_update_frequency: u64,  // 60 seconds
-}
-```
 
 ---
 
@@ -492,22 +435,6 @@ Ethereum-compatible JSON-RPC API, plus gRPC v1 (`rpc/grpc.rs`) and the optional 
 
 ---
 
-### `governance` - Governance and Node Longevity
-
-**Location**: `src/governance/`
-
-Node identity, longevity tracking, and scheduled protocol upgrades.
-
-#### Components
-
-| Component | Purpose |
-|-----------|---------|
-| `NodeRegistry` / `LongevityTracker` | Node registration and longevity records |
-| `NodeIdentity` | Node identity with hardware fingerprint |
-| `NodeLongevity` | Active days, blocks mined, uptime index |
-
----
-
 ### `network` - P2P Networking
 
 **Location**: `src/network.rs`, `src/network/`, `src/quic_transport.rs`
@@ -532,11 +459,7 @@ Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, hybrid X25519MLKEM768
 | `config` | `src/config.rs` | Configuration loading |
 | `node` | `src/node/` | Node startup and wiring (`Node`, `NodeConfig`) |
 | `metrics` | `src/metrics.rs` | Prometheus metrics |
-| `reputation` | `src/reputation.rs` | Address reputation |
-| `light_client` | `src/light_client.rs` | Light client verification against Verkle state roots. Works only with Verkle on (`enable_verkle`, off by default), so the testnet doesn't use it |
 | `quic_transport` | `src/quic_transport.rs` | QUIC endpoint and TLS certificates |
-| `recurring` | `src/recurring/` | Recurring payment registry (RPC only; not executed by blocks) |
-| `stop_loss` | `src/stop_loss/` | Stop-loss orders |
 
 ---
 

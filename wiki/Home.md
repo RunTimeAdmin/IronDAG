@@ -35,14 +35,9 @@ irondag-blockchain/
 │   ├── rpc.rs               # JSON-RPC server
 │   ├── rpc/                 # gRPC servers and rate limiting
 │   ├── security/            # Rule-based security & fraud detection
-│   ├── account_abstraction/ # Smart contract wallets (native, not ERC-4337)
-│   ├── oracles/             # Built-in oracle network
 │   ├── privacy/             # zk-SNARK privacy layer
 │   ├── pqc/                 # Post-quantum cryptography
 │   ├── verkle/              # Verkle trees for stateless clients
-│   ├── governance/          # On-chain governance
-│   ├── recurring/           # Recurring transactions
-│   ├── stop_loss/           # Stop-loss orders
 │   ├── storage.rs           # Persistent storage (sled)
 │   └── ...
 ├── tests/                   # Integration tests
@@ -64,10 +59,8 @@ irondag-blockchain/
 - **MetaMask Read-Only**: Standard JSON-RPC reads work, but transactions need a post-quantum signature, so MetaMask cannot send
 
 ### Advanced Features
-- **Account Abstraction**: Smart contract wallets, multi-sig, social recovery
 - **Privacy Layer**: zk-SNARKs for private transfers (Groth16 on BN254; experimental, off by default, not quantum resistant)
 - **Post-Quantum Cryptography**: ML-DSA-65 (FIPS 204) signatures by default, SLH-DSA-SHA2-192s (FIPS 205) hash-based signatures, ML-KEM-768 (FIPS 203) inside the hybrid X25519MLKEM768 P2P TLS key exchange, and ML-DSA-65 peer authentication. ECDSA and Ed25519 transaction signatures are rejected.
-- **Built-in Oracles**: Native price feeds and VRF randomness
 - **Rule-Based Security**: Fraud detection, risk scoring, forensic analysis
 
 ---

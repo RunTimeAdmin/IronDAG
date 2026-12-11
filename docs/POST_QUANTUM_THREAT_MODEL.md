@@ -120,8 +120,7 @@ D3a, atomic blocks (done):
 
 Known limits of D3a:
 - GhostDAG persists its parent/child index after the batch. A crash in between leaves the block stored with its state applied but without those index entries.
-- Recurring payments are not executed. Their schedules are registered over RPC on one node, so running them in blocks (as the local path used to) gives every node different balances and nonces. The RPC registry still works; nothing acts on it until recurring payments become signed on-chain transactions.
-- Undo does not restore governance actions, which live in memory only. Sponsor policies and the privacy pool's commitment set are in memory only too, so they are empty after a restart.
+- Sponsor policies and the privacy pool's commitment set are in memory only, so they are empty after a restart.
 - Undo records are never pruned. Chains without a database keep no undo records.
 - Each block commit is one sled batch, and sled writes its log buffer to disk around every batch (a full file flush on Windows, a range sync on Linux). On the Windows development machine that is about 0.1 s per block, which matters when syncing a long chain. Before D3a only contract transactions paid this. Accepted for now. A later option is to commit several blocks in one batch during sync.
 
