@@ -35,7 +35,6 @@ irondag-blockchain/
 │   ├── rpc/                 # gRPC servers and rate limiting
 │   ├── security/            # Rule-based security & fraud detection
 │   ├── pqc/                 # Post-quantum cryptography
-│   ├── verkle/              # Verkle trees for stateless clients
 │   ├── storage.rs           # Persistent storage (sled)
 │   └── ...
 ├── tests/                   # Integration tests
