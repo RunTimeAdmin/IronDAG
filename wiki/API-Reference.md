@@ -78,6 +78,7 @@ These methods are public and never need a key:
 - `irondag_getTps`
 - `irondag_getBlocksByStream`
 - `irondag_getStreamCounts`
+- `irondag_getNetworkHealth`
 
 Every other method returns error `-32001` "Unauthorized: Invalid or missing API key" when auth is on and the key is missing or wrong.
 
@@ -670,6 +671,32 @@ Returns DAG statistics. Public. Results are cached for up to 10 seconds.
   }
 }
 ```
+
+---
+
+### irondag_getNetworkHealth
+
+Returns what peers have done to this node since it started, for the [adversarial testnet program](../docs/testnet/ADVERSARIAL.md): blocks refused by reason, orphans, reorgs and peers. Public, and it contains no peer addresses. Every total starts at zero when the node starts, at `node_started_at` (Unix seconds).
+
+Refusal reasons: `pow_stream_a`, `pow_stream_b` (wrong proof of work or difficulty), `stream_b_unchecked` (a Stream B block dropped before checking: the sender's verification budget was spent or the Stream B pool was full), `signature`, `parents`, `timestamp`, `size`, `commitment` (transaction root, cumulative work or state root), `reorg_too_deep` and `other`.
+
+```json
+{
+  "node_started_at": 1797060300,
+  "blocks_refused": { "pow_stream_a": 0, "pow_stream_b": 3, "stream_b_unchecked": 0, "signature": 1, "parents": 0, "timestamp": 0, "size": 0, "commitment": 0, "reorg_too_deep": 0, "other": 0 },
+  "orphans_stored": 12,
+  "orphans_evicted": 0,
+  "orphan_pool_blocks": 2,
+  "orphan_pool_bytes": 9120,
+  "reorgs": 4,
+  "reorg_blocks_undone": 9,
+  "reorg_depth_max": 3,
+  "peers_connected": 2,
+  "peers_banned": 1
+}
+```
+
+The same totals are on `/metrics` as `irondag_blocks_refused_total{reason}`, `irondag_orphans_stored_total`, `irondag_orphans_evicted_total`, `irondag_orphan_pool_blocks`, `irondag_orphan_pool_bytes`, `irondag_reorgs_total`, `irondag_reorg_blocks_undone_total` and `irondag_reorg_depth_max`, with `irondag_dag_blue_blocks` and `irondag_dag_red_blocks`.
 
 ---
 

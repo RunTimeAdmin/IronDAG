@@ -8,6 +8,7 @@ import { TxDetailPage } from '@/pages/TxDetailPage'
 import { AddressPage } from '@/pages/AddressPage'
 import { FaucetPage } from '@/pages/FaucetPage'
 import { DevToolsPage } from '@/pages/DevToolsPage'
+import { StatusPage } from '@/pages/StatusPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
 
 // The DAG canvas engine is the heaviest page; load it only when someone opens it.
@@ -28,6 +29,7 @@ export function App() {
         <Route path="tx/:hash" element={<TxDetailPage />} />
         <Route path="address/:address" element={<AddressPage />} />
         <Route path="faucet" element={<FaucetPage />} />
+        <Route path="status" element={<StatusPage />} />
         <Route path="dev" element={<DevToolsPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>

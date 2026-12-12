@@ -2934,6 +2934,14 @@ impl NetworkManager {
         }
     }
 
+    /// Blocks and bytes waiting in the orphan pool for a missing parent.
+    pub async fn orphan_pool_size(&self) -> (usize, usize) {
+        (
+            self.orphan_pool.orphan_count().await,
+            self.orphan_pool.stored_bytes().await,
+        )
+    }
+
     /// Returns the number of currently banned peers.
     pub async fn banned_count(&self) -> usize {
         let scores = self.peer_scores.read().await;
@@ -4564,6 +4572,9 @@ async fn store_orphan(
         return Vec::new();
     }
     let added = orphan_pool.add_orphan(block, from_addr).await;
+    if !added.parents.is_empty() {
+        crate::metrics::PEER_BLOCK_COUNTERS.orphan_stored(added.evicted.len());
+    }
     if !added.evicted.is_empty() {
         let mut seen = block_seen.write().await;
         for hash in &added.evicted {
@@ -4645,6 +4656,8 @@ async fn check_peer_block(
                 "Dropping Stream B block #{} from {}: verification budget spent",
                 block.header.block_number, from_addr
             );
+            crate::metrics::PEER_BLOCK_COUNTERS
+                .refused(crate::metrics::BlockRefusal::StreamBUnchecked);
             block_seen.write().await.remove(&block.hash);
             return None;
         }
@@ -4654,6 +4667,8 @@ async fn check_peer_block(
                 "Dropping Stream B block #{} from {}: Stream B pool is full",
                 block.header.block_number, from_addr
             );
+            crate::metrics::PEER_BLOCK_COUNTERS
+                .refused(crate::metrics::BlockRefusal::StreamBUnchecked);
             block_seen.write().await.remove(&block.hash);
             return None;
         }
@@ -4671,6 +4686,9 @@ async fn check_peer_block(
             warn!(
                 "Block #{} from {} refused: {}",
                 block.header.block_number, from_addr, e
+            );
+            crate::metrics::PEER_BLOCK_COUNTERS.refused(
+                crate::metrics::BlockRefusal::from_validation(&e, block.header.stream_type),
             );
             block_seen.write().await.remove(&block.hash);
             penalize_peer(
