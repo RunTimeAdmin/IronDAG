@@ -2383,6 +2383,40 @@ Host: localhost
         assert!(reply.starts_with("HTTP/1.1 503"), "{}", reply);
         assert!(reply.contains(r#""status":"stalled""#), "{}", reply);
     }
+
+    /// `/metrics` answers with the Prometheus text when the node has a chain. It
+    /// used to read the burned-fee total with `blocking_read` inside the runtime,
+    /// which panicked and closed the connection with no reply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metrics_answers_with_a_chain_attached() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+        blockchain.read().await.add_burned_fees(7).await;
+        let rpc_server = Arc::new(RpcServer::without_auth(blockchain.clone()));
+        let data_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        tokio::spawn(start_rpc_server(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            rpc_server,
+            Some(crate::metrics::create_metrics().unwrap()),
+            Arc::new(RwLock::new(true)),
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            Some(blockchain),
+            data_dir,
+            None,
+        ));
+        let reply = exchange(port, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{}", reply);
+        assert!(reply.contains("irondag_total_fees_burned 7"), "{}", reply);
+    }
 }
 
 #[cfg(test)]
