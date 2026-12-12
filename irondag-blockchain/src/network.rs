@@ -16,7 +16,7 @@ use crate::types::Hash;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::sync::{mpsc, Mutex, RwLock};
 
@@ -1182,6 +1182,7 @@ pub enum NetworkMessage {
 /// We do not key by advertised listen address from Handshake, so multiple nodes that
 /// advertise the same address (e.g. 127.0.0.1:8080) each get their own entry and all
 /// receive broadcast blocks and sync.
+#[derive(Clone)]
 pub struct NetworkContext {
     /// Blockchain state
     pub blockchain: Arc<RwLock<Blockchain>>,
@@ -1197,8 +1198,10 @@ pub struct NetworkContext {
     pub gossip_streams: Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
     /// Orphan pool for out-of-order BlockDAG blocks
     pub orphan_pool: Arc<sync::OrphanPool>,
-    /// Mining manager (for mempool access in compact blocks)
-    pub mining_manager: Option<Arc<crate::mining::MiningManager>>,
+    /// Mining manager: gossiped transactions go to its mempool, and compact blocks
+    /// are built and rebuilt from it. Weak, because the mining manager holds the
+    /// network manager.
+    pub mining_manager: Option<Weak<crate::mining::MiningManager>>,
     /// Channel to request peer connections
     pub peer_connect_tx: Option<mpsc::Sender<SocketAddr>>,
     /// Per-peer quality scores
@@ -1265,8 +1268,8 @@ pub struct NetworkManager {
     // header-only validation insufficient.
     /// Orphan pool for out-of-order BlockDAG blocks
     orphan_pool: Arc<sync::OrphanPool>,
-    /// Mining manager (for mempool access in compact blocks)
-    mining_manager: Option<Arc<crate::mining::MiningManager>>,
+    /// Mining manager (see `NetworkContext::mining_manager`)
+    mining_manager: Option<Weak<crate::mining::MiningManager>>,
     /// Max peers (None = no limit). Enforced in connect_peer and on accept.
     max_peers: Option<u32>,
     /// Channel to request peer connections (peer exchange). Node receives and calls connect_peer.
@@ -1398,8 +1401,11 @@ impl NetworkManager {
         self.quic_idle_timeout_secs = secs;
     }
 
-    /// Sets the mining manager for mempool access in compact blocks.
-    pub fn set_mining_manager(&mut self, mining_manager: Arc<crate::mining::MiningManager>) {
+    /// Sets the mining manager that takes gossiped transactions and backs compact
+    /// blocks. Call before `start`: connection handlers copy the context then.
+    pub fn set_mining_manager(&mut self, mining_manager: &Arc<crate::mining::MiningManager>) {
+        let mining_manager = Arc::downgrade(mining_manager);
+        Arc::make_mut(&mut self.ctx).mining_manager = Some(mining_manager.clone());
         self.mining_manager = Some(mining_manager);
     }
 
@@ -2745,12 +2751,13 @@ impl NetworkManager {
         } else {
             // Relayed blocks: use compact block format for bandwidth efficiency
             // Get mempool hashes for compact block creation
-            let mempool_hashes = if let Some(mining_mgr) = &self.mining_manager {
-                mining_mgr.get_mempool_hashes().await
-            } else {
-                // No mining manager - fall back to full block
-                return self.broadcast_full_block(block, &selected_peers).await;
-            };
+            let mempool_hashes =
+                if let Some(mining_mgr) = self.mining_manager.as_ref().and_then(Weak::upgrade) {
+                    mining_mgr.get_mempool_hashes().await
+                } else {
+                    // No mining manager - fall back to full block
+                    return self.broadcast_full_block(block, &selected_peers).await;
+                };
 
             // Create compact block
             let compact_block = sync::CompactBlock::from_block(block, &mempool_hashes);
@@ -3247,12 +3254,13 @@ impl NetworkManager {
         }
 
         // Get mempool hashes for compact block creation
-        let mempool_hashes = if let Some(mining_mgr) = &self.mining_manager {
-            mining_mgr.get_mempool_hashes().await
-        } else {
-            // No mining manager - fall back to full block
-            return self.broadcast_block(block, is_own_block).await;
-        };
+        let mempool_hashes =
+            if let Some(mining_mgr) = self.mining_manager.as_ref().and_then(Weak::upgrade) {
+                mining_mgr.get_mempool_hashes().await
+            } else {
+                // No mining manager - fall back to full block
+                return self.broadcast_block(block, is_own_block).await;
+            };
 
         // Create compact block
         let compact_block = sync::CompactBlock::from_block(block, &mempool_hashes);
@@ -3676,6 +3684,7 @@ async fn handle_peer(
                     }
 
                     // Process the verified message (this may need to write responses)
+                    let mining_manager = ctx.mining_manager.as_ref().and_then(Weak::upgrade);
                     if let Err(e) = process_message_with_arc(
                         authenticated.message,
                         &ctx.blockchain,
@@ -3683,7 +3692,7 @@ async fn handle_peer(
                         &send_stream,
                         addr,
                         &ctx.orphan_pool,
-                        ctx.mining_manager.as_ref(),
+                        mining_manager.as_ref(),
                         &ctx.gossip_streams,
                         ctx.peer_connect_tx.as_ref(),
                         ctx.listen_addr,

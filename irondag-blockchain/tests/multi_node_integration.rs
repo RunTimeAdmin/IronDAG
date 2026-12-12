@@ -1134,6 +1134,77 @@ async fn test_transaction_propagation() {
     let _ = node2.shutdown().await;
 }
 
+/// A signed transaction gossiped by one node is in the other node's mempool. Sent
+/// both ways, so it crosses the dialling node's connection handler and the accepting
+/// node's. Neither node mines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_gossiped_transaction_reaches_peer_mempool() {
+    let dialler = TestNode::new(1, 50621, 51621, false)
+        .await
+        .expect("Failed to create dialler");
+    let acceptor = TestNode::new(2, 50631, 51631, false)
+        .await
+        .expect("Failed to create acceptor");
+    dialler.start().await.expect("Failed to start dialler");
+    acceptor.start().await.expect("Failed to start acceptor");
+    dialler
+        .connect_peer(acceptor.p2p_addr())
+        .await
+        .expect("Failed to connect");
+    acceptor
+        .wait_for_peers(1, 10)
+        .await
+        .expect("acceptor never saw the dialler");
+
+    // One account per direction, so each transaction is the next nonce of its
+    // sender; a later nonce would wait in the receiver's future queue.
+    let gas_limit = 21_000u64;
+    let fee = gas_limit as u128 * irondag::blockchain::MIN_BASE_FEE_PER_GAS;
+    for (from, to) in [(&dialler, &acceptor), (&acceptor, &dialler)] {
+        let key = irondag::pqc::PqAccount::new_dilithium3();
+        for node in [&dialler, &acceptor] {
+            node.blockchain()
+                .write()
+                .await
+                .set_balance(key.address(), 10_000 + fee)
+                .unwrap();
+        }
+        let tx = Transaction::with_data(
+            key.address(),
+            Address([9u8; 20]),
+            1_000,
+            fee,
+            0,
+            vec![],
+            gas_limit,
+        )
+        .with_chain_id(irondag::types::DEFAULT_CHAIN_ID)
+        .sign_pq(&key)
+        .unwrap();
+
+        let before = to.mining_manager().pending_count().await;
+        from.network_manager()
+            .broadcast_transaction(&tx)
+            .await
+            .expect("broadcast failed");
+        let arrived = timeout(Duration::from_secs(10), async {
+            while to.mining_manager().pending_count().await == before {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(
+            arrived.is_ok(),
+            "transaction from port {} never reached the mempool of port {}",
+            from.p2p_port,
+            to.p2p_port
+        );
+    }
+
+    let _ = dialler.shutdown().await;
+    let _ = acceptor.shutdown().await;
+}
+
 // =============================================================================
 // Test 7: High TPS Stress Test
 // =============================================================================
