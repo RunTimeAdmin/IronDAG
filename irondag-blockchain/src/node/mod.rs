@@ -313,6 +313,11 @@ impl Node {
         let (peer_connect_tx, mut peer_connect_rx) = mpsc::channel(64);
         network_manager.set_peer_connect_tx(peer_connect_tx);
 
+        // Before the network starts, so every connection handler can put gossiped
+        // transactions in the mempool.
+        let mining_manager = Arc::new(mining_manager);
+        network_manager.set_mining_manager(&mining_manager);
+
         let network_manager = Arc::new(network_manager);
         let nm_for_peer = network_manager.clone();
         tokio::spawn(async move {
@@ -330,9 +335,6 @@ impl Node {
         // CRITICAL: Set network manager in mining manager for block broadcasting
         // This enables block propagation when blocks are mined
         mining_manager.set_network(network_manager.clone()).await;
-
-        // Wrap mining manager in Arc
-        let mining_manager = Arc::new(mining_manager);
 
         // Create security scorer for fraud detection
         let security_scorer =
