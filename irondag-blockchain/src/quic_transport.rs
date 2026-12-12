@@ -45,11 +45,42 @@ fn p2p_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
+/// The listener's provider: the dialer's, plus TLS_AES_128_GCM_SHA256 second. rustls
+/// refuses to start a QUIC server whose provider lacks that suite, since QUIC
+/// Initial packets use it. Traffic still runs on AES-256-GCM only: the listener
+/// prefers its own order (`ignore_client_order`) and `RequireAes256` ends any
+/// handshake whose ClientHello does not offer AES-256-GCM, so AES-128-GCM is never
+/// chosen for a connection.
+fn p2p_server_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = (*p2p_crypto_provider()).clone();
+    provider
+        .cipher_suites
+        .push(rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256);
+    Arc::new(provider)
+}
+
+/// Serves the listener's certificate only to a ClientHello that offers
+/// TLS_AES_256_GCM_SHA384; for any other, rustls aborts the handshake.
+#[derive(Debug)]
+struct RequireAes256(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for RequireAes256 {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        client_hello
+            .cipher_suites()
+            .contains(&rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+            .then(|| self.0.clone())
+    }
+}
+
 /// The suite QUIC protects Initial packets with. RFC 9001 (section 5.2) fixes it
 /// as AES-128-GCM under keys derived from the public connection ID, so anyone on
 /// the path can remove it; it hides nothing, and the handshake keys after it come
 /// from ML-KEM-1024 and use AES-256-GCM. quinn finds this suite in the provider
-/// unless it is given separately, and the provider no longer lists it.
+/// unless it is given separately, and the dialer's provider does not list it.
 fn quic_initial_suite() -> rustls::quic::Suite {
     rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
         .tls13()
@@ -385,10 +416,14 @@ pub fn create_endpoint_with_reset_key(
 /// fresh self-signed certificate (the node key, not the certificate, authenticates).
 fn p2p_server_tls_config() -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
     let (cert_chain, key) = generate_self_signed_cert()?;
-    let mut server_config = rustls::ServerConfig::builder_with_provider(p2p_crypto_provider())
+    let provider = p2p_server_crypto_provider();
+    let certified = rustls::sign::CertifiedKey::from_der(cert_chain, key, &provider)?;
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(cert_chain, key)?;
+        .with_cert_resolver(Arc::new(RequireAes256(Arc::new(certified))));
+    // The listener's order wins, so AES-256-GCM is chosen whenever it is offered.
+    server_config.ignore_client_order = true;
     // ALPN must match on both sides.
     server_config.alpn_protocols = vec![ALPN.to_vec()];
     Ok(server_config)
@@ -928,14 +963,72 @@ mod tests {
         }
     }
 
-    /// The P2P configs offer ML-KEM-1024 and AES-256-GCM and nothing else.
+    /// The dialer offers ML-KEM-1024 and AES-256-GCM and nothing else. The listener
+    /// also lists AES-128-GCM, second, because rustls requires it for QUIC Initial
+    /// packets, and puts its own order first.
     #[test]
     fn test_p2p_tls_offers_only_cnsa2_algorithms() {
+        use rustls::CipherSuite::{TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384};
         let provider = p2p_crypto_provider();
         let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
         assert_eq!(groups, vec![rustls::NamedGroup::MLKEM1024]);
         let suites: Vec<_> = provider.cipher_suites.iter().map(|s| s.suite()).collect();
-        assert_eq!(suites, vec![rustls::CipherSuite::TLS13_AES_256_GCM_SHA384]);
+        assert_eq!(suites, vec![TLS13_AES_256_GCM_SHA384]);
+
+        let server = p2p_server_crypto_provider();
+        let groups: Vec<_> = server.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, vec![rustls::NamedGroup::MLKEM1024]);
+        let suites: Vec<_> = server.cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(
+            suites,
+            vec![TLS13_AES_256_GCM_SHA384, TLS13_AES_128_GCM_SHA256]
+        );
+        assert!(p2p_server_tls_config().unwrap().ignore_client_order);
+    }
+
+    /// A dialer that offers AES-128-GCM first and AES-256-GCM second still gets
+    /// AES-256-GCM: the listener's order wins. Plain TLS in memory, since QUIC does
+    /// not report what it negotiated.
+    #[test]
+    fn test_listener_chooses_aes_256_over_a_dialers_aes_128() {
+        use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
+        init_crypto_provider();
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![kx_group::MLKEM1024];
+        provider.cipher_suites = vec![
+            cipher_suite::TLS13_AES_128_GCM_SHA256,
+            cipher_suite::TLS13_AES_256_GCM_SHA384,
+        ];
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let mut client =
+            rustls::ClientConnection::new(Arc::new(tls), ServerName::try_from("irondag").unwrap())
+                .unwrap();
+        let mut server =
+            rustls::ServerConnection::new(Arc::new(p2p_server_tls_config().unwrap())).unwrap();
+        for _ in 0..10 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            server.read_tls(&mut wire.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            let mut wire = Vec::new();
+            server.write_tls(&mut wire).unwrap();
+            client.read_tls(&mut wire.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        assert_eq!(
+            server.negotiated_cipher_suite().unwrap().suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
     }
 
     /// Two nodes' configs agree on ML-KEM-1024 and AES-256-GCM. QUIC does not
