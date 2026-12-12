@@ -1410,15 +1410,22 @@ impl RpcServer {
     // =========================================================================
 
     /// eth_getBalance - Get balance for an address (LOCK-FREE via accounts DashMap)
+    /// An account's committed balance and nonce. `accounts_cache` is the chain's
+    /// account cache, which the chain fills as it reads accounts, so after a
+    /// restart it holds only the accounts touched since. On a miss, read the chain,
+    /// which loads the account from the database.
+    async fn account_state(&self, address: Address) -> crate::blockchain::AccountState {
+        if let Some(state) = self.accounts_cache.get(&address) {
+            return *state;
+        }
+        self.blockchain.read().await.committed_account(address)
+    }
+
     async fn eth_get_balance(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
         let params = params.ok_or_else(missing_params_error)?;
         let params_arr = params.as_array().ok_or_else(missing_params_error)?;
         let address = extract_address_param(params_arr, 0)?;
-        let balance = self
-            .accounts_cache
-            .get(&address)
-            .map(|s| s.balance)
-            .unwrap_or(0);
+        let balance = self.account_state(address).await.balance;
         Ok(Value::String(format!("0x{:x}", balance)))
     }
 
@@ -1430,11 +1437,7 @@ impl RpcServer {
         let params = params.ok_or_else(missing_params_error)?;
         let params_arr = params.as_array().ok_or_else(missing_params_error)?;
         let address = extract_address_param(params_arr, 0)?;
-        let nonce = self
-            .accounts_cache
-            .get(&address)
-            .map(|s| s.nonce)
-            .unwrap_or(0);
+        let nonce = self.account_state(address).await.nonce;
         Ok(Value::String(format!("0x{:x}", nonce)))
     }
 
@@ -1601,7 +1604,7 @@ impl RpcServer {
         let nonce = if let Some(nonce_str) = tx_obj.get("nonce").and_then(|v| v.as_str()) {
             parse_hex_number(nonce_str)? as u64
         } else {
-            self.accounts_cache.get(&from).map(|s| s.nonce).unwrap_or(0)
+            self.account_state(from).await.nonce
         };
 
         // Create transaction
@@ -1624,11 +1627,7 @@ impl RpcServer {
         // with pre-signed Ed25519 transactions
 
         // Verify balance first
-        let balance = self
-            .accounts_cache
-            .get(&from)
-            .map(|s| s.balance)
-            .unwrap_or(0);
+        let balance = self.account_state(from).await.balance;
 
         let total_cost = value.checked_add(fee).ok_or_else(|| JsonRpcError {
             code: -32000,
@@ -2016,16 +2015,8 @@ impl RpcServer {
         }
 
         // Verify balance and nonce
-        let balance = self
-            .accounts_cache
-            .get(&tx.from)
-            .map(|s| s.balance)
-            .unwrap_or(0);
-        let current_nonce = self
-            .accounts_cache
-            .get(&tx.from)
-            .map(|s| s.nonce)
-            .unwrap_or(0);
+        let balance = self.account_state(tx.from).await.balance;
+        let current_nonce = self.account_state(tx.from).await.nonce;
 
         let total_cost = value.checked_add(fee).ok_or_else(|| JsonRpcError {
             code: -32000,
@@ -3267,16 +3258,8 @@ impl RpcServer {
 
         // Verify nonce and balance
         let from_addr = tx.from;
-        let current_nonce = self
-            .accounts_cache
-            .get(&from_addr)
-            .map(|s| s.nonce)
-            .unwrap_or(0);
-        let balance = self
-            .accounts_cache
-            .get(&from_addr)
-            .map(|s| s.balance)
-            .unwrap_or(0);
+        let current_nonce = self.account_state(from_addr).await.nonce;
+        let balance = self.account_state(from_addr).await.balance;
 
         if tx.nonce != current_nonce {
             return Err(JsonRpcError {
@@ -3412,12 +3395,8 @@ impl RpcServer {
         }
 
         // Get nonce and balance
-        let nonce = self.accounts_cache.get(&from).map(|s| s.nonce).unwrap_or(0);
-        let balance = self
-            .accounts_cache
-            .get(&from)
-            .map(|s| s.balance)
-            .unwrap_or(0);
+        let nonce = self.account_state(from).await.nonce;
+        let balance = self.account_state(from).await.balance;
 
         // Check balance
         let total_cost = value.checked_add(fee).ok_or_else(|| JsonRpcError {
@@ -6264,6 +6243,44 @@ mod tests {
             id: Some(json!(1)),
         };
         server.handle_request(request, None, None).await
+    }
+
+    /// After a restart the chain's account cache holds only the accounts touched
+    /// since, so account reads must load the others from the database. They used to
+    /// answer 0 for every untouched account, and the send methods refused its
+    /// transactions for a zero balance.
+    #[tokio::test]
+    async fn account_reads_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let address = Address([7u8; 20]);
+        {
+            let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+            let mut chain = Blockchain::with_storage(db).unwrap();
+            chain.set_balance(address, 5_000).unwrap();
+            chain.set_nonce(address, 3).unwrap();
+        }
+        // sled can release its file lock a moment after the last handle is dropped.
+        let mut db = None;
+        for _ in 0..100 {
+            if let Ok(opened) = crate::storage::Database::open(dir.path().join("db")) {
+                db = Some(opened);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let chain = Blockchain::with_storage(Arc::new(db.expect("reopen the database"))).unwrap();
+        let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+        let hex_address = format!("0x{}", hex::encode(address.0));
+
+        let balance = call(&server, "eth_getBalance", json!([hex_address, "latest"])).await;
+        assert_eq!(balance.result, Some(json!("0x1388")), "{:?}", balance.error);
+        let nonce = call(
+            &server,
+            "eth_getTransactionCount",
+            json!([hex_address, "latest"]),
+        )
+        .await;
+        assert_eq!(nonce.result, Some(json!("0x3")), "{:?}", nonce.error);
     }
 
     #[test]

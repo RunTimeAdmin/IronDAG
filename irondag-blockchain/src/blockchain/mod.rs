@@ -3820,6 +3820,20 @@ impl Blockchain {
         self.base_balance(address)
     }
 
+    /// Committed balance and nonce of an account, ignoring any executing block: the
+    /// cached entry, or else the database's values (which fills the cache). After a
+    /// restart the cache holds only accounts touched since, so a reader of
+    /// `accounts_arc` must fall back to this on a miss.
+    pub fn committed_account(&self, address: Address) -> AccountState {
+        if let Some(state) = self.accounts.get(&address) {
+            return *state;
+        }
+        AccountState {
+            balance: self.base_balance(address),
+            nonce: self.base_nonce(address),
+        }
+    }
+
     /// Committed balance for an address, ignoring any executing block.
     fn base_balance(&self, address: Address) -> u128 {
         // NEW CACHE POLICY: Prefer database as authoritative source
