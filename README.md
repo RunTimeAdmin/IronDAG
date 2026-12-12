@@ -40,7 +40,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 
 The testnet has run since 6 December 2026 as two always-on nodes. Watch it on the [block explorer](https://explorer.irondag.io).
 
-- Since 12 December 2026 it runs era 4 (chain ID 11569, genesis `0x71279f33…3069`): GHOSTDAG k-cluster colouring with k = 24, ML-DSA-87 block headers and node identities, ML-KEM-1024 and AES-256-GCM on P2P, Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. The nodes run image `testnet16`, built from main a2a5f6c.
+- Since 12 December 2026 it runs era 4 (chain ID 11569, genesis `0x71279f33…3069`): GHOSTDAG k-cluster colouring with k = 24, ML-DSA-87 block headers and node identities, ML-KEM-1024 and AES-256-GCM on P2P, Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. The nodes run image `testnet17`, built from main 683f60b.
 - **No more planned resets.** Before era 4 the testnet restarted from genesis at each consensus fork. From the era-4 genesis it doesn't: consensus changes ship as forks activated at a block height, and any reset gets a public post-mortem. See the [testnet policy](docs/testnet/POLICY.md) and the [incidents](docs/testnet/incidents/README.md).
 - **Attack it.** The [adversarial testnet program](docs/testnet/ADVERSARIAL.md) invites outside nodes and attacks (orphan floods, bad Stream B blocks, reorg attempts and more), with public credit for participants and findings. Status, counters and peer addresses are on the [status page](https://explorer.irondag.io/status).
 - There is no faucet. The node refuses faucet requests; you get testnet coins by mining.
