@@ -133,7 +133,6 @@ All Shanghai fork opcodes are implemented (block-context values differ, see abov
 
 - No EIP-1559 fee market (uses legacy gas price)
 - No blob transactions (EIP-4844)
-- Verkle trees optional (not default)
 
 ---
 
