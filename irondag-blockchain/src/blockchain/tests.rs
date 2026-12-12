@@ -1021,44 +1021,6 @@ mod tests {
         assert!(futures::executor::block_on(chain.add_block_unchecked(block)).is_err());
     }
 
-    /// The privacy pool has no working withdrawal, so a transaction to it is refused
-    /// at the mempool and in blocks, with or without value, and the sender keeps the
-    /// balance.
-    #[test]
-    fn test_transactions_to_the_privacy_pool_are_refused() {
-        use crate::blockchain::MIN_BASE_FEE_PER_GAS as BASE_FEE;
-        use crate::privacy_pool::PRIVACY_POOL_ADDRESS;
-        let secret = [1u8; 32];
-        let deposit = signed_transaction(&secret, PRIVACY_POOL_ADDRESS, 1, MIN_FEE, 0);
-        let free = signed_transaction(&secret, PRIVACY_POOL_ADDRESS, 0, MIN_FEE, 0);
-        let genesis = Block::new(
-            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE),
-            vec![],
-        );
-        let mut chain = classical_test_chain();
-        futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
-        let balance = 1_000_000 * MIN_FEE;
-        chain.set_balance(deposit.from, balance).unwrap();
-
-        for tx in [&deposit, &free] {
-            let err = chain.precheck_transaction(tx).unwrap_err();
-            assert!(err.to_string().contains("privacy pool is closed"), "{err}");
-        }
-
-        let block = with_work(
-            &chain,
-            Block::new(
-                BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, BASE_FEE),
-                vec![deposit],
-            ),
-        );
-        let sender = block.transactions[0].from;
-        let err = futures::executor::block_on(chain.add_block_unchecked(block)).unwrap_err();
-        assert!(err.to_string().contains("privacy pool is closed"), "{err}");
-        assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
-        assert_eq!(chain.get_balance(sender), balance);
-    }
-
     /// The base fee is fixed by the block's past (EIP-1559 over the newest block of its
     /// stream, floor 1 gwei), and every transaction pays it for its declared gas.
     #[test]
@@ -2137,10 +2099,8 @@ mod tests {
     /// execute identically.
     mod atomic_blocks {
         use super::*;
-        use crate::blockchain::overlay::OverlayGuard;
         use crate::error::BlockchainError;
         use crate::evm::EvmTransactionExecutor;
-        use crate::privacy_pool::PRIVACY_POOL_ADDRESS;
         use crate::storage::{BlockStore, Database};
         use crate::types::Hash;
         use futures::executor::block_on;
@@ -3844,8 +3804,7 @@ mod tests {
 
             // Apply the block's state again.
             let overlay = block_on(chain.execute_block(&block, true)).unwrap();
-            let (_undo, effects) = block_on(chain.commit_block_state(&block, overlay)).unwrap();
-            chain.apply_block_effects(&block, effects);
+            block_on(chain.commit_block_state(&block, overlay)).unwrap();
             assert_eq!(snapshot(&chain, &watched), after);
             assert_eq!(slot_0(&chain, counter), Some(word(1)));
             for tx in &txs {
@@ -3910,202 +3869,6 @@ mod tests {
                     miner_node.get_block_undo(&block.hash)
                 );
             }
-        }
-
-        /// A sponsored transfer of 100 from `secret`, fee paid by `sponsor`. Not
-        /// signed: these tests run it below the stateless checks, which reject every
-        /// sponsored transaction until sponsors sign (D4).
-        fn sponsored(secret: &[u8; 32], sponsor: Address) -> Transaction {
-            Transaction::new(address_of(secret), RECEIVER, 100, FEE, 0)
-                .with_sponsor(sponsor)
-                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
-        }
-
-        /// A sponsor's daily cap counts what earlier transactions of the same block
-        /// charged it. Two sponsored transactions that each fit the cap, and together
-        /// exceed it, cannot both apply in one block: the second is skipped.
-        #[test]
-        fn test_sponsor_cap_counts_spends_earlier_in_the_block() {
-            let genesis = genesis_block();
-            let mut chain = test_chain(None, &genesis);
-            let sponsor = Address([5u8; 20]);
-            chain.set_balance(address_of(&ALICE), 1_000).unwrap();
-            chain.set_balance(address_of(&BOB), 1_000).unwrap();
-            chain.set_balance(sponsor, 10 * FEE).unwrap();
-            // Room for one fee, not for two.
-            chain.sponsor_registry.register(
-                sponsor,
-                crate::gas_sponsorship::SponsorPolicy {
-                    active: true,
-                    allowed_senders: None,
-                    max_fee_per_tx: None,
-                    expires_at_block: None,
-                    daily_spend_limit: Some(FEE + FEE / 2),
-                    window_start_block: 0,
-                    spent_in_window: 0,
-                },
-            );
-            let (first, second) = (sponsored(&ALICE, sponsor), sponsored(&BOB, sponsor));
-            let block = block_on_top(genesis.hash, 1, vec![first.clone(), second.clone()]);
-
-            // Each one alone is within the cap.
-            for tx in [&first, &second] {
-                let _guard = OverlayGuard::begin(&chain.block_overlay);
-                assert!(block_on(chain.execute_transaction_in_block(tx, &block))
-                    .unwrap()
-                    .is_some());
-            }
-
-            // In one block the second would pass the cap, so it is skipped: only the
-            // first fee is charged and Bob's nonce does not move.
-            let guard = OverlayGuard::begin(&chain.block_overlay);
-            assert!(block_on(chain.execute_transaction_in_block(&first, &block))
-                .unwrap()
-                .is_some());
-            assert!(
-                block_on(chain.execute_transaction_in_block(&second, &block))
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(chain.get_balance(sponsor), 10 * FEE - TRANSFER_CHARGE);
-            assert_eq!(chain.get_nonce(address_of(&BOB)), 0);
-            drop(guard);
-            assert_eq!(chain.get_balance(sponsor), 10 * FEE);
-            let spent = |chain: &Blockchain| {
-                chain
-                    .sponsor_registry
-                    .get(&sponsor)
-                    .unwrap()
-                    .spent_in_window
-            };
-            assert_eq!(spent(&chain), 0);
-
-            // A block with only the first: its spend reaches the sponsor's window once
-            // the block is committed and accepted, and undoing the block takes it off.
-            let block = block_on_top(genesis.hash, 1, vec![first.clone()]);
-            let guard = OverlayGuard::begin(&chain.block_overlay);
-            assert!(block_on(chain.execute_transaction_in_block(&first, &block))
-                .unwrap()
-                .is_some());
-            let (undo, effects) =
-                block_on(chain.commit_block_state(&block, guard.finish())).unwrap();
-            assert_eq!(spent(&chain), 0);
-            chain.apply_block_effects(&block, effects);
-            assert_eq!(spent(&chain), TRANSFER_CHARGE);
-            assert_eq!(chain.get_balance(sponsor), 10 * FEE - TRANSFER_CHARGE);
-            assert_eq!(undo.sponsor_spends, vec![(sponsor, TRANSFER_CHARGE)]);
-
-            block_on(chain.revert_block_state(&block.hash, &undo, true)).unwrap();
-            assert_eq!(spent(&chain), 0);
-            assert_eq!(chain.get_balance(sponsor), 10 * FEE);
-        }
-
-        /// A privacy pool deposit of 1,000 with the given commitment.
-        fn pool_deposit(secret: &[u8; 32], commitment: Hash, nonce: u64) -> Transaction {
-            Transaction::with_data(
-                address_of(secret),
-                PRIVACY_POOL_ADDRESS,
-                1_000,
-                FEE,
-                nonce,
-                commitment.0.to_vec(),
-                21_000,
-            )
-            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
-            .sign(secret)
-        }
-
-        /// A chain where pool deposits work: with the EVM on, a transaction carrying
-        /// data is routed to the EVM and never reaches the pool.
-        fn pool_chain(dir: &std::path::Path, genesis: &Block) -> Blockchain {
-            let mut chain = test_chain(Some(dir), genesis);
-            chain.evm_enabled = false;
-            chain.set_balance(address_of(&ALICE), 10 * FEE).unwrap();
-            chain
-        }
-
-        fn pool_commitments(chain: &Blockchain) -> Vec<(Hash, u64)> {
-            let pool = chain.privacy_pool.try_read().unwrap();
-            pool.deposits()
-                .iter()
-                .map(|d| (d.commitment, d.block_number))
-                .collect()
-        }
-
-        /// Execute, commit and accept a block the way add_block does once its arrival
-        /// checks pass. Those checks refuse transactions to the closed pool, so the
-        /// deposit tests start here to keep the pool's bookkeeping covered.
-        fn accept_block(chain: &mut Blockchain, block: &Block) -> crate::blockchain::BlockUndo {
-            let overlay = block_on(chain.execute_block(block, true)).unwrap();
-            let (undo, effects) = block_on(chain.commit_block_state(block, overlay)).unwrap();
-            chain.apply_block_effects(block, effects);
-            undo
-        }
-
-        /// A pool deposit is registered at the height of its block, and undoing the
-        /// block removes the commitment together with the deposited balance.
-        #[test]
-        fn test_pool_deposit_is_registered_at_block_height_and_undone() {
-            let dir = tempfile::tempdir().unwrap();
-            let genesis = genesis_block();
-            let mut chain = pool_chain(dir.path(), &genesis);
-            let alice = address_of(&ALICE);
-            let commitment = Hash([0xc1u8; 32]);
-
-            let empty = block_on_top(genesis.hash, 1, vec![]);
-            block_on(chain.add_block_unchecked(empty.clone())).unwrap();
-            let block = block_on_top(empty.hash, 2, vec![pool_deposit(&ALICE, commitment, 0)]);
-            let undo = accept_block(&mut chain, &block);
-
-            assert_eq!(pool_commitments(&chain), vec![(commitment, 2)]);
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
-            assert_eq!(undo.pool_deposits, vec![commitment]);
-
-            block_on(chain.revert_block_state(&block.hash, &undo, true)).unwrap();
-            assert!(pool_commitments(&chain).is_empty());
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
-            assert_eq!(chain.get_balance(alice), 10 * FEE);
-        }
-
-        /// The commitment is registered only once GhostDAG has accepted the block. If
-        /// GhostDAG rejects it after the state commit, the revert returns the deposit
-        /// and no commitment exists. The same commitment sent again in a later block
-        /// is not registered twice, and undoing that block leaves the first one alone.
-        #[test]
-        fn test_pool_deposit_waits_for_block_acceptance() {
-            let dir = tempfile::tempdir().unwrap();
-            let genesis = genesis_block();
-            let mut chain = pool_chain(dir.path(), &genesis);
-            let alice = address_of(&ALICE);
-            let commitment = Hash([0xc2u8; 32]);
-            let block = block_on_top(genesis.hash, 1, vec![pool_deposit(&ALICE, commitment, 0)]);
-
-            // Execute and commit, as execute_and_store_block does before GhostDAG.
-            let overlay = block_on(chain.execute_block(&block, true)).unwrap();
-            let (undo, effects) = block_on(chain.commit_block_state(&block, overlay)).unwrap();
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
-            drop(effects);
-            assert!(pool_commitments(&chain).is_empty());
-
-            // What it does when GhostDAG rejects the block.
-            block_on(chain.revert_block_state(&block.hash, &undo, false)).unwrap();
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 0);
-            assert_eq!(chain.get_balance(alice), 10 * FEE);
-            assert!(pool_commitments(&chain).is_empty());
-
-            // The accepted path registers it.
-            accept_block(&mut chain, &block);
-            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
-
-            // The same commitment again: balance credited, nothing registered, and the
-            // undo of that block does not remove the first deposit's commitment.
-            let again = block_on_top(block.hash, 2, vec![pool_deposit(&ALICE, commitment, 1)]);
-            let undo = accept_block(&mut chain, &again);
-            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
-            assert!(undo.pool_deposits.is_empty());
-            block_on(chain.revert_block_state(&again.hash, &undo, true)).unwrap();
-            assert_eq!(pool_commitments(&chain), vec![(commitment, 1)]);
-            assert_eq!(chain.get_balance(PRIVACY_POOL_ADDRESS), 1_000);
         }
     }
 
@@ -4196,45 +3959,6 @@ mod tests {
             );
         }
         assert!(chain.get_tps(1000) > 0.0, "the window holds transactions");
-    }
-
-    /// A peer's RequestShardBlocks is served from the number index. It must return
-    /// what sorting every block at or above `from_block` and taking `count` gave,
-    /// with blocks added out of order and several blocks sharing a number.
-    #[test]
-    fn test_blocks_from_number_matches_a_sorted_scan() {
-        let chain = Blockchain::new();
-        let mut all = Vec::new();
-        for i in 0..50u64 {
-            let mut header = BlockHeader::new(
-                vec![],
-                (i * 29) % 17,
-                StreamType::StreamA,
-                1,
-                crate::blockchain::MIN_BASE_FEE_PER_GAS,
-            );
-            header.timestamp = 1_000 + i;
-            let block = Block::new(header, vec![]);
-            all.push(block.clone());
-            chain.blocks_write().push(block);
-        }
-        for from_block in [0, 5, 16, 17, 100] {
-            for count in [0, 1, 3, 50, 500] {
-                let mut expected: Vec<&Block> = all
-                    .iter()
-                    .filter(|b| b.header.block_number >= from_block)
-                    .collect();
-                expected.sort_by_key(|b| b.header.block_number);
-                expected.truncate(count);
-                let expected: Vec<_> = expected.iter().map(|b| b.hash).collect();
-                let got: Vec<_> = chain
-                    .blocks_from_number(from_block, count)
-                    .iter()
-                    .map(|b| b.hash)
-                    .collect();
-                assert_eq!(got, expected, "from {from_block}, count {count}");
-            }
-        }
     }
 
     // ============================================================================

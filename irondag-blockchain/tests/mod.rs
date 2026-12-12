@@ -8,6 +8,4 @@ mod end_to_end;
 mod mining_blockchain;
 mod network_blockchain;
 mod rpc_auth_rate_limit;
-mod sharding_e2e;
-mod sharding_integration;
 mod storage_blockchain;

@@ -24,10 +24,6 @@ pub(crate) struct BlockOverlay {
     pub storage: BTreeMap<(Address, [u8; 32]), [u8; 32]>,
     pub receipts: Vec<(Hash, TxReceipt)>,
     pub burned_fees: u128,
-    /// (sponsor, fee) pairs to add to the sponsors' spend windows.
-    pub sponsor_spends: Vec<(Address, u128)>,
-    /// Commitments of privacy pool deposits.
-    pub pool_deposits: Vec<Hash>,
     /// Writes of the transaction that is executing, kept apart until it applies.
     tx: Option<Box<BlockOverlay>>,
 }
@@ -50,8 +46,6 @@ impl BlockOverlay {
         self.storage.extend(tx.storage);
         self.receipts.extend(tx.receipts);
         self.burned_fees = self.burned_fees.saturating_add(tx.burned_fees);
-        self.sponsor_spends.extend(tx.sponsor_spends);
-        self.pool_deposits.extend(tx.pool_deposits);
     }
 
     /// Drop the open transaction's writes.
@@ -85,28 +79,6 @@ impl BlockOverlay {
         }
         keys
     }
-
-    /// Fees charged to `sponsor` so far in this block, both layers counted.
-    pub fn sponsor_spend(&self, sponsor: &Address) -> u128 {
-        let own = self
-            .sponsor_spends
-            .iter()
-            .filter(|(s, _)| s == sponsor)
-            .fold(0u128, |sum, (_, fee)| sum.saturating_add(*fee));
-        let open = self.tx.as_ref().map_or(0, |tx| tx.sponsor_spend(sponsor));
-        own.saturating_add(open)
-    }
-}
-
-/// In-memory side effects of a committed block. They are applied only once GhostDAG
-/// has accepted the block, so a block that is reverted at that point leaves none.
-pub(crate) struct BlockEffects {
-    pub sponsor_spends: Vec<(Address, u128)>,
-    /// Commitments to register in the privacy pool.
-    pub pool_deposits: Vec<Hash>,
-    /// Write lock on the pool, taken before the commit so that registering the
-    /// deposits needs no await.
-    pub pool: Option<tokio::sync::OwnedRwLockWriteGuard<crate::privacy_pool::PrivacyPool>>,
 }
 
 /// Shared slot holding the overlay of the block being executed, if any.
@@ -157,10 +129,6 @@ pub struct BlockUndo {
     pub applied_seq: u64,
     /// Fees the block added to the burned total.
     pub burned_fees: u128,
-    /// Commitments the block registered in the privacy pool. Removed on undo.
-    pub pool_deposits: Vec<Hash>,
-    /// (sponsor, fee) pairs the block added to sponsors' spend windows. Taken off on undo.
-    pub sponsor_spends: Vec<(Address, u128)>,
     /// State digest after the block, in the order it was applied in (H-2). A
     /// block on the best tip's selected chain commits its selected parent's
     /// digest in `state_root`.
@@ -199,18 +167,9 @@ mod tests {
         o.begin_tx();
         o.top_mut().balances.insert(B, 7);
         o.top_mut().burned_fees = 5;
-        o.top_mut().sponsor_spends.push((A, 2));
-        assert_eq!(o.sponsor_spend(&A), 2);
         o.apply_tx();
         assert_eq!(balance(&o, A), Some(10));
         assert_eq!(balance(&o, B), Some(7));
         assert_eq!(o.burned_fees, 5);
-        assert_eq!(o.sponsor_spend(&A), 2);
-
-        // Both layers count toward a sponsor's spend.
-        o.begin_tx();
-        o.top_mut().sponsor_spends.push((A, 3));
-        assert_eq!(o.sponsor_spend(&A), 5);
-        assert_eq!(o.sponsor_spend(&B), 0);
     }
 }

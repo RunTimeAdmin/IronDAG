@@ -54,7 +54,6 @@ This directory contains Grafana dashboard configurations for monitoring the Iron
    - Upload each JSON file from `dashboards/` directory:
      - `IronDAG-overview.json`
      - `IronDAG-mining.json`
-     - `IronDAG-sharding.json`
      - `IronDAG-network.json`
      - `IronDAG-transactions.json`
 
@@ -84,18 +83,7 @@ BraidCore Mining specific metrics:
 - Stream distribution (pie chart)
 - Block mining rate
 
-### 3. IronDAG Sharding Metrics
-**File:** `dashboards/IronDAG-sharding.json`
-
-Sharding and scalability metrics:
-- Cross-shard transaction count
-- Cross-shard transaction rate
-- Total shards
-- Transactions per shard
-- Shard load distribution
-- Shard utilization
-
-### 4. IronDAG Network Metrics
+### 3. IronDAG Network Metrics
 **File:** `dashboards/IronDAG-network.json`
 
 P2P network metrics:
@@ -106,7 +94,7 @@ P2P network metrics:
 - Peer connection status
 - Message send/receive ratio
 
-### 5. IronDAG Transaction Metrics
+### 4. IronDAG Transaction Metrics
 **File:** `dashboards/IronDAG-transactions.json`
 
 Transaction processing metrics:
@@ -220,10 +208,6 @@ If using Docker and metrics aren't accessible:
 - `IronDAG_blocks_mined_stream_b_total` - Stream B blocks
 - `IronDAG_blocks_mined_stream_c_total` - Stream C blocks
 - `IronDAG_mining_rewards_total` - Total mining rewards (in smallest unit)
-
-### Sharding Metrics
-- `IronDAG_shard_transaction_count{shard_id="X"}` - Transactions in shard X
-- `IronDAG_cross_shard_transactions_total` - Total cross-shard transactions
 
 ## Advanced Usage
 

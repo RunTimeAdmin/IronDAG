@@ -18,7 +18,7 @@ graph TB
             BC["Blockchain<br/>blocks: RwLock&lt;BlocksData&gt;<br/>accounts: DashMap&lt;Addr, AccountState&gt;"]
             GHOST["GhostDAG Consensus<br/>K=4 (configurable)<br/>blue_set / red_set / blue_score"]
             STORE["Storage (Sled)<br/>Versioned binary keys<br/>Zstd compression"]
-            VERKLE["Verkle State Proofs<br/>Dual Commitment<br/>KZG + Keccak"]
+            VERKLE["Verkle State<br/>(off, placeholder proofs)"]
         end
         
         subgraph "Execution Layer"
@@ -341,90 +341,10 @@ graph TB
 
 ## Diagram 7: Verkle State Proofs
 
-Verkle trees provide the foundation for IronDAG's stateless verification architecture,
-enabling light clients to verify state transitions without storing the full blockchain state.
-
-```mermaid
-graph TB
-    subgraph "State Change Flow"
-        TX["Transaction<br/>(state modification)"]
-        UPDATE["Verkle Tree Update<br/>(incremental commitment)"]
-        DUAL["Dual Commitment"]
-        KECCAK["Keccak Commitment<br/>(backward compatible)"]
-        KZG["KZG Polynomial Commitment<br/>(ZK-friendly)"]
-    end
-
-    subgraph "Proof Consumers"
-        LC["Light Client Proof<br/>(traditional verification)"]
-        ZK["ZK Circuit Input<br/>(privacy feature)"]
-    end
-
-    TX --> UPDATE
-    UPDATE --> DUAL
-    DUAL --> KECCAK
-    DUAL --> KZG
-    KECCAK --> LC
-    KZG --> ZK
-```
-
-### Stateless Verification
-
-Verkle trees replace Merkle-Patricia trees with polynomial commitments, reducing proof
-size from O(log n) to O(1):
-
-| Proof Type | Size | Verification |
-|------------|------|--------------|
-| Merkle Proof | ~1KB (256 hashes) | 256 Keccak hashes |
-| Verkle Proof | ~200 bytes | 1 pairing check |
-| KZG Verkle Proof | 32 bytes | 1 pairing check |
-
-Light clients can verify any state value (balance, nonce, contract storage) by:
-1. Holding only the current Verkle root (32 bytes)
-2. Receiving a Verkle proof for the specific state path
-3. Verifying the proof against the known root
-
-### Dual Commitment Pattern
-
-The `DualCommitment` structure bridges backward compatibility with ZK-friendly proofs:
-
-- **Keccak Commitment**: Traditional hash-based commitment for backward compatibility
-  with existing light client infrastructure. Used for standard state verification.
-
-- **KZG Polynomial Commitment**: Zero-knowledge-friendly commitment enabling efficient
-  in-circuit verification.
-
-This dual approach allows the same Verkle tree to serve both traditional light clients
-and advanced ZK proving systems without maintaining separate data structures.
-
-### Stream C (removed)
-
-Stream C had no proof of work. It was removed: the node does not mine it and Stream C
-blocks are refused on every path. The Verkle state roots remain available as public
-inputs to the `StateTransitionCircuit` (feature `privacy`). The flow:
-
-1. **Pre-state Root**: Current state root before transaction execution (public input)
-2. **State Transition**: Transaction modifies balances, nonces, contract storage
-3. **Post-state Root**: New state root after transaction execution (public input)
-4. **Verkle Proof**: Proves that specific state values (e.g., sender balance)
-   are committed to by the pre-state root
-5. **ZK Proof**: Circuit proves correct state transition from pre to post root
-
-The circuit includes:
-- `VerklePathWitness`: Witness data for in-circuit path verification
-- `verify_verkle_path_gadget()`: MiMC-based hash gadget for path verification
-- Balance proofs: Authenticate sender/receiver balances from Verkle state
-
-### Proof Efficiency in ZK Circuits
-
-Traditional Merkle proofs require hundreds of hash operations inside the ZK circuit,
-each consuming constraints. KZG-based Verkle proofs achieve:
-
-- **Constant proof size**: 32 bytes regardless of tree depth
-- **Constant verification**: Single pairing check (few constraints)
-- **MiMC hashing**: ~50 constraints per balance proof vs. thousands for Merkle
-
-This efficiency makes state proofs practical within the constraint budget of
-the zero-knowledge circuits.
+Verkle mode (`enable_verkle`, off by default) keeps account state in a 256-wide tree
+with a Keccak commitment. Its KZG types are 32-byte placeholders: the pairing-based
+code, the zk circuit that took Verkle roots as public inputs and Stream C were removed,
+so no proof is checked cryptographically and `irondag_verifyStateProof` is off.
 
 ---
 
@@ -440,7 +360,6 @@ the zero-knowledge circuits.
 
 ## Known Limitations
 
-- **Sharding**: Placeholder framework — all transactions execute on shard 0
 - **DAG Finality**: No BFT finality gadget; deep reorgs possible with sufficient hashrate
 - **PQ Crypto**: P2P TLS uses the hybrid X25519MLKEM768 key exchange and ML-DSA-65 peer authentication; gossip and sync messages carry no Ed25519 signatures (D5-5). Peer pinning (D5-4) is open
 - **EVM Revision**: SputnikVM 0.41 with `Config::shanghai()`; PUSH0 (EIP-3855) verified; other Shanghai/Cancun changes untested

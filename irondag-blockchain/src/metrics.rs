@@ -1,7 +1,7 @@
 //! Metrics collection for production monitoring
 //!
 //! Provides Prometheus metrics for monitoring blockchain operations,
-//! including blocks, transactions, network, mining, sharding, and RPC metrics.
+//! including blocks, transactions, network, mining, and RPC metrics.
 
 use prometheus::{
     Counter, CounterVec, Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts,
@@ -57,10 +57,6 @@ pub struct Metrics {
     pub total_fees_burned: Counter,
     pub total_fees_collected: Counter,
 
-    // Sharding metrics
-    pub shard_transaction_count: Vec<Gauge>,
-    pub cross_shard_transactions: Counter,
-
     // RPC metrics
     pub rpc_requests_total: CounterVec,
     pub rpc_request_duration: HistogramVec,
@@ -73,7 +69,7 @@ pub struct Metrics {
 
 impl Metrics {
     /// Create a new metrics collector
-    pub fn new(shard_count: usize) -> Result<Self, prometheus::Error> {
+    pub fn new() -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
 
         // Block metrics
@@ -301,28 +297,6 @@ impl Metrics {
             .namespace("irondag"),
         )?;
 
-        // Sharding metrics
-        let mut shard_transaction_count = Vec::new();
-        for i in 0..shard_count {
-            let gauge = Gauge::with_opts(
-                Opts::new(
-                    "irondag_shard_transaction_count",
-                    "Transaction count in shard",
-                )
-                .namespace("irondag")
-                .const_label("shard_id", &i.to_string()),
-            )?;
-            shard_transaction_count.push(gauge);
-        }
-
-        let cross_shard_transactions = Counter::with_opts(
-            Opts::new(
-                "irondag_cross_shard_transactions_total",
-                "Total cross-shard transactions",
-            )
-            .namespace("irondag"),
-        )?;
-
         // RPC metrics
         let rpc_requests_total = CounterVec::new(
             Opts::new("irondag_rpc_requests_total", "Total RPC requests by method")
@@ -390,11 +364,6 @@ impl Metrics {
         registry.register(Box::new(total_fees_burned.clone()))?;
         registry.register(Box::new(total_fees_collected.clone()))?;
 
-        for gauge in &shard_transaction_count {
-            registry.register(Box::new(gauge.clone()))?;
-        }
-
-        registry.register(Box::new(cross_shard_transactions.clone()))?;
         registry.register(Box::new(rpc_requests_total.clone()))?;
         registry.register(Box::new(rpc_request_duration.clone()))?;
         registry.register(Box::new(rpc_errors_total.clone()))?;
@@ -430,8 +399,6 @@ impl Metrics {
             block_validation_duration_ms,
             total_fees_burned,
             total_fees_collected,
-            shard_transaction_count,
-            cross_shard_transactions,
             rpc_requests_total,
             rpc_request_duration,
             rpc_errors_total,
@@ -509,18 +476,6 @@ impl Metrics {
     /// Record message received
     pub fn record_message_received(&self) {
         self.messages_received.inc();
-    }
-
-    /// Update shard transaction count
-    pub fn update_shard_transaction_count(&self, shard_id: usize, count: usize) {
-        if let Some(gauge) = self.shard_transaction_count.get(shard_id) {
-            gauge.set(count as f64);
-        }
-    }
-
-    /// Record cross-shard transaction
-    pub fn record_cross_shard_transaction(&self) {
-        self.cross_shard_transactions.inc();
     }
 
     // ========================================================================
@@ -617,8 +572,8 @@ impl Metrics {
 pub type MetricsHandle = Arc<Mutex<Metrics>>;
 
 /// Create a metrics handle
-pub fn create_metrics(shard_count: usize) -> Result<MetricsHandle, prometheus::Error> {
-    Ok(Arc::new(Mutex::new(Metrics::new(shard_count)?)))
+pub fn create_metrics() -> Result<MetricsHandle, prometheus::Error> {
+    Ok(Arc::new(Mutex::new(Metrics::new()?)))
 }
 
 /// Raise a counter to a running total kept elsewhere (the node's RPC and fee
