@@ -1100,6 +1100,7 @@ impl Blockchain {
         transition: crate::consensus::order::Transition,
     ) -> crate::error::BlockchainResult<()> {
         if !transition.undo.is_empty() {
+            crate::metrics::PEER_BLOCK_COUNTERS.reorg(transition.undo.len());
             // D3c: which tip wins a switch, at what difficulty, and how old its
             // template is (seconds from its timestamp to now; None if not in memory).
             let now = std::time::SystemTime::now()
@@ -1827,6 +1828,12 @@ impl Blockchain {
                 "Block #{} failed enhanced validation: {}",
                 block.header.block_number, validation_err
             );
+            crate::metrics::PEER_BLOCK_COUNTERS.refused(
+                crate::metrics::BlockRefusal::from_validation(
+                    &validation_err,
+                    block.header.stream_type,
+                ),
+            );
             return Err(crate::error::BlockchainError::Validation(
                 validation_err.to_string(),
             ));
@@ -1842,7 +1849,11 @@ impl Blockchain {
 
         // Store the block and bring state to the best tip's order: the same function
         // the local path runs.
-        self.accept_block(block).await?;
+        if let Err(e) = self.accept_block(block).await {
+            crate::metrics::PEER_BLOCK_COUNTERS
+                .refused(crate::metrics::BlockRefusal::from_chain_error(&e));
+            return Err(e);
+        }
 
         Ok(true)
     }

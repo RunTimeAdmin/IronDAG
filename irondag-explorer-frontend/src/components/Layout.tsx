@@ -8,6 +8,7 @@ const NAV = [
   { to: '/',       label: 'Overview' },
   { to: '/blocks', label: 'Blocks' },
   { to: '/dag',    label: 'DAG' },
+  { to: '/status', label: 'Status' },
   { to: '/dev',    label: 'Dev Tools' },
 ]
 

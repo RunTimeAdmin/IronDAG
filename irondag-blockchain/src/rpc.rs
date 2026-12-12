@@ -122,6 +122,7 @@ fn is_public_method(method: &str) -> bool {
             | "irondag_getTps"
             | "irondag_getBlocksByStream"
             | "irondag_getStreamCounts"
+            | "irondag_getNetworkHealth"
     )
 }
 
@@ -1265,6 +1266,7 @@ impl RpcServer {
             "irondag_getTps" => self.irondag_get_tps(request.params).await,
             "irondag_getBlocksByStream" => self.irondag_get_blocks_by_stream(request.params).await,
             "irondag_getStreamCounts" => self.irondag_get_stream_counts().await,
+            "irondag_getNetworkHealth" => self.irondag_get_network_health().await,
             "eth_getCode" => self.eth_get_code(request.params).await,
             "eth_estimateGas" => self.eth_estimate_gas(request.params).await,
             "eth_call" => self.eth_call(request.params).await,
@@ -2144,6 +2146,34 @@ impl RpcServer {
     // - Mining control
     // - Snapshot management
     // =========================================================================
+
+    /// irondag_getNetworkHealth - what peers have done to this node since it
+    /// started: refused blocks by reason, orphans, reorgs and banned peers (roadmap
+    /// 4.3, the adversarial testnet). Public and read-only, with no addresses in it.
+    async fn irondag_get_network_health(&self) -> Result<Value, JsonRpcError> {
+        let counters = crate::metrics::PEER_BLOCK_COUNTERS.snapshot();
+        let (orphan_blocks, orphan_bytes, peers_connected, peers_banned) =
+            match self.network_manager {
+                Some(ref nm) => {
+                    let (blocks, bytes) = nm.orphan_pool_size().await;
+                    (blocks, bytes, nm.peer_count(), nm.banned_count().await)
+                }
+                None => (0, 0, 0, 0),
+            };
+        Ok(serde_json::json!({
+            "node_started_at": crate::metrics::node_started_at(),
+            "blocks_refused": counters.blocks_refused,
+            "orphans_stored": counters.orphans_stored,
+            "orphans_evicted": counters.orphans_evicted,
+            "orphan_pool_blocks": orphan_blocks,
+            "orphan_pool_bytes": orphan_bytes,
+            "reorgs": counters.reorgs,
+            "reorg_blocks_undone": counters.reorg_blocks_undone,
+            "reorg_depth_max": counters.reorg_depth_max,
+            "peers_connected": peers_connected,
+            "peers_banned": peers_banned,
+        }))
+    }
 
     /// irondag_getDagStats - Get GhostDAG statistics (cached)
     async fn irondag_get_dag_stats(&self) -> Result<Value, JsonRpcError> {
@@ -5601,6 +5631,7 @@ mod tests {
         assert!(is_public_method("net_version"));
         assert!(is_public_method("eth_chainId"));
         assert!(is_public_method("irondag_getDagStats"));
+        assert!(is_public_method("irondag_getNetworkHealth"));
     }
 
     #[test]

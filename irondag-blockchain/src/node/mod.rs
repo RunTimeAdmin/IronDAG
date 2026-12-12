@@ -1896,6 +1896,18 @@ async fn start_rpc_server(
                         )
                     })
                     .unwrap_or((0, 0, 0));
+                let orphan_pool = match network_manager_clone.as_ref() {
+                    Some(nm) => nm.orphan_pool_size().await,
+                    None => (0, 0),
+                };
+                let dag_colours = blockchain_clone
+                    .as_ref()
+                    .and_then(|bc| bc.try_read().ok())
+                    .map(|bc| {
+                        let stats = bc.get_dag_stats();
+                        (stats.blue_blocks as u64, stats.red_blocks as u64)
+                    })
+                    .unwrap_or((0, 0));
                 let rpc_requests_total = rpc_server_clone.get_rpc_requests_total();
                 let rpc_errors_total = rpc_server_clone.get_rpc_errors_total();
 
@@ -1918,6 +1930,11 @@ async fn start_rpc_server(
                     );
 
                     metrics_guard.update_stream_b_pool(crate::pow::stream_b_pool().stats());
+                    metrics_guard.update_peer_blocks(
+                        &crate::metrics::PEER_BLOCK_COUNTERS.snapshot(),
+                        orphan_pool,
+                        dag_colours,
+                    );
 
                     // Update blockchain metrics
                     metrics_guard.update_block_height(block_height);
