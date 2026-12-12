@@ -30,15 +30,15 @@ pub const UNBOUNDED: usize = usize::MAX;
 /// Depth with no bound: the check reads as deep as it needs.
 pub const UNBOUNDED_DEPTH: u64 = u64::MAX;
 
-/// k of the consensus rule (Fork 3). Twice the highest k any merged block needed in
-/// steady state on the testnet (8), from two shadow readings
-/// (`docs/D3C_FORK_CHOICE_REVIEW.md` section 6, `docs/fork2-shadow/`). Changing it
-/// is a hard fork. Re-check it on the triggers listed there.
-pub const KCLUSTER_K: usize = 16;
+/// k of the consensus rule (Fork 3; 16 in era 3, 24 from era 4). Twice the highest k
+/// any merged block needed in steady state on the 24-hour 3-node run (12), from three
+/// shadow readings (`docs/D3C_FORK_CHOICE_REVIEW.md` section 6, `docs/fork2-shadow/`).
+/// Changing it is a hard fork. Re-check it on the triggers listed there.
+pub const KCLUSTER_K: usize = 24;
 
 /// Depth bound of the consensus rule (Fork 3): a candidate whose check reads more
 /// than this many heights below the selected parent is red. Equal to `MERGE_DEPTH`;
-/// the deepest check measured on the testnet was 26. Changing it is a hard fork.
+/// the deepest check measured on the testnet was 49. Changing it is a hard fork.
 pub const KCLUSTER_DEPTH: u64 = 200;
 
 /// The classification of one block.
