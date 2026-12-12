@@ -378,6 +378,79 @@ async fn test_saved_peer_is_counted_once_connected() {
     let _ = node2.shutdown().await;
 }
 
+/// Three nodes, `a` -> `b` <- `c`, each advertising its loopback address. `c`
+/// dials `b` first, then `a` dials `b` and asks it for peers over that connection.
+/// Returns how many peers `a` has a few seconds later.
+async fn peer_exchange_over_dialled_connection(base_port: u16, a_max_peers: u32) -> usize {
+    let dirs = [
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    ];
+    let mut nodes = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let port = base_port + 10 * i as u16;
+        let mut config = restart_test_config(port, dir.path(), 60 + i as u8);
+        config.advertise_addr = Some(format!("127.0.0.1:{}", port));
+        if i == 0 {
+            config.max_peers = a_max_peers;
+        }
+        let node = Node::new(config).await;
+        node.start().await.expect("node starts");
+        nodes.push(node);
+    }
+    let addr = |i: usize| -> SocketAddr {
+        format!("127.0.0.1:{}", base_port + 10 * i as u16)
+            .parse()
+            .unwrap()
+    };
+
+    nodes[2].connect_peer(addr(1)).await.expect("c dials b");
+    let b_sees_c = timeout(Duration::from_secs(10), async {
+        while nodes[1].network_manager().peer_count() < 1 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(b_sees_c.is_ok(), "b never counted c");
+
+    nodes[0].connect_peer(addr(1)).await.expect("a dials b");
+    // Long enough for the peer list to arrive and `a` to dial `c`, which takes
+    // well under a second on loopback.
+    let _ = timeout(Duration::from_secs(5), async {
+        while nodes[0].network_manager().peer_count() < 2 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let count = nodes[0].network_manager().peer_count();
+
+    for node in &nodes {
+        let _ = node.shutdown().await;
+    }
+    count
+}
+
+/// A node dials the peers it hears of over a connection it dialled itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_peer_exchange_over_dialled_connection() {
+    assert_eq!(
+        peer_exchange_over_dialled_connection(52611, 10).await,
+        2,
+        "a should have dialled c, which it heard of from b"
+    );
+}
+
+/// ... and stops at its peer limit while doing so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_peer_exchange_over_dialled_connection_keeps_max_peers() {
+    assert_eq!(
+        peer_exchange_over_dialled_connection(52711, 1).await,
+        1,
+        "a is at its limit of one peer and must not dial c"
+    );
+}
+
 /// Node config for the restart test: no mining, ports derived from `port`.
 fn restart_test_config(port: u16, data_dir: &std::path::Path, miner: u8) -> NodeConfig {
     NodeConfig {

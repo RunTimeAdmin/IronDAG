@@ -1517,13 +1517,16 @@ impl NetworkManager {
         }
     }
 
-    /// Sets the channel for peer connect requests (peer exchange).
+    /// Sets the channel for peer connect requests (peer exchange). Call before
+    /// `start`, like `set_max_peers`: connection handlers copy the context then.
     pub fn set_peer_connect_tx(&mut self, tx: mpsc::Sender<SocketAddr>) {
+        Arc::make_mut(&mut self.ctx).peer_connect_tx = Some(tx.clone());
         self.peer_connect_tx = Some(tx);
     }
 
     /// Sets the maximum number of peers (None = no limit).
     pub fn set_max_peers(&mut self, max: u32) {
+        Arc::make_mut(&mut self.ctx).max_peers = Some(max);
         self.max_peers = Some(max);
     }
 
