@@ -91,7 +91,7 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 
 - **EVM:** deploy and call Solidity contracts. Transactions in a block run one after another; their signatures are checked in parallel. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE and COINBASE return the block header's base fee and coinbase. BLOCKHASH(n) returns the hash of the block numbered n on the executing block's selected-parent chain, for the 256 numbers below its own. A block's number is its highest parent's plus one, so numbers can skip along that chain: a number with no block on it returns 0, as does any number outside the window. PREVRANDAO is keccak256("IronDAG-prevrandao" || selected parent hash). It is known before the block is mined and a miner can steer it by choosing parents, so contracts must not use it as randomness.
 - **Gossip:** seen-set deduplication, random fanout relay, compact blocks, latency-aware routing.
-- **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-65 (default), SLH-DSA or SQIsign level III (experimental, testnet only).
+- **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign level III (experimental, testnet only).
 - **Fees:** the base-fee part of each fee is burned; of the rest, half is burned and half goes to the block's coinbase.
 - **Removed:** Verkle state proofs, which no node build switched on and whose proofs checked nothing.
 - **Removed in network era 4:** the privacy layer (Groth16 on BN254), the privacy pool, gas sponsorship and horizontal sharding. None was switched on in a node build.
@@ -201,7 +201,7 @@ Run `irondagd --help` for the full reference.
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
 | Block explorer | ✅ Public at [explorer.irondag.io](https://explorer.irondag.io) |
-| Desktop wallet | ✅ v0.2.0: ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |
+| Desktop wallet | ✅ v0.2.0: ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |
 | External security audit | Pending |
 
 Open security items are tracked in the [threat model](docs/POST_QUANTUM_THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).

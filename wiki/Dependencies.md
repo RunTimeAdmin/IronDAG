@@ -164,7 +164,7 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | `tauri` | 2 | 2.13.0 | Desktop app framework |
 | `tauri-plugin-opener`, `-dialog`, `-fs` | 2 | 2.7.3, 2.9.0, 2.8.0 | Tauri plugins |
 | `tauri-build` (build) | 2 | 2.8.0 | Tauri build script |
-| `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-65 signing; pinned to match the node |
+| `ml-dsa` | =0.1.2 | 0.1.2 | ML-DSA-87 and ML-DSA-65 signing; pinned to match the node |
 | `slh-dsa` | =0.2.0-rc.5 | 0.2.0-rc.5 | SLH-DSA-SHA2-192s signing; pinned to match the node |
 | `sqisign-rs` | =0.6.1 | 0.6.1 | SQIsign level III key generation and signing; pinned to match the node |
 | `argon2` | 0.5 | 0.5.3 | Argon2id key derivation for the keystore |

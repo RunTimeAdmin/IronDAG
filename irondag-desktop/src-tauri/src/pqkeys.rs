@@ -2,7 +2,8 @@
 //!
 //! For ML-DSA and SLH-DSA the wallet secret is a 32-byte random seed and the signing key is
 //! derived from it:
-//! - ML-DSA-65 (FIPS 204), the default, via ML-DSA.KeyGen_internal(seed)
+//! - ML-DSA-87 (FIPS 204, NIST category 5), the default for new keys, and ML-DSA-65
+//!   (category 3, the default before era 4), via ML-DSA.KeyGen_internal(seed)
 //! - SLH-DSA-SHA2-192s (FIPS 205), for accounts that want hash-only assumptions; its three
 //!   24-byte seeds are expanded from the wallet seed with SHAKE256
 //!
@@ -33,6 +34,8 @@ type SqiSignKey = sqisign_rs::SigningKey<sqisign_rs::Level3>;
 pub enum Scheme {
     #[serde(rename = "ml-dsa-65")]
     MlDsa65,
+    #[serde(rename = "ml-dsa-87")]
+    MlDsa87,
     #[serde(rename = "slh-dsa-sha2-192s")]
     SlhDsaSha2_192s,
     #[serde(rename = "sqisign-iii")]
@@ -40,22 +43,34 @@ pub enum Scheme {
 }
 
 impl Scheme {
-    /// Parse a scheme name; `None` or an empty string selects the default (ML-DSA-65).
+    /// Parse the scheme of an existing key; `None` or an empty string means ML-DSA-65,
+    /// because backups without a scheme prefix were all ML-DSA-65 seeds.
     pub fn parse(name: Option<&str>) -> Result<Self, String> {
         match name.map(str::trim).unwrap_or("") {
             "" | "ml-dsa-65" => Ok(Scheme::MlDsa65),
+            "ml-dsa-87" => Ok(Scheme::MlDsa87),
             "slh-dsa-sha2-192s" => Ok(Scheme::SlhDsaSha2_192s),
             "sqisign-iii" => Ok(Scheme::SqiSign3),
             other => Err(format!(
-                "Unknown key scheme '{}': use ml-dsa-65, slh-dsa-sha2-192s or sqisign-iii",
+                "Unknown key scheme '{}': use ml-dsa-87, ml-dsa-65, slh-dsa-sha2-192s or sqisign-iii",
                 other
             )),
+        }
+    }
+
+    /// Parse the scheme for a new key; `None` or an empty string selects the default,
+    /// ML-DSA-87 (the scheme block headers use, and CNSA 2.0's signature).
+    pub fn for_new_key(name: Option<&str>) -> Result<Self, String> {
+        match name.map(str::trim).unwrap_or("") {
+            "" => Ok(Scheme::MlDsa87),
+            other => Self::parse(Some(other)),
         }
     }
 
     pub fn name(&self) -> &'static str {
         match self {
             Scheme::MlDsa65 => "ml-dsa-65",
+            Scheme::MlDsa87 => "ml-dsa-87",
             Scheme::SlhDsaSha2_192s => "slh-dsa-sha2-192s",
             Scheme::SqiSign3 => "sqisign-iii",
         }
@@ -64,7 +79,7 @@ impl Scheme {
     /// Length of the wallet secret: a 32-byte seed, or SQIsign's 417-byte secret key.
     pub fn secret_len(&self) -> usize {
         match self {
-            Scheme::MlDsa65 | Scheme::SlhDsaSha2_192s => SEED_LEN,
+            Scheme::MlDsa65 | Scheme::MlDsa87 | Scheme::SlhDsaSha2_192s => SEED_LEN,
             Scheme::SqiSign3 => SQISIGN_3_SK,
         }
     }
@@ -73,6 +88,7 @@ impl Scheme {
     pub fn node_account_type(&self) -> &'static str {
         match self {
             Scheme::MlDsa65 => "Dilithium3",
+            Scheme::MlDsa87 => "MlDsa87",
             Scheme::SlhDsaSha2_192s => "SphincsPlus",
             Scheme::SqiSign3 => "SqiSign3",
         }
@@ -84,6 +100,7 @@ impl Scheme {
     pub fn transfer_gas(&self) -> u64 {
         match self {
             Scheme::MlDsa65 => 21_000,
+            Scheme::MlDsa87 => 27_000,
             Scheme::SlhDsaSha2_192s => 75_000,
             Scheme::SqiSign3 => 811_000,
         }
@@ -92,6 +109,7 @@ impl Scheme {
     fn address_tag(&self) -> &'static [u8] {
         match self {
             Scheme::MlDsa65 => b"ML-DSA-65",
+            Scheme::MlDsa87 => b"ML-DSA-87",
             Scheme::SlhDsaSha2_192s => b"SLH-DSA-SHA2-192s",
             Scheme::SqiSign3 => b"SQIsign-III",
         }
@@ -114,7 +132,7 @@ impl WalletKey {
                 let (_, sk) = sqisign_rs::generate::<sqisign_rs::Level3>(&mut rand::rngs::OsRng);
                 sk.to_bytes()
             }
-            Scheme::MlDsa65 | Scheme::SlhDsaSha2_192s => {
+            Scheme::MlDsa65 | Scheme::MlDsa87 | Scheme::SlhDsaSha2_192s => {
                 use rand::RngCore;
                 let mut seed = Zeroizing::new(vec![0u8; SEED_LEN]);
                 rand::rngs::OsRng.fill_bytes(&mut seed);
@@ -137,13 +155,8 @@ impl WalletKey {
             ));
         }
         let public_key = match scheme {
-            Scheme::MlDsa65 => {
-                let mut seed = [0u8; SEED_LEN];
-                seed.copy_from_slice(secret);
-                let sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&seed.into());
-                seed.zeroize();
-                sk.verifying_key().encode().to_vec()
-            }
+            Scheme::MlDsa65 => ml_dsa_public_key::<ml_dsa::MlDsa65>(secret),
+            Scheme::MlDsa87 => ml_dsa_public_key::<ml_dsa::MlDsa87>(secret),
             Scheme::SlhDsaSha2_192s => {
                 let mut seed = [0u8; SEED_LEN];
                 seed.copy_from_slice(secret);
@@ -187,23 +200,8 @@ impl WalletKey {
     pub fn sign(&self, message_hash: &[u8; 32]) -> Result<Vec<u8>, String> {
         use rand::RngCore;
         match self.scheme {
-            Scheme::MlDsa65 => {
-                let mut seed = [0u8; SEED_LEN];
-                seed.copy_from_slice(&self.secret);
-                let sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&seed.into());
-                seed.zeroize();
-                let mut rnd = [0u8; 32];
-                rand::rngs::OsRng.fill_bytes(&mut rnd);
-                // FIPS 204 Algorithm 2: M' = 0x00 || len(ctx) || ctx || M.
-                let sig = sk.sign_internal(
-                    &[&[0u8, TX_CONTEXT.len() as u8], TX_CONTEXT, message_hash],
-                    &rnd.into(),
-                );
-                rnd.zeroize();
-                let mut attached = sig.encode().to_vec();
-                attached.extend_from_slice(message_hash);
-                Ok(attached)
-            }
+            Scheme::MlDsa65 => Ok(ml_dsa_sign::<ml_dsa::MlDsa65>(&self.secret, message_hash)),
+            Scheme::MlDsa87 => Ok(ml_dsa_sign::<ml_dsa::MlDsa87>(&self.secret, message_hash)),
             Scheme::SlhDsaSha2_192s => {
                 let mut seed = [0u8; SEED_LEN];
                 seed.copy_from_slice(&self.secret);
@@ -226,6 +224,36 @@ impl WalletKey {
             }
         }
     }
+}
+
+/// The ML-DSA signing key for a 32-byte seed, at parameter set `P`.
+fn ml_dsa_key<P: ml_dsa::MlDsaParams>(secret: &[u8]) -> ml_dsa::ExpandedSigningKey<P> {
+    let mut seed = [0u8; SEED_LEN];
+    seed.copy_from_slice(secret);
+    let sk = ml_dsa::ExpandedSigningKey::<P>::from_seed(&seed.into());
+    seed.zeroize();
+    sk
+}
+
+fn ml_dsa_public_key<P: ml_dsa::MlDsaParams>(secret: &[u8]) -> Vec<u8> {
+    ml_dsa_key::<P>(secret).verifying_key().encode().to_vec()
+}
+
+/// Sign a transaction hash under `IronDAG-tx-v1` with fresh randomness, in attached form.
+fn ml_dsa_sign<P: ml_dsa::MlDsaParams>(secret: &[u8], message_hash: &[u8; 32]) -> Vec<u8> {
+    use rand::RngCore;
+    let sk = ml_dsa_key::<P>(secret);
+    let mut rnd = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut rnd);
+    // FIPS 204 Algorithm 2: M' = 0x00 || len(ctx) || ctx || M.
+    let sig = sk.sign_internal(
+        &[&[0u8, TX_CONTEXT.len() as u8], TX_CONTEXT, message_hash],
+        &rnd.into(),
+    );
+    rnd.zeroize();
+    let mut attached = sig.encode().to_vec();
+    attached.extend_from_slice(message_hash);
+    attached
 }
 
 /// How long the load check may take. A good key signs in well under a second.
@@ -300,10 +328,13 @@ mod tests {
         let a = WalletKey::from_secret(Scheme::MlDsa65, &seed).unwrap();
         let b = WalletKey::from_secret(Scheme::MlDsa65, &seed).unwrap();
         let c = WalletKey::from_secret(Scheme::SlhDsaSha2_192s, &seed).unwrap();
+        let d = WalletKey::from_secret(Scheme::MlDsa87, &seed).unwrap();
         assert_eq!(a.address(), b.address());
         assert_ne!(a.address(), c.address());
+        assert_ne!(a.address(), d.address());
         assert_eq!(a.public_key().len(), 1952);
         assert_eq!(c.public_key().len(), 48);
+        assert_eq!(d.public_key().len(), 2592);
     }
 
     /// The node verifies transaction signatures under `IronDAG-tx-v1`, not the empty
@@ -324,7 +355,28 @@ mod tests {
     }
 
     #[test]
+    fn ml_dsa_87_signature_uses_the_tx_context() {
+        let key = WalletKey::from_secret(Scheme::MlDsa87, &[3u8; 32]).unwrap();
+        let msg = [4u8; 32];
+        let attached = key.sign(&msg).unwrap();
+        assert_eq!(attached.len(), 4627 + 32);
+        let (sig, tail) = attached.split_at(attached.len() - 32);
+        assert_eq!(tail, msg);
+        let enc =
+            ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(key.public_key()).unwrap();
+        let vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&enc);
+        let sig = ml_dsa::Signature::<ml_dsa::MlDsa87>::try_from(sig).unwrap();
+        assert!(vk.verify_with_context(&msg, TX_CONTEXT, &sig));
+        assert!(!vk.verify_with_context(&msg, &[], &sig));
+    }
+
+    /// New keys default to ML-DSA-87; an existing key with no scheme named is ML-DSA-65.
+    #[test]
     fn scheme_parsing() {
+        assert_eq!(Scheme::for_new_key(None).unwrap(), Scheme::MlDsa87);
+        assert_eq!(Scheme::for_new_key(Some(" ")).unwrap(), Scheme::MlDsa87);
+        assert_eq!(Scheme::for_new_key(Some("ml-dsa-65")).unwrap(), Scheme::MlDsa65);
+        assert_eq!(Scheme::parse(Some("ml-dsa-87")).unwrap(), Scheme::MlDsa87);
         assert_eq!(Scheme::parse(None).unwrap(), Scheme::MlDsa65);
         assert_eq!(
             Scheme::parse(Some("slh-dsa-sha2-192s")).unwrap(),
