@@ -218,7 +218,6 @@ impl VerkleNode {
 
         hashes
     }
-
 }
 
 /// Verkle tree for state management
@@ -263,7 +262,6 @@ impl VerkleTree {
     pub fn size(&self) -> usize {
         self.size
     }
-
 }
 
 impl Default for VerkleTree {
@@ -392,7 +390,6 @@ impl VerkleState {
     pub fn get_all_accounts(&self) -> HashMap<Address, (u128, u64)> {
         self.cache.clone()
     }
-
 }
 
 impl Default for VerkleState {
