@@ -1,0 +1,17 @@
+[package]
+name = "argon2d-gpu-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Stream B Argon2d hash rate on a GPU through OpenCL (roadmap 3.5)"
+license = "BUSL-1.1"
+
+# Standalone: not part of the node's build or dependency tree.
+[workspace]
+
+[dependencies]
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
+blake2 = "=0.10.6"
+
+[profile.release]
+debug = "line-tables-only"
