@@ -2415,4 +2415,22 @@ mod genesis_tests {
         let other_chain = create_deterministic_genesis(&GenesisConfig::default(), 11567, digest);
         assert_ne!(genesis_with(&[]).hash, other_chain.hash);
     }
+
+    /// GEN-1 (SPEC.md): this code builds the era-4 genesis the public testnet runs and
+    /// pins, from the default config with no allocations. The hash is in
+    /// `tests/vectors/consensus/era4.json` and `docs/testnet/POLICY.md`.
+    #[test]
+    fn era_4_genesis_is_the_published_pin() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/consensus/era4.json")).unwrap();
+        let genesis = genesis_with(&[]);
+        assert_eq!(
+            hex::encode(genesis.hash),
+            vectors["genesis"]["block_hash"].as_str().unwrap()
+        );
+        assert_eq!(genesis.header.timestamp, 1_735_689_600);
+        assert_eq!(genesis.header.difficulty, 4);
+        assert_eq!(genesis.header.cumulative_work, 4);
+        assert!(genesis.header.pq_signature.is_none() && genesis.transactions.is_empty());
+    }
 }

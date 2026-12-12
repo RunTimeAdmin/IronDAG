@@ -236,6 +236,7 @@ IronDAG/
 
 | Document | Description |
 |----------|-------------|
+| [Consensus specification](SPEC.md) | Every era-4 consensus rule, with its code, its test and known-answer vectors |
 | [Whitepaper](IronDAG_WHITEPAPER.md) | Original design; parts are being revised |
 | [Getting Started](wiki/Getting-Started.md) | Building and running a node |
 | [API Reference](wiki/API-Reference.md) | JSON-RPC API (`eth_` and `irondag_` namespaces) |

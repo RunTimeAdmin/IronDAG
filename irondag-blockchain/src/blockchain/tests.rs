@@ -1287,6 +1287,62 @@ mod tests {
         assert!(matches!(err, BlockValidationError::UnknownParent(_)));
     }
 
+    /// TX-6 (SPEC.md): a transaction with a zero fee is refused, except the genesis
+    /// system transaction from the zero address.
+    #[test]
+    fn test_zero_fee_transaction_is_refused() {
+        let secret = [1u8; 32];
+        let free = signed_transaction(&secret, [2u8; 20], 100, 0, 0);
+        let error =
+            Blockchain::verify_tx_stateless(&free, crate::types::DEFAULT_CHAIN_ID, false, 1, true)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("fee must be greater than zero"),
+            "{error}"
+        );
+        let paying = signed_transaction(&secret, [2u8; 20], 100, MIN_FEE, 0);
+        assert!(Blockchain::verify_tx_stateless(
+            &paying,
+            crate::types::DEFAULT_CHAIN_ID,
+            false,
+            1,
+            true
+        )
+        .is_ok());
+    }
+
+    /// DAG-3 (SPEC.md): no rule refuses a repeated parent hash. A block that names
+    /// the same parent twice is valid, and the repeat changes nothing: its number,
+    /// difficulty and work are those of the block with the parent once.
+    #[test]
+    fn test_repeated_parent_counts_once() {
+        let mut blockchain = Blockchain::new();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let g = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, now - 100);
+        let a1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamA, now - 50);
+
+        assert_eq!(
+            blockchain.expected_block_number(&[a1, a1]),
+            blockchain.expected_block_number(&[a1])
+        );
+        assert_eq!(
+            blockchain.expected_difficulty(&[a1, a1], StreamType::StreamA),
+            blockchain.expected_difficulty(&[a1], StreamType::StreamA)
+        );
+        assert_eq!(
+            blockchain.expected_cumulative_work(&[a1, a1], StreamType::StreamA, 512),
+            blockchain.expected_cumulative_work(&[a1], StreamType::StreamA, 512)
+        );
+
+        let mut header = BlockHeader::new(vec![a1, a1], 2, StreamType::StreamA, 1, 1_000_000_000);
+        header.timestamp = now - 10;
+        let block = seal(&blockchain, Block::new(header, vec![]));
+        assert_eq!(blockchain.validate_block_enhanced(&block), Ok(()));
+        let hash = block.hash;
+        futures::executor::block_on(blockchain.add_block_for_sync(block)).unwrap();
+        assert!(blockchain.get_block_by_hash(&hash).is_some());
+    }
+
     #[test]
     fn test_block_with_no_parents_rejected() {
         let blockchain = Blockchain::new();
@@ -3053,6 +3109,66 @@ mod tests {
             let block3 = block_on_top(block2.hash, 3, vec![next]);
             block_on(chain.add_block_unchecked(block3)).unwrap();
             assert_eq!(chain.get_balance(RECEIVER), 100);
+        }
+
+        /// EVM-6 (SPEC.md): the EVM runs only for a transaction with data. Value sent
+        /// to a contract with no data is a native transfer: the contract's code does
+        /// not run and the sender pays 21,000 gas.
+        #[test]
+        fn test_value_sent_to_a_contract_without_data_does_not_run_its_code() {
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let deploy = evm_transaction(&ALICE, Address::zero(), 0, 0, creation_code(&COUNTER));
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            let contract = Address(
+                chain
+                    .get_tx_receipt(&deploy.hash)
+                    .unwrap()
+                    .contract_address
+                    .unwrap(),
+            );
+
+            let plain = transfer(&ALICE, contract, 5, 1);
+            let block2 = block_on_top(block1.hash, 2, vec![plain.clone()]);
+            block_on(chain.add_block_unchecked(block2.clone())).unwrap();
+            let receipt = chain.get_tx_receipt(&plain.hash).unwrap();
+            assert!(receipt.success);
+            assert_eq!(receipt.gas_used, 21_000);
+            assert_eq!(chain.get_balance(contract), 5);
+            assert_eq!(slot_0(&chain, contract), None, "the counter did not run");
+
+            // The same contract called with data runs.
+            let call = evm_transaction(&ALICE, contract, 0, 2, vec![0u8; 4]);
+            let block3 = block_on_top(block2.hash, 3, vec![call]);
+            block_on(chain.add_block_unchecked(block3)).unwrap();
+            assert_eq!(slot_0(&chain, contract), Some(word(1)));
+        }
+
+        /// TX-12 (SPEC.md): a native transfer to the zero address takes the value from
+        /// the sender and credits nobody, so it leaves the supply. It is not counted in
+        /// the burned fees.
+        #[test]
+        fn test_native_transfer_to_the_zero_address_destroys_the_value() {
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let burned_before = chain.get_total_fees_burned();
+
+            let tx = transfer(&ALICE, Address::zero(), 1_000, 0);
+            let block1 = block_on_top(genesis.hash, 1, vec![tx.clone()]);
+            block_on(chain.add_block_unchecked(block1)).unwrap();
+
+            let (charged, _, fee_burn) = paid(&chain, &[&tx]);
+            assert!(chain.get_tx_receipt(&tx.hash).unwrap().success);
+            assert_eq!(chain.get_balance(alice), 10 * FEE - 1_000 - charged);
+            assert_eq!(chain.get_balance(Address::zero()), 0);
+            assert_eq!(chain.get_total_fees_burned(), burned_before + fee_burn);
         }
 
         /// Runtime code: with a zero first calldata word store 42 in slot 0, otherwise
