@@ -622,6 +622,12 @@ async fn authenticate_listener(
         let peer = read_proof(&mut recv, &dialer).await?;
         send_proof(&mut send, identity, &listener).await?;
         let _ = send.finish();
+        // The node may close this connection as a duplicate as soon as this returns
+        // (both nodes dialled at once), and closing discards stream data the dialer
+        // has not acknowledged, so it would lose the proof mid-read. Wait for the
+        // acknowledgement. An error means the connection is already closed, which the
+        // caller sees for itself.
+        let _ = send.stopped().await;
         Ok(peer)
     })
     .await
@@ -774,6 +780,31 @@ mod tests {
         let (dialed, accepted) = raw_pair(&a, &b).await;
         assert!(dialed.send_datagram(vec![0u8; 64].into()).is_ok());
         assert!(accepted.send_datagram(vec![0u8; 64].into()).is_ok());
+    }
+
+    /// A node may close a connection as a duplicate as soon as the listener's side
+    /// of auth returns (both nodes dialled at once). The dialer must still have the
+    /// listener's whole proof: closing discards stream data not yet acknowledged.
+    #[tokio::test]
+    async fn test_closing_right_after_auth_does_not_cut_the_listeners_proof() {
+        let (a, b) = (test_endpoint(), test_endpoint());
+        let (id_a, id_b) = (PqAccount::new_ml_dsa_87(), PqAccount::new_ml_dsa_87());
+        for round in 0..20 {
+            let (dialed, accepted) = raw_pair(&a, &b).await;
+            let listening = async {
+                let peer = authenticate_listener(&accepted, &id_b).await;
+                accepted.close(2u32.into(), b"duplicate connection");
+                peer
+            };
+            let (seen_by_a, seen_by_b) =
+                tokio::join!(authenticate_dialer(&dialed, &id_a), listening);
+            assert_eq!(seen_by_b, Ok(node_id(id_a.public_key())), "round {round}");
+            assert_eq!(
+                seen_by_a,
+                Ok(node_id(id_b.public_key())),
+                "round {round}: the dialer lost the listener's proof"
+            );
+        }
     }
 
     #[tokio::test]
