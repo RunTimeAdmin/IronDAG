@@ -89,7 +89,7 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | `hyper` | 1.0 | 1.13.0 | Declared; no direct use in `src/` |
 | `hyper-util` | 0.1 | 0.1.21 | Declared; no direct use in `src/` |
 | `h2` | 0.4 | 0.4.21 | HTTP/2 used by tonic (only h2 0.4 is in the lockfile) |
-| `rustls` | 0.23 (`aws_lc_rs` feature) | 0.23.47 | TLS for HTTPS RPC and QUIC; the `aws-lc-rs` provider supplies the X25519MLKEM768 hybrid key exchange |
+| `rustls` | 0.23 (`aws_lc_rs` feature) | 0.23.47 | TLS for HTTPS RPC and QUIC; the `aws-lc-rs` provider supplies the ML-KEM-1024 P2P key exchange (RPC TLS prefers X25519MLKEM768) |
 | `tokio-rustls` | 0.26 | 0.26.6 | HTTPS for the JSON-RPC server |
 | `rustls-pki-types` | 1 | 1.16.0 | Certificate types (used through `rustls::pki_types`) |
 | `reqwest` | 0.12 | 0.12.28 | HTTP client for the `load_test` binary and examples |
@@ -187,7 +187,7 @@ irondag-blockchain (crate name: irondag)
 │   └── primitive-types
 ├── ml-dsa / slh-dsa (PQC, pure Rust)
 ├── quinn (QUIC P2P)
-│   └── rustls (aws-lc-rs provider, X25519MLKEM768)
+│   └── rustls (aws-lc-rs provider, ML-KEM-1024)
 ├── sled (storage)
 ├── zstd (value compression)
 ├── dashmap (concurrency)

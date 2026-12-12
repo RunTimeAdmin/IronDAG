@@ -1,7 +1,7 @@
 //! Post-Quantum Cryptography Module
 //!
 //! Provides PQ account types (ML-DSA-65/SLH-DSA) for quantum-resistant
-//! blockchain operations. P2P key exchange is the hybrid X25519MLKEM768 in TLS
+//! blockchain operations. P2P key exchange is ML-KEM-1024 in TLS
 //! (see `quic_transport`).
 
 pub mod accounts;
