@@ -3900,50 +3900,6 @@ mod tests {
             }
         }
 
-        /// A recurring payment registered on a node is not executed by blocks: the
-        /// schedule is node-local, so executing it would make nodes disagree.
-        #[test]
-        fn test_recurring_payments_are_not_executed_in_blocks() {
-            let genesis = genesis_block();
-            let mut chain = test_chain(None, &genesis);
-            let (bob, carol) = (address_of(&BOB), address_of(&CAROL));
-            chain.set_balance(bob, 1_000).unwrap();
-            // Bob pays Carol 50 every hour, due from the first block on.
-            let recurring = chain
-                .recurring_manager
-                .as_ref()
-                .unwrap()
-                .try_write()
-                .unwrap()
-                .create_recurring(
-                    bob,
-                    carol,
-                    50,
-                    crate::recurring::Schedule::Custom {
-                        interval_seconds: 3600,
-                    },
-                    1,
-                    None,
-                    None,
-                    1,
-                );
-
-            block_on(chain.add_block_unchecked(block_on_top(genesis.hash, 1, vec![]))).unwrap();
-
-            assert_eq!(chain.get_balance(bob), 1_000);
-            assert_eq!(chain.get_nonce(bob), 0);
-            assert_eq!(chain.get_balance(carol), 0);
-            let manager = chain
-                .recurring_manager
-                .as_ref()
-                .unwrap()
-                .try_read()
-                .unwrap();
-            let schedule = manager.get(&recurring.recurring_tx_id).unwrap();
-            assert_eq!(schedule.execution_count, 0);
-            assert_eq!(schedule.failure_count, 0);
-        }
-
         /// A sponsored transfer of 100 from `secret`, fee paid by `sponsor`. Not
         /// signed: these tests run it below the stateless checks, which reject every
         /// sponsored transaction until sponsors sign (D4).

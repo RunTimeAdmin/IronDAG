@@ -264,38 +264,18 @@ pub struct Blockchain {
 
     pub evm_enabled: bool,
     pub evm_executor: Option<crate::evm::EvmTransactionExecutor>,
-    /// Parallel EVM executor for parallel transaction execution
-    pub parallel_evm_executor:
-        Option<Arc<tokio::sync::RwLock<crate::evm::parallel::ParallelEvmExecutor>>>,
 
     /// Consensus rule: when false (the default), only post-quantum signatures
     /// (ML-DSA-65 or SLH-DSA) authorize transactions. ECDSA and Ed25519 are broken
     /// by Shor's algorithm, so they are only accepted when a test or dev chain opts in.
     allow_classical_signatures: bool,
 
-    // Oracle Network
-    #[allow(dead_code)]
-    oracle_registry: Option<Arc<tokio::sync::RwLock<crate::oracles::OracleRegistry>>>,
-    #[allow(dead_code)]
-    price_feed_manager: Option<Arc<tokio::sync::RwLock<crate::oracles::PriceFeedManager>>>,
-    #[allow(dead_code)]
-    vrf_manager: Option<Arc<tokio::sync::RwLock<crate::oracles::VrfManager>>>,
-    #[allow(dead_code)]
-    oracle_staking: Option<Arc<tokio::sync::RwLock<crate::oracles::OracleStaking>>>,
-
     // Programmable gas sponsorship
     pub(crate) sponsor_registry: Arc<crate::gas_sponsorship::SponsorRegistry>,
-
-    // Recurring Transactions
-    pub(crate) recurring_manager:
-        Option<Arc<tokio::sync::RwLock<crate::recurring::RecurringTransactionManager>>>,
 
     // Built-in Privacy Pool
     pub(crate) privacy_pool: Arc<tokio::sync::RwLock<crate::privacy_pool::PrivacyPool>>,
 
-    // Stop-Loss
-    #[allow(dead_code)]
-    stop_loss_manager: Option<Arc<tokio::sync::RwLock<crate::stop_loss::StopLossManager>>>,
     // Privacy Layer
     #[cfg(feature = "privacy")]
     privacy_manager: Option<Arc<tokio::sync::RwLock<crate::privacy::PrivacyManager>>>,
@@ -529,21 +509,12 @@ impl Blockchain {
             needs_resync: false,
             evm_enabled: false,
             evm_executor: None,
-            parallel_evm_executor: None,
             allow_classical_signatures: false,
-            oracle_registry: None,
-            price_feed_manager: None,
-            vrf_manager: None,
-            oracle_staking: None,
             sponsor_registry: Arc::new(crate::gas_sponsorship::SponsorRegistry::new()),
-            recurring_manager: Some(Arc::new(tokio::sync::RwLock::new(
-                crate::recurring::RecurringTransactionManager::new(),
-            ))),
             privacy_pool: Arc::new(tokio::sync::RwLock::new(
                 // 1 IDAG = 1_000_000_000_000_000_000 attoIDAG; require_proof=false (stub mode)
                 crate::privacy_pool::PrivacyPool::new(1_000_000_000_000_000_000, false),
             )),
-            stop_loss_manager: None,
             #[cfg(feature = "privacy")]
             privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
@@ -576,21 +547,12 @@ impl Blockchain {
             needs_resync: false,
             evm_enabled: false,
             evm_executor: None,
-            parallel_evm_executor: None,
             allow_classical_signatures: false,
-            oracle_registry: None,
-            price_feed_manager: None,
-            vrf_manager: None,
-            oracle_staking: None,
             sponsor_registry: Arc::new(crate::gas_sponsorship::SponsorRegistry::new()),
-            recurring_manager: Some(Arc::new(tokio::sync::RwLock::new(
-                crate::recurring::RecurringTransactionManager::new(),
-            ))),
             privacy_pool: Arc::new(tokio::sync::RwLock::new(
                 // 1 IDAG = 1_000_000_000_000_000_000 attoIDAG; require_proof=false (stub mode)
                 crate::privacy_pool::PrivacyPool::new(1_000_000_000_000_000_000, false),
             )),
-            stop_loss_manager: None,
             #[cfg(feature = "privacy")]
             privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
@@ -644,21 +606,12 @@ impl Blockchain {
             needs_resync: false,
             evm_enabled: false,
             evm_executor: None,
-            parallel_evm_executor: None,
             allow_classical_signatures: false,
-            oracle_registry: None,
-            price_feed_manager: None,
-            vrf_manager: None,
-            oracle_staking: None,
             sponsor_registry: Arc::new(crate::gas_sponsorship::SponsorRegistry::new()),
-            recurring_manager: Some(Arc::new(tokio::sync::RwLock::new(
-                crate::recurring::RecurringTransactionManager::new(),
-            ))),
             privacy_pool: Arc::new(tokio::sync::RwLock::new(
                 // 1 IDAG = 1_000_000_000_000_000_000 attoIDAG; require_proof=false (stub mode)
                 crate::privacy_pool::PrivacyPool::new(1_000_000_000_000_000_000, false),
             )),
-            stop_loss_manager: None,
             #[cfg(feature = "privacy")]
             privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
@@ -712,21 +665,12 @@ impl Blockchain {
             needs_resync: false,
             evm_enabled: false,
             evm_executor: None,
-            parallel_evm_executor: None,
             allow_classical_signatures: false,
-            oracle_registry: None,
-            price_feed_manager: None,
-            vrf_manager: None,
-            oracle_staking: None,
             sponsor_registry: Arc::new(crate::gas_sponsorship::SponsorRegistry::new()),
-            recurring_manager: Some(Arc::new(tokio::sync::RwLock::new(
-                crate::recurring::RecurringTransactionManager::new(),
-            ))),
             privacy_pool: Arc::new(tokio::sync::RwLock::new(
                 // 1 IDAG = 1_000_000_000_000_000_000 attoIDAG; require_proof=false (stub mode)
                 crate::privacy_pool::PrivacyPool::new(1_000_000_000_000_000_000, false),
             )),
-            stop_loss_manager: None,
             #[cfg(feature = "privacy")]
             privacy_manager: None,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
@@ -3086,11 +3030,6 @@ impl Blockchain {
     /// A transaction that is invalid on its own (signature, chain ID, bounds, a time
     /// lock the block has not reached) makes the block invalid. That is checked when
     /// the block arrives (`check_block_transactions`), before it is stored.
-    ///
-    /// Recurring payments are not executed here or anywhere else: their schedules
-    /// are registered over RPC on one node, so running them in a block would give
-    /// each node different balances and nonces. They need to become signed on-chain
-    /// transactions first.
     async fn validate_and_process_transactions(
         &mut self,
         block: &Block,

@@ -1418,7 +1418,6 @@ pub struct ExecutionResult {
 }
 
 // Parallel EVM module
-pub mod parallel;
 
 // Ethereum precompiled contracts 0x01-0x09
 pub mod precompiles;

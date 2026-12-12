@@ -23,7 +23,6 @@ graph TB
         
         subgraph "Execution Layer"
             EVM["SputnikVM 0.41<br/>Config::shanghai() / PUSH0 verified<br/>EvmState + SputnikBackend"]
-            PEVM["Parallel EVM<br/>Conflict detection<br/>Dependency graph"]
         end
         
         subgraph "Mining Layer"
@@ -59,7 +58,6 @@ graph TB
     BC --> GHOST
     BC --> STORE
     BC --> EVM
-    EVM --> PEVM
     
     STORE --> VERKLE
     
