@@ -100,7 +100,6 @@ impl Scheme {
     pub fn transfer_gas(&self) -> u64 {
         match self {
             Scheme::MlDsa65 => 21_000,
-            // MEASURE-BEFORE-PR: follows the node's provisional ML-DSA-87 verification gas.
             Scheme::MlDsa87 => 27_000,
             Scheme::SlhDsaSha2_192s => 75_000,
             Scheme::SqiSign3 => 811_000,
