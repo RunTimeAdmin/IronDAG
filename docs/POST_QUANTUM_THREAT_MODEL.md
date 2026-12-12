@@ -211,7 +211,7 @@ NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (December 2026) t
 - The TLS certificate stays self-signed ECDSA P-256 and is not trusted for anything: the node's ML-DSA-87 proof over the exporter secret authenticates the peer (D5-2).
 - SLH-DSA-SHA2-192s and SQIsign level III stay as opt-in category 3 schemes. CNSA 2.0 lists neither, so full compliance is not the goal.
 - Keccak-256 and 20-byte addresses stay: EVM compatibility fixes them (D9).
-- The ML-DSA-87 verification gas (16,000) is an estimate until measured on the reference machine.
+- The ML-DSA-87 verification gas (16,000) is its measured ratio to ML-DSA-65 on the reference machine, 1.58 times (451 against 286 µs, 2026-12-12). **Open:** that run timed ML-DSA-65 at 0.29 ms, not the 0.16 ms its 10,000 gas was set from, so the whole verification gas schedule (T13) is due a re-measure.
 - ML-DSA-87 passes NIST's ACVP vectors (key generation through the node's seed path, signing and verification; `src/pqc/nist_acvp.rs`), trimmed the same way as the ML-DSA-65 set in `tests/vectors/nist-acvp`.
 
 ## 4. Did we do a good job?

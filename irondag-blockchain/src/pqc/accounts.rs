@@ -135,8 +135,11 @@ impl PqAccountType {
     /// Gas for one verification of this scheme's signature. Part of consensus.
     ///
     /// Priced at 60 gas per microsecond of verification, measured on one core of the
-    /// reference machine (an Intel i5-6600K): ML-DSA-65 0.16 ms, ML-DSA-87
-    /// MEASURE-BEFORE-PR ms, SLH-DSA-SHA2-192s 1.06 ms, SQIsign level III 12 to 14 ms.
+    /// reference machine (an Intel i5-6600K): ML-DSA-65 0.16 ms, SLH-DSA-SHA2-192s
+    /// 1.06 ms, SQIsign level III 12 to 14 ms. ML-DSA-87 is priced at its measured
+    /// ratio to ML-DSA-65, 1.58 times (451 against 286 µs, `benches/pq_verify_bench.rs`,
+    /// 2026-12-12). That run timed ML-DSA-65 above the 0.16 ms here, so the absolute
+    /// figures are due a re-measure.
     /// The transaction base of 21,000 gas
     /// already pays for one ML-DSA-65 verification (`SIGNATURE_GAS_IN_BASE`); a
     /// scheme pays only what it costs above that
@@ -148,7 +151,6 @@ impl PqAccountType {
             // Never valid as a PQ signature, so never verified.
             PqAccountType::Ed25519 => 0,
             PqAccountType::SqiSign3 => 800_000,
-            // MEASURE-BEFORE-PR: estimate from published ML-DSA-87/65 verify ratios.
             PqAccountType::MlDsa87 => 16_000,
         }
     }
