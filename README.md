@@ -84,7 +84,6 @@ Since Fork 1 (6 December 2026), a node follows the branch with the most total wo
 - **Peers:** each node has a persistent ML-DSA-87 identity key and proves it on the first stream of every connection (D5-2).
 - **Transport:** the TLS 1.3 key exchange is the hybrid X25519MLKEM768 (ML-KEM-768 is FIPS 203) with no classical fallback, so recorded P2P traffic stays protected against a future quantum computer (D5-3).
 - **Messages:** gossip and sync carry no signatures of their own; the authenticated connection covers them (D5-5).
-- **Not yet covered:** the optional Verkle state proofs are placeholders: no proof is checked cryptographically.
 
 The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is and is not covered.
 
@@ -94,7 +93,7 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 - **Gossip:** seen-set deduplication, random fanout relay, compact blocks, latency-aware routing.
 - **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign level III (experimental, testnet only).
 - **Fees:** the base-fee part of each fee is burned; of the rest, half is burned and half goes to the block's coinbase.
-- **Off by default:** Verkle state proofs (placeholder proofs only).
+- **Removed:** Verkle state proofs, which no node build switched on and whose proofs checked nothing.
 - **Removed in network era 4:** the privacy layer (Groth16 on BN254), the privacy pool, gas sponsorship and horizontal sharding. None was switched on in a node build.
 
 ---
@@ -201,7 +200,6 @@ Run `irondagd --help` for the full reference.
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet and server-side key generation disabled |
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
-| Verkle state proofs | ⚠️ Experimental, off by default; proofs are placeholders with no cryptographic check |
 | Block explorer | ✅ Public at [explorer.irondag.io](https://explorer.irondag.io) |
 | Desktop wallet | ✅ v0.2.0: ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |
 | External security audit | Pending |

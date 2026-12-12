@@ -13,7 +13,7 @@ The analysis follows the Four Question Framework (what are we working on, what c
         |                                         ^                              |
         |                                         +------- gossip (QUIC) --------+
         v
-  Explorer / light clients  <--  state proofs (Verkle, placeholder)  <--  Node state (accounts, EVM)
+  Explorer  <--  RPC reads (no state proofs)  <--  Node state (accounts, EVM)
 ```
 
 Trust boundaries:
@@ -21,7 +21,7 @@ Trust boundaries:
 1. **Wallet to node.** The node must never hold user secrets.
 2. **Node to node (P2P).** Peers are untrusted.
 3. **Miner to validator.** Blocks are untrusted until fully validated.
-4. **Node to light client.** Proofs must be sound against a quantum prover.
+4. **Node to light client.** The node serves no state proofs now. Any future proof must be sound against a quantum prover.
 
 Cryptographic inventory after this branch:
 
@@ -37,7 +37,6 @@ Cryptographic inventory after this branch:
 | Addresses | 160-bit Keccak suffix | Collision | See T7 |
 | P2P key exchange | X25519MLKEM768 hybrid (X25519 plus ML-KEM-768, FIPS 203), QUIC/TLS 1.3 via `aws-lc-rs` | Module-LWE, with X25519 as a second layer | The only accepted group: no downgrade, no plaintext fallback. Covers all P2P streams (D5-3). Holds as long as either X25519 or ML-KEM-768 holds. |
 | P2P node identity | ML-DSA-87 only, over the TLS exporter secret | Module-LWE/SIS | Each connection is authenticated (D5-2). The exporter secret comes from the hybrid key exchange, so the binding also holds against quantum attackers (D5-3). |
-| Verkle proofs (`enable_verkle`, off) | Placeholder: 32-byte stand-ins, no cryptography | None | Nothing is proved, so there is nothing to break. The pairing-based KZG code was removed in network era 4 |
 
 ## 2. What can go wrong?
 
@@ -70,7 +69,7 @@ Ranked by worst outcome.
 | T3 | **Fix** | Multisig transactions are refused at the mempool and in blocks: the Ed25519 multisig path was never wired to a wallet registry and is removed until a post-quantum design lands. Every transaction entering the mempool (RPC or gossip) goes through the same stateless check as block validation. Faucet minting is disabled, and the node has no RPC that generates, stores, exports, imports or signs with account keys. Gas sponsorship was removed in network era 4. |
 | T4 | **Mitigate** | Peer blocks must meet their declared difficulty on every path. Stream C blocks (no proof of work) are rejected on the peer and local paths alike, and the node no longer mines them, so its state never holds blocks its peers refuse. Foreign genesis blocks are rejected. A peer block's number may be at most 50 above its highest known parent (numbers come from each miner's counter, so siblings can share one and a block can sit below a parent; they do not order blocks). Every non-genesis block must carry a valid ML-DSA-87 header signature (ML-DSA-65 until era 4) whose key hashes to the header's `miner_key_hash`, which the proof-of-work hash and the signed header both cover, so a relayer cannot re-sign a block with its own key; any other scheme is rejected by name, so a scheme added for transactions never reaches headers by accident. Difficulty is set by consensus (D1): a peer block must declare exactly the difficulty its ancestry requires. Tips, ordering and finality rank by cumulative work (D8, first step). State follows the best tip by that fork choice and switches branch by undoing and re-executing, up to 200 blocks deep (D3b-3). |
 | T8 | **Mitigate** | ML-DSA-65 moved from `pqcrypto-mldsa` (unmaintained PQClean C; its AVX2 backend accepted non-conforming signatures, RUSTSEC-2026-0586, a consensus-split risk) to RustCrypto `ml-dsa`, the same pinned version the wallet uses. Its signature decoding rejects malformed hints, and a test covers that. Node ML-DSA secret keys are now the 32-byte FIPS 204 seed. Both signature crates pass NIST's ACVP vectors for ML-DSA-65 and SLH-DSA-SHA2-192s (key generation, signing and verification; `src/pqc/nist_acvp.rs`). That checks the outputs against the standard, not side channels. **Open:** an external audit of the PQ crates. |
-| T6 | **Fix (era 4)** | The privacy layer, its Groth16 proofs and the pairing-based KZG code are removed. Verkle proofs are placeholders that check nothing, and `irondag_verifyStateProof` is off. **Open:** real state proofs need a hash-based design (D6). |
+| T6 | **Fix (era 4)** | The privacy layer, its Groth16 proofs and the pairing-based KZG code are removed. Verkle, whose proofs were placeholders that checked nothing, is removed too, with `irondag_getStateRoot`, `irondag_getStateProof` and `irondag_verifyStateProof`. **Open:** real state proofs need a hash-based design (D6). |
 | T8 | **Accept, contain** | Exact version pin for `slh-dsa = "=0.2.0-rc.5"`. SLH-DSA uses per-purpose FIPS 205 context strings (see the I-1 row) and hedged signing. Secret keys are zeroized on drop. Size checks run before parsing. Plan an external audit before mainnet. |
 | T10 | **Fix** | Every non-system transaction must carry this chain's ID. The transaction hash (v2, SEC-05) starts with the domain tag `IronDAG-tx` and a version byte, puts the chain ID first, and frames every field (data length, a flag byte for optional fields), so a signature commits to exactly one transaction. Test vectors from an independent reference are in `blockchain/testdata/tx_hash_v2_vectors.json`. |
 | T10 | **Fix (I-1)** | Every ML-DSA and SLH-DSA signature is made under the FIPS 204 / FIPS 205 context string for its purpose: `IronDAG-tx-v1` (transactions), `IronDAG-block-v1` (block headers), `IronDAG-peer-v1` (P2P auth) and `IronDAG-genesis-v1` (genesis allocations) (`pqc::SignaturePurpose`). A signature made for one purpose, or with the empty context, never verifies for another (`test_signature_verifies_only_for_its_purpose`). The hashes were already domain-tagged; the contexts add a second, independent separation. Consensus change: ships with a genesis restart. |
@@ -172,7 +171,6 @@ D3b-5c, number-based sync removed (done):
 - The `GetHeight` and `GetBlocks` sync requests, the server's number-sorted batch builder, the gossip `RequestBlocks` (sent on connect and after every `Blocks` reply) and its handler are gone, with the unused headers-first, TCP sync client and dedicated sync server code. Sync is locator-only and needs protocol version 2. A new outbound peer, and a `Blocks` reply that left blocks without their parents, ask the sync task to sync from that peer.
 - D3c (done, Fork 3, #138): fork-choice work across the two streams and real k-cluster blue-set selection, with red by depth D = 200. k is 16 in era 3 and 24 from era 4, set from the 24-hour 3-node run; see `docs/D3C_FORK_CHOICE_REVIEW.md` and `docs/D3C_FORK2_BUILD.md`.
 - Merge bounds (D3c, done): a block's parents, and the parents of every block in its merge set, must be at most `MERGE_DEPTH` (200 block numbers, about 10 minutes) below its selected parent, and the merge set may hold at most `MERGE_SET_LIMIT` (100) blocks (`CanonicalDag::check_merge_bounds`, on the local and peer paths). An old private branch can no longer be merged (`test_old_private_branch_cannot_be_merged`), and one block can make a node apply at most 100 others. Miners leave out tips that would break the rule (`mergeable_parents`), so a planted tip cannot make honest blocks invalid. Still open: every merged block within the depth pays a full reward until a k-cluster rule pays nothing for red blocks; a private branch inside the 10-minute window can lower its difficulty only a little, since the LWMA window is 61 blocks. A node cut off for more than about 10 minutes has its blocks from that time refused.
-- Verkle mode compiles and runs through the overlay, but was not designed or tested for.
 
 **D4. Sponsored fees. Dropped.** Gas sponsorship was removed in network era 4. A future design would need the sponsor's PQ signature inside the transaction, over chain ID, sender, fee cap and expiry, checked by consensus with no node-local registry.
 
@@ -185,7 +183,7 @@ D3b-5c, number-based sync removed (done):
 
 Impact if left: eclipse and censorship, not theft, since blocks and transactions are signed.
 
-**D6. Replace pairing-based proofs (T6). Done by removal.** The privacy layer and the pairing-based KZG code were removed in network era 4. Verkle proofs remain placeholders; real state proofs would use hash-based commitments (Merkle/Poseidon2 or Keccak).
+**D6. Replace pairing-based proofs (T6). Done by removal.** The privacy layer and the pairing-based KZG code were removed in network era 4. Verkle, whose proofs were placeholders, is removed. Real state proofs would use hash-based commitments (Merkle/Poseidon2 or Keccak).
 
 **D7. Proof-of-work function. Done.** B3MemHash was not memory-hard: reads were sequential, so it ran in O(1) memory. Stream B now uses Argon2d (RFC 9106, 64 MiB, one pass, one lane), whose data-dependent reads force a miner to hold the matrix; the best known trade-off attack cuts the time-area product by 1.33x. It is GPU-mineable and not ASIC-proof. Every Stream B hash runs on a fixed pool of preallocated buffers, capped at 1 GiB per node. Rides the Fork 2 genesis restart; see `docs/STREAM_B_ARGON2D.md`. Grover's speedup applies to any PoW; it is a fairness issue only.
 
