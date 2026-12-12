@@ -62,7 +62,7 @@ Returns the balance of an address.
 
 **Parameters**:
 - `address`: String (hex address, 0x + 40 chars)
-- `blockNumber`: String ("latest", "earliest", "pending", or hex block number)
+- `blockNumber`: String (block tag or hex block number). Accepted but ignored: the node answers from the newest state it has applied.
 
 **Returns**: `String` - Hex balance in wei
 
@@ -80,9 +80,9 @@ Returns the nonce for an address.
 
 **Parameters**:
 - `address`: String (hex address)
-- `blockNumber`: String (block tag or hex)
+- `blockNumber`: String (block tag or hex). Accepted but ignored: the node answers from the newest state it has applied.
 
-**Returns**: `String` - Hex nonce
+**Returns**: `String` - Hex nonce (the confirmed nonce; the next transaction from this address must use it)
 
 ```json
 {
@@ -129,7 +129,9 @@ Returns transaction information by hash.
 **Returns**: `Object` - Transaction data
 
 ### eth_sendRawTransaction
-Submits a signed transaction to the network.
+Accepts an RLP-encoded Ethereum transaction signed with ECDSA.
+
+**Not usable on IronDAG.** Since network era 4 the chain accepts only post-quantum signatures, so mempool admission rejects these transactions. Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction).
 
 **Parameters**:
 - `signedTransaction`: String (RLP-encoded signed transaction hex)
@@ -378,12 +380,14 @@ Returns comprehensive node status.
 **Returns**: `Object` with version, uptime, peers, mining status
 
 #### irondag_sendRawTransaction
-IronDAG-native raw transaction submission.
+Submits a transaction signed with a post-quantum key (ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III). Keys are generated and transactions signed on the client. The node checks the signature, the nonce and the balance, adds the transaction to its mempool and relays it to its peers, so any node can take it into a block.
 
 **Parameters**:
-- `signedTransaction`: String (hex)
+- `transaction`: Object, the signed transaction. Field formats, the signed hash and an example are in the [wiki API reference](../wiki/API-Reference.md#irondag_sendrawtransaction).
 
-**Returns**: `String` - Transaction hash
+**Returns**: `Object` - `{"hash": "0x..."}`, the transaction hash
+
+`nonce` must equal the sender's confirmed nonce (`eth_getTransactionCount`), so an account has one transaction per block.
 
 **Rate limit**: 100 transactions/minute per IP
 
