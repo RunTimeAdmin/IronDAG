@@ -18,16 +18,14 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
   const [txHash, setTxHash] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Time-locked & Gasless state
+  // Time-locked state
   const [isTimeLocked, setIsTimeLocked] = useState<boolean>(false);
   const [executeAtBlock, setExecuteAtBlock] = useState<string>("");
   const [executeAtTimestamp, setExecuteAtTimestamp] = useState<string>("");
-  const [isGasless, setIsGasless] = useState<boolean>(false);
-  const [sponsorAddress, setSponsorAddress] = useState<string>("");
   const [password, setPassword] = useState<string>("");
 
   // Only a plain send is signed by this wallet, so only it needs the keystore password.
-  const signsLocally = !isGasless && !(isTimeLocked && (executeAtBlock || executeAtTimestamp));
+  const signsLocally = !(isTimeLocked && (executeAtBlock || executeAtTimestamp));
 
   const isValidAddress = (addr: string): boolean => {
     return /^(0x)?[0-9a-fA-F]{40}$/.test(addr);
@@ -44,7 +42,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
     setTxHash(null);
     try {
       const valueBigInt = BigInt(Math.floor(parseFloat(sendValue) * 1e18));
-      const feeBigInt = isGasless ? BigInt(0) : BigInt(Math.floor(parseFloat(sendFee) * 1e18));
+      const feeBigInt = BigInt(Math.floor(parseFloat(sendFee) * 1e18));
 
       if (isTimeLocked && (executeAtBlock || executeAtTimestamp)) {
         const executeAtBlockNum = executeAtBlock ? parseInt(executeAtBlock) : undefined;
@@ -60,16 +58,6 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
         });
         setTxHash(hash);
         addToast?.("Time-locked transaction created", "success");
-      } else if (isGasless) {
-        const hash = await invoke<string>("create_gasless_transaction", {
-          from: walletAddress,
-          to: sendTo,
-          value: `0x${valueBigInt.toString(16)}`,
-          fee: `0x${feeBigInt.toString(16)}`,
-          sponsor: sponsorAddress,
-        });
-        setTxHash(hash);
-        addToast?.("Gasless transaction created", "success");
       } else {
         const hash = await invoke<string>("send_transaction", {
           toAddress: sendTo,
@@ -93,12 +81,8 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
       setError("Fill in recipient and value");
       return;
     }
-    if (!isGasless && !sendFee) {
-      setError("Fill in fee (or enable gasless transaction)");
-      return;
-    }
-    if (isGasless && !sponsorAddress) {
-      setError("Enter sponsor address for gasless transaction");
+    if (!sendFee) {
+      setError("Fill in fee");
       return;
     }
     setConfirmDialog({
@@ -113,8 +97,8 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
     sendValue &&
     isValidAddress(sendTo) &&
     isValidAmount(sendValue) &&
-    (isGasless || (sendFee && isValidAmount(sendFee))) &&
-    (!isGasless || isValidAddress(sponsorAddress)) &&
+    sendFee &&
+    isValidAmount(sendFee) &&
     (!signsLocally || password);
 
   return (
@@ -307,17 +291,15 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
               value={sendFee}
               onChange={(e) => setSendFee(e.target.value)}
               placeholder="0.001"
-              disabled={isGasless}
               aria-label="Transaction fee"
               style={{
                 width: "100%",
                 padding: "0.75rem",
                 borderRadius: 8,
                 border: "1px solid rgba(139, 92, 246, 0.3)",
-                background: isGasless ? "rgba(2, 6, 23, 0.3)" : "rgba(2, 6, 23, 0.6)",
-                color: isGasless ? "#64748b" : "#e5e7eb",
+                background: "rgba(2, 6, 23, 0.6)",
+                color: "#e5e7eb",
                 fontSize: "0.95rem",
-                opacity: isGasless ? 0.5 : 1,
               }}
             />
           </div>
@@ -378,44 +360,6 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
                     }}
                   />
                 </div>
-              </div>
-            )}
-          </div>
-
-          {/* Gasless Transaction Options */}
-          <div style={{ marginBottom: "1.25rem", padding: "1rem", background: "rgba(16, 185, 129, 0.1)", border: "1px solid rgba(16, 185, 129, 0.3)", borderRadius: 10 }}>
-            <label style={{ display: "flex", alignItems: "center", cursor: "pointer", color: "#94a3b8", fontWeight: "500" }}>
-              <input
-                type="checkbox"
-                checked={isGasless}
-                onChange={(e) => setIsGasless(e.target.checked)}
-                aria-label="Enable gasless transaction"
-                style={{ marginRight: "0.5rem", width: "18px", height: "18px", cursor: "pointer" }}
-              />
-              <span>🎁 Gasless Transaction (Sponsored)</span>
-            </label>
-            {isGasless && (
-              <div style={{ marginTop: "1rem" }}>
-                <label style={{ display: "block", marginBottom: "0.5rem", color: "#94a3b8", fontSize: "0.9rem" }}>
-                  Sponsor Address (who pays the fee)
-                </label>
-                <input
-                  type="text"
-                  value={sponsorAddress}
-                  onChange={(e) => setSponsorAddress(e.target.value)}
-                  placeholder="0x..."
-                  aria-label="Sponsor address"
-                  style={{
-                    width: "100%",
-                    padding: "0.65rem",
-                    borderRadius: 8,
-                    border: "1px solid rgba(16, 185, 129, 0.3)",
-                    background: "rgba(2, 6, 23, 0.6)",
-                    color: "#e5e7eb",
-                    fontSize: "0.9rem",
-                    fontFamily: "'JetBrains Mono', monospace",
-                  }}
-                />
               </div>
             )}
           </div>
