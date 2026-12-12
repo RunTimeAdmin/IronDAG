@@ -553,7 +553,8 @@ async fn run() -> Result<(), String> {
     let replay = run.build(&alice, b, IDAG, 0, vec![], 21_000)?;
     run.refused("Replay of A's first transfer (nonce 0)", &alice, replay)
         .await?;
-    let too_much = run.build(&alice, b, 10 * IDAG, n, vec![], 21_000)?;
+    // One wei over A's whole balance, so it stays an overspend however much A holds.
+    let too_much = run.build(&alice, b, run.node.balance(a).await? + 1, n, vec![], 21_000)?;
     run.refused("A sends more than its balance", &alice, too_much)
         .await?;
     let mut forged = run.build(&alice, b, 1, n, vec![], 21_000)?;
