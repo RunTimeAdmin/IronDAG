@@ -7,8 +7,212 @@ use prometheus::{
     Counter, CounterVec, Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts,
     Registry, TextEncoder,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+
+/// Why a block from a peer was refused, for the adversarial testnet counters
+/// (roadmap 4.3, `docs/testnet/ADVERSARIAL.md`). A small fixed set, so the metric
+/// label stays bounded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockRefusal {
+    /// Stream A block whose proof of work or difficulty is wrong.
+    PowStreamA,
+    /// Stream B block whose proof of work or difficulty is wrong.
+    PowStreamB,
+    /// Stream B block dropped unchecked: the sender's verification budget was
+    /// spent or the Stream B pool was full.
+    StreamBUnchecked,
+    Signature,
+    Parents,
+    Timestamp,
+    Size,
+    /// A header commitment that doesn't match: transaction root, block hash,
+    /// cumulative work or state root.
+    Commitment,
+    /// Following the block would undo more than the reorg limit.
+    ReorgTooDeep,
+    Other,
+}
+
+impl BlockRefusal {
+    pub const ALL: [BlockRefusal; 10] = [
+        BlockRefusal::PowStreamA,
+        BlockRefusal::PowStreamB,
+        BlockRefusal::StreamBUnchecked,
+        BlockRefusal::Signature,
+        BlockRefusal::Parents,
+        BlockRefusal::Timestamp,
+        BlockRefusal::Size,
+        BlockRefusal::Commitment,
+        BlockRefusal::ReorgTooDeep,
+        BlockRefusal::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BlockRefusal::PowStreamA => "pow_stream_a",
+            BlockRefusal::PowStreamB => "pow_stream_b",
+            BlockRefusal::StreamBUnchecked => "stream_b_unchecked",
+            BlockRefusal::Signature => "signature",
+            BlockRefusal::Parents => "parents",
+            BlockRefusal::Timestamp => "timestamp",
+            BlockRefusal::Size => "size",
+            BlockRefusal::Commitment => "commitment",
+            BlockRefusal::ReorgTooDeep => "reorg_too_deep",
+            BlockRefusal::Other => "other",
+        }
+    }
+
+    fn index(self) -> usize {
+        BlockRefusal::ALL
+            .iter()
+            .position(|r| *r == self)
+            .unwrap_or(BlockRefusal::ALL.len() - 1)
+    }
+
+    /// The reason for a block that failed `Blockchain::check_block` or
+    /// `validate_peer_block`.
+    pub fn from_validation(
+        error: &crate::error::BlockValidationError,
+        stream: crate::types::StreamType,
+    ) -> Self {
+        use crate::error::BlockValidationError as E;
+        match error {
+            E::InsufficientProofOfWork { .. } | E::UnexpectedDifficulty { .. } => Self::pow(stream),
+            // The declared hash isn't the block's Blake3 or Argon2d hash.
+            E::InvalidBlockHash { .. } => Self::pow(stream),
+            E::InvalidMinerSignature(_) => BlockRefusal::Signature,
+            E::NoParents | E::TooManyParentHashes { .. } | E::UnknownParent(_) => {
+                BlockRefusal::Parents
+            }
+            E::TimestampTooFarInFuture { .. }
+            | E::TimestampTooOld { .. }
+            | E::TimestampBeforeMedianTimePast { .. } => BlockRefusal::Timestamp,
+            E::MaxTransactionsExceeded { .. } | E::BlockSizeExceeded { .. } => BlockRefusal::Size,
+            E::InvalidTxRoot { .. } | E::InvalidTransactionHash { .. } => BlockRefusal::Commitment,
+            _ => BlockRefusal::Other,
+        }
+    }
+
+    /// The reason for a peer block the chain refused after validation.
+    pub fn from_chain_error(error: &crate::error::BlockchainError) -> Self {
+        use crate::error::BlockchainError as E;
+        match error {
+            E::UnexpectedCumulativeWork { .. } | E::UnexpectedStateRoot { .. } => {
+                BlockRefusal::Commitment
+            }
+            E::ReorgRefused(_) => BlockRefusal::ReorgTooDeep,
+            _ => BlockRefusal::Other,
+        }
+    }
+
+    fn pow(stream: crate::types::StreamType) -> Self {
+        match stream {
+            crate::types::StreamType::StreamB => BlockRefusal::PowStreamB,
+            _ => BlockRefusal::PowStreamA,
+        }
+    }
+}
+
+/// Running totals of what peers did to this node: refused blocks, orphans and
+/// reorgs. Kept in atomics where they happen and read at scrape time, because the
+/// network and chain code hold no metrics handle. Totals start at zero when the
+/// node starts.
+pub struct PeerBlockCounters {
+    refused: [AtomicU64; BlockRefusal::ALL.len()],
+    orphans_stored: AtomicU64,
+    orphans_evicted: AtomicU64,
+    reorgs: AtomicU64,
+    reorg_blocks_undone: AtomicU64,
+    reorg_depth_max: AtomicU64,
+}
+
+/// The node's peer block counters.
+pub static PEER_BLOCK_COUNTERS: PeerBlockCounters = PeerBlockCounters::new();
+
+impl PeerBlockCounters {
+    pub const fn new() -> Self {
+        PeerBlockCounters {
+            refused: [const { AtomicU64::new(0) }; BlockRefusal::ALL.len()],
+            orphans_stored: AtomicU64::new(0),
+            orphans_evicted: AtomicU64::new(0),
+            reorgs: AtomicU64::new(0),
+            reorg_blocks_undone: AtomicU64::new(0),
+            reorg_depth_max: AtomicU64::new(0),
+        }
+    }
+
+    pub fn refused(&self, reason: BlockRefusal) {
+        self.refused[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An orphan was stored, pushing `evicted` older ones out of the pool.
+    pub fn orphan_stored(&self, evicted: usize) {
+        self.orphans_stored.fetch_add(1, Ordering::Relaxed);
+        self.orphans_evicted
+            .fetch_add(evicted as u64, Ordering::Relaxed);
+    }
+
+    /// The best tip moved to another branch, undoing `depth` blocks.
+    pub fn reorg(&self, depth: usize) {
+        self.reorgs.fetch_add(1, Ordering::Relaxed);
+        self.reorg_blocks_undone
+            .fetch_add(depth as u64, Ordering::Relaxed);
+        self.reorg_depth_max
+            .fetch_max(depth as u64, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> PeerBlockSnapshot {
+        PeerBlockSnapshot {
+            blocks_refused: BlockRefusal::ALL
+                .iter()
+                .map(|r| {
+                    (
+                        r.label().to_string(),
+                        self.refused[r.index()].load(Ordering::Relaxed),
+                    )
+                })
+                .collect(),
+            orphans_stored: self.orphans_stored.load(Ordering::Relaxed),
+            orphans_evicted: self.orphans_evicted.load(Ordering::Relaxed),
+            reorgs: self.reorgs.load(Ordering::Relaxed),
+            reorg_blocks_undone: self.reorg_blocks_undone.load(Ordering::Relaxed),
+            reorg_depth_max: self.reorg_depth_max.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for PeerBlockCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// When this node started, in Unix seconds: the start of every running total in
+/// `PeerBlockCounters`. Fixed by the first call, which `create_metrics` makes at
+/// startup.
+pub fn node_started_at() -> u64 {
+    static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    })
+}
+
+/// A copy of `PeerBlockCounters`, for `/metrics` and `irondag_getNetworkHealth`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PeerBlockSnapshot {
+    /// Refused peer blocks by reason, every reason present.
+    pub blocks_refused: std::collections::BTreeMap<String, u64>,
+    pub orphans_stored: u64,
+    pub orphans_evicted: u64,
+    pub reorgs: u64,
+    pub reorg_blocks_undone: u64,
+    pub reorg_depth_max: u64,
+}
 
 /// Metrics collector for the blockchain
 pub struct Metrics {
@@ -62,6 +266,18 @@ pub struct Metrics {
     pub rpc_request_duration: HistogramVec,
     pub rpc_errors_total: CounterVec,
     pub rpc_active_requests: Gauge,
+
+    // Adversarial testnet counters (roadmap 4.3); see `PeerBlockCounters`.
+    pub blocks_refused: CounterVec,
+    pub orphans_stored: Counter,
+    pub orphans_evicted: Counter,
+    pub orphan_pool_blocks: Gauge,
+    pub orphan_pool_bytes: Gauge,
+    pub reorgs: Counter,
+    pub reorg_blocks_undone: Counter,
+    pub reorg_depth_max: Gauge,
+    pub dag_blue_blocks: Gauge,
+    pub dag_red_blocks: Gauge,
 
     // Registry
     registry: Registry,
@@ -333,6 +549,55 @@ impl Metrics {
             .namespace("irondag"),
         )?;
 
+        // Adversarial testnet counters. No `.namespace()`: the names already
+        // start with irondag_, and a namespace would export irondag_irondag_.
+        let blocks_refused = CounterVec::new(
+            Opts::new(
+                "irondag_blocks_refused_total",
+                "Blocks from peers refused, by reason",
+            ),
+            &["reason"],
+        )?;
+        for reason in BlockRefusal::ALL {
+            blocks_refused.with_label_values(&[reason.label()]);
+        }
+        let orphans_stored = Counter::with_opts(Opts::new(
+            "irondag_orphans_stored_total",
+            "Blocks with a missing parent stored in the orphan pool",
+        ))?;
+        let orphans_evicted = Counter::with_opts(Opts::new(
+            "irondag_orphans_evicted_total",
+            "Orphans pushed out of a full orphan pool",
+        ))?;
+        let orphan_pool_blocks = Gauge::with_opts(Opts::new(
+            "irondag_orphan_pool_blocks",
+            "Blocks in the orphan pool",
+        ))?;
+        let orphan_pool_bytes = Gauge::with_opts(Opts::new(
+            "irondag_orphan_pool_bytes",
+            "Bytes of blocks in the orphan pool",
+        ))?;
+        let reorgs = Counter::with_opts(Opts::new(
+            "irondag_reorgs_total",
+            "Times the best tip moved to another branch",
+        ))?;
+        let reorg_blocks_undone = Counter::with_opts(Opts::new(
+            "irondag_reorg_blocks_undone_total",
+            "Blocks undone by reorgs",
+        ))?;
+        let reorg_depth_max = Gauge::with_opts(Opts::new(
+            "irondag_reorg_depth_max",
+            "Most blocks one reorg undid since the node started",
+        ))?;
+        let dag_blue_blocks = Gauge::with_opts(Opts::new(
+            "irondag_dag_blue_blocks",
+            "Blue blocks in the best tip's past",
+        ))?;
+        let dag_red_blocks = Gauge::with_opts(Opts::new(
+            "irondag_dag_red_blocks",
+            "Red blocks in the best tip's past",
+        ))?;
+
         // Register all metrics
         registry.register(Box::new(blocks_mined.clone()))?;
         registry.register(Box::new(blocks_received.clone()))?;
@@ -369,6 +634,17 @@ impl Metrics {
         registry.register(Box::new(rpc_errors_total.clone()))?;
         registry.register(Box::new(rpc_active_requests.clone()))?;
 
+        registry.register(Box::new(blocks_refused.clone()))?;
+        registry.register(Box::new(orphans_stored.clone()))?;
+        registry.register(Box::new(orphans_evicted.clone()))?;
+        registry.register(Box::new(orphan_pool_blocks.clone()))?;
+        registry.register(Box::new(orphan_pool_bytes.clone()))?;
+        registry.register(Box::new(reorgs.clone()))?;
+        registry.register(Box::new(reorg_blocks_undone.clone()))?;
+        registry.register(Box::new(reorg_depth_max.clone()))?;
+        registry.register(Box::new(dag_blue_blocks.clone()))?;
+        registry.register(Box::new(dag_red_blocks.clone()))?;
+
         Ok(Self {
             blocks_mined,
             blocks_received,
@@ -403,6 +679,16 @@ impl Metrics {
             rpc_request_duration,
             rpc_errors_total,
             rpc_active_requests,
+            blocks_refused,
+            orphans_stored,
+            orphans_evicted,
+            orphan_pool_blocks,
+            orphan_pool_bytes,
+            reorgs,
+            reorg_blocks_undone,
+            reorg_depth_max,
+            dag_blue_blocks,
+            dag_red_blocks,
             registry,
         })
     }
@@ -414,6 +700,34 @@ impl Metrics {
         let mut buffer = Vec::new();
         encoder.encode(&metric_families, &mut buffer)?;
         Ok(String::from_utf8_lossy(&buffer).to_string())
+    }
+
+    /// Bring the adversarial testnet metrics up to the node's counters, orphan
+    /// pool and DAG colouring.
+    pub fn update_peer_blocks(
+        &self,
+        counters: &PeerBlockSnapshot,
+        orphan_pool: (usize, usize),
+        dag_colours: (u64, u64),
+    ) {
+        for (reason, total) in &counters.blocks_refused {
+            raise_counter_to(
+                &self.blocks_refused.with_label_values(&[reason.as_str()]),
+                *total as f64,
+            );
+        }
+        raise_counter_to(&self.orphans_stored, counters.orphans_stored as f64);
+        raise_counter_to(&self.orphans_evicted, counters.orphans_evicted as f64);
+        raise_counter_to(&self.reorgs, counters.reorgs as f64);
+        raise_counter_to(
+            &self.reorg_blocks_undone,
+            counters.reorg_blocks_undone as f64,
+        );
+        self.reorg_depth_max.set(counters.reorg_depth_max as f64);
+        self.orphan_pool_blocks.set(orphan_pool.0 as f64);
+        self.orphan_pool_bytes.set(orphan_pool.1 as f64);
+        self.dag_blue_blocks.set(dag_colours.0 as f64);
+        self.dag_red_blocks.set(dag_colours.1 as f64);
     }
 
     /// Bring the Stream B pool metrics up to the pool's counters.
@@ -573,6 +887,7 @@ pub type MetricsHandle = Arc<Mutex<Metrics>>;
 
 /// Create a metrics handle
 pub fn create_metrics() -> Result<MetricsHandle, prometheus::Error> {
+    node_started_at();
     Ok(Arc::new(Mutex::new(Metrics::new()?)))
 }
 
@@ -604,5 +919,115 @@ mod tests {
         assert_eq!(counter.get(), 25.0);
         raise_counter_to(&counter, 5.0);
         assert_eq!(counter.get(), 25.0, "a counter never goes down");
+    }
+
+    #[test]
+    fn test_refused_blocks_map_to_a_bounded_set_of_reasons() {
+        use crate::error::{BlockValidationError as V, BlockchainError as C};
+        use crate::types::StreamType::{StreamA, StreamB};
+        let pow = V::InsufficientProofOfWork { difficulty: 1 };
+        assert_eq!(
+            BlockRefusal::from_validation(&pow, StreamA),
+            BlockRefusal::PowStreamA
+        );
+        assert_eq!(
+            BlockRefusal::from_validation(&pow, StreamB),
+            BlockRefusal::PowStreamB
+        );
+        let wrong_hash = V::InvalidBlockHash {
+            expected: "a".into(),
+            computed: "b".into(),
+        };
+        assert_eq!(
+            BlockRefusal::from_validation(&wrong_hash, StreamB),
+            BlockRefusal::PowStreamB
+        );
+        assert_eq!(
+            BlockRefusal::from_validation(&V::InvalidMinerSignature("bad".into()), StreamA),
+            BlockRefusal::Signature
+        );
+        assert_eq!(
+            BlockRefusal::from_validation(&V::UnknownParent("p".into()), StreamA),
+            BlockRefusal::Parents
+        );
+        assert_eq!(
+            BlockRefusal::from_validation(
+                &V::TimestampTooOld {
+                    timestamp: 1,
+                    minimum: 2
+                },
+                StreamA
+            ),
+            BlockRefusal::Timestamp
+        );
+        assert_eq!(
+            BlockRefusal::from_validation(&V::BlockSizeExceeded { size: 2, max: 1 }, StreamA),
+            BlockRefusal::Size
+        );
+        assert_eq!(
+            BlockRefusal::from_validation(&V::DuplicateBlock, StreamA),
+            BlockRefusal::Other
+        );
+        assert_eq!(
+            BlockRefusal::from_chain_error(&C::UnexpectedCumulativeWork {
+                declared: 1,
+                expected: 2
+            }),
+            BlockRefusal::Commitment
+        );
+        assert_eq!(
+            BlockRefusal::from_chain_error(&C::ReorgRefused("deep".into())),
+            BlockRefusal::ReorgTooDeep
+        );
+        let labels: std::collections::BTreeSet<_> =
+            BlockRefusal::ALL.iter().map(|r| r.label()).collect();
+        assert_eq!(labels.len(), BlockRefusal::ALL.len(), "labels are distinct");
+    }
+
+    #[test]
+    fn test_peer_block_counters_reach_prometheus_under_their_own_names() {
+        let counters = PeerBlockCounters::new();
+        counters.refused(BlockRefusal::PowStreamB);
+        counters.refused(BlockRefusal::PowStreamB);
+        counters.refused(BlockRefusal::Signature);
+        counters.orphan_stored(0);
+        counters.orphan_stored(3);
+        counters.reorg(2);
+        counters.reorg(7);
+        counters.reorg(4);
+        let snap = counters.snapshot();
+        assert_eq!(snap.blocks_refused.len(), BlockRefusal::ALL.len());
+        assert_eq!(snap.blocks_refused["pow_stream_b"], 2);
+        assert_eq!(snap.orphans_stored, 2);
+        assert_eq!(snap.orphans_evicted, 3);
+        assert_eq!(snap.reorgs, 3);
+        assert_eq!(snap.reorg_blocks_undone, 13);
+        assert_eq!(snap.reorg_depth_max, 7);
+
+        let metrics = Metrics::new().unwrap();
+        metrics.update_peer_blocks(&snap, (5, 4096), (900, 12));
+        // A second scrape with the same totals adds nothing.
+        metrics.update_peer_blocks(&snap, (5, 4096), (900, 12));
+        let text = metrics.gather().unwrap();
+        for line in [
+            "irondag_blocks_refused_total{reason=\"pow_stream_b\"} 2",
+            "irondag_blocks_refused_total{reason=\"signature\"} 1",
+            "irondag_blocks_refused_total{reason=\"pow_stream_a\"} 0",
+            "irondag_orphans_stored_total 2",
+            "irondag_orphans_evicted_total 3",
+            "irondag_orphan_pool_blocks 5",
+            "irondag_orphan_pool_bytes 4096",
+            "irondag_reorgs_total 3",
+            "irondag_reorg_blocks_undone_total 13",
+            "irondag_reorg_depth_max 7",
+            "irondag_dag_blue_blocks 900",
+            "irondag_dag_red_blocks 12",
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing {line:?} in:\n{text}"
+            );
+        }
+        assert!(!text.contains("irondag_irondag_blocks_refused"));
     }
 }

@@ -922,6 +922,7 @@ impl SyncClient {
             let workers = crate::pow::stream_b_pool().size();
             let mut checks = futures::stream::iter(blocks.into_iter().map(|block| async move {
                 let hash = block.hash;
+                let stream = block.header.stream_type;
                 // A Stream B block waits for a pool permit here, in this task, not
                 // in a blocked thread.
                 let permit = match block.header.stream_type {
@@ -936,10 +937,10 @@ impl SyncClient {
                     crate::blockchain::Blockchain::check_block(block)
                 })
                 .await;
-                (hash, checked)
+                (hash, stream, checked)
             }))
             .buffered(workers);
-            while let Some((hash, checked)) = checks.next().await {
+            while let Some((hash, stream, checked)) = checks.next().await {
                 let result = match checked {
                     Ok(Ok(checked)) => blockchain.write().await.add_checked_block(checked).await,
                     Ok(Err(error)) => {
@@ -952,6 +953,9 @@ impl SyncClient {
                             "Sync stopped: peer sent a block that fails its checks"
                         );
                         guard.1 = false;
+                        crate::metrics::PEER_BLOCK_COUNTERS.refused(
+                            crate::metrics::BlockRefusal::from_validation(&error, stream),
+                        );
                         return Err(Box::new(SyncBlockRefused { block: hash, error }));
                     }
                     Err(e) => Err(crate::error::BlockchainError::Validation(e.to_string())),

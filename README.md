@@ -26,8 +26,8 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 
 | | |
 |---|---|
-| **Chain ID** | 11569 (era 4; the testnet runs era 3, 11568, until its restart) |
-| **Consensus** | GHOSTDAG k-cluster colouring (Fork 3; k = 24 from era 4, 16 on the era-3 testnet): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
+| **Chain ID** | 11569 (era 4, the public testnet since 12 December 2026) |
+| **Consensus** | GHOSTDAG k-cluster colouring (Fork 3; k = 24 from era 4): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-87 (FIPS 204, CNSA 2.0, default from era 4), ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard; testnet only, see below) |
 | **P2P** | QUIC over TLS 1.3 with ML-KEM-1024 key exchange and AES-256-GCM only; peers authenticated with ML-DSA-87 node keys |
@@ -40,10 +40,10 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 
 The testnet has run since 6 December 2026 as two always-on nodes. Watch it on the [block explorer](https://explorer.irondag.io).
 
-- Since 9 December 2026 it runs era 3 (Fork 3, chain ID 11568): the GHOSTDAG k-cluster rule with k = 16, so blocks mined too far in parallel are red and mint nothing, and every header commits to its blue work (see [Fork choice](#fork-choice)). Era 4 raises k to 24 after the 24-hour 3-node run (`docs/fork2-shadow/2026-12-11-testnet14.md`).
-- It restarts from genesis at each consensus fork, so blocks and balances do not carry over. Each restart starts a new network era with its own chain ID and genesis hash: transactions, data directories and nodes of an older era are refused. Era 4 is chain ID 11569, era 3 (Fork 3) is 11568, and eras 1 and 2 were 11567.
-- **What runs where.** The testnet runs era 3: main 4cf8dca plus the ban deadlock fix (#164), image `testnet14-ban`. `main` is already era 4 (chain ID 11569): Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. A node built from `main` can't join the testnet until the era-4 genesis restart.
-- There is no faucet. The node refuses faucet requests, and there is no public way to get testnet coins yet.
+- Since 12 December 2026 it runs era 4 (chain ID 11569, genesis `0x71279f33…3069`): GHOSTDAG k-cluster colouring with k = 24, ML-DSA-87 block headers and node identities, ML-KEM-1024 and AES-256-GCM on P2P, Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. The nodes run image `testnet15`, built from main ac6711b.
+- **No more planned resets.** Before era 4 the testnet restarted from genesis at each consensus fork. From the era-4 genesis it doesn't: consensus changes ship as forks activated at a block height, and any reset gets a public post-mortem. See the [testnet policy](docs/testnet/POLICY.md) and the [incidents](docs/testnet/incidents/README.md).
+- **Attack it.** The [adversarial testnet program](docs/testnet/ADVERSARIAL.md) invites outside nodes and attacks (orphan floods, bad Stream B blocks, reorg attempts and more), with public credit for participants and findings. Status, counters and peer addresses are on the [status page](https://explorer.irondag.io/status).
+- There is no faucet. The node refuses faucet requests; you get testnet coins by mining.
 - The explorer's RPC is read-only: it answers public read methods and refuses everything that needs an API key.
 
 The deployment files (nginx site and node compose files) are in [deploy/public-testnet](deploy/public-testnet).
@@ -194,7 +194,7 @@ Run `irondagd --help` for the full reference.
 | Stream A mining (Blake3) | ✅ 10 s target |
 | Stream B mining (Argon2d) | ✅ 5 s target; memory-hard, not ASIC-proof (D7) |
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
-| Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (red blocks mint nothing), live on the testnet since 9 December 2026 with k = 16. Era 4 sets k = 24 from the 24-hour 3-node run |
+| Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (red blocks mint nothing), live on the testnet since 9 December 2026, with k = 24 from era 4 (set from the 24-hour 3-node run) |
 | EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
 | P2P (QUIC, TLS 1.3 + ML-KEM-1024) | ⚠️ ML-KEM-1024 key exchange with AES-256-GCM (era 4) and ML-DSA-87 peer authentication (D5-2), no Ed25519 left on the wire (D5-5), and peers can be pinned to their node ID (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet and server-side key generation disabled |

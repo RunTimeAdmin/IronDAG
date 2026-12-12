@@ -1,0 +1,269 @@
+{
+  "title": "IronDAG Adversarial Testnet",
+  "uid": "irondag-adversarial",
+  "tags": [
+    "irondag",
+    "testnet",
+    "4.3"
+  ],
+  "timezone": "utc",
+  "schemaVersion": 27,
+  "version": 1,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Blocks refused, last hour",
+      "type": "stat",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance) (increase(irondag_blocks_refused_total[1h]))",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "description": "Blocks from peers that failed a check, all reasons. Zero is normal on an honest network."
+    },
+    {
+      "id": 2,
+      "title": "Orphan pool",
+      "type": "stat",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "irondag_orphan_pool_blocks",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "description": "Blocks waiting for a missing parent. Capped at 1,000 blocks and 64 MiB."
+    },
+    {
+      "id": 3,
+      "title": "Reorgs, last hour",
+      "type": "stat",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance) (increase(irondag_reorgs_total[1h]))",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "description": "Times the best tip moved to another branch. Small ones are normal in a DAG with two streams."
+    },
+    {
+      "id": 4,
+      "title": "Deepest reorg since start",
+      "type": "stat",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "irondag_reorg_depth_max",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "description": "Most blocks one reorg undid since the node started. The node refuses any reorg deeper than 200 blocks."
+    },
+    {
+      "id": 5,
+      "title": "Refused blocks by reason",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "targets": [
+        {
+          "expr": "sum by (reason) (rate(irondag_blocks_refused_total[5m]))",
+          "refId": "A",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "description": "pow_stream_b and stream_b_unchecked rising together is the signature of a bad Stream B flood."
+    },
+    {
+      "id": 6,
+      "title": "Orphans stored and evicted",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 4
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance) (rate(irondag_orphans_stored_total[5m]))",
+          "refId": "A",
+          "legendFormat": "stored {{instance}}"
+        },
+        {
+          "expr": "sum by (instance) (rate(irondag_orphans_evicted_total[5m]))",
+          "refId": "B",
+          "legendFormat": "evicted {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "description": "Evictions mean the pool is full: an orphan flood or a long sync gap."
+    },
+    {
+      "id": 7,
+      "title": "Orphan pool size",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 12
+      },
+      "targets": [
+        {
+          "expr": "irondag_orphan_pool_bytes",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "title": "Blocks undone by reorgs",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 12
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance) (rate(irondag_reorg_blocks_undone_total[5m]))",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        }
+      },
+      "description": "Reorg attempts show up as bursts here."
+    },
+    {
+      "id": 9,
+      "title": "Red share of the DAG",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 20
+      },
+      "targets": [
+        {
+          "expr": "irondag_dag_red_blocks / (irondag_dag_red_blocks + irondag_dag_blue_blocks)",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        }
+      },
+      "description": "Red blocks were mined too far in parallel with the blue set (k = 24). A rising share means deliberate parallel mining or a partition."
+    },
+    {
+      "id": 10,
+      "title": "Peers connected and banned",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 20
+      },
+      "targets": [
+        {
+          "expr": "{__name__=~\"irondag_(irondag_)?peers_connected\"}",
+          "refId": "A",
+          "legendFormat": "connected {{instance}}"
+        },
+        {
+          "expr": "{__name__=~\"irondag_(irondag_)?peers_banned\"}",
+          "refId": "B",
+          "legendFormat": "banned {{instance}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "description": "The older metrics export with a doubled irondag_ prefix; the query matches both names."
+    }
+  ],
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timepicker": {}
+}

@@ -195,6 +195,31 @@ export async function getDagStats(): Promise<DagStats> {
   }
 }
 
+/** irondag_getNetworkHealth: what peers have done to the node since it started. */
+export interface NetworkHealth {
+  node_started_at: number
+  blocks_refused: Record<string, number>
+  orphans_stored: number
+  orphans_evicted: number
+  orphan_pool_blocks: number
+  orphan_pool_bytes: number
+  reorgs: number
+  reorg_blocks_undone: number
+  reorg_depth_max: number
+  peers_connected: number
+  peers_banned: number
+}
+
+export async function getNetworkHealth(signal?: AbortSignal): Promise<NetworkHealth> {
+  return call<NetworkHealth>('irondag_getNetworkHealth', [], signal)
+}
+
+/** The genesis block's hash, or null if the node doesn't serve block 0. */
+export async function getGenesisHash(signal?: AbortSignal): Promise<string | null> {
+  const block = await call<RpcBlock | null>('eth_getBlockByNumber', ['0x0', false], signal)
+  return block?.hash ?? null
+}
+
 export interface NetworkStats {
   peers: number | null
   dag: DagStats
