@@ -1249,10 +1249,7 @@ fn show_dashboard(
         "Stream B (CPU): {:<4} blocks | 25 IDAG/block | 1s blocks (GPU planned)",
         stream_b
     );
-    info!(
-        "Stream C (refused):  {:<4} blocks",
-        stream_c
-    );
+    info!("Stream C (refused):  {:<4} blocks", stream_c);
     info!("GhostDAG Consensus");
     info!(
         "Blue Blocks: {:<4} | Red Blocks: {:<4} | Blue Ratio: {:.1}%",

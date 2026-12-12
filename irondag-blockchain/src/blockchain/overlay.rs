@@ -79,7 +79,6 @@ impl BlockOverlay {
         }
         keys
     }
-
 }
 
 /// Shared slot holding the overlay of the block being executed, if any.
