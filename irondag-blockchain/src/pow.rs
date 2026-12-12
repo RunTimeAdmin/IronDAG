@@ -3,7 +3,7 @@
 //! Implements actual cryptographic mining for BraidCore architecture:
 //! - Stream A: Blake3 hashing (ASIC-friendly)
 //! - Stream B: Argon2d, memory-hard (CPU; GPU via OpenCL planned)
-//! - Stream C: ZK proofs (not PoW, fee-based only)
+//! - Stream C: no proof of work; consensus refuses Stream C blocks
 //!
 //! ## Performance Optimizations
 //! - Stream B hashes run on a fixed pool, one preallocated buffer per worker
@@ -466,7 +466,7 @@ pub fn mine_block(
                 hash_argon2d(&header, transactions_root)
             }
             StreamType::StreamC => {
-                // Stream C doesn't use PoW (ZK proofs), but we'll still hash it
+                // Consensus refuses Stream C blocks; hash it anyway so callers get a value
                 hash_blake3_from_bytes(&header_bytes)
             }
         };
@@ -722,7 +722,7 @@ pub fn calculate_transactions_root(transaction_hashes: &[Hash]) -> Hash {
 /// What a block's proof of work commits to about its transactions (Fork 3): the
 /// Merkle root of their hashes and the Merkle root of their witnesses
 /// (`Transaction::witness_hash`, everything the hash leaves out: signatures, public
-/// keys, multisig and privacy data), as
+/// keys and multisig data), as
 /// `Keccak256("IronDAG-block-txs-v1" || transactions root || witness root)`.
 ///
 /// Transaction hashes stay free of signatures, so identifiers are stable even for

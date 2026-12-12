@@ -1,6 +1,6 @@
 //! IronDAG Blockchain
 //!
-//! High-performance sharded blockchain with BraidCore mining architecture
+//! High-performance blockchain with BraidCore mining architecture
 //! and GhostDAG consensus.
 //!
 //! Copyright (c) 2024-2025 IronDAG Contributors
@@ -42,21 +42,15 @@ pub mod config;
 pub mod consensus;
 pub mod error;
 pub mod evm;
-pub mod gas_sponsorship;
 pub mod metrics;
 pub mod mining;
 pub mod network;
 pub mod node;
 pub mod pow;
 pub mod pqc;
-#[cfg(feature = "privacy")]
-pub mod privacy;
-pub mod privacy_pool;
 pub mod quic_transport;
 pub mod rpc;
 pub mod security;
-pub mod sharding;
 pub mod storage;
 pub mod types;
 pub mod verkle;
-pub mod zk; // 3 arkworks 0.4 API errors - optional module, doesn't block core functionality

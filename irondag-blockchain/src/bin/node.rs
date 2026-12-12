@@ -78,10 +78,6 @@ struct TomlConfig {
     sled_flush_ms: Option<u64>,
     sled_high_throughput: Option<bool>,
 
-    // ZK keys
-    #[allow(dead_code)]
-    zk_keys_dir: Option<String>,
-
     // Consensus
     ghostdag_k: Option<usize>,
 
@@ -489,13 +485,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("[config] sled_high_throughput = {}", sled_ht);
         }
 
-        // ZK keys config
-        #[cfg(feature = "privacy")]
-        if let Some(ref zk_keys_dir) = cfg.zk_keys_dir {
-            config.zk_keys_dir = Some(zk_keys_dir.clone());
-            info!("[config] zk_keys_dir = {}", zk_keys_dir);
-        }
-
         // Consensus config
         if let Some(ghostdag_k) = cfg.ghostdag_k {
             config.ghostdag_k = ghostdag_k;
@@ -779,63 +768,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if arg == "--try-stun" {
             config.try_stun_discovery = true;
             info!("STUN discovery enabled (public IP for handshake when --advertise unset)");
-        } else if arg == "--privacy-proving-key" && idx + 1 < args.len() {
-            #[cfg(feature = "privacy")]
-            {
-                let key_path = args[idx + 1].clone();
-                match validate_path(&key_path, "--privacy-proving-key") {
-                    Ok(validated_path) => {
-                        if !validated_path.exists() {
-                            eprintln!("--privacy-proving-key file not found: {}", key_path);
-                            std::process::exit(1);
-                        }
-                        config.privacy_proving_key_path =
-                            Some(validated_path.to_string_lossy().to_string());
-                    }
-                    Err(e) => {
-                        eprintln!("{}", e);
-                        std::process::exit(1);
-                    }
-                }
-            }
-            #[cfg(not(feature = "privacy"))]
-            {
-                eprintln!("--privacy-proving-key requires the 'privacy' feature to be enabled");
-                std::process::exit(1);
-            }
-            #[cfg(feature = "privacy")]
-            {
-                // Consume the argument value
-                skip_indices.insert(idx + 1);
-                skip_next = true;
-            }
-        } else if arg == "--privacy-verifying-key" && idx + 1 < args.len() {
-            #[cfg(feature = "privacy")]
-            {
-                let key_path = args[idx + 1].clone();
-                match validate_path(&key_path, "--privacy-verifying-key") {
-                    Ok(validated_path) => {
-                        if !validated_path.exists() {
-                            eprintln!("--privacy-verifying-key file not found: {}", key_path);
-                            std::process::exit(1);
-                        }
-                        config.privacy_verifying_key_path =
-                            Some(validated_path.to_string_lossy().to_string());
-                    }
-                    Err(e) => {
-                        eprintln!("{}", e);
-                        std::process::exit(1);
-                    }
-                }
-                // Consume the argument value
-                skip_indices.insert(idx + 1);
-                skip_next = true;
-            }
-            #[cfg(not(feature = "privacy"))]
-            {
-                eprintln!("--privacy-verifying-key requires the 'privacy' feature to be enabled");
-                std::process::exit(1);
-            }
         } else if arg == "--tls-cert" && idx + 1 < args.len() {
             let cert_path = args[idx + 1].clone();
             match validate_path(&cert_path, "--tls-cert") {
@@ -958,32 +890,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
-        } else if arg == "--zk-keys-dir" && idx + 1 < args.len() {
-            #[cfg(feature = "privacy")]
-            {
-                let zk_dir = args[idx + 1].clone();
-                match validate_path(&zk_dir, "--zk-keys-dir") {
-                    Ok(validated_path) => {
-                        // Check that directory exists (or warn if it doesn't - keys may be loaded later)
-                        if !validated_path.exists() {
-                            warn!("ZK keys directory does not exist: {}", zk_dir);
-                        }
-                        config.zk_keys_dir = Some(validated_path.to_string_lossy().to_string());
-                        info!("ZK keys directory: {}", zk_dir);
-                    }
-                    Err(e) => {
-                        eprintln!("{}", e);
-                        std::process::exit(1);
-                    }
-                }
-                skip_indices.insert(idx + 1);
-                skip_next = true;
-            }
-            #[cfg(not(feature = "privacy"))]
-            {
-                eprintln!("--zk-keys-dir requires the 'privacy' feature to be enabled");
-                std::process::exit(1);
-            }
         } else if arg == "--ghostdag-k" && idx + 1 < args.len() {
             if let Ok(k) = args[idx + 1].parse::<usize>() {
                 if !(1..=64).contains(&k) {
@@ -1105,38 +1011,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // skip_flag_value (bool) is used here because this pass iterates differently (by value, not index).
     // Two mechanisms exist because the first pass uses index-based tracking while this pass
     // uses a state machine approach for the same purpose.
-    #[cfg(feature = "privacy")]
-    let flags_with_values = [
-        "--config",
-        "--port",
-        "--p2p-port",
-        "--rpc-port",
-        "--rpc-bind",
-        "--http-api-port",
-        "--data-dir",
-        "--peer",
-        "--bootstrap-peer",
-        "--advertise",
-        "--max-peers",
-        "--chain-id",
-        "--genesis-file",
-        "--genesis-hash",
-        "--miner-address",
-        "--privacy-proving-key",
-        "--privacy-verifying-key",
-        "--tls-cert",
-        "--tls-key",
-        "--cors-origin",
-        "--mining-backend",
-        "--sled-cache-mb",
-        "--stream-b-workers",
-        "--sled-flush-ms",
-        "--zk-keys-dir",
-        "--ghostdag-k",
-        "--rpc-rate-limit",
-        "--rpc-burst-size",
-    ];
-    #[cfg(not(feature = "privacy"))]
     let flags_with_values = [
         "--config",
         "--port",
@@ -1375,10 +1249,7 @@ fn show_dashboard(
         "Stream B (CPU): {:<4} blocks | 25 IDAG/block | 1s blocks (GPU planned)",
         stream_b
     );
-    info!(
-        "Stream C (ZK):       {:<4} blocks | Fees only      | 100ms blocks",
-        stream_c
-    );
+    info!("Stream C (refused):  {:<4} blocks", stream_c);
     info!("GhostDAG Consensus");
     info!(
         "Blue Blocks: {:<4} | Red Blocks: {:<4} | Blue Ratio: {:.1}%",
@@ -1627,7 +1498,6 @@ mod tests {
             sled_cache_mb = 512
             sled_flush_ms = 500
             sled_high_throughput = true
-            zk_keys_dir = "keys"
             ghostdag_k = 8
             rpc_rate_limit = 500
             rpc_burst_size = 25

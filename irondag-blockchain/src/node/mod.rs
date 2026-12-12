@@ -5,7 +5,6 @@ use crate::mining::MiningManager;
 use crate::network::NetworkManager;
 use crate::pow;
 use crate::rpc::RpcServer;
-use crate::sharding::{AssignmentStrategy, ShardConfig, ShardManager};
 use crate::storage::{Database, StorageConfig};
 use crate::types::{Address, GenesisConfig, DEFAULT_CHAIN_ID};
 use std::collections::HashSet;
@@ -29,16 +28,8 @@ pub struct NodeConfig {
     pub data_dir: String,
     /// Chain ID for network identification and EIP-155
     pub chain_id: u64,
-    /// Enable sharding
-    pub enable_sharding: bool,
-    /// Number of shards (if sharding enabled)
-    pub shard_count: usize,
-    /// Local shard ID for this node (when sharding enabled, defaults to 0)
-    pub local_shard_id: usize,
     /// Enable Verkle tree (stateless mode)
     pub enable_verkle: bool,
-    /// Enable privacy layer (zk-SNARK)
-    pub enable_privacy: bool,
     /// Enable mining (set to false for RPC-only mode)
     pub enable_mining: bool,
     /// Single-stream mining mode (only Stream A)
@@ -54,10 +45,6 @@ pub struct NodeConfig {
     pub allow_unsigned_eth_send: bool,
     /// When true and advertise_addr is unset, try STUN (stun.l.google.com) to discover public IP for handshake.
     pub try_stun_discovery: bool,
-    /// Path to proving key from trusted setup (if set with privacy_verifying_key_path, load shared keys instead of generating per-node).
-    pub privacy_proving_key_path: Option<String>,
-    /// Path to verifying key from trusted setup.
-    pub privacy_verifying_key_path: Option<String>,
     /// Genesis allocations for pre-funded addresses (loaded from --genesis-file)
     pub genesis_allocations: Vec<crate::types::GenesisAllocation>,
     /// Path to genesis allocations JSON file
@@ -94,10 +81,6 @@ pub struct NodeConfig {
     pub sled_flush_ms: u64,
     /// Use sled high-throughput mode (default: true)
     pub sled_high_throughput: bool,
-    /// ZK proving/verifying keys directory (contains proving_key.bin and verifying_key.bin)
-    /// If set, ZK proving is enabled for state transitions. If None, ZK proving is disabled.
-    #[cfg(feature = "privacy")]
-    pub zk_keys_dir: Option<String>,
     /// GhostDAG K parameter - maximum number of parents per block and tips selection
     /// Controls DAG security and throughput. Default: 4 (as per Kaspa/BlockDAG spec)
     /// Higher values = more parallelism but slower convergence
@@ -126,11 +109,7 @@ impl Default for NodeConfig {
             miner_address: Address([1u8; 20]), // Default miner address
             data_dir: "data".to_string(),
             chain_id: DEFAULT_CHAIN_ID, // Changed from 1337 to force MetaMask reset
-            enable_sharding: false,     // Disabled by default
-            shard_count: 10,            // 10 shards if enabled
-            local_shard_id: 0,          // Default to shard 0
             enable_verkle: false,       // Disabled by default
-            enable_privacy: false,      // Disabled for v1.0 (ZK proving deferred to v2.0)
             enable_mining: true,        // Enabled by default
             single_stream: false,       // BraidCore by default; use --single-stream for reduced CPU
             bootstrap_peers: vec![],
@@ -138,8 +117,6 @@ impl Default for NodeConfig {
             max_peers: 50,
             allow_unsigned_eth_send: false,
             try_stun_discovery: false,
-            privacy_proving_key_path: None,
-            privacy_verifying_key_path: None,
             genesis_allocations: Vec::new(),
             genesis_file: None,
             genesis_hash: None,
@@ -161,8 +138,6 @@ impl Default for NodeConfig {
             stream_b_workers: None,     // Default: one per CPU, within the budget
             sled_flush_ms: 200,         // 200ms for faster durability on crash
             sled_high_throughput: true, // Default: high-throughput mode
-            #[cfg(feature = "privacy")]
-            zk_keys_dir: None, // Default: ZK proving disabled
             ghostdag_k: 4,              // Default: K=4 (Kaspa standard)
             rpc_rate_limit: 1000,       // Default: 1000 requests/minute per IP
             rpc_burst_size: 50,         // Default: 50 burst allowance
@@ -184,20 +159,12 @@ pub struct Node {
     mining_manager: Arc<MiningManager>,
     network_manager: Arc<NetworkManager>,
     rpc_server: Arc<RpcServer>,
-    #[allow(dead_code)]
-    shard_manager: Option<Arc<ShardManager>>,
     metrics: Option<crate::metrics::MetricsHandle>,
     shutdown_signal: Arc<tokio::sync::Notify>,
     ready: Arc<tokio::sync::RwLock<bool>>, // Ready flag for startup sequencing
     /// Peers this node dialled (`connect_peer`). The sync task redials them when
     /// their connection drops.
     active_catchup_peers: Arc<tokio::sync::RwLock<HashSet<SocketAddr>>>,
-    /// ZK proving key for state transition circuit (if loaded)
-    #[cfg(feature = "privacy")]
-    zk_proving_key: Option<Arc<ark_groth16::ProvingKey<ark_bn254::Bn254>>>,
-    /// ZK verifying key for state transition circuit (if loaded)
-    #[cfg(feature = "privacy")]
-    zk_verifying_key: Option<Arc<ark_groth16::VerifyingKey<ark_bn254::Bn254>>>,
 }
 
 impl Node {
@@ -226,12 +193,7 @@ impl Node {
         };
 
         // Create metrics collector
-        let shard_count_for_metrics = if config.enable_sharding {
-            config.shard_count
-        } else {
-            0
-        };
-        let metrics = match crate::metrics::create_metrics(shard_count_for_metrics) {
+        let metrics = match crate::metrics::create_metrics() {
             Ok(m) => {
                 info!("Metrics collection enabled");
                 Some(m)
@@ -241,29 +203,6 @@ impl Node {
                 None
             }
         };
-
-        // Create shard manager if enabled (needed before blockchain creation)
-        let shard_manager: Option<Arc<ShardManager>> =
-            if config.enable_sharding && config.shard_count > 0 {
-                let shard_config = ShardConfig {
-                    shard_count: config.shard_count,
-                    enable_cross_shard: true,
-                    assignment_strategy: AssignmentStrategy::ConsistentHashing,
-                    cross_shard_wal_path: None,
-                    ..Default::default()
-                };
-                info!("Sharding enabled with {} shards", config.shard_count);
-                let sm = Arc::new(ShardManager::new(shard_config));
-                sm.clone().start_cross_shard_retry_worker();
-                // Phase 6: Start receipt processing tasks for cross-shard message handling
-                let started = sm.clone().start_receipt_processing().await;
-                if started > 0 {
-                    info!("Started {} cross-shard receipt processing tasks", started);
-                }
-                Some(sm)
-            } else {
-                None
-            };
 
         // Create blockchain with or without storage and Verkle
         let ghostdag_k = config.ghostdag_k;
@@ -339,10 +278,6 @@ impl Node {
             }
         };
 
-        // Set shard manager in blockchain if sharding is enabled
-        // Note: We don't actually need to set it in blockchain for now since
-        // cross-shard transactions are handled at the shard manager level
-
         // Set chain_id from config
         blockchain.set_chain_id(config.chain_id);
 
@@ -357,17 +292,8 @@ impl Node {
 
         let blockchain_arc = Arc::new(RwLock::new(blockchain));
 
-        // Create mining manager (with sharding if enabled)
-        let mut mining_manager = if let Some(ref shard_mgr) = shard_manager {
-            MiningManager::with_sharding(
-                blockchain_arc.clone(),
-                config.miner_address,
-                shard_mgr.clone(),
-                config.local_shard_id,
-            )
-        } else {
-            MiningManager::new(blockchain_arc.clone(), config.miner_address)
-        };
+        // Create mining manager
+        let mut mining_manager = MiningManager::new(blockchain_arc.clone(), config.miner_address);
 
         // Configure mining backend for Stream B
         let backend_config = pow::MiningBackendConfig::from_str(&config.mining_backend);
@@ -428,10 +354,6 @@ impl Node {
         // Channel for peer exchange: when we receive Peers message we send addrs here; task calls connect_peer
         let (peer_connect_tx, mut peer_connect_rx) = mpsc::channel(64);
         network_manager.set_peer_connect_tx(peer_connect_tx);
-        // Set shard manager in network manager if sharding is enabled
-        if let Some(ref shard_mgr) = shard_manager {
-            network_manager.set_shard_manager(shard_mgr.clone());
-        }
 
         let network_manager = Arc::new(network_manager);
         let nm_for_peer = network_manager.clone();
@@ -446,14 +368,6 @@ impl Node {
         // Start periodic peer exchange task (every 5 minutes)
         network_manager.start_periodic_peer_exchange();
         info!("Started periodic peer exchange task (5 min interval)");
-
-        // Start shard sync task for catch-up protocol (if sharding enabled)
-        if let Some(ref shard_mgr) = shard_manager {
-            shard_mgr
-                .clone()
-                .start_shard_sync_task(network_manager.clone());
-            info!("Started shard sync catch-up task");
-        }
 
         // CRITICAL: Set network manager in mining manager for block broadcasting
         // This enables block propagation when blocks are mined
@@ -473,30 +387,14 @@ impl Node {
         ));
         info!("Forensic analyzer initialized");
 
-        // Create RPC server (with sharding if enabled)
-        // Use without_auth variants when rpc_no_auth is enabled (dev only)
+        // Create RPC server
+        // Use the without_auth variant when rpc_no_auth is enabled (dev only)
         let mut rpc_server: RpcServer = if config.rpc_no_auth {
             warn!("RPC authentication disabled. Do not use in production.");
-            if let Some(ref shard_mgr) = shard_manager {
-                RpcServer::without_auth_with_chain_id_and_sharding(
-                    blockchain_arc.clone(),
-                    config.chain_id,
-                    shard_mgr.clone(),
-                )
-            } else {
-                RpcServer::without_auth_with_chain_id(blockchain_arc.clone(), config.chain_id)
-            }
+            RpcServer::without_auth_with_chain_id(blockchain_arc.clone(), config.chain_id)
         } else {
             // Default: auth enabled (auto-generates API key)
-            if let Some(ref shard_mgr) = shard_manager {
-                RpcServer::with_chain_id_and_sharding(
-                    blockchain_arc.clone(),
-                    config.chain_id,
-                    shard_mgr.clone(),
-                )
-            } else {
-                RpcServer::new_with_chain_id(blockchain_arc.clone(), config.chain_id)
-            }
+            RpcServer::new_with_chain_id(blockchain_arc.clone(), config.chain_id)
         };
 
         // Apply static API key if configured (overrides auto-generated key, survives restarts)
@@ -553,49 +451,6 @@ impl Node {
         // Create ready flag (starts as false until initialization completes)
         let ready = Arc::new(tokio::sync::RwLock::new(false));
 
-        // Load ZK proving/verifying keys if configured
-        #[cfg(feature = "privacy")]
-        let (zk_proving_key, zk_verifying_key) = {
-            use crate::zk::{load_proving_key, load_verifying_key};
-            use std::path::PathBuf;
-
-            if let Some(ref zk_keys_dir) = config.zk_keys_dir {
-                let zk_dir = PathBuf::from(zk_keys_dir);
-                let pk_path = zk_dir.join("proving_key.bin");
-                let vk_path = zk_dir.join("verifying_key.bin");
-
-                match (
-                    load_proving_key(pk_path.to_str().unwrap()),
-                    load_verifying_key(vk_path.to_str().unwrap()),
-                ) {
-                    (Ok(pk), Ok(vk)) => {
-                        info!("ZK proving keys loaded from {}", zk_keys_dir);
-                        (Some(Arc::new(pk)), Some(Arc::new(vk)))
-                    }
-                    (Err(e), _) | (_, Err(e)) => {
-                        warn!(
-                            "Failed to load ZK keys from {}: {}. ZK proving disabled.",
-                            zk_keys_dir, e
-                        );
-                        (None, None)
-                    }
-                }
-            } else {
-                info!("ZK proving disabled (no keys configured)");
-                (None, None)
-            }
-        };
-
-        // Wire ZK verifying key to blockchain for proof verification
-        #[cfg(feature = "privacy")]
-        {
-            if let Some(ref vk) = zk_verifying_key {
-                let mut bc = blockchain_arc.write().await;
-                bc.set_zk_verifying_key(vk.clone());
-                tracing::debug!("ZK verifying key wired to blockchain");
-            }
-        }
-
         Self {
             config,
             storage_error,
@@ -603,15 +458,10 @@ impl Node {
             mining_manager,
             network_manager,
             rpc_server,
-            shard_manager,
             metrics,
             shutdown_signal: Arc::new(tokio::sync::Notify::new()),
             ready,
             active_catchup_peers: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
-            #[cfg(feature = "privacy")]
-            zk_proving_key,
-            #[cfg(feature = "privacy")]
-            zk_verifying_key,
         }
     }
 
@@ -671,64 +521,6 @@ impl Node {
             }
         } else {
             info!("  Mining: OFF (sync-only / RPC-only node)");
-        }
-
-        // Initialize privacy manager if enabled
-        #[cfg(feature = "privacy")]
-        {
-            if self.config.enable_privacy {
-                info!("Initializing privacy layer (zk-SNARK)...");
-
-                use crate::privacy::{generate_keys, load_keys_from_paths, PrivacyVerifier};
-                use rand::thread_rng;
-
-                let keys_result = match (
-                    &self.config.privacy_proving_key_path,
-                    &self.config.privacy_verifying_key_path,
-                ) {
-                    (Some(pk_path), Some(vk_path)) => load_keys_from_paths(
-                        std::path::Path::new(pk_path),
-                        std::path::Path::new(vk_path),
-                    )
-                    .map_err(|e| format!("Load keys from file: {}", e)),
-                    _ => {
-                        warn!("Privacy keys not loaded from file (proving_key_path/verifying_key_path unset). Using per-node keys; proofs will not verify across nodes. For production, use a trusted setup and set both paths.");
-                        let mut rng = thread_rng();
-                        generate_keys(&mut rng).map_err(|e| e.to_string())
-                    }
-                };
-
-                match keys_result {
-                    Ok((pk, vk)) => {
-                        let verifier = PrivacyVerifier::new(vk);
-                        let mut manager = crate::privacy::PrivacyManager::new(true);
-                        manager.set_verifier(verifier);
-                        let privacy_manager = Arc::new(tokio::sync::RwLock::new(manager));
-                        use crate::privacy::PrivacyProver;
-                        let privacy_prover = Arc::new(PrivacyProver::new(pk));
-                        {
-                            let mut bc = self.blockchain.write().await;
-                            bc.set_privacy_manager(privacy_manager.clone());
-                        }
-                        // Safe async initialization through Arc<RpcServer>
-                        self.rpc_server
-                            .set_privacy_manager(privacy_manager.clone())
-                            .await;
-                        self.rpc_server.set_privacy_prover(privacy_prover).await;
-                        if self.config.privacy_proving_key_path.is_some() {
-                            info!("Privacy layer initialized (keys loaded from trusted setup)");
-                        } else {
-                            info!("Privacy layer initialized (keys generated)");
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to load/generate privacy keys: {}. Privacy layer disabled.",
-                            e
-                        );
-                    }
-                }
-            }
         }
 
         // Create genesis block (only if blockchain is empty)

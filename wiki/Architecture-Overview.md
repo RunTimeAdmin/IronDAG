@@ -113,7 +113,7 @@ Transaction → Pool → Mining → Block → Consensus → Blockchain → Stora
               │             │             │
               ▼             ▼             ▼
          ┌────────┐    ┌─────────┐    ┌────────┐
-         │sharding│    │ network │    │  rpc   │
+         │security│    │ network │    │  rpc   │
          └────────┘    └─────────┘    └────────┘
 ```
 
@@ -129,7 +129,7 @@ These rules are enforced on every block received from a peer (`validate_block_en
 - **Transaction root.** The Merkle root is domain separated (interior nodes and the root use distinct prefixes, odd nodes are carried up without duplication) and commits to the leaf count (`pow::calculate_transactions_root`). From Fork 3 the proof of work covers the hash of two such roots, one over transaction hashes and one over transaction witnesses (signatures and keys, `Transaction::witness_hash`), so a block fixes every signature byte (`pow::transactions_commitment`).
 - **Transaction signatures.** Consensus accepts only post-quantum signatures (ML-DSA-65, SLH-DSA-SHA2-192s, or from Fork 3 the opt-in SQIsign level III). ECDSA and Ed25519 verification code remains, but transactions signed only with them are rejected. Only test builds can allow them (`set_allow_classical_signatures` exists under `cfg(test)` and the `test-support` feature, not in node builds).
 
-Open design items are tracked in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md): sync fetching competing branches (rest of D8), the remaining DAG-order execution items (D3b-4; blocks already execute atomically in the best tip's order and switch branch by undo, D3a to D3b-3), authenticated hybrid P2P (D5), and replacing KZG/Groth16 behind the `privacy` feature (D6).
+Open design items are tracked in [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md): sync fetching competing branches (rest of D8), the remaining DAG-order execution items (D3b-4; blocks already execute atomically in the best tip's order and switch branch by undo, D3a to D3b-3) and authenticated hybrid P2P (D5).
 
 ---
 
