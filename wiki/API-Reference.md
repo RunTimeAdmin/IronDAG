@@ -567,7 +567,7 @@ Returns the number of connected peers.
 
 ### irondag_sendRawTransaction
 
-Submits a transaction signed with ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III. Keys are generated and transactions are signed on the client (for example, the IronDAG desktop wallet). The node never holds account secrets.
+Submits a transaction signed with ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III. Keys are generated and transactions are signed on the client (for example, the IronDAG desktop wallet). The node never holds account secrets. The node adds an accepted transaction to its mempool and relays it to its peers, so any node can take it into a block.
 
 **Parameters:**
 1. `transaction` - Signed transaction object
