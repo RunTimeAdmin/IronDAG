@@ -68,6 +68,7 @@ Energy per hash. Hardware price is left out. One GPU mines either stream, so per
 |----------|------------------|--------------------------------------|
 | One server CPU core | 3.6 MH/s, about 0.4 MH/J | 33 H/s, about 3.7 H/J |
 | GPU (RTX 5090) | 7.5 GH/s at 400 W, about 19 MH/J | at most about 13,000 H/s at 575 W, about 23 H/J (memory bandwidth limit) |
+| GPU (RTX 3060) | 0.8 GH/s at 70 W, about 11 MH/J | **measured: 1,520 H/s at 155 W, about 9.8 H/J**; at most about 2,700 H/s (memory bandwidth limit) |
 | ASIC (Antminer AL1) | 15.6 TH/s at 3,510 W, about 4.4 GH/J | none known |
 
 Sources and method:
@@ -75,17 +76,29 @@ Sources and method:
 - **CPU, both streams:** measured on both testnet nodes (AMD EPYC 9354P, one core, release build of `examples/pow_ratio.rs`, 2026-12-08). Rounds 2 and 3 on each node gave a ratio of 105,000 to 115,000, about 30 ms per Argon2d hash. The first round on each was slower, probably while the buffers were first touched. Energy per core assumes the 280 W socket split over 32 cores, about 9 W.
 - **GPU, Blake3:** WhatToMine's Alephium (Blake3) GPU table, https://whattomine.com/coins/349-alph-blake3/gpus, read 2026-12-08. An RTX 3060 is listed at 0.8 GH/s at 70 W, about 11 MH/J, so the 5090 figure is not an outlier.
 - **ASIC, Blake3:** Bitmain Antminer AL1, https://minerstat.com/hardware/bitmain-antminer-al1, read 2026-12-08. IceRiver AL0 (400 GH/s at 100 W, about 4 GH/J) agrees. Both hash Alephium's header, blake3(blake3(header)). A Stream A hash is one Blake3 call over a preimage of a few hundred bytes, so the work per hash is within about 2x.
-- **GPU, Argon2d:** no GPU miner exists for these parameters. The figure is an upper bound: one hash writes 64 MiB and reads about 64 MiB of reference blocks, about 128 MiB of memory traffic, and an RTX 5090 moves about 1.8 TB/s. Measured GPU Argon2 rates are far lower: Specops (https://specopssoft.com/blog/does-argon2-mean-password-uncrackable/, 2026) got 490 Argon2id hashes per second from eight RTX 5090s with hashcat, against up to 730 from one AMD EPYC 9B14 with mdxfind. Their memory setting is not published.
+- **GPU, Argon2d, measured (roadmap 3.5):** RTX 3060 (12 GB, 28 SMs, 360 GB/s, driver 610.74), measured 2026-12-12 with `tools/argon2d-gpu-bench`. That tool is a plain OpenCL kernel written for this measurement: one 32-wide work-group per hash, the whole 64 MiB fill on the GPU, and the host doing only H0, the two seed blocks and the tag. Every hash of the first batch at each size matched the `argon2` crate the node uses, 588 in all. The rate grows with the number of hashes in flight until the card's memory is full:
+
+  | Hashes in flight | H/s | Board power | H/J |
+  |------------------|-----|-------------|-----|
+  | 28 | 390 | 80 W | 4.9 |
+  | 56 | 769 | 104 W | 7.4 |
+  | 84 | 1,022 | 121 W | 8.5 |
+  | 112 | 1,368 | 141 W | 9.7 |
+  | 128 | 1,447 | 149 W | 9.7 |
+  | 140 (8.75 GiB) | 1,523 | 155 W | 9.8 |
+
+  Each size ran 30 seconds. Power is the `nvidia-smi` board reading, averaged over the run. At 140 hashes the kernel moves about 204 GB/s, 57% of the card's bandwidth, and the GPU was busy 93% of the time (the host prepares each batch while the GPU waits). A tuned miner could get closer to the bandwidth limit, about 2,700 H/s on this card, so the measured rate is a floor for what a GPU attacker gets and the bandwidth limit is the ceiling. Per joule the 3060 already beats a server CPU core (3.7 H/J) by about 2.6 times. Re-run: `cargo run --release --manifest-path tools/argon2d-gpu-bench/Cargo.toml -- 30 28 56 84 112 128 140`. It needs only the GPU driver's OpenCL, and each size needs 64 MiB of GPU memory per hash.
+- **GPU, Argon2d, upper bound:** before the measurement, no GPU miner existed for these parameters. The 5090 figure is an upper bound: one hash writes 64 MiB and reads about 64 MiB of reference blocks, about 128 MiB of memory traffic, and an RTX 5090 moves about 1.8 TB/s. Measured GPU Argon2 rates are far lower: Specops (https://specopssoft.com/blog/does-argon2-mean-password-uncrackable/, 2026) got 490 Argon2id hashes per second from eight RTX 5090s with hashcat, against up to 730 from one AMD EPYC 9B14 with mdxfind. Their memory setting is not published.
 
 ### Weight under each attacker
 
 | Attacker hardware | Stream B / Stream A cost |
 |-------------------|--------------------------|
 | CPU on both streams (the honest miner) | about 110,000 |
-| GPU on both streams | about 830,000 (GPU at its bandwidth limit on Stream B) to 5,100,000 (CPU on Stream B) |
+| GPU on both streams | about 830,000 (GPU at its bandwidth limit on Stream B) to 5,100,000 (CPU on Stream B); **measured on one RTX 3060: about 1.2 million** (11.4 MH/J on Blake3 against 9.8 H/J on Argon2d), or about 720,000 if a miner reached that card's bandwidth limit |
 | Blake3 ASIC on Stream A | about 190 million to 1.2 billion |
 
-**Chosen: GPUs on both streams, 1,000,000.** No ASIC can mine Stream A today: existing Blake3 ASICs hash Alephium's header format, so one for IronDAG would have to be built. The GPU range runs from 830,000 to 5.1 million; 1,000,000 sits near its low end, the case where Argon2d GPU miners reach the memory-bandwidth limit.
+**Chosen: GPUs on both streams, 1,000,000.** No ASIC can mine Stream A today: existing Blake3 ASICs hash Alephium's header format, so one for IronDAG would have to be built. The GPU range runs from 830,000 to 5.1 million; 1,000,000 sits near its low end, the case where Argon2d GPU miners reach the memory-bandwidth limit. The measurement on an RTX 3060 (roadmap 3.5) puts the same-card ratio at about 1.2 million with a first, untuned kernel and about 720,000 at that card's bandwidth limit. Both are within 2 times of 1,000,000, so the weight stays.
 
 An earlier value, 22,000, divided the CPU ratio by 5 for an assumed GPU gain on Argon2d (4x to 6x). It left Stream A at CPU cost. Per joule, a GPU gains about 50x over a CPU core on Blake3 and at most about 6x on Argon2d, and a Blake3 ASIC about 10,000x. The weight therefore moved the wrong way: Stream B counted for too little, and an attacker with GPUs on Stream A could outweigh honest Stream B miners cheaply. That is the single-stream security `docs/D3C_FORK_CHOICE_REVIEW.md` set out to remove.
 
@@ -117,7 +130,7 @@ Decision, 2026-12-09: keep 1,000,000 until a re-check trigger fires. Recorded fo
 **Caveats kept with the decision.**
 
 - The cost model is energy only. Hardware and rental price are left out, and for a short attack on rented hardware they dominate.
-- 1,000,000 assumes Argon2d GPU miners reach the memory-bandwidth limit. If they stay near CPU efficiency, as the measured password-cracking rates suggest, the right weight is up to 5 times higher, and GPU work on Stream A is up to 5 times cheaper for an attacker than the weight prices it.
+- 1,000,000 assumes Argon2d GPU miners come close to the memory-bandwidth limit. Measured on an RTX 3060, a first, untuned kernel reached 57% of it and 9.8 H/J, 2.6 times a server CPU core's efficiency. That puts the same-card weight at about 1.2 million. GPU work on Stream A is then about 1.2 times cheaper for an attacker than the weight prices it, not the up to 5 times feared before the measurement. A miner at the bandwidth limit would bring the right weight down to about 720,000.
 - The 90% share is derived, not measured. The measured share of blue work by stream comes from the 24-hour 3-node reading (roadmap brief 8, `docs/fork2-shadow/`).
 
 **Monitored item: a Blake3 ASIC that can mine Stream A.** The ASIC basis is set aside only because existing Blake3 ASICs (Bitmain AL1, IceRiver AL0) hash Alephium's header, `blake3(blake3(header))`, not IronDAG's preimage. Nobody has checked whether their firmware or a new chip could take IronDAG's input. Check before mainnet and then every quarter: the Blake3 listings on minerstat and WhatToMine, Alephium miner firmware notes, and any IronDAG-specific miner announced. If one can, move to the ASIC basis at the next scheduled fork.
