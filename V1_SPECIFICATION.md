@@ -1,5 +1,7 @@
 # IronDAG Blockchain v1.0 Specification
 
+> **Out of date for consensus.** The rules the network runs are in [SPEC.md](SPEC.md), which is checked against the code. This file is kept for its RPC and storage notes and as history; several values here (chain ID, signature scheme, k, timestamp rules) no longer hold.
+
 **Version**: 1.0.0  
 **Status**: Draft (Pending Lock)  
 **Last Updated**: January 2026
