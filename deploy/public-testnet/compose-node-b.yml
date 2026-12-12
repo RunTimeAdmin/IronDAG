@@ -1,6 +1,6 @@
 name: irondag-testnet
 
-# IronDAG public testnet node B, always on. Image irondag-node:testnet15, main ac6711b (era 4 genesis restart: Fork 4 EVM rules, H-1 SELFDESTRUCT, H-2 header state digest, GHOSTDAG k = 24, ML-DSA-87 headers and node identities, ML-KEM-1024 + AES-256-GCM P2P TLS, era-4 removals; chain ID 11569).
+# IronDAG public testnet node B, always on. Image irondag-node:testnet16, main a2a5f6c, rolled in with data kept on 2026-12-12 (adds the roadmap 4.3 peer-block counters and irondag_getNetworkHealth). Era 4 began as testnet15, main ac6711b (genesis restart: Fork 4 EVM rules, H-1 SELFDESTRUCT, H-2 header state digest, GHOSTDAG k = 24, ML-DSA-87 headers and node identities, ML-KEM-1024 + AES-256-GCM P2P TLS, era-4 removals; chain ID 11569).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 # .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
@@ -8,7 +8,7 @@ name: irondag-testnet
 
 services:
   node:
-    image: irondag-node:testnet15
+    image: irondag-node:testnet16
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0
