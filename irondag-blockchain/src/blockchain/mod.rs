@@ -3898,7 +3898,19 @@ impl Blockchain {
     /// Get total fees burned (cumulative)
     /// Returns the total amount of IDAG that has been removed from circulation via the 50% fee burn mechanism.
     pub fn get_total_fees_burned(&self) -> u128 {
-        // Use blocking_read since this is a sync method
+        // The /metrics handler calls this from async code, where blocking_read
+        // panics. Same pattern as with_ghostdag_read.
+        if let Ok(total) = self.total_fees_burned.try_read() {
+            return *total;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ) {
+                return tokio::task::block_in_place(|| *self.total_fees_burned.blocking_read());
+            }
+        }
         *self.total_fees_burned.blocking_read()
     }
 
