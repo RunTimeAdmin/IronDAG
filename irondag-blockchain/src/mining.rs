@@ -2111,10 +2111,7 @@ impl MiningManager {
                         {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
-                                debug!(
-                                    "Stream A: Block {} signed with ML-DSA-87",
-                                    block_number
-                                );
+                                debug!("Stream A: Block {} signed with ML-DSA-87", block_number);
                             }
                             Err(e) => {
                                 error!("SEC: Failed to sign block with ML-DSA-87: {}", e);
@@ -2510,10 +2507,7 @@ impl MiningManager {
                         {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
-                                debug!(
-                                    "Stream B: Block {} signed with ML-DSA-87",
-                                    block_number
-                                );
+                                debug!("Stream B: Block {} signed with ML-DSA-87", block_number);
                             }
                             Err(e) => {
                                 error!("SEC: Failed to sign block with ML-DSA-87: {}", e);
