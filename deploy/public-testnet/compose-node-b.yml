@@ -1,6 +1,6 @@
 name: irondag-testnet
 
-# IronDAG public testnet node B, always on. Image irondag-node:testnet14-ban, main 4cf8dca plus the ban deadlock fix #164 (branch hotfix/testnet14-ban-deadlock, 427832e; era 3 genesis restart: Fork 3 k-cluster, SQIsign accounts, binary encoding; chain ID 11568).
+# IronDAG public testnet node B, always on. Image irondag-node:testnet15, main ac6711b (era 4 genesis restart: Fork 4 EVM rules, H-1 SELFDESTRUCT, H-2 header state digest, GHOSTDAG k = 24, ML-DSA-87 headers and node identities, ML-KEM-1024 + AES-256-GCM P2P TLS, era-4 removals; chain ID 11569).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 # .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
@@ -8,7 +8,7 @@ name: irondag-testnet
 
 services:
   node:
-    image: irondag-node:testnet14-ban
+    image: irondag-node:testnet15
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0
@@ -22,7 +22,7 @@ services:
     volumes: ["data:/app/data"]
     command: ["--port", "30480", "--rpc-port", "8546", "--rpc-bind", "0.0.0.0", "--data-dir", "data",
               "--miner-address", "2222222222222222222222222222222222222222", "--advertise", "${IRONDAG_ADVERTISE:?set in .env}", "--peer", "${IRONDAG_PEER:?set in .env}",
-              "--genesis-hash", "0xdfb3c28cb4d4c62bf62643688936136f14499bbe2c98227395d5796cb0991f97"]
+              "--genesis-hash", "0x71279f33ab3a423b3e5bc71dcf943219d148098c0a0cb3678af724e742993069"]
     logging:
       driver: json-file
       options: { max-size: "50m", max-file: "3" }
