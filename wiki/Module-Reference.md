@@ -296,23 +296,6 @@ The enum variants keep their old names for wire compatibility: `PqAccountType::D
 
 ---
 
-### `verkle` - Verkle Trees
-
-**Location**: `src/verkle/`
-
-Verkle tree implementation for stateless clients. Off by default (`enable_verkle`). `KzgCommitment` and `KzgProof` are 32-byte placeholders: the pairing-based code was removed in network era 4, so no proof is checked cryptographically.
-
-#### Key Types
-
-| Type | Description |
-|------|-------------|
-| `VerkleTree` | Main tree structure |
-| `VerkleState` | State backed by Verkle tree |
-| `StateProof` | Proof for state access |
-| `ProofVerifier` | Verify state proofs |
-
----
-
 ### `security` - Security
 
 **Location**: `src/security/`
