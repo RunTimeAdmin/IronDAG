@@ -3307,6 +3307,12 @@ impl RpcServer {
             });
         }
 
+        // Gossip it, as eth_sendRawTransaction does: without this a transaction
+        // reached a block only if this node mined one.
+        if let Some(ref network_manager) = self.network_manager {
+            let _ = network_manager.broadcast_transaction(&tx).await;
+        }
+
         // Return the transaction hash
         Ok(json!({ "hash": format!("0x{}", hex::encode(tx.hash)) }))
     }
@@ -6281,6 +6287,54 @@ mod tests {
         )
         .await;
         assert_eq!(nonce.result, Some(json!("0x3")), "{:?}", nonce.error);
+    }
+
+    /// irondag_sendRawTransaction gossips the transaction, as eth_sendRawTransaction
+    /// does. It used to only queue it locally, so it reached a block only if this
+    /// node mined one.
+    #[tokio::test]
+    async fn irondag_send_raw_transaction_broadcasts() {
+        let key = crate::pqc::PqAccount::new_dilithium3();
+        let gas_limit = 21_000u64;
+        let fee = gas_limit as u128 * crate::blockchain::MIN_BASE_FEE_PER_GAS;
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        chain
+            .write()
+            .await
+            .set_balance(key.address(), 1_000 + fee)
+            .unwrap();
+        let tx = Transaction::with_data(
+            key.address(),
+            Address([2u8; 20]),
+            1_000,
+            fee,
+            0,
+            vec![],
+            gas_limit,
+        )
+        .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+        .sign_pq(&key)
+        .unwrap();
+
+        let network = Arc::new(crate::network::NetworkManager::new(
+            chain.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+        ));
+        let mut server = RpcServer::without_auth(chain.clone());
+        server.set_mining_manager(Arc::new(crate::mining::MiningManager::new(
+            chain,
+            Address([9u8; 20]),
+        )));
+        server.set_network_manager(network.clone());
+
+        let sent = call(
+            &server,
+            "irondag_sendRawTransaction",
+            json!([serde_json::to_value(&tx).unwrap()]),
+        )
+        .await;
+        assert!(sent.error.is_none(), "{:?}", sent.error);
+        assert!(network.has_seen_transaction(&tx.hash).await);
     }
 
     #[test]

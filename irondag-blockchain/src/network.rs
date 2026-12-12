@@ -2818,6 +2818,12 @@ impl NetworkManager {
         Ok(())
     }
 
+    /// Whether this node has seen (received or broadcast) a transaction.
+    #[cfg(test)]
+    pub(crate) async fn has_seen_transaction(&self, hash: &Hash) -> bool {
+        self.tx_seen.read().await.contains_key(hash)
+    }
+
     /// Broadcasts a transaction to a subset of peers using fanout relay.
     pub async fn broadcast_transaction(
         &self,
