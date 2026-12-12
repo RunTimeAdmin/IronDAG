@@ -5225,7 +5225,7 @@ fn block_to_json(block: Option<Block>) -> Value {
             // The block's coinbase, which every node pays (D2)
             let miner_value = format!("0x{}", hex::encode(b.header.coinbase));
 
-            let mut json = serde_json::json!({
+            let json = serde_json::json!({
                 "number": format!("0x{:x}", b.header.block_number),
                 "hash": format!("0x{}", hex::encode(b.hash)),
                 "parentHash": b.header.parent_hashes.first()

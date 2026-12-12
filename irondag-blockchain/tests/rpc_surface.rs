@@ -35,6 +35,10 @@ const PUBLIC_METHODS: &[&str] = &[
 /// malformed-input sweep leaves it out.
 const WRITES_FILES: &[&str] = &["irondag_createSnapshot"];
 
+/// A floor that shows the dispatch table was parsed, not a target: the table has
+/// 91 methods after the roadmap 3.7 removals.
+const MIN_METHODS: usize = 60;
+
 /// Every method name in the dispatch table of `RpcServer::handle_request`.
 fn dispatched_methods() -> BTreeSet<String> {
     let source = include_str!("../src/rpc.rs");
@@ -82,7 +86,11 @@ fn is_unauthorized(response: &JsonRpcResponse) -> bool {
 #[test]
 fn test_the_dispatch_table_is_read() {
     let methods = dispatched_methods();
-    assert!(methods.len() > 100, "only {} methods found", methods.len());
+    assert!(
+        methods.len() > MIN_METHODS,
+        "only {} methods found",
+        methods.len()
+    );
     for known in [
         "eth_getBalance",
         "eth_sendRawTransaction",
@@ -152,7 +160,7 @@ async fn test_every_non_public_method_needs_the_api_key() {
         );
         checked += 1;
     }
-    assert!(checked > 100);
+    assert!(checked > MIN_METHODS);
 }
 
 /// Inputs a client could send to any method: missing, empty, wrong types,
