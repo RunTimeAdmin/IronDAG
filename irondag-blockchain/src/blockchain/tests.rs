@@ -55,9 +55,9 @@ mod tests {
     }
 
     /// Mine a nonce that meets the header's difficulty, then sign the header with a
-    /// new ML-DSA-65 key. The header's other fields are taken as they are.
+    /// new ML-DSA-87 key. The header's other fields are taken as they are.
     fn mine_and_sign(mut block: Block) -> Block {
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         block.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         loop {
             block.hash = block.calculate_hash();
@@ -492,7 +492,7 @@ mod tests {
             BlockHeader::new(vec![b1], 4, StreamType::StreamA, 512, 1_000_000_000),
             vec![],
         );
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         easy.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         loop {
             easy.hash = easy.calculate_hash();
@@ -534,7 +534,7 @@ mod tests {
             BlockHeader::new(vec![a2, unknown], 3, StreamType::StreamA, 1, 1_000_000_000),
             vec![],
         );
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         block.header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
         block.hash = block.calculate_hash();
         block.header.pq_signature = Some(
@@ -1187,26 +1187,31 @@ mod tests {
         let block = seal(&blockchain, Block::new(header, vec![]));
         assert!(blockchain.validate_block_enhanced(&block).is_ok());
 
-        // The same block re-signed with a valid SLH-DSA key. The scheme is checked
-        // before the committed key hash, so the scheme is what it is refused for.
-        let slh = crate::pqc::PqAccount::new_sphincsplus().expect("SLH-DSA keygen");
+        // The same block re-signed with a valid SLH-DSA or ML-DSA-65 key. The scheme
+        // is checked before the committed key hash, so the scheme is what it is
+        // refused for.
         let signing_hash = block.header.calculate_signing_hash();
-        let slh_sig = slh
-            .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
-            .expect("SLH-DSA signing");
-        assert!(crate::pqc::PqAccount::verify_signature(
-            crate::pqc::SignaturePurpose::BlockHeader,
-            &signing_hash,
-            &slh_sig
-        ));
-        let mut resigned = block.clone();
-        resigned.header.pq_signature = Some(slh_sig);
-        assert_eq!(
-            blockchain.validate_block_enhanced(&resigned),
-            Err(BlockValidationError::InvalidMinerSignature(
-                "header signatures must be ML-DSA-65".to_string()
-            ))
-        );
+        for other in [
+            crate::pqc::PqAccount::new_sphincsplus().expect("SLH-DSA keygen"),
+            crate::pqc::PqAccount::new_dilithium3(),
+        ] {
+            let sig = other
+                .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
+                .expect("signing");
+            assert!(crate::pqc::PqAccount::verify_signature(
+                crate::pqc::SignaturePurpose::BlockHeader,
+                &signing_hash,
+                &sig
+            ));
+            let mut resigned = block.clone();
+            resigned.header.pq_signature = Some(sig);
+            assert_eq!(
+                blockchain.validate_block_enhanced(&resigned),
+                Err(BlockValidationError::InvalidMinerSignature(
+                    "header signatures must be ML-DSA-87".to_string()
+                ))
+            );
+        }
     }
 
     /// A relayer cannot re-sign a block with its own ML-DSA key: the header commits to
@@ -1225,7 +1230,7 @@ mod tests {
         let block = seal(&blockchain, Block::new(header, vec![]));
         assert!(blockchain.validate_block_enhanced(&block).is_ok());
 
-        let relayer = crate::pqc::PqAccount::new_dilithium3();
+        let relayer = crate::pqc::PqAccount::new_ml_dsa_87();
         let mut resigned = block.clone();
         resigned.header.pq_signature = Some(
             relayer
@@ -2061,7 +2066,7 @@ mod tests {
         chain.set_ready();
         let chain = std::sync::Arc::new(tokio::sync::RwLock::new(chain));
         let mut manager = crate::mining::MiningManager::new(chain.clone(), Address([9u8; 20]));
-        manager.set_dilithium_keypair(crate::pqc::PqAccount::new_dilithium3());
+        manager.set_dilithium_keypair(crate::pqc::PqAccount::new_ml_dsa_87());
         manager.start_mining().await;
 
         // Wait for a mined block of each stream, at most two minutes.
@@ -3965,8 +3970,8 @@ mod tests {
     // SQISIGN: WITNESS COMMITMENT AND SIGNATURE GAS (Fork 3)
     // ============================================================================
 
-    /// A SQIsign-signed transfer of `value` to `to` that declares `gas_limit` and pays
-    /// the minimum base fee for all of it.
+    /// A PQ-signed transfer of `value` to `to` that declares `gas_limit` and pays the
+    /// minimum base fee for all of it.
     fn sqisign_transfer(
         account: &crate::pqc::PqAccount,
         to: [u8; 20],
@@ -3978,7 +3983,7 @@ mod tests {
         Transaction::with_data(account.address(), to, value, fee, nonce, vec![], gas_limit)
             .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
             .sign_pq(account)
-            .expect("SQIsign signing")
+            .expect("PQ signing")
     }
 
     #[test]
@@ -4003,6 +4008,23 @@ mod tests {
             .expect("ML-DSA signing");
         assert_eq!(crate::blockchain::signature_surcharge(&tx), 0);
         assert!(blockchain.precheck_transaction(&tx).is_ok());
+
+        // ML-DSA-87 pays what its verification costs above the base, and must
+        // declare it.
+        let l87 = crate::pqc::PqAccount::new_ml_dsa_87();
+        let surcharge = crate::pqc::PqAccountType::MlDsa87.verification_gas()
+            - crate::pqc::SIGNATURE_GAS_IN_BASE;
+        let cheap = sqisign_transfer(&l87, [2u8; 20], 1, 21_000, 0);
+        assert_eq!(crate::blockchain::signature_surcharge(&cheap), surcharge);
+        assert!(blockchain.precheck_transaction(&cheap).is_err());
+        let paid = sqisign_transfer(
+            &l87,
+            [2u8; 20],
+            1,
+            crate::blockchain::NATIVE_TRANSFER_GAS + surcharge,
+            0,
+        );
+        assert!(blockchain.precheck_transaction(&paid).is_ok());
     }
 
     #[test]
@@ -4089,6 +4111,8 @@ mod tests {
         c.pq_signature.as_mut().unwrap().account_type = crate::pqc::PqAccountType::SqiSign3;
         let mut d = tx.clone();
         d.pq_signature = None;
+        let mut h = tx.clone();
+        h.pq_signature.as_mut().unwrap().account_type = crate::pqc::PqAccountType::MlDsa87;
         let mut e = tx.clone();
         e.signature = vec![1];
         let mut f = tx.clone();
@@ -4108,6 +4132,7 @@ mod tests {
             e.witness_hash(),
             f.witness_hash(),
             g.witness_hash(),
+            h.witness_hash(),
         ];
         for (i, x) in hashes.iter().enumerate() {
             for y in &hashes[i + 1..] {
@@ -4115,7 +4140,7 @@ mod tests {
             }
         }
         // The transaction hash leaves all of it out.
-        for t in [&a, &b, &c, &d, &e, &f, &g] {
+        for t in [&a, &b, &c, &d, &e, &f, &g, &h] {
             assert_eq!(t.calculate_hash(), tx.hash);
         }
     }

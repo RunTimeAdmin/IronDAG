@@ -585,7 +585,8 @@ const VERIFY_BUDGET_PER_SEC: f64 = 1.0;
 /// transactions gossiped from one IP address may cost before admission, and how much
 /// that regains per second. Gas is priced at 60 per microsecond of verification, so
 /// the refill is about 0.13 s of one core per second: ten SQIsign checks, or about
-/// 150 SLH-DSA ones. ML-DSA-65 transactions have no surcharge and spend nothing.
+/// 150 SLH-DSA ones. ML-DSA-65 transactions have no surcharge and spend nothing;
+/// ML-DSA-87 ones spend their small surcharge.
 const SIGNATURE_BUDGET_MAX_GAS: f64 = 40_000_000.0;
 const SIGNATURE_BUDGET_GAS_PER_SEC: f64 = 8_000_000.0;
 /// How long an IP address's offense count is kept after its last ban ends, so a
@@ -1042,7 +1043,7 @@ const MSG_FRAME_PLAINTEXT: u8 = 0x00;
 /// A network message with the sender's clock time.
 ///
 /// Carries no signature: the QUIC connection it arrives on is the authentication
-/// (TLS 1.3 with hybrid ML-KEM key exchange, then the peer's ML-DSA-65 identity
+/// (TLS 1.3 with hybrid ML-KEM key exchange, then the peer's ML-DSA-87 identity
 /// proof, D5-2). The timestamp feeds the receiver's clock-drift scoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimestampedMessage {
@@ -1257,7 +1258,7 @@ pub struct NetworkManager {
     peer_quic_connections: Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
     /// Gossip streams for each peer (peer_addr -> (send_stream, recv_stream))
     peer_gossip_streams: Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
-    /// ML-DSA-65 node identity key, proven to every peer on connect (D5-1, D5-2)
+    /// ML-DSA-87 node identity key, proven to every peer on connect (D5-1, D5-2)
     identity: Arc<crate::pqc::PqAccount>,
     // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
     // Headers-first sync removed as dead code — DAG block structure makes
@@ -1320,8 +1321,9 @@ pub struct NetworkManager {
     ctx: Arc<NetworkContext>,
 }
 
-/// Loads the node's ML-DSA-65 identity key (D5-1) from `{data_dir}/node_pq_key`, a
-/// 32-byte FIPS 204 seed, or generates and saves one. Peers know the node by
+/// Loads the node's ML-DSA-87 identity key (D5-1) from `{data_dir}/node_pq_key`, a
+/// 32-byte FIPS 204 seed, or generates and saves one. A seed saved before era 4
+/// held an ML-DSA-65 key; read as ML-DSA-87 it gives the node a new ID. Peers know the node by
 /// `quic_transport::node_id` of its public key, so a file that exists but cannot be
 /// read is an error, never silently replaced.
 pub fn load_or_generate_node_identity(data_dir: &str) -> Result<crate::pqc::PqAccount, String> {
@@ -1332,17 +1334,17 @@ pub fn load_or_generate_node_identity(data_dir: &str) -> Result<crate::pqc::PqAc
         Ok(bytes) => {
             let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
                 format!(
-                    "{:?} holds {} bytes, expected a 32-byte ML-DSA-65 seed",
+                    "{:?} holds {} bytes, expected a 32-byte ML-DSA-87 seed",
                     key_path,
                     bytes.len()
                 )
             })?;
-            let identity = crate::pqc::PqAccount::from_ml_dsa_seed(&seed);
+            let identity = crate::pqc::PqAccount::from_ml_dsa_87_seed(&seed);
             info!("Loaded node identity key from {:?}", key_path);
             Ok(identity)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let identity = crate::pqc::PqAccount::new_dilithium3();
+            let identity = crate::pqc::PqAccount::new_ml_dsa_87();
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -1366,7 +1368,7 @@ pub fn load_or_generate_node_identity(data_dir: &str) -> Result<crate::pqc::PqAc
 }
 
 impl NetworkManager {
-    /// Creates a new network manager, loading the persisted ML-DSA-65 identity key or generating one.
+    /// Creates a new network manager, loading the persisted ML-DSA-87 identity key or generating one.
     ///
     /// # Arguments
     /// * `blockchain` - The blockchain instance to share with peers
@@ -1382,12 +1384,12 @@ impl NetworkManager {
         Self::new_inner(blockchain, listen_addr, identity)
     }
 
-    /// Creates a new network manager with a freshly generated ML-DSA-65 identity key.
+    /// Creates a new network manager with a freshly generated ML-DSA-87 identity key.
     pub fn new(blockchain: Arc<RwLock<Blockchain>>, listen_addr: SocketAddr) -> Self {
         Self::new_inner(
             blockchain,
             listen_addr,
-            crate::pqc::PqAccount::new_dilithium3(),
+            crate::pqc::PqAccount::new_ml_dsa_87(),
         )
     }
 
@@ -1600,7 +1602,7 @@ impl NetworkManager {
         banned
     }
 
-    /// This node's ID: the hash of its ML-DSA-65 identity key (D5-1).
+    /// This node's ID: the hash of its ML-DSA-87 identity key (D5-1).
     pub fn node_id(&self) -> crate::quic_transport::NodeId {
         crate::quic_transport::node_id(self.identity.public_key())
     }
@@ -6187,7 +6189,7 @@ mod tests {
 
         std::fs::write(dir.path().join("node_pq_key"), [1u8; 31]).unwrap();
         let err = load_or_generate_node_identity(data_dir).err().unwrap();
-        assert!(err.contains("expected a 32-byte ML-DSA-65 seed"), "{}", err);
+        assert!(err.contains("expected a 32-byte ML-DSA-87 seed"), "{}", err);
     }
 
     // Tests for ban_duration_for_offense
@@ -7788,7 +7790,7 @@ mod peer_block_check_tests {
     /// real copy is still accepted and can be stored as an orphan.
     #[tokio::test]
     async fn a_block_with_a_mangled_transaction_body_does_not_shadow_the_real_one() {
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         let real = mined_block(&miner, StreamType::StreamA, 1);
         let mut mangled = real.clone();
         mangled.transactions[0].fee += 1;
@@ -7878,7 +7880,7 @@ mod peer_block_check_tests {
     async fn fifty_peers_flooding_stream_b_cannot_outgrow_the_pool() {
         let _pool = STREAM_B_POOL_TESTS.lock().await;
         let pool = crate::pow::stream_b_pool();
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         let block_seen = Arc::new(RwLock::new(HashMap::new()));
         let peer_scores = Arc::new(RwLock::new(PeerScores::default()));
         let jobs_before = pool.stats().jobs;
@@ -7980,7 +7982,7 @@ mod peer_block_check_tests {
         timestamp: u64,
         extra_work: u128,
     ) -> Block {
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         let stream = StreamType::StreamA;
         let parents = vec![parent];
         let difficulty = chain
@@ -8102,7 +8104,7 @@ mod peer_block_check_tests {
     /// same block is not dropped as a duplicate.
     #[tokio::test]
     async fn evicted_orphans_are_forgotten_as_seen() {
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         let pool = sync::OrphanPool::new(2);
         let block_seen = RwLock::new(HashMap::new());
         let from = SocketAddr::from(([10, 0, 0, 1], 9000));
@@ -8123,7 +8125,7 @@ mod peer_block_check_tests {
     /// parents; the same block near the tip is.
     #[tokio::test]
     async fn orphans_far_from_the_tip_are_not_stored() {
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         let pool = sync::OrphanPool::new(1000);
         let block_seen = RwLock::new(HashMap::new());
         let from = SocketAddr::from(([10, 0, 0, 1], 9000));
@@ -8147,7 +8149,7 @@ mod peer_block_check_tests {
     /// transaction comes from the mempool and the second is prefilled.
     #[tokio::test]
     async fn relayed_compact_block_keeps_its_proof_of_work_hash() {
-        let miner = crate::pqc::PqAccount::new_dilithium3();
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
         let block_seen = RwLock::new(HashMap::new());
         let peer_scores = RwLock::new(PeerScores::default());
         let from = SocketAddr::from(([10, 0, 0, 9], 9000));

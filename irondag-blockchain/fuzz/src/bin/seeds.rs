@@ -130,7 +130,13 @@ fn main() {
 
     // One valid signature per scheme: selector, public key, signature, message.
     let message = Hash([9u8; 32]);
-    for (pick, account) in [(0u8, &ml_dsa), (1, &slh_dsa), (2, &sqisign)] {
+    let ml_dsa_87 = PqAccount::new_ml_dsa_87();
+    for (pick, account) in [
+        (0u8, &ml_dsa),
+        (1, &slh_dsa),
+        (2, &sqisign),
+        (3, &ml_dsa_87),
+    ] {
         let signature = account
             .sign(SignaturePurpose::Transaction, &message)
             .expect("signing");
@@ -139,7 +145,8 @@ fn main() {
             [
                 PqAccountType::Dilithium3,
                 PqAccountType::SphincsPlus,
-                PqAccountType::SqiSign3
+                PqAccountType::SqiSign3,
+                PqAccountType::MlDsa87
             ][pick as usize]
         );
         let mut seed = vec![pick];

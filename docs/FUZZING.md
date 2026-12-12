@@ -8,7 +8,7 @@
 | `block` | `Block` | Decoding, then `Blockchain::precheck_block` (the checks every peer block passes before it reaches the chain), block and transaction hashes |
 | `transaction` | `Transaction` | Decoding, hashing and the signature check |
 | `kcluster` | DAG recipes: each 4 bytes add a block with up to three parents among the last 64 and a stream and difficulty | GHOSTDAG k-cluster colouring never panics, and `classify` predicts what `insert` stores |
-| `pq_signature` | A scheme byte, then a public key, signature and message hash at ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III sizes | Malformed keys and signatures are refused, never panic |
+| `pq_signature` | A scheme byte, then a public key, signature and message hash at ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-192s or SQIsign level III sizes | Malformed keys and signatures are refused, never panic |
 
 ## Running
 

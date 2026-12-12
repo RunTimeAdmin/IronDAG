@@ -13,10 +13,12 @@ fn account(byte: u8) -> PqAccount {
 
 #[test]
 fn signed_allocation_proves_its_pq_key() {
-    let allocation = GenesisAllocation::signed(&account(1), 1_000 * IDAG, CHAIN).unwrap();
-    assert!(allocation.verify_pq_ownership(CHAIN).is_ok());
-    // Bound to the chain it was signed for.
-    assert!(allocation.verify_pq_ownership(CHAIN + 1).is_err());
+    for owner in [account(1), PqAccount::from_ml_dsa_87_seed(&[1u8; 32])] {
+        let allocation = GenesisAllocation::signed(&owner, 1_000 * IDAG, CHAIN).unwrap();
+        assert!(allocation.verify_pq_ownership(CHAIN).is_ok());
+        // Bound to the chain it was signed for.
+        assert!(allocation.verify_pq_ownership(CHAIN + 1).is_err());
+    }
 }
 
 #[test]

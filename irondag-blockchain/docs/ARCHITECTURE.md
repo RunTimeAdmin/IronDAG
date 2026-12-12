@@ -32,7 +32,7 @@ graph TB
         end
         
         subgraph "Network Layer"
-            NET["NetworkManager<br/>QUIC P2P (port 8080/udp)<br/>ML-DSA-65 node auth"]
+            NET["NetworkManager<br/>QUIC P2P (port 8080/udp)<br/>ML-DSA-87 node auth"]
             SYNC["Headers-First Sync<br/>Orphan Pool"]
             PEER["Peer Scoring<br/>Latency (median of 5)<br/>Rate limiting"]
         end
@@ -43,7 +43,7 @@ graph TB
         end
         
         subgraph "Cryptography"
-            PQC["Post-Quantum (FIPS 203/204/205)<br/>ML-DSA-65 signatures<br/>ML-KEM-768 in hybrid TLS*<br/>SLH-DSA alt signatures"]
+            PQC["Post-Quantum (FIPS 203/204/205)<br/>ML-DSA-87 / ML-DSA-65 signatures<br/>ML-KEM-768 in hybrid TLS*<br/>SLH-DSA alt signatures"]
             ECDSA["ECDSA secp256k1<br/>parsed at the RPC; consensus<br/>rejects ECDSA signatures"]
         end
     end
@@ -93,7 +93,7 @@ flowchart LR
     end
     
     subgraph "2. Validation"
-        SIG["Signature Verify<br/>(ML-DSA-65 / SLH-DSA only)"]
+        SIG["Signature Verify<br/>(ML-DSA / SLH-DSA / SQIsign only)"]
         NONCE["Nonce Check<br/>(sequential or queue)"]
         BAL["Balance Check<br/>(value + fee ≤ balance)"]
         GAS["Gas/Fee Check<br/>(gas_limit ≤ 30M, fee > 0)"]
@@ -253,7 +253,7 @@ sequenceDiagram
     A->>B: QUIC Connect (port 8080/udp)
     A->>B: Handshake { node_id, listen_addr, pub_key }
     B->>A: Handshake { node_id, listen_addr, pub_key }
-    Note over A,B: Auth stream (0x04): both sides sign with ML-DSA-65 node keys
+    Note over A,B: Auth stream (0x04): both sides sign with ML-DSA-87 node keys
     
     Note over A,C: Block Propagation (Gossip)
     A->>A: Mine block (Stream A, Blake3 PoW)
@@ -349,7 +349,7 @@ graph TB
 ## Known Limitations
 
 - **DAG Finality**: No BFT finality gadget; deep reorgs possible with sufficient hashrate
-- **PQ Crypto**: P2P TLS uses the hybrid X25519MLKEM768 key exchange and ML-DSA-65 peer authentication; gossip and sync messages carry no Ed25519 signatures (D5-5). Peer pinning (D5-4) is open
+- **PQ Crypto**: P2P TLS uses the hybrid X25519MLKEM768 key exchange and ML-DSA-87 peer authentication; gossip and sync messages carry no Ed25519 signatures (D5-5). Peer pinning (D5-4) is open
 - **EVM Revision**: SputnikVM 0.41 with `Config::shanghai()`; PUSH0 (EIP-3855) verified; other Shanghai/Cancun changes untested
 
 ---

@@ -1,14 +1,14 @@
-//! NIST ACVP vectors for the two consensus signature schemes (roadmap 3.4).
+//! NIST ACVP vectors for the consensus signature schemes (roadmap 3.4).
 //!
 //! The vectors are NIST's own ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) test
-//! cases, trimmed to ML-DSA-65 and SLH-DSA-SHA2-192s; see
+//! cases, trimmed to ML-DSA-65, ML-DSA-87 and SLH-DSA-SHA2-192s; see
 //! tests/vectors/nist-acvp/README.md. Each test calls the crate functions the
 //! node uses (key from seed, signing and verifying with a context), plus the
 //! FIPS "internal" functions the vectors also cover.
 
 use ml_dsa::{
-    EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes, MlDsa65, Signature,
-    VerifyingKey, B32,
+    EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes, MlDsa65, MlDsa87,
+    MlDsaParams, Signature, VerifyingKey, B32,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ use slh_dsa::Sha2_192s;
 use super::PqAccount;
 
 const ML_DSA_65: &str = include_str!("../../tests/vectors/nist-acvp/ml-dsa-65.json");
+const ML_DSA_87: &str = include_str!("../../tests/vectors/nist-acvp/ml-dsa-87.json");
 const SLH_DSA_192S: &str = include_str!("../../tests/vectors/nist-acvp/slh-dsa-sha2-192s.json");
 
 #[derive(Deserialize)]
@@ -125,12 +126,44 @@ fn mu(bytes: &[u8]) -> ml_dsa::common::array::Array<u8, ml_dsa::common::typenum:
 
 #[test]
 fn ml_dsa_65_key_generation_matches_nist() {
-    let file: MlDsaFile = serde_json::from_str(ML_DSA_65).unwrap();
+    check_ml_dsa_key_generation::<MlDsa65>(ML_DSA_65, PqAccount::from_ml_dsa_seed);
+}
+
+#[test]
+fn ml_dsa_87_key_generation_matches_nist() {
+    check_ml_dsa_key_generation::<MlDsa87>(ML_DSA_87, PqAccount::from_ml_dsa_87_seed);
+}
+
+#[test]
+fn ml_dsa_65_signing_matches_nist() {
+    check_ml_dsa_signing::<MlDsa65>(ML_DSA_65);
+}
+
+#[test]
+fn ml_dsa_87_signing_matches_nist() {
+    check_ml_dsa_signing::<MlDsa87>(ML_DSA_87);
+}
+
+#[test]
+fn ml_dsa_65_verification_matches_nist() {
+    check_ml_dsa_verification::<MlDsa65>(ML_DSA_65);
+}
+
+#[test]
+fn ml_dsa_87_verification_matches_nist() {
+    check_ml_dsa_verification::<MlDsa87>(ML_DSA_87);
+}
+
+/// `from_seed` is the node's own path: an account from its 32-byte FIPS 204 seed.
+fn check_ml_dsa_key_generation<P: MlDsaParams>(
+    vectors: &str,
+    from_seed: fn(&[u8; 32]) -> PqAccount,
+) {
+    let file: MlDsaFile = serde_json::from_str(vectors).unwrap();
     assert_eq!(file.key_gen.len(), 25);
     for case in &file.key_gen {
         let seed: [u8; 32] = unhex(&case.seed).try_into().unwrap();
-        // The node's own path: an account from its 32-byte FIPS 204 seed.
-        let account = PqAccount::from_ml_dsa_seed(&seed);
+        let account = from_seed(&seed);
         assert_eq!(
             hex::encode(account.public_key()),
             case.pk.to_lowercase(),
@@ -138,7 +171,7 @@ fn ml_dsa_65_key_generation_matches_nist() {
             case.tc_id
         );
         #[allow(deprecated)] // skEncode is only needed to compare with NIST's sk
-        let sk = ExpandedSigningKey::<MlDsa65>::from_seed(&seed.into()).to_expanded();
+        let sk = ExpandedSigningKey::<P>::from_seed(&seed.into()).to_expanded();
         assert_eq!(
             sha256_hex(&sk),
             case.sk_sha256,
@@ -148,14 +181,13 @@ fn ml_dsa_65_key_generation_matches_nist() {
     }
 }
 
-#[test]
-fn ml_dsa_65_signing_matches_nist() {
-    let file: MlDsaFile = serde_json::from_str(ML_DSA_65).unwrap();
+fn check_ml_dsa_signing<P: MlDsaParams>(vectors: &str) {
+    let file: MlDsaFile = serde_json::from_str(vectors).unwrap();
     assert_eq!(file.sig_gen.len(), 30);
     for case in &file.sig_gen {
-        let enc = ExpandedSigningKeyBytes::<MlDsa65>::try_from(unhex(&case.sk).as_slice()).unwrap();
+        let enc = ExpandedSigningKeyBytes::<P>::try_from(unhex(&case.sk).as_slice()).unwrap();
         #[allow(deprecated)] // NIST gives expanded keys, not seeds
-        let sk = ExpandedSigningKey::<MlDsa65>::from_expanded(&enc);
+        let sk = ExpandedSigningKey::<P>::from_expanded(&enc);
         let msg = unhex(&case.message);
         let ctx = unhex(&case.context);
         let rnd = unhex(&case.rnd);
@@ -184,17 +216,16 @@ fn ml_dsa_65_signing_matches_nist() {
     }
 }
 
-#[test]
-fn ml_dsa_65_verification_matches_nist() {
-    let file: MlDsaFile = serde_json::from_str(ML_DSA_65).unwrap();
+fn check_ml_dsa_verification<P: MlDsaParams>(vectors: &str) {
+    let file: MlDsaFile = serde_json::from_str(vectors).unwrap();
     assert_eq!(file.sig_ver.len(), 15);
     for case in &file.sig_ver {
-        let pk = EncodedVerifyingKey::<MlDsa65>::try_from(unhex(&case.pk).as_slice()).unwrap();
-        let vk = VerifyingKey::<MlDsa65>::decode(&pk);
+        let pk = EncodedVerifyingKey::<P>::try_from(unhex(&case.pk).as_slice()).unwrap();
+        let vk = VerifyingKey::<P>::decode(&pk);
         let msg = unhex(&case.message);
         let ctx = unhex(&case.context);
         // Same decoding as the node: a signature that fails sigDecode is refused.
-        let accepted = match Signature::<MlDsa65>::try_from(unhex(&case.signature).as_slice()) {
+        let accepted = match Signature::<P>::try_from(unhex(&case.signature).as_slice()) {
             Err(_) => false,
             Ok(sig) => match case.interface.as_str() {
                 "external" => vk.verify_with_context(&msg, &ctx, &sig),

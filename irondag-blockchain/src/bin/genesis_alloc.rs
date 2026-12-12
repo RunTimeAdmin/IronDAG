@@ -1,13 +1,16 @@
-//! Sign a genesis allocation with an ML-DSA-65 key (design item D0b).
+//! Sign a genesis allocation with an ML-DSA key (design item D0b).
 //!
 //! Usage:
-//!   genesis_alloc <balance-in-base-units> [--chain-id <N>] < seed.hex
+//!   genesis_alloc <balance-in-base-units> [--chain-id <N>] [--scheme ml-dsa-65|ml-dsa-87] < seed.hex
 //!
-//! Reads the account's 32-byte ML-DSA-65 seed as 64 hex characters on stdin (so it never
+//! Reads the account's 32-byte ML-DSA seed as 64 hex characters on stdin (so it never
 //! appears in shell history or the process list) and prints one allocation entry, with
 //! its public key and signature, as JSON for the "allocations" list of a genesis file.
+//! `--scheme` must match the wallet key the seed belongs to: the same seed gives a
+//! different address under each scheme. It defaults to ml-dsa-65, the scheme of
+//! wallets made before ML-DSA-87 became the wallet default.
 
-use irondag::pqc::PqAccount;
+use irondag::pqc::{PqAccount, PqAccountType};
 use irondag::types::{GenesisAllocation, DEFAULT_CHAIN_ID};
 use std::io::Read;
 use zeroize::Zeroize;
@@ -23,6 +26,7 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut balance: Option<u128> = None;
     let mut chain_id = DEFAULT_CHAIN_ID;
+    let mut scheme = PqAccountType::Dilithium3;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -31,9 +35,17 @@ fn run() -> Result<(), String> {
                 chain_id = value.parse().map_err(|_| "invalid --chain-id")?;
                 i += 2;
             }
+            "--scheme" => {
+                scheme = match args.get(i + 1).map(String::as_str) {
+                    Some("ml-dsa-65") => PqAccountType::Dilithium3,
+                    Some("ml-dsa-87") => PqAccountType::MlDsa87,
+                    _ => return Err("--scheme must be ml-dsa-65 or ml-dsa-87".to_string()),
+                };
+                i += 2;
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: genesis_alloc <balance-in-base-units> [--chain-id <N>] < seed.hex"
+                    "Usage: genesis_alloc <balance-in-base-units> [--chain-id <N>] [--scheme ml-dsa-65|ml-dsa-87] < seed.hex"
                 );
                 return Ok(());
             }
@@ -61,7 +73,11 @@ fn run() -> Result<(), String> {
     let seed: Result<[u8; 32], _> = seed_bytes.as_slice().try_into();
     seed_bytes.zeroize();
     let mut seed = seed.map_err(|_| "seed must be 32 bytes (64 hex characters)")?;
-    let account = PqAccount::from_ml_dsa_seed(&seed);
+    let account = if scheme == PqAccountType::MlDsa87 {
+        PqAccount::from_ml_dsa_87_seed(&seed)
+    } else {
+        PqAccount::from_ml_dsa_seed(&seed)
+    };
     seed.zeroize();
 
     let allocation = GenesisAllocation::signed(&account, balance, chain_id)?;

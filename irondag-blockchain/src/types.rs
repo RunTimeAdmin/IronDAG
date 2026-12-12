@@ -295,7 +295,8 @@ pub struct GenesisAllocation {
     /// Initial balance in base units (a JSON or TOML string, or a number)
     #[serde(deserialize_with = "deserialize_u128_from_str_or_num")]
     pub balance: u128,
-    /// Hex-encoded ML-DSA-65 (1952 bytes) or SLH-DSA-SHA2-192s (48 bytes) public key
+    /// Hex-encoded ML-DSA-65 (1952 bytes), ML-DSA-87 (2592 bytes) or SLH-DSA-SHA2-192s
+    /// (48 bytes) public key
     #[serde(default)]
     pub public_key: String,
     /// Hex-encoded signature by `public_key` over `signing_hash(chain_id)`
@@ -411,15 +412,20 @@ impl GenesisAllocation {
         };
         let public_key = decode("public_key", &self.public_key)?;
         let signature = decode("signature", &self.signature)?;
-        let account_type = [PqAccountType::Dilithium3, PqAccountType::SphincsPlus]
-            .into_iter()
-            .find(|t| t.public_key_size() == public_key.len())
-            .ok_or_else(|| {
-                format!(
-                    "Allocation for '{}': public key is not ML-DSA-65 or SLH-DSA-SHA2-192s",
-                    self.address
-                )
-            })?;
+        // The three key sizes differ, so the size names the scheme.
+        let account_type = [
+            PqAccountType::Dilithium3,
+            PqAccountType::MlDsa87,
+            PqAccountType::SphincsPlus,
+        ]
+        .into_iter()
+        .find(|t| t.public_key_size() == public_key.len())
+        .ok_or_else(|| {
+            format!(
+                "Allocation for '{}': public key is not ML-DSA-65, ML-DSA-87 or SLH-DSA-SHA2-192s",
+                self.address
+            )
+        })?;
         let pq_signature = PqSignature::new(account_type, signature, public_key);
         if !pq_signature.verify_size() {
             return Err(format!(

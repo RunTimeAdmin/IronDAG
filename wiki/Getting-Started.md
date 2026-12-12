@@ -154,9 +154,9 @@ Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG
 
 ### Genesis Allocations
 
-The default genesis pre-funds no one. To pre-fund accounts, pass `--genesis-file` with a JSON (`.json`) or TOML file containing `chain_id`, `timestamp` (0 for the fixed IronDAG genesis time) and `allocations`. Each allocation must prove its address belongs to a post-quantum key: it lists the owner's ML-DSA-65 or SLH-DSA public key and a signature over the chain ID, address and balance. The node refuses to start if any allocation fails that check, if the file does not parse, or if its `chain_id` differs from `--chain-id`. The genesis block commits to the allocations, so nodes with different allocations do not peer.
+The default genesis pre-funds no one. To pre-fund accounts, pass `--genesis-file` with a JSON (`.json`) or TOML file containing `chain_id`, `timestamp` (0 for the fixed IronDAG genesis time) and `allocations`. Each allocation must prove its address belongs to a post-quantum key: it lists the owner's ML-DSA-65, ML-DSA-87 or SLH-DSA public key and a signature over the chain ID, address and balance. The node refuses to start if any allocation fails that check, if the file does not parse, or if its `chain_id` differs from `--chain-id`. The genesis block commits to the allocations, so nodes with different allocations do not peer.
 
-Create an entry with the `genesis_alloc` tool. It reads the account's 32-byte ML-DSA-65 seed as hex on stdin and prints the allocation as JSON:
+Create an entry with the `genesis_alloc` tool. It reads the account's 32-byte ML-DSA seed as hex on stdin and prints the allocation as JSON. Pass `--scheme ml-dsa-87` for an ML-DSA-87 wallet key; the default is ml-dsa-65, and the same seed gives a different address under each:
 
 ```bash
 cargo run --release --bin genesis_alloc -- 1000000000000000000000 --chain-id 11569 < seed.hex
@@ -212,7 +212,7 @@ curl -X POST http://localhost:8546 \
 
 ## Connect MetaMask (read-only)
 
-IronDAG accepts only post-quantum transaction signatures (ML-DSA-65, SLH-DSA or SQIsign). MetaMask signs with ECDSA, so it can read state but cannot send transactions. MetaMask also cannot send the API key header, so it only works against a local node started with `--rpc-no-auth`.
+IronDAG accepts only post-quantum transaction signatures (ML-DSA, SLH-DSA or SQIsign). MetaMask signs with ECDSA, so it can read state but cannot send transactions. MetaMask also cannot send the API key header, so it only works against a local node started with `--rpc-no-auth`.
 
 1. Open MetaMask
 2. Click network dropdown → "Add Network"
@@ -347,7 +347,7 @@ data/
 ├── (sled database files)  # Blocks, state, contracts and storage in one sled database
 ├── db.lock                # Lock file that stops two nodes sharing a directory
 ├── peers.json             # Known peers
-├── node_pq_key            # P2P node identity key (ML-DSA-65 seed; the node ID)
+├── node_pq_key            # P2P node identity key (ML-DSA-87 seed; the node ID)
 └── node.err               # Error log (normal logs go to stdout)
 ```
 

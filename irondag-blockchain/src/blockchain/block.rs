@@ -49,7 +49,7 @@ pub struct BlockHeader {
     /// which algorithm to use. Must be HASH_VERSION_BLAKE3 (0x01).
     #[serde(default = "default_hash_version")]
     pub hash_version: u8,
-    /// Keccak-256 of the miner's ML-DSA-65 public key (`miner_key_hash_for`). Committed
+    /// Keccak-256 of the miner's ML-DSA-87 public key (`miner_key_hash_for`). Committed
     /// in the proof-of-work hash and the signed header, so a relayer cannot re-sign the
     /// block with another key. Zero in genesis, which is not signed.
     #[serde(default)]
@@ -62,7 +62,7 @@ pub struct BlockHeader {
     /// proof-of-work hash and the signed header.
     #[serde(default)]
     pub cumulative_work: u128,
-    /// The miner's ML-DSA-65 signature over `calculate_signing_hash`. It carries the
+    /// The miner's ML-DSA-87 signature over `calculate_signing_hash`. It carries the
     /// public key, whose hash must equal `miner_key_hash`. Required in every
     /// non-genesis block.
     #[serde(default)]
@@ -163,7 +163,7 @@ impl BlockHeader {
 
     /// Calculate signing hash for PQ signature
     /// This excludes the pq_signature field, which carries the signature itself.
-    /// Used when signing/verifying the block header with ML-DSA-65
+    /// Used when signing/verifying the block header with ML-DSA-87
     pub fn calculate_signing_hash(&self) -> Hash {
         let mut hasher = Keccak256::new();
         for parent in &self.parent_hashes {
@@ -235,7 +235,7 @@ pub struct Transaction {
     /// Classical public key: Ed25519 (32 bytes) or ECDSA (64 bytes uncompressed, or
     /// 33 compressed). Empty for PQ transactions and the unsigned genesis transaction.
     pub public_key: PublicKey,
-    /// Post-quantum signature (ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III).
+    /// Post-quantum signature (ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-192s or SQIsign level III).
     /// Consensus requires it on every signed transaction.
     pub pq_signature: Option<crate::pqc::PqSignature>,
     /// ECDSA/secp256k1 signature components. Refused by consensus like `signature`.
@@ -392,7 +392,7 @@ impl Transaction {
     /// `true` if signature is valid, `false` otherwise
     ///
     /// Consensus accepts:
-    /// 1. Post-quantum signatures (ML-DSA-65, SLH-DSA-SHA2-192s, SQIsign level III)
+    /// 1. Post-quantum signatures (ML-DSA-65, ML-DSA-87, SLH-DSA-SHA2-192s, SQIsign level III)
     /// 2. The unsigned system transaction at genesis (block 0, from = zero address)
     ///
     /// ECDSA and Ed25519 signatures are refused unless `allow_classical` is true,
@@ -848,6 +848,7 @@ impl Transaction {
                     crate::pqc::PqAccountType::SphincsPlus => 1,
                     crate::pqc::PqAccountType::Ed25519 => 2,
                     crate::pqc::PqAccountType::SqiSign3 => 3,
+                    crate::pqc::PqAccountType::MlDsa87 => 4,
                 };
                 hasher.update([1u8, account_type]);
                 bytes(&mut hasher, &pq.signature);
@@ -1509,13 +1510,14 @@ mod tests {
         assert_eq!(forged.verify_signature_for_consensus(1, false), Ok(false));
     }
 
-    /// The legitimate owner of a PQ address can sign, with either algorithm.
+    /// The legitimate owner of a PQ address can sign, with any of the algorithms.
     #[test]
     fn test_pq_signature_from_owner_is_accepted() {
         use crate::pqc::PqAccount;
 
         for owner in [
             PqAccount::new_dilithium3(),
+            PqAccount::new_ml_dsa_87(),
             PqAccount::new_sphincsplus().expect("SLH-DSA keygen"),
         ] {
             let tx = Transaction::new(owner.address(), [0x22u8; 20], 1_000, 21_000, 0)

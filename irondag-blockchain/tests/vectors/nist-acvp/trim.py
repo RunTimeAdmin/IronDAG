@@ -49,14 +49,14 @@ def ml_dsa_interface(g):
     return "mu" if g["externalMu"] else "internal"
 
 
-def ml_dsa():
+def ml_dsa(ps):
     keygen = [
         {"tcId": t["tcId"], "seed": t["seed"], "pk": t["pk"], "skSha256": sha256(t["sk"])}
-        for g in groups("ML-DSA-keyGen-FIPS204", "ML-DSA-65")
+        for g in groups("ML-DSA-keyGen-FIPS204", ps)
         for t in g["tests"]
     ]
     siggen = []
-    for g in groups("ML-DSA-sigGen-FIPS204", "ML-DSA-65"):
+    for g in groups("ML-DSA-sigGen-FIPS204", ps):
         iface = ml_dsa_interface(g)
         for t in g["tests"][:SIGGEN_PER_GROUP]:
             siggen.append({
@@ -70,7 +70,7 @@ def ml_dsa():
                 "signatureSha256": sha256(t["signature"]),
             })
     sigver = []
-    for g in groups("ML-DSA-sigVer-FIPS204", "ML-DSA-65"):
+    for g in groups("ML-DSA-sigVer-FIPS204", ps):
         iface = ml_dsa_interface(g)
         for t in first_per_reason(g["tests"]):
             sigver.append({
@@ -122,7 +122,11 @@ def slh_dsa():
     return {"keyGen": keygen, "sigGen": siggen, "sigVer": sigver}
 
 
-for name, data in (("ml-dsa-65.json", ml_dsa()), ("slh-dsa-sha2-192s.json", slh_dsa())):
+for name, data in (
+    ("ml-dsa-65.json", ml_dsa("ML-DSA-65")),
+    ("ml-dsa-87.json", ml_dsa("ML-DSA-87")),
+    ("slh-dsa-sha2-192s.json", slh_dsa()),
+):
     with open(os.path.join(OUT, name), "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, indent=1)
         f.write("\n")

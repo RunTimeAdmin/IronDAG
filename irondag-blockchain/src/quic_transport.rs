@@ -2,7 +2,7 @@
 //!
 //! Provides QUIC-based transport with TLS 1.3 for encrypted P2P connections.
 //! The TLS key exchange is the hybrid X25519MLKEM768 only (D5-3).
-//! Uses self-signed certificates; each node then proves its ML-DSA-65 identity over the session (D5-2).
+//! Uses self-signed certificates; each node then proves its ML-DSA-87 identity over the session (D5-2).
 //!
 //! Copyright (c) 2024-2026 IronDAG Project
 //! Licensed under the Business Source License 1.1
@@ -86,9 +86,10 @@ pub const STREAM_TYPE_AUTH: u8 = 0x04;
 /// the hybrid TLS key exchange and drops the separate ML-KEM stream. Version 4 is
 /// Fork 1: block headers commit cumulative work and fork choice counts the whole
 /// past, so a version 3 node would follow a different chain. Version 5 (D5-5)
-/// drops the per-message Ed25519 signatures on gossip and sync. Older nodes fail
+/// drops the per-message Ed25519 signatures on gossip and sync. Version 6 moves
+/// node identity keys and block header signatures to ML-DSA-87. Older nodes fail
 /// the TLS handshake instead of timing out.
-const ALPN: &[u8] = b"irondag/5";
+const ALPN: &[u8] = b"irondag/6";
 /// TLS exporter label of the secret each node signs to prove its identity.
 const AUTH_EXPORTER_LABEL: &[u8] = b"EXPORTER-irondag-p2p-auth-v1";
 /// Role bytes in the signed transcript, so one side's proof cannot be reflected back.
@@ -96,8 +97,8 @@ const ROLE_DIALER: u8 = 0x01;
 const ROLE_LISTENER: u8 = 0x02;
 /// Time allowed for the whole exchange after the TLS handshake.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
-/// An ML-DSA-65 proof is about 5.3 KB serialized.
-const MAX_AUTH_MESSAGE: usize = 8 * 1024;
+/// An ML-DSA-87 proof is about 7.3 KB serialized.
+const MAX_AUTH_MESSAGE: usize = 12 * 1024;
 /// Inbound connections that may be in the TLS handshake or authentication at once.
 const MAX_PENDING_INBOUND: usize = 64;
 
@@ -131,10 +132,10 @@ fn p2p_transport_limits() -> quinn::TransportConfig {
     transport
 }
 
-/// A node's identity on the P2P network: Keccak-256 of its ML-DSA-65 public key.
+/// A node's identity on the P2P network: Keccak-256 of its ML-DSA-87 public key.
 pub type NodeId = Hash;
 
-/// The node ID of an ML-DSA-65 public key.
+/// The node ID of an ML-DSA-87 public key.
 pub fn node_id(public_key: &[u8]) -> NodeId {
     keccak256(public_key)
 }
@@ -206,7 +207,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureCertVerifier {
         // - Rejecting based on signature verification would break the P2P model
         //   since self-signed certs aren't signed by a trusted CA
         //
-        // The security model is: "this peer proved its ML-DSA-65 node key on this
+        // The security model is: "this peer proved its ML-DSA-87 node key on this
         // connection", NOT "I trust this certificate's issuer" (CA model)
 
         Ok(rustls::client::danger::ServerCertVerified::assertion())
@@ -541,7 +542,7 @@ fn auth_transcript(connection: &quinn::Connection, role: u8) -> Result<Hash, Str
     Ok(keccak256(&bytes))
 }
 
-/// Send this node's proof: its ML-DSA-65 signature over `transcript`, key attached.
+/// Send this node's proof: its ML-DSA-87 signature over `transcript`, key attached.
 async fn send_proof(
     send: &mut quinn::SendStream,
     identity: &PqAccount,
@@ -569,10 +570,10 @@ async fn read_proof(recv: &mut quinn::RecvStream, transcript: &Hash) -> Result<N
     verify_proof(&proof, transcript)
 }
 
-/// Check a proof: ML-DSA-65 only, valid over `transcript`. Returns the signer's node ID.
+/// Check a proof: ML-DSA-87 only, valid over `transcript`. Returns the signer's node ID.
 fn verify_proof(proof: &PqSignature, transcript: &Hash) -> Result<NodeId, String> {
-    if proof.account_type != PqAccountType::Dilithium3 {
-        return Err("node keys must be ML-DSA-65".to_string());
+    if proof.account_type != PqAccountType::MlDsa87 {
+        return Err("node keys must be ML-DSA-87".to_string());
     }
     if !PqAccount::verify_signature(crate::pqc::SignaturePurpose::PeerAuth, transcript, proof) {
         return Err("signature does not verify for this connection".to_string());
@@ -779,8 +780,8 @@ mod tests {
     async fn test_nodes_prove_their_identity_to_each_other() {
         let (a, b) = (test_endpoint(), test_endpoint());
         let (id_a, id_b) = (
-            Arc::new(PqAccount::new_dilithium3()),
-            Arc::new(PqAccount::new_dilithium3()),
+            Arc::new(PqAccount::new_ml_dsa_87()),
+            Arc::new(PqAccount::new_ml_dsa_87()),
         );
         let mut accepted = spawn_acceptor(b.clone(), id_b.clone());
 
@@ -806,7 +807,7 @@ mod tests {
         let elsewhere = auth_transcript(&other, ROLE_DIALER).unwrap();
         assert_ne!(dialer, elsewhere);
 
-        let identity = PqAccount::new_dilithium3();
+        let identity = PqAccount::new_ml_dsa_87();
         let proof = identity
             .sign(crate::pqc::SignaturePurpose::PeerAuth, &dialer)
             .unwrap();
@@ -863,22 +864,32 @@ mod tests {
         assert_eq!(groups, vec![rustls::NamedGroup::X25519MLKEM768]);
     }
 
+    /// Valid proofs from any other scheme, ML-DSA-65 included, are refused by name.
     #[test]
-    fn test_node_key_must_be_ml_dsa() {
+    fn test_node_key_must_be_ml_dsa_87() {
         let transcript = keccak256(b"transcript");
-        let slh = PqAccount::new_sphincsplus().expect("SLH-DSA keygen");
-        let proof = slh
+        for other in [
+            PqAccount::new_sphincsplus().expect("SLH-DSA keygen"),
+            PqAccount::new_dilithium3(),
+        ] {
+            let proof = other
+                .sign(crate::pqc::SignaturePurpose::PeerAuth, &transcript)
+                .unwrap();
+            assert!(PqAccount::verify_signature(
+                crate::pqc::SignaturePurpose::PeerAuth,
+                &transcript,
+                &proof
+            ));
+            assert_eq!(
+                verify_proof(&proof, &transcript),
+                Err("node keys must be ML-DSA-87".to_string())
+            );
+        }
+        // A real ML-DSA-87 proof fits the auth message limit.
+        let proof = PqAccount::new_ml_dsa_87()
             .sign(crate::pqc::SignaturePurpose::PeerAuth, &transcript)
             .unwrap();
-        assert!(PqAccount::verify_signature(
-            crate::pqc::SignaturePurpose::PeerAuth,
-            &transcript,
-            &proof
-        ));
-        assert_eq!(
-            verify_proof(&proof, &transcript),
-            Err("node keys must be ML-DSA-65".to_string())
-        );
+        assert!(bincode::serialize(&proof).unwrap().len() <= MAX_AUTH_MESSAGE);
     }
 
     /// A peer that opens another stream instead of authenticating is closed and never
@@ -886,7 +897,7 @@ mod tests {
     #[tokio::test]
     async fn test_connection_without_auth_is_closed() {
         let (a, b) = (test_endpoint(), test_endpoint());
-        let mut accepted = spawn_acceptor(b.clone(), Arc::new(PqAccount::new_dilithium3()));
+        let mut accepted = spawn_acceptor(b.clone(), Arc::new(PqAccount::new_ml_dsa_87()));
 
         let connection = a
             .connect_with(
