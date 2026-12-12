@@ -1,7 +1,5 @@
 //! Node implementation
 
-pub mod pool;
-
 use crate::blockchain::Blockchain;
 use crate::mining::MiningManager;
 use crate::network::NetworkManager;
@@ -357,13 +355,6 @@ impl Node {
             }
         }
 
-        // Wire Parallel EVM executor — enables dependency-graph batching and the
-        // irondag_setParallelEvm / irondag_getParallelEvmStatus RPC endpoints.
-        let parallel_evm_executor = Arc::new(tokio::sync::RwLock::new(
-            crate::evm::parallel::ParallelEvmExecutor::new(),
-        ));
-        blockchain.parallel_evm_executor = Some(parallel_evm_executor.clone());
-
         let blockchain_arc = Arc::new(RwLock::new(blockchain));
 
         // Create mining manager (with sharding if enabled)
@@ -482,14 +473,6 @@ impl Node {
         ));
         info!("Forensic analyzer initialized");
 
-        // Create light client for stateless mode
-        let light_client = Arc::new(tokio::sync::RwLock::new(
-            crate::light_client::LightClient::new(),
-        ));
-        if config.enable_verkle {
-            info!("Light client initialized (will sync on first block)");
-        }
-
         // Create RPC server (with sharding if enabled)
         // Use without_auth variants when rpc_no_auth is enabled (dev only)
         let mut rpc_server: RpcServer = if config.rpc_no_auth {
@@ -536,9 +519,6 @@ impl Node {
         // Set forensic analyzer in RPC server
         rpc_server.set_forensic_analyzer(forensic_analyzer.clone());
 
-        // Set light client in RPC server
-        rpc_server.set_light_client(light_client.clone());
-
         // Set network manager in RPC server for peer count
         rpc_server.set_network_manager(network_manager.clone());
 
@@ -567,9 +547,6 @@ impl Node {
             "RPC rate limiter configured: {} requests/min per IP, burst size {}",
             config.rpc_rate_limit, config.rpc_burst_size
         );
-
-        rpc_server.with_parallel_evm_executor(parallel_evm_executor.clone());
-        info!("Parallel EVM executor wired (dependency-graph batching enabled)");
 
         let rpc_server = Arc::new(rpc_server);
 
