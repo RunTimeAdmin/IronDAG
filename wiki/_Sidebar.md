@@ -21,10 +21,8 @@
 - [Storage](Module-Reference#storage---persistent-storage)
 
 ### Advanced
-- [Account Abstraction](Module-Reference#account_abstraction---smart-contract-wallets)
 - [Privacy Layer](Module-Reference#privacy---zk-snark-privacy-layer)
 - [Post-Quantum Crypto](Module-Reference#pqc---post-quantum-cryptography)
-- [Oracles](Module-Reference#oracles---built-in-oracle-network)
 - [Security](Module-Reference#security---security)
 
 ### Links

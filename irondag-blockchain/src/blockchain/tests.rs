@@ -770,11 +770,16 @@ mod tests {
             hash
         };
 
-        // k + 1 parallel blocks on genesis, each paying one fee from its own sender.
-        // They are merged in two steps (10, then the rest on top), so the first
-        // merging block is in the anticone of the rest too: the last of them sees
-        // k + 1 blues and is the one red.
-        let count = KCLUSTER_K + 1;
+        // Parallel blocks on genesis, each paying one fee from its own sender, merged
+        // by a chain of `merges` blocks of at most 10 parents: the first takes 10,
+        // each later one the previous merge and up to 9 more. Every merge but the
+        // last is in the anticone of the blocks merged after it, so with
+        // k + 3 - merges parallel blocks the last of them sees k + 1 blues and is
+        // the one red.
+        let merges = (1usize..)
+            .find(|&m| 10 + 9 * (m - 1) >= KCLUSTER_K + 3 - m)
+            .unwrap();
+        let count = KCLUSTER_K + 3 - merges;
         let mut parallel = Vec::new();
         for i in 0..count as u8 {
             let secret = [i + 1; 32];
@@ -785,11 +790,14 @@ mod tests {
             let tx = signed_transaction(&secret, [9u8; 20], 100, fee, 0);
             parallel.push(add(&mut chain, vec![genesis.hash], 1, t0 + 10, i, vec![tx]));
         }
-        // At most 10 parents per block: merge 10, then the rest on top.
-        let m1 = add(&mut chain, parallel[..10].to_vec(), 2, t0 + 20, 50, vec![]);
-        let mut parents = vec![m1];
-        parents.extend(&parallel[10..]);
-        let m2 = add(&mut chain, parents, 3, t0 + 30, 51, vec![]);
+        let mut tip = add(&mut chain, parallel[..10].to_vec(), 2, t0 + 20, 50, vec![]);
+        assert_eq!(parallel[10..].chunks(9).count(), merges - 1);
+        for (j, group) in parallel[10..].chunks(9).enumerate() {
+            let mut parents = vec![tip];
+            parents.extend(group);
+            let n = 3 + j as u64;
+            tip = add(&mut chain, parents, n, t0 + 10 * n, 51 + j as u8, vec![]);
+        }
 
         let red: Vec<Hash> = parallel
             .iter()
@@ -813,22 +821,26 @@ mod tests {
         assert_eq!(chain.get_total_fees_burned(), burn * count as u128 + share);
         // The red block's own work is not in the merging block's work.
         let with_red = chain
-            .expected_cumulative_work(&[m2], StreamType::StreamA, 4)
+            .expected_cumulative_work(&[tip], StreamType::StreamA, 4)
             .unwrap();
-        let all = (count as u128 + 4) * 4;
+        // Genesis, the parallel blocks, the merges and the new block, 4 each.
+        let all = (count + merges + 2) as u128 * 4;
         assert_eq!(with_red, all - 4, "one red block's work is left out");
     }
 
     /// Emission hole (docs/D3C_FORK_CHOICE_REVIEW.md, section 2), closed by the
     /// merge depth bound (D3c). A private branch forked from genesis cannot be merged
     /// once the honest chain is more than `MERGE_DEPTH` ahead, so it pays nothing. A
-    /// branch forked within the depth still merges. From Fork 3 a branch forked 20
-    /// blocks back is red (20 honest blocks in its anticone, more than k), so it
+    /// branch forked within the depth still merges. From Fork 3 a branch forked more
+    /// than k blocks back is red (more than k honest blocks in its anticone), so it
     /// merges but its blocks pay nothing either.
     #[test]
     fn test_old_private_branch_cannot_be_merged() {
         use crate::blockchain::MERGE_DEPTH;
+        use crate::consensus::kcluster::KCLUSTER_K;
         use crate::types::Hash;
+        // How far back the late branch forks: more than k honest blocks.
+        let behind = KCLUSTER_K as u64 + 4;
         fn peer_block(
             chain: &mut Blockchain,
             parents: Vec<Hash>,
@@ -852,9 +864,9 @@ mod tests {
         let mut chain = Blockchain::new();
         let genesis = local_block(&mut chain, vec![], 0, StreamType::StreamA, t0);
 
-        // Honest chain: MERGE_DEPTH + 20 blocks at the 10 s target (local, unsealed).
+        // Honest chain: MERGE_DEPTH + behind blocks at the 10 s target (local, unsealed).
         let mut honest_chain = vec![genesis];
-        for n in 1..=MERGE_DEPTH + 20 {
+        for n in 1..=MERGE_DEPTH + behind {
             let parent = *honest_chain.last().unwrap();
             honest_chain.push(local_block(
                 &mut chain,
@@ -874,7 +886,7 @@ mod tests {
         }
 
         // One block naming the honest tip and the private tip is refused.
-        let merge_number = MERGE_DEPTH + 21;
+        let merge_number = MERGE_DEPTH + behind + 1;
         let merge_time = t0 + 10 * merge_number;
         match peer_block(
             &mut chain,
@@ -893,7 +905,7 @@ mod tests {
         }
         assert_eq!(chain.get_balance(attacker), 0);
 
-        // A branch forked 20 blocks back, within the depth, still merges.
+        // A branch forked `behind` blocks back, within the depth, still merges.
         let fork = MERGE_DEPTH as usize;
         let mut late_tip = honest_chain[fork];
         for i in 1..=3 {
@@ -916,8 +928,8 @@ mod tests {
             honest,
         )
         .unwrap();
-        // Merged, but red: each late block has the 20 honest blocks after the fork
-        // in its anticone, more than k = 16, so it mints nothing.
+        // Merged, but red: each late block has the `behind` honest blocks after the
+        // fork in its anticone, more than k, so it mints nothing.
         assert_eq!(chain.ranked_tips(1), vec![merge]);
         assert!(!chain.is_blue_block(&late_tip));
         assert_eq!(chain.get_balance(late), 0);
@@ -3898,50 +3910,6 @@ mod tests {
                     miner_node.get_block_undo(&block.hash)
                 );
             }
-        }
-
-        /// A recurring payment registered on a node is not executed by blocks: the
-        /// schedule is node-local, so executing it would make nodes disagree.
-        #[test]
-        fn test_recurring_payments_are_not_executed_in_blocks() {
-            let genesis = genesis_block();
-            let mut chain = test_chain(None, &genesis);
-            let (bob, carol) = (address_of(&BOB), address_of(&CAROL));
-            chain.set_balance(bob, 1_000).unwrap();
-            // Bob pays Carol 50 every hour, due from the first block on.
-            let recurring = chain
-                .recurring_manager
-                .as_ref()
-                .unwrap()
-                .try_write()
-                .unwrap()
-                .create_recurring(
-                    bob,
-                    carol,
-                    50,
-                    crate::recurring::Schedule::Custom {
-                        interval_seconds: 3600,
-                    },
-                    1,
-                    None,
-                    None,
-                    1,
-                );
-
-            block_on(chain.add_block_unchecked(block_on_top(genesis.hash, 1, vec![]))).unwrap();
-
-            assert_eq!(chain.get_balance(bob), 1_000);
-            assert_eq!(chain.get_nonce(bob), 0);
-            assert_eq!(chain.get_balance(carol), 0);
-            let manager = chain
-                .recurring_manager
-                .as_ref()
-                .unwrap()
-                .try_read()
-                .unwrap();
-            let schedule = manager.get(&recurring.recurring_tx_id).unwrap();
-            assert_eq!(schedule.execution_count, 0);
-            assert_eq!(schedule.failure_count, 0);
         }
 
         /// A sponsored transfer of 100 from `secret`, fee paid by `sponsor`. Not

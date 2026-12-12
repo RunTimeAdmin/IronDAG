@@ -18,7 +18,7 @@
 
 ---
 
-IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum transaction signatures. It orders its BlockDAG with GHOSTDAG's k-cluster rule (k = 16; late parallel blocks are red, keep their transactions and mint nothing), mines it with BraidCore, two proof-of-work streams side by side, and runs a Shanghai-rules EVM with precompiles 0x01 to 0x09.
+IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum transaction signatures. It orders its BlockDAG with GHOSTDAG's k-cluster rule (k = 24 from era 4; late parallel blocks are red, keep their transactions and mint nothing), mines it with BraidCore, two proof-of-work streams side by side, and runs a Shanghai-rules EVM with precompiles 0x01 to 0x09.
 
 > **Testnet only.** There is no mainnet and no $IDAG to buy, and testnet coins have no value. This is alpha software and has not had an external security audit.
 
@@ -27,7 +27,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 | | |
 |---|---|
 | **Chain ID** | 11569 (era 4; the testnet runs era 3, 11568, until its restart) |
-| **Consensus** | GHOSTDAG k-cluster colouring (Fork 3, k = 16): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
+| **Consensus** | GHOSTDAG k-cluster colouring (Fork 3; k = 24 from era 4, 16 on the era-3 testnet): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard; testnet only, see below) |
 | **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
@@ -40,7 +40,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 
 The testnet has run since 6 December 2026 as two always-on nodes. Watch it on the [block explorer](https://explorer.irondag.io).
 
-- Since 9 December 2026 it runs era 3 (Fork 3, chain ID 11568): the GHOSTDAG k-cluster rule with k = 16, so blocks mined too far in parallel are red and mint nothing, and every header commits to its blue work (see [Fork choice](#fork-choice)). k = 16 is provisional until a 24-hour 3-node run on Argon2d timing confirms it; if it changes, it changes at a planned genesis restart.
+- Since 9 December 2026 it runs era 3 (Fork 3, chain ID 11568): the GHOSTDAG k-cluster rule with k = 16, so blocks mined too far in parallel are red and mint nothing, and every header commits to its blue work (see [Fork choice](#fork-choice)). Era 4 raises k to 24 after the 24-hour 3-node run (`docs/fork2-shadow/2026-12-11-testnet14.md`).
 - It restarts from genesis at each consensus fork, so blocks and balances do not carry over. Each restart starts a new network era with its own chain ID and genesis hash: transactions, data directories and nodes of an older era are refused. Era 4 is chain ID 11569, era 3 (Fork 3) is 11568, and eras 1 and 2 were 11567.
 - **What runs where.** The testnet runs era 3: main 4cf8dca plus the ban deadlock fix (#164), image `testnet14-ban`. `main` is already era 4 (chain ID 11569): Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. A node built from `main` can't join the testnet until the era-4 genesis restart.
 - There is no faucet. The node refuses faucet requests, and there is no public way to get testnet coins yet.
@@ -54,7 +54,7 @@ The deployment files (nginx site and node compose files) are in [deploy/public-t
 
 ### BraidCore mining
 
-Two independent proof-of-work streams reference each other's blocks as parents, and GhostDAG-style ordering puts them into one history. From Fork 3 the k-cluster rule colours a block red when more than k = 16 blue blocks were mined in parallel with it. A red block's transactions still apply, but it earns no reward and adds no work, so mining in parallel on purpose does not pay.
+Two independent proof-of-work streams reference each other's blocks as parents, and GhostDAG-style ordering puts them into one history. From Fork 3 the k-cluster rule colours a block red when more than k blue blocks were mined in parallel with it (k = 16 in era 3, 24 from era 4). A red block's transactions still apply, but it earns no reward and adds no work, so mining in parallel on purpose does not pay.
 
 | Stream | Algorithm | Target block time | Reward |
 |--------|-----------|-------------------|--------|
@@ -90,8 +90,7 @@ The [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md) lists what is
 
 ### Other features
 
-- **EVM:** deploy and call Solidity contracts, with multi-threaded execution, conflict detection and automatic retry. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE and COINBASE return the block header's base fee and coinbase. BLOCKHASH(n) returns the hash of the block numbered n on the executing block's selected-parent chain, for the 256 numbers below its own. A block's number is its highest parent's plus one, so numbers can skip along that chain: a number with no block on it returns 0, as does any number outside the window. PREVRANDAO is keccak256("IronDAG-prevrandao" || selected parent hash). It is known before the block is mined and a miner can steer it by choosing parents, so contracts must not use it as randomness.
-- **Native account abstraction (not ERC-4337):** smart contract wallets with multisig, social recovery and batched transactions. Gas sponsorship is disabled pending a consensus-level redesign.
+- **EVM:** deploy and call Solidity contracts. Transactions in a block run one after another; their signatures are checked in parallel. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets can read state but cannot send. Precompiles 0x01 to 0x09 (ecrecover, sha256, ripemd160, identity, modexp, bn256 add/mul/pairing, blake2f) follow Ethereum's Shanghai rules and gas costs. 0x0a (KZG point evaluation) is Cancun and is not registered, so a call to it acts like a call to an empty account. BASEFEE and COINBASE return the block header's base fee and coinbase. BLOCKHASH(n) returns the hash of the block numbered n on the executing block's selected-parent chain, for the 256 numbers below its own. A block's number is its highest parent's plus one, so numbers can skip along that chain: a number with no block on it returns 0, as does any number outside the window. PREVRANDAO is keccak256("IronDAG-prevrandao" || selected parent hash). It is known before the block is mined and a miner can steer it by choosing parents, so contracts must not use it as randomness.
 - **Gossip:** seen-set deduplication, random fanout relay, compact blocks, latency-aware routing.
 - **Desktop wallet:** Tauri app for Windows, macOS and Linux that signs with ML-DSA-65 (default), SLH-DSA or SQIsign level III (experimental, testnet only).
 - **Fees:** the base-fee part of each fee is burned; of the rest, half is burned and half goes to the block's coinbase.
@@ -195,13 +194,12 @@ Run `irondagd --help` for the full reference.
 | Stream A mining (Blake3) | ✅ 10 s target |
 | Stream B mining (Argon2d) | ✅ 5 s target; memory-hard, not ASIC-proof (D7) |
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
-| Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (k = 16, red blocks mint nothing), live on the testnet since 9 December 2026. k is provisional until the 24-hour 3-node run |
+| Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (red blocks mint nothing), live on the testnet since 9 December 2026 with k = 16. Era 4 sets k = 24 from the 24-hour 3-node run |
 | EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
 | P2P (QUIC, TLS 1.3 + X25519MLKEM768) | ⚠️ Hybrid key exchange (D5-3) and ML-DSA-65 peer authentication (D5-2), no Ed25519 left on the wire (D5-5), and peers can be pinned to their node ID (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet, sponsor-policy registration and server-side key generation disabled |
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
-| Account abstraction (native) | ✅ Wallets, multisig, social recovery, batches; gas sponsorship disabled |
 | Verkle state proofs | ⚠️ Experimental, off by default; KZG on BN254 is not quantum resistant |
 | Privacy layer | ⚠️ Feature-flagged; Groth16 on BN254 is not quantum resistant |
 | Horizontal sharding | ⚠️ Implemented, off by default |

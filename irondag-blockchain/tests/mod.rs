@@ -11,4 +11,3 @@ mod rpc_auth_rate_limit;
 mod sharding_e2e;
 mod sharding_integration;
 mod storage_blockchain;
-mod transaction_pool;

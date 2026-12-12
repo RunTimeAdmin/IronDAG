@@ -216,6 +216,16 @@ Fork 1 is complete: the live 3-node rerun is recorded in section 1 ("After Fork 
     - **Check-depth bound D = 200** (`MERGE_DEPTH`). The rule in D3C_FORK2_BUILD.md section 4 gives max(2 x 26, 200) = 200. The deepest check ever measured, 26, came from the 12-07 freeze and the testnet8 restart; p99 is 6.
     - **Re-check triggers:** a third node on a slower or distant link (the 24-hour 3-node run is still open), more than about 5 miners, GPU or ASIC miners on either stream, a change to the 4-parent limit, or a measured p99 above 8. Rerun the tool on a stopped copy and compare with `docs/fork2-shadow/`.
     - Rerun: `cargo run --release --example ghostdag_shadow -- <copy of a stopped node's data dir>`. Copy the sled files only (`conf`, `db`, `blobs`, `snap.*`), not the node keys.
+  - **Third reading (2026-12-11, 3 nodes, 24 hours, measured, roadmap brief 8).** Run on a copy of the desktop node's sled data after the 24-hour run (2026-12-10 22:38 to 2026-12-11 22:38 UTC) on the era-3 testnet (testnet14, k = 16 live), built from the code it ran. Full output and event table: `docs/fork2-shadow/2026-12-11-testnet14.md`.
+    - This run shows honest parallelism only: three honest nodes, two public and one desktop node capped at half a CPU core. It is not a test of deliberate parallel mining or block withholding.
+    - Data: 46,579 blocks (A 15,350, B 31,229) over 64.5 h, all of era 3. The best tip's past merges 12,827 blocks.
+    - k needed: p50 1, p90 3, p99 6, p99.9 37, max 63. Check depth: p50 1, p90 3, p99 5, p99.9 35, max 49.
+    - Outside the windows when the desktop node was starved (its own log has gaps of 25 to 74 s from 03:49 to 04:55 and from 12:43 to 12:48 UTC), the highest k any merged block needed is 12. Inside them it reached 63 (depth 49) and 24.
+    - Red blocks in the best tip's past by k: 8 gives 46 (0.099%), 16 gives 24 (0.052%), 24 gives 19 (0.041%), 32 gives 19.
+  - **Decision (2026-12-11): k = 24 and D = 200, from era 4.**
+    - k = 24 keeps the rule behind k = 16: twice the steady-state maximum, now 12 with a third, slower node. At k = 16 the margin over that maximum would be 1.3 times, too little to cover the withholding effect in D3C_FORK2_BUILD.md section 4. It turns 5 fewer blocks red than k = 16 on this data.
+    - D stays 200: the rule in D3C_FORK2_BUILD.md section 4 gives max(2 x 49, 200) = 200.
+    - The re-check triggers above stand. The 3-node trigger is now met; the others (more than about 5 miners, GPU or ASIC miners, a change to the parent limit, a measured p99 above 8) are not.
 - **Cost:** the classification walk must stay bounded per block. It is not yet shown that the merge-depth floor bounds the anticone check, since a blue block a little below the floor can still sit in a candidate's anticone (open question 5). Until that is proven, use a reachability index or refuse the block. A walk cap that silently skips blocks would change the rule.
 - **Tests to add:**
   - k + 1 parallel blocks stay blue, since each has only k in its anticone;

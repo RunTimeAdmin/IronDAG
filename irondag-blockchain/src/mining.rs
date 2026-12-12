@@ -644,8 +644,6 @@ pub struct MiningManager {
     last_update_time: AtomicU64,   // Unix millis - atomic timestamp for ordering (PER-003)
     metrics: Option<crate::metrics::MetricsHandle>, // Optional metrics
     block_sender: mpsc::UnboundedSender<BlockSubmission>, // Channel sender for block submissions
-    node_registry: Option<Arc<tokio::sync::RwLock<crate::governance::NodeRegistry>>>, // Optional node registry for participation tracking
-    node_identity: Option<crate::governance::NodeIdentity>, // Node identity for participation tracking
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>, // Network manager for block broadcasting (set after construction)
     /// MiningBackend is shared across mining threads via Arc.
     /// Implementations must be Send + Sync. The trait is read-only
@@ -702,9 +700,6 @@ impl MiningManager {
         let fairness_analyzer_processor =
             Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
         let metrics_processor = None::<crate::metrics::MetricsHandle>;
-        let node_registry_processor =
-            None::<Arc<tokio::sync::RwLock<crate::governance::NodeRegistry>>>;
-        let node_identity_processor = None::<crate::governance::NodeIdentity>;
         let tx_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
         let tx_pool_size = Arc::new(AtomicUsize::new(0));
 
@@ -759,8 +754,6 @@ impl MiningManager {
                 blockchain_processor,
                 fairness_analyzer_processor,
                 metrics_processor,
-                node_registry_processor,
-                node_identity_processor,
                 network_processor,
                 parent_coordinator_processor,
                 None, // No shard manager
@@ -805,8 +798,6 @@ impl MiningManager {
             ),
             metrics: None,
             block_sender,
-            node_registry: None,
-            node_identity: None,
             network, // Use the SAME Arc that was passed to spawned task
             mining_backend: Arc::new(pow::CpuBackend::new()), // Default to CPU backend
             prune_interval_secs: 60, // Default: prune every 60 seconds
@@ -832,7 +823,7 @@ impl MiningManager {
         }
     }
 
-    // TODO: QUA-003 — Extract shared initialization logic from new(), with_node_registry(), with_sharding()
+    // TODO: QUA-003 — Extract shared initialization logic from new() and with_sharding()
 
     /// Set the Dilithium3 keypair for post-quantum block header signing
     /// When set, all blocks mined by this node will include a Dilithium3 signature
@@ -843,150 +834,6 @@ impl MiningManager {
     /// Generate and set a new Dilithium3 keypair for block signing
     pub fn generate_dilithium_keypair(&mut self) {
         self.dilithium_keypair = Some(crate::pqc::PqAccount::new_dilithium3());
-    }
-
-    /// Create mining manager with node registry for participation tracking
-    pub fn with_node_registry(
-        blockchain: Arc<RwLock<Blockchain>>,
-        miner_address: Address,
-        node_registry: Arc<tokio::sync::RwLock<crate::governance::NodeRegistry>>,
-        node_identity: crate::governance::NodeIdentity,
-    ) -> Self {
-        // Create channel for block submissions
-        let (block_sender, block_receiver) = mpsc::unbounded_channel();
-
-        // Start block processor task
-        let blockchain_processor = blockchain.clone();
-        let fairness_analyzer_processor =
-            Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
-        let metrics_processor = None::<crate::metrics::MetricsHandle>;
-        let node_registry_processor = Some(node_registry.clone());
-        let node_identity_processor = Some(node_identity.clone());
-        let tx_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let tx_pool_size = Arc::new(AtomicUsize::new(0));
-
-        // Initialize per-stream transaction pools (Task 50)
-        // QUA-004: Changed from SegQueue to RwLock<Vec> for non-destructive iteration
-        let stream_a_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let stream_b_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let stream_c_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let stream_a_pool_size = Arc::new(AtomicUsize::new(0));
-        let stream_b_pool_size = Arc::new(AtomicUsize::new(0));
-        let stream_c_pool_size = Arc::new(AtomicUsize::new(0));
-        let tx_distribution_counter = Arc::new(AtomicU64::new(0));
-
-        // SEC-015: Initialize in-flight transaction set for inter-stream deduplication
-        let in_flight_txs = Arc::new(RwLock::new(HashSet::<Hash>::new()));
-
-        // QUA-003: Initialize pool membership set for pool-level deduplication
-        let pool_tx_hashes = Arc::new(RwLock::new(HashSet::<Hash>::new()));
-
-        // QUA-009: Initialize future-nonce transaction queue
-        let future_txs = Arc::new(RwLock::new(HashMap::<
-            Address,
-            BTreeMap<u64, PooledTransaction>,
-        >::new()));
-
-        let parent_coordinator = Arc::new(ParentHashCoordinator::new());
-        let parent_coordinator_processor = parent_coordinator.clone();
-
-        // Create network Arc (initially None, set later via set_network())
-        let network = Arc::new(RwLock::new(None));
-        let network_processor = network.clone();
-
-        // SEC-015: Clone in_flight_txs for process_blocks
-        let in_flight_txs_processor = in_flight_txs.clone();
-
-        // QUA-003: Clone pool_tx_hashes for process_blocks
-        let pool_tx_hashes_processor = pool_tx_hashes.clone();
-
-        // QUA-009: Clone future_txs for process_blocks
-        let future_txs_processor = future_txs.clone();
-
-        // Stream pools for process_blocks: where returned and promoted transactions go
-        let stream_pools_processor = StreamPools {
-            a: (stream_a_pool.clone(), stream_a_pool_size.clone()),
-            b: (stream_b_pool.clone(), stream_b_pool_size.clone()),
-            c: (stream_c_pool.clone(), stream_c_pool_size.clone()),
-        };
-
-        tokio::spawn(async move {
-            process_blocks(
-                block_receiver,
-                blockchain_processor,
-                fairness_analyzer_processor,
-                metrics_processor,
-                node_registry_processor,
-                node_identity_processor,
-                network_processor,
-                parent_coordinator_processor,
-                None, // No shard manager
-                in_flight_txs_processor,
-                pool_tx_hashes_processor,
-                future_txs_processor,
-                stream_pools_processor,
-            )
-            .await;
-        });
-
-        Self {
-            blockchain,
-            tx_pool,
-            tx_pool_size,
-            stream_a_pool,
-            stream_b_pool,
-            stream_c_pool,
-            stream_a_pool_size,
-            stream_b_pool_size,
-            stream_c_pool_size,
-            tx_distribution_counter,
-            single_stream_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            mining_streams: Arc::new(std::sync::atomic::AtomicU8::new(0b11)),
-            parent_coordinator,
-            miner_address,
-            is_mining: Arc::new(RwLock::new(false)),
-            mining_generation: Arc::new(AtomicU64::new(0)),
-            mining_tasks: Arc::new(AtomicUsize::new(0)),
-            shard_manager: None,
-            local_shard_id: None, // No sharding
-            fairness_analyzer: Arc::new(
-                tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()),
-            ),
-            ordering_policy: Arc::new(RwLock::new(ordering::OrderingPolicy::default())),
-            ordering_context: Arc::new(RwLock::new(ordering::OrderingContext::new())),
-            last_update_time: AtomicU64::new(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-            ),
-            metrics: None,
-            block_sender,
-            node_registry: Some(node_registry),
-            node_identity: Some(node_identity),
-            network,
-            mining_backend: Arc::new(pow::CpuBackend::new()), // Default to CPU backend
-            prune_interval_secs: 60,                          // Default: prune every 60 seconds
-            keep_red_blocks: false,                           // Default: prune red blocks
-            prune_batch_size: 200,                            // Default: 200 blocks per batch
-            ghostdag: None, // GhostDAG set via set_ghostdag() after construction
-            #[cfg(feature = "privacy")]
-            zk_proving_key: None,
-            // BPR-004: Initialize shutdown token
-            shutdown_token: Arc::new(AtomicBool::new(false)),
-            // SYNC-001: Initialize syncing flag (not syncing by default)
-            syncing: Arc::new(SyncPause::default()),
-            // SEC-015: Initialize in-flight transaction set
-            in_flight_txs,
-            // QUA-003: Initialize pool membership set
-            pool_tx_hashes,
-            // QUA-009: Initialize future-nonce transaction queue
-            future_txs,
-            // Dilithium3 keypair for PQ block signing
-            // ML-DSA-65 key for block signing. Always present: consensus rejects
-            // unsigned blocks.
-            dilithium_keypair: Some(crate::pqc::PqAccount::new_dilithium3()),
-        }
     }
 
     /// Create mining manager with sharding
@@ -1004,9 +851,6 @@ impl MiningManager {
         let fairness_analyzer_processor =
             Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
         let metrics_processor = None::<crate::metrics::MetricsHandle>;
-        let node_registry_processor =
-            None::<Arc<tokio::sync::RwLock<crate::governance::NodeRegistry>>>;
-        let node_identity_processor = None::<crate::governance::NodeIdentity>;
         let tx_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
         let tx_pool_size = Arc::new(AtomicUsize::new(0));
 
@@ -1062,8 +906,6 @@ impl MiningManager {
                 blockchain_processor,
                 fairness_analyzer_processor,
                 metrics_processor,
-                node_registry_processor,
-                node_identity_processor,
                 network_processor,
                 parent_coordinator_processor,
                 shard_manager_processor,
@@ -1108,8 +950,6 @@ impl MiningManager {
             ),
             metrics: None,
             block_sender,
-            node_registry: None,
-            node_identity: None,
             network, // Use the SAME Arc that was passed to spawned task
             mining_backend: Arc::new(pow::CpuBackend::new()), // Default to CPU backend
             prune_interval_secs: 60, // Default: prune every 60 seconds
@@ -1185,7 +1025,6 @@ impl MiningManager {
 
     /// Clone for mining (internal use)
     /// Clone mining manager for parallel stream mining
-    /// Note: node_registry and node_identity are shared across all streams
     fn clone_for_mining(&self) -> Self {
         Self {
             blockchain: self.blockchain.clone(),
@@ -1213,9 +1052,7 @@ impl MiningManager {
             last_update_time: AtomicU64::new(self.last_update_time.load(Ordering::Relaxed)),
             metrics: self.metrics.clone(),
             block_sender: self.block_sender.clone(), // Clone sender (receiver is shared)
-            node_registry: self.node_registry.clone(),
-            node_identity: self.node_identity.clone(),
-            network: self.network.clone(), // Clone network reference
+            network: self.network.clone(),           // Clone network reference
             mining_backend: self.mining_backend.clone(), // Clone the mining backend
             prune_interval_secs: self.prune_interval_secs,
             keep_red_blocks: self.keep_red_blocks,
@@ -3041,8 +2878,6 @@ async fn process_blocks(
     blockchain: Arc<RwLock<Blockchain>>,
     fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>,
     metrics: Option<crate::metrics::MetricsHandle>,
-    node_registry: Option<Arc<tokio::sync::RwLock<crate::governance::NodeRegistry>>>,
-    node_identity: Option<crate::governance::NodeIdentity>,
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>,
     _parent_coordinator: Arc<ParentHashCoordinator>,
     shard_manager: Option<Arc<ShardManager>>,
@@ -3392,16 +3227,6 @@ async fn process_blocks(
                     warn!("Failed to broadcast block: {}", e);
                 }
             }
-        }
-
-        // Record participation in node registry (CRITICAL for longevity tracking)
-        if let (Some(ref registry), Some(ref identity)) = (&node_registry, &node_identity) {
-            let participation = crate::governance::ParticipationType::BlockMined {
-                stream: stream_type,
-                block_hash: block.hash,
-            };
-            let mut registry = registry.write().await;
-            registry.record_participation(identity, participation);
         }
 
         // Analyze fairness (outside blockchain lock)
