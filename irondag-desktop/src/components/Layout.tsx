@@ -9,8 +9,6 @@ import { SendTransaction } from "./SendTransaction";
 import { TransactionHistory } from "./TransactionHistory";
 import { Explorer } from "./Explorer";
 import { Metrics } from "./Metrics";
-import { AccountAbstraction } from "./AccountAbstraction";
-import { AdvancedFeatures } from "./AdvancedFeatures";
 import { Settings } from "./Settings";
 import { useToast } from "../hooks/useToast";
 
@@ -21,11 +19,6 @@ const tabs: { id: TabType; label: string; color: string }[] = [
   { id: "history", label: "History", color: "#6366f1" },
   { id: "explorer", label: "Explorer", color: "#6366f1" },
   { id: "metrics", label: "Metrics", color: "#6366f1" },
-  { id: "account-abstraction", label: "Account Abstraction", color: "#8b5cf6" },
-  { id: "privacy", label: "Privacy", color: "#ec4899" },
-  { id: "oracles", label: "Oracles", color: "#06b6d4" },
-  { id: "recurring", label: "Recurring", color: "#10b981" },
-  { id: "stop-loss", label: "Stop-Loss", color: "#f59e0b" },
   { id: "settings", label: "Settings", color: "#64748b" },
 ];
 
@@ -203,13 +196,6 @@ export const Layout: React.FC = () => {
         return <Explorer setError={setError} />;
       case "metrics":
         return <Metrics setError={setError} />;
-      case "account-abstraction":
-        return <AccountAbstraction setError={setError} setConfirmDialog={setConfirmDialog} />;
-      case "privacy":
-      case "oracles":
-      case "recurring":
-      case "stop-loss":
-        return <AdvancedFeatures activeTab={activeTab} setError={setError} setConfirmDialog={setConfirmDialog} />;
       case "settings":
         return <Settings setError={setError} />;
       default:

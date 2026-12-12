@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { Contact, Account, Reputation, ReputationFactors } from "../types";
+import type { Contact, Account } from "../types";
 import type { ToastType } from "./common/Toast";
 
 interface WalletProps {
@@ -13,8 +13,6 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
   const [walletAddress, setWalletAddress] = useState<string>("");
   const [walletBalanceHex, setWalletBalanceHex] = useState<string | null>(null);
   const [walletNonceHex, setWalletNonceHex] = useState<string | null>(null);
-  const [reputation, setReputation] = useState<Reputation | null>(null);
-  const [reputationFactors, setReputationFactors] = useState<ReputationFactors | null>(null);
   const [loading, setLoading] = useState(false);
 
   // Address Book state
@@ -49,15 +47,6 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
       setWalletBalanceHex(balanceHex);
       setWalletNonceHex(nonceHex);
 
-      // Load reputation
-      try {
-        const rep = await invoke<Reputation>("get_reputation", { address: walletAddress });
-        const factors = await invoke<ReputationFactors>("get_reputation_factors", { address: walletAddress });
-        if (rep) setReputation(rep);
-        if (factors) setReputationFactors(factors);
-      } catch (e) {
-        // Reputation might not be available, ignore
-      }
     } catch (e: any) {
       setError(e?.toString?.() ?? "Failed to load wallet");
     } finally {
@@ -291,61 +280,6 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
           </div>
         )}
 
-        {/* Reputation Display */}
-        {walletAddress && reputation && (
-          <div
-            style={{
-              marginTop: "1.5rem",
-              padding: "1.25rem",
-              borderRadius: 12,
-              background: "rgba(16, 185, 129, 0.1)",
-              border: "1px solid rgba(16, 185, 129, 0.3)",
-              backdropFilter: "blur(8px)",
-            }}
-          >
-            <h3 style={{ fontSize: "1.1rem", marginBottom: "1rem", fontWeight: "600", color: "#f8fafc" }}>
-              ⭐ Reputation
-            </h3>
-            <div style={{ marginBottom: "0.75rem" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
-                <strong style={{ color: "#94a3b8", fontSize: "0.9rem" }}>Score</strong>
-                <span style={{
-                  color: reputation.score >= 80 ? "#10b981" : reputation.score >= 40 ? "#fbbf24" : "#ef4444",
-                  fontSize: "1.5rem",
-                  fontWeight: "700"
-                }}>
-                  {reputation.score}/100
-                </span>
-              </div>
-              <div style={{
-                color: reputation.level === "High" ? "#10b981" : reputation.level === "Medium" ? "#fbbf24" : "#ef4444",
-                fontSize: "0.95rem",
-                fontWeight: "600"
-              }}>
-                Level: {reputation.level}
-              </div>
-            </div>
-            {reputationFactors && (
-              <div style={{
-                marginTop: "1rem",
-                padding: "1rem",
-                background: "rgba(2, 6, 23, 0.6)",
-                borderRadius: 8,
-                fontSize: "0.85rem"
-              }}>
-                <div style={{ marginBottom: "0.5rem", color: "#94a3b8" }}>Factors:</div>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0.5rem" }}>
-                  <div>✅ Successful: {reputationFactors.successful_txs || 0}</div>
-                  <div>❌ Failed: {reputationFactors.failed_txs || 0}</div>
-                  <div>⛏️ Blocks: {reputationFactors.blocks_mined || 0}</div>
-                  <div>📅 Age: {reputationFactors.account_age_days || 0} days</div>
-                  <div>💰 Value: {((reputationFactors.total_value_transacted || 0) / 1e18).toFixed(2)} IDAG</div>
-                  <div>👥 Contacts: {reputationFactors.unique_contacts || 0}</div>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
       </section>
 
       {/* Address Book */}
