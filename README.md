@@ -27,7 +27,7 @@ IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum t
 | | |
 |---|---|
 | **Chain ID** | 11569 (era 4; the testnet runs era 3, 11568, until its restart) |
-| **Consensus** | GHOSTDAG k-cluster colouring (Fork 3, k = 16): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
+| **Consensus** | GHOSTDAG k-cluster colouring (Fork 3; k = 24 from era 4, 16 on the era-3 testnet): red blocks keep their transactions but mint nothing and add no work. BlockDAG with parallel block production; fork choice by blue work, committed in every header |
 | **Mining** | BraidCore: Stream A (Blake3) and Stream B (Argon2d, 64 MiB), both CPU |
 | **Signatures** | Post-quantum only: ML-DSA-65 (FIPS 204, default), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard; testnet only, see below) |
 | **P2P** | QUIC over TLS 1.3 with the hybrid X25519MLKEM768 key exchange; peers authenticated with ML-DSA-65 node keys |
