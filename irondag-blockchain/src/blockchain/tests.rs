@@ -3991,6 +3991,262 @@ mod tests {
                 );
             }
         }
+
+        /// The depth the slim tests use in place of `SLIM_DEPTH`.
+        const TEST_SLIM_DEPTH: u64 = 3;
+
+        /// `block` with a header signature of the ML-DSA-87 sizes. These tests add
+        /// blocks unchecked, so it need not verify, and the block hash leaves it out.
+        fn with_header_signature(mut block: Block) -> Block {
+            let kind = crate::pqc::PqAccountType::MlDsa87;
+            block.header.pq_signature = Some(crate::pqc::PqSignature::new(
+                kind,
+                vec![block.header.block_number as u8; kind.signature_size()],
+                vec![0xA5; kind.public_key_size()],
+            ));
+            block
+        }
+
+        /// Genesis, then blocks 1 to 8 in a line, each with a header signature.
+        /// Block 2 carries a transfer signed by `account`.
+        fn slim_test_blocks(account: &crate::pqc::PqAccount) -> Vec<Block> {
+            let mut blocks = vec![genesis_block()];
+            for number in 1..=8u64 {
+                let txs = if number == 2 {
+                    let tx = Transaction::new(account.address(), RECEIVER, 100, FEE, 0)
+                        .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                        .sign_pq(account)
+                        .expect("ML-DSA signing");
+                    vec![tx]
+                } else {
+                    vec![]
+                };
+                let parent = blocks.last().unwrap().hash;
+                let block = block_with_work(vec![parent], number, 1, txs);
+                blocks.push(with_header_signature(block));
+            }
+            blocks
+        }
+
+        /// A chain on sled in `dir` that slims blocks `TEST_SLIM_DEPTH` below its
+        /// highest, with `blocks` added and `funded` able to pay.
+        fn slim_test_chain(dir: &std::path::Path, blocks: &[Block], funded: Address) -> Blockchain {
+            let db = Arc::new(Database::open(dir.join("db")).unwrap());
+            let mut chain = Blockchain::with_storage_and_slim_depth(db, TEST_SLIM_DEPTH).unwrap();
+            chain.set_balance(funded, 10 * FEE).unwrap();
+            for block in blocks {
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
+            }
+            chain
+        }
+
+        fn block_bytes(block: &Block) -> Vec<u8> {
+            bincode::serialize(block).unwrap()
+        }
+
+        /// For each of `blocks`, whether the chain's in-memory copy is slim. Also
+        /// checks that the chain's own record of it agrees.
+        fn slim_in_memory(chain: &Blockchain, blocks: &[Block]) -> Vec<bool> {
+            let data = chain.blocks_read();
+            for (held, &slim) in data.blocks.iter().zip(&data.slim) {
+                assert_eq!(held.is_slim(), slim, "block {}", held.header.block_number);
+            }
+            assert_eq!(data.slim.len(), data.blocks.len());
+            blocks
+                .iter()
+                .map(|block| data.blocks[data.block_by_hash[&block.hash]].is_slim())
+                .collect()
+        }
+
+        /// Every reader that returns blocks gives the blocks of the line `blocks`
+        /// (genesis first) byte for byte as they were added, slim in memory or not.
+        fn assert_served_in_full(chain: &Blockchain, blocks: &[Block]) {
+            let want: Vec<Vec<u8>> = blocks.iter().map(block_bytes).collect();
+            let same = |got: Vec<Block>, want: &[Vec<u8>]| {
+                got.iter().map(block_bytes).collect::<Vec<_>>() == want
+            };
+            for (block, want) in blocks.iter().zip(&want) {
+                let number = block.header.block_number;
+                let by_hash = chain.get_block_by_hash(&block.hash).unwrap();
+                assert!(block_bytes(&by_hash) == *want, "by hash, block {number}");
+                let by_number = chain.get_block_by_number(number).unwrap();
+                assert!(
+                    block_bytes(&by_number) == *want,
+                    "by number, block {number}"
+                );
+            }
+            assert!(same(chain.get_blocks(), &want), "get_blocks");
+            assert!(
+                same(chain.get_blocks_tail(5), &want[want.len() - 5..]),
+                "get_blocks_tail"
+            );
+            assert!(
+                same(chain.blocks_after(&[blocks[0].hash], 0, 100), &want[1..]),
+                "blocks_after"
+            );
+            assert!(
+                same(chain.blocks_after(&[blocks[0].hash], 1, 3), &want[2..5]),
+                "blocks_after, a page"
+            );
+            let mut by_stream = chain.latest_stream_blocks(StreamType::StreamA, 100);
+            by_stream.reverse();
+            assert!(same(by_stream, &want), "latest_stream_blocks");
+            let latest = chain.get_latest_block().unwrap();
+            assert!(block_bytes(&latest) == want[want.len() - 1], "latest");
+
+            let tx = &blocks[2].transactions[0];
+            let (block, found, index) = chain.get_transaction_by_hash(&tx.hash).unwrap();
+            assert!(block_bytes(&block) == want[2], "block of the transaction");
+            assert_eq!(index, 0);
+            assert_eq!(
+                bincode::serialize(&found).unwrap(),
+                bincode::serialize(tx).unwrap()
+            );
+            assert!(found.pq_signature.as_ref().unwrap().verify_size());
+        }
+
+        /// What a restart must leave unchanged.
+        #[derive(Debug, PartialEq)]
+        struct ChainSummary {
+            applied: Vec<Hash>,
+            latest: Option<Hash>,
+            highest: u64,
+            block_count: usize,
+            streams: [u64; 3],
+            genesis: Option<Hash>,
+            sync_tip: Option<(Hash, u128)>,
+            dag_blocks: usize,
+            best_tip: Option<Hash>,
+            transactions: usize,
+            received: u128,
+        }
+
+        fn chain_summary(chain: &Blockchain) -> ChainSummary {
+            ChainSummary {
+                applied: chain.applied_blocks().to_vec(),
+                latest: chain.get_latest_block().map(|block| block.hash),
+                highest: chain.latest_block_number(),
+                block_count: chain.get_block_count(),
+                streams: chain.stream_block_counts(),
+                genesis: chain.genesis_hash(),
+                sync_tip: chain.sync_tip(),
+                dag_blocks: chain.dag().len(),
+                best_tip: chain.dag().best_tip(),
+                transactions: chain.transaction_count(),
+                received: chain.get_balance(RECEIVER),
+            }
+        }
+
+        /// A chain with a database keeps blocks `slim_depth` below its highest
+        /// without their signature bytes, and every reader still returns them in
+        /// full, from the block store.
+        #[test]
+        fn test_old_blocks_are_slim_in_memory_and_served_in_full() {
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let blocks = slim_test_blocks(&account);
+            let mut chain = slim_test_chain(dir.path(), &blocks, account.address());
+            assert_eq!(chain.get_balance(RECEIVER), 100);
+
+            // Blocks 1 to 5 are three or more below block 8. Genesis is too, but
+            // has no signature to drop.
+            assert_eq!(
+                slim_in_memory(&chain, &blocks),
+                [false, true, true, true, true, true, false, false, false]
+            );
+            assert_served_in_full(&chain, &blocks);
+            // The slice `with_blocks` lends is the in-memory copies.
+            assert_eq!(
+                chain.with_blocks(|held| held.iter().filter(|b| b.is_slim()).count()),
+                5
+            );
+
+            // A block that arrives late on an old parent is slimmed at once.
+            let late = with_header_signature(block_with_work(vec![blocks[0].hash], 1, 2, vec![]));
+            block_on(chain.add_block_unchecked(late.clone())).unwrap();
+            assert_eq!(slim_in_memory(&chain, std::slice::from_ref(&late)), [true]);
+            let served = chain.get_block_by_hash(&late.hash).unwrap();
+            assert_eq!(block_bytes(&served), block_bytes(&late));
+
+            // If the store loses a slim block, readers report it missing. They
+            // never hand out the slim copy.
+            assert!(chain.delete_block_from_storage(&blocks[3].hash).unwrap());
+            assert!(chain.has_block_hash(&blocks[3].hash));
+            assert!(chain.get_block_by_hash(&blocks[3].hash).is_none());
+            assert!(chain.get_block_by_number(3).is_none());
+            let served = chain.blocks_after(&[blocks[0].hash], 0, 100);
+            assert_eq!(
+                served.iter().map(|b| b.hash).collect::<Vec<_>>(),
+                [blocks[1].hash, blocks[2].hash]
+            );
+            assert!(chain.get_blocks().iter().all(|block| !block.is_slim()));
+        }
+
+        /// A restart loads the same chain: tip, applied order, counts, indexes and
+        /// DAG. Old blocks are slim from the start, recent ones are full, and
+        /// slimming goes on as blocks arrive.
+        #[test]
+        fn test_restart_loads_old_blocks_slim_and_the_same_chain() {
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let mut blocks = slim_test_blocks(&account);
+            let before = chain_summary(&slim_test_chain(dir.path(), &blocks, account.address()));
+            assert_eq!(before.applied.len(), 9);
+            assert_eq!(before.latest, Some(blocks[8].hash));
+
+            let mut chain =
+                Blockchain::with_storage_and_slim_depth(reopen(dir.path()), TEST_SLIM_DEPTH)
+                    .unwrap();
+            assert_eq!(chain_summary(&chain), before);
+            assert_eq!(
+                slim_in_memory(&chain, &blocks),
+                [false, true, true, true, true, true, false, false, false]
+            );
+            assert_served_in_full(&chain, &blocks);
+
+            // Block 9 leaves block 6 three below the highest.
+            let next = with_header_signature(block_with_work(vec![blocks[8].hash], 9, 1, vec![]));
+            block_on(chain.add_block_unchecked(next.clone())).unwrap();
+            blocks.push(next);
+            assert_eq!(
+                slim_in_memory(&chain, &blocks),
+                [false, true, true, true, true, true, true, false, false, false]
+            );
+            assert_served_in_full(&chain, &blocks);
+            let before = chain_summary(&chain);
+            drop(chain);
+
+            // The node's own depth is far more than ten blocks: the same chain,
+            // with every block in full.
+            let chain = Blockchain::with_storage(reopen(dir.path())).unwrap();
+            assert_eq!(
+                chain.blocks_read().slim_depth,
+                Some(crate::blockchain::SLIM_DEPTH)
+            );
+            assert_eq!(chain_summary(&chain), before);
+            assert_eq!(slim_in_memory(&chain, &blocks), [false; 10]);
+            assert_served_in_full(&chain, &blocks);
+        }
+
+        /// A chain without a database has nowhere to read a block back from, so it
+        /// never slims one, however far below the highest.
+        #[test]
+        fn test_chain_without_a_database_never_slims() {
+            let genesis = genesis_block();
+            let mut chain = Blockchain::new();
+            assert_eq!(chain.blocks_read().slim_depth, None);
+            block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
+            let mut blocks = vec![genesis];
+            for number in 1..=crate::blockchain::SLIM_DEPTH + 5 {
+                let parent = blocks.last().unwrap().hash;
+                let block = with_header_signature(block_with_work(vec![parent], number, 1, vec![]));
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
+                blocks.push(block);
+            }
+            assert!(slim_in_memory(&chain, &blocks).iter().all(|slim| !slim));
+            let first = chain.get_block_by_number(1).unwrap();
+            assert_eq!(block_bytes(&first), block_bytes(&blocks[1]));
+        }
     }
 
     /// TPS the way it was worked out before the time index: every block whose age

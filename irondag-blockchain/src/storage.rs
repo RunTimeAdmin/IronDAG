@@ -383,8 +383,11 @@ impl Batch {
         self.batch.insert(key, value.to_vec());
     }
 
-    /// Add block to batch
+    /// Add block to batch. A slim block (`Block::is_slim`) is refused.
     pub fn put_block(&mut self, block: &Block) -> Result<(), String> {
+        if block.is_slim() {
+            return Err(format!("Refusing to store slim block {}", block.hash));
+        }
         let key = self.key_builder.block_key(&block.hash).to_vec();
         let value = bincode::serialize(block).map_err(|e| format!("Serialization error: {}", e))?;
         self.batch.insert(key, value);
@@ -879,8 +882,18 @@ impl<'a> BlockStore<'a> {
         }
     }
 
-    /// Store a block with binary key encoding
+    /// Store a block with binary key encoding.
+    ///
+    /// A slim block (`Block::is_slim`, the chain's in-memory copy of an old block
+    /// without its signature bytes) is refused, so it can never replace the full
+    /// block stored under the same hash.
     pub fn put(&self, block: &Block) -> crate::error::BlockchainResult<()> {
+        if block.is_slim() {
+            return Err(crate::error::BlockchainError::Storage(format!(
+                "Refusing to store slim block {}",
+                block.hash
+            )));
+        }
         let key = self
             .key_builder
             .borrow_mut()
@@ -969,46 +982,7 @@ impl<'a> BlockStore<'a> {
         offset: usize,
         limit: usize,
     ) -> crate::error::BlockchainResult<Vec<Block>> {
-        let mut blocks = Vec::new();
-        let mut seen_hashes: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
-
-        // Scan new versioned binary-keyed blocks
-        let prefix = make_prefix(key_prefix::BLOCK);
-        for (_, value) in self.db.scan_prefix_bytes(&prefix) {
-            if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                if seen_hashes.insert(block.hash.0) {
-                    blocks.push(block);
-                }
-            }
-        }
-
-        // Always also scan legacy v0 format (single-byte prefix) — databases can have
-        // blocks in BOTH formats if written by different binary versions.
-        for (_, value) in self.db.scan_prefix_bytes(&[legacy_prefix::BLOCK]) {
-            if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                if seen_hashes.insert(block.hash.0) {
-                    blocks.push(block);
-                }
-            }
-        }
-
-        // Also scan raw hash keys (oldest format) only if nothing found yet
-        if blocks.is_empty() {
-            for result in self.db.db.iter() {
-                let (key, value) = result.map_err(|e| {
-                    crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-                })?;
-
-                // Legacy blocks stored with 32-byte hash keys
-                if key.len() == 32 {
-                    if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                        if seen_hashes.insert(block.hash.0) {
-                            blocks.push(block);
-                        }
-                    }
-                }
-            }
-        }
+        let mut blocks = self.get_all_blocks_mapped(|block| block)?;
 
         // Sort blocks by block number for consistent ordering
         blocks.sort_by_key(|b| b.header.block_number);
@@ -1018,6 +992,58 @@ impl<'a> BlockStore<'a> {
         blocks.truncate(limit);
 
         Ok(blocks)
+    }
+
+    /// Every stored block passed through `map` right after it is decoded, in scan
+    /// order (not sorted by number). A caller that keeps only part of each block
+    /// (the chain's slim copies at startup, the DAG's header fields) never holds
+    /// all the full blocks at once, as `get_all_blocks` does.
+    pub fn get_all_blocks_mapped<T>(
+        &self,
+        mut map: impl FnMut(Block) -> T,
+    ) -> crate::error::BlockchainResult<Vec<T>> {
+        let mut mapped = Vec::new();
+        let mut seen_hashes: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+
+        // Scan new versioned binary-keyed blocks
+        let prefix = make_prefix(key_prefix::BLOCK);
+        for (_, value) in self.db.scan_prefix_bytes(&prefix) {
+            if let Ok(block) = bincode::deserialize::<Block>(&value) {
+                if seen_hashes.insert(block.hash.0) {
+                    mapped.push(map(block));
+                }
+            }
+        }
+
+        // Always also scan legacy v0 format (single-byte prefix) — databases can have
+        // blocks in BOTH formats if written by different binary versions.
+        for (_, value) in self.db.scan_prefix_bytes(&[legacy_prefix::BLOCK]) {
+            if let Ok(block) = bincode::deserialize::<Block>(&value) {
+                if seen_hashes.insert(block.hash.0) {
+                    mapped.push(map(block));
+                }
+            }
+        }
+
+        // Also scan raw hash keys (oldest format) only if nothing found yet
+        if mapped.is_empty() {
+            for result in self.db.db.iter() {
+                let (key, value) = result.map_err(|e| {
+                    crate::error::BlockchainError::Storage(format!("Database error: {}", e))
+                })?;
+
+                // Legacy blocks stored with 32-byte hash keys
+                if key.len() == 32 {
+                    if let Ok(block) = bincode::deserialize::<Block>(&value) {
+                        if seen_hashes.insert(block.hash.0) {
+                            mapped.push(map(block));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(mapped)
     }
 
     /// Get blocks with block_number >= from_block, sorted by block_number, limited to count
@@ -3013,5 +3039,47 @@ mod tests {
         // No migration should be in progress
         let marker = db.get_raw(MIGRATION_IN_PROGRESS_KEY).unwrap();
         assert!(marker.is_none());
+    }
+
+    /// The block store refuses a slim block, so the chain's in-memory copy of an
+    /// old block can never replace the full block on disk.
+    #[test]
+    fn test_block_store_refuses_a_slim_block() {
+        use crate::blockchain::BlockHeader;
+        use crate::types::StreamType;
+
+        let temp_dir = TempDir::new().unwrap();
+        let db = Database::open(temp_dir.path().join("db")).unwrap();
+        let store = BlockStore::new(&db);
+
+        let mut block = Block::new(
+            BlockHeader::new(vec![], 1, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        block.header.pq_signature = Some(crate::pqc::PqSignature::new(
+            crate::pqc::PqAccountType::MlDsa87,
+            vec![7u8; 64],
+            vec![9u8; 32],
+        ));
+        store.put(&block).unwrap();
+
+        let mut slim = block.clone();
+        slim.slim();
+        assert!(slim.is_slim());
+        let err = store.put(&slim).unwrap_err();
+        assert!(err.to_string().contains("slim block"), "{err}");
+        assert!(db.begin_batch().put_block(&slim).is_err());
+        assert!(db.begin_batch().put_block(&block).is_ok());
+
+        // The full block is still what the store holds.
+        let stored = store.get(&block.hash).unwrap().unwrap();
+        assert!(!stored.is_slim());
+        assert_eq!(
+            bincode::serialize(&stored).unwrap(),
+            bincode::serialize(&block).unwrap()
+        );
+        // The mapped scan hands each block to the closure once.
+        let hashes = store.get_all_blocks_mapped(|b| b.hash).unwrap();
+        assert_eq!(hashes, vec![block.hash]);
     }
 }

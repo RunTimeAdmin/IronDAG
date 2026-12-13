@@ -336,21 +336,12 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         let hash = Self::parse_hash(&req.hash)?;
         let bc = self.acquire_read().await?;
 
-        // Search through all blocks for the transaction
-        let blocks = bc.get_blocks();
-        for block in blocks {
-            for tx in &block.transactions {
-                if tx.hash == hash {
-                    return Ok(Response::new(GetTransactionByHashResponse {
-                        transaction: Some(Self::tx_to_proto(tx)),
-                    }));
-                }
-            }
-        }
+        // The chain's transaction index finds it without reading every block.
+        let transaction = bc
+            .get_transaction_by_hash(&hash)
+            .map(|(_, tx, _)| Self::tx_to_proto(&tx));
 
-        Ok(Response::new(GetTransactionByHashResponse {
-            transaction: None,
-        }))
+        Ok(Response::new(GetTransactionByHashResponse { transaction }))
     }
 
     /// Get transaction receipt
@@ -362,42 +353,37 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         let hash = Self::parse_hash(&req.hash)?;
         let bc = self.acquire_read().await?;
 
-        // Search through all blocks for the transaction
-        let blocks = bc.get_blocks();
-        for block in &blocks {
-            for (tx_index, tx) in block.transactions.iter().enumerate() {
-                if tx.hash == hash {
-                    // Found the transaction - create receipt
-                    let receipt = TransactionReceipt {
-                        transaction_hash: tx.hash.to_vec(),
-                        block_number: block.header.block_number,
-                        block_hash: block.hash.to_vec(),
-                        transaction_index: tx_index as u64,
-                        from: tx.from.to_vec(),
-                        to: tx.to.to_vec(),
-                        gas_used: tx.gas_limit, // Simplified: assume all gas used
-                        cumulative_gas_used: tx.gas_limit,
-                        contract_address: if tx.to.is_zero() && !tx.data.is_empty() {
-                            // keccak256(RLP([sender, nonce]))[12..] — Ethereum CREATE address
-                            use alloy_rlp::{BytesMut, Encodable};
-                            use sha3::{Digest, Keccak256};
-                            let mut buf = BytesMut::new();
-                            tx.from.as_ref().encode(&mut buf);
-                            tx.nonce.encode(&mut buf);
-                            let hash = Keccak256::digest(&buf[..]);
-                            hash[12..32].to_vec()
-                        } else {
-                            vec![]
-                        },
-                        logs: vec![], // TODO: event logs are not yet implemented in gRPC v2 (experimental)
-                        success: true, // Assume success if in block
-                        return_data: vec![],
-                    };
-                    return Ok(Response::new(GetTransactionReceiptResponse {
-                        receipt: Some(receipt),
-                    }));
-                }
-            }
+        // The chain's transaction index finds it without reading every block.
+        if let Some((block, tx, tx_index)) = bc.get_transaction_by_hash(&hash) {
+            // Found the transaction - create receipt
+            let receipt = TransactionReceipt {
+                transaction_hash: tx.hash.to_vec(),
+                block_number: block.header.block_number,
+                block_hash: block.hash.to_vec(),
+                transaction_index: tx_index as u64,
+                from: tx.from.to_vec(),
+                to: tx.to.to_vec(),
+                gas_used: tx.gas_limit, // Simplified: assume all gas used
+                cumulative_gas_used: tx.gas_limit,
+                contract_address: if tx.to.is_zero() && !tx.data.is_empty() {
+                    // keccak256(RLP([sender, nonce]))[12..]: the Ethereum CREATE address
+                    use alloy_rlp::{BytesMut, Encodable};
+                    use sha3::{Digest, Keccak256};
+                    let mut buf = BytesMut::new();
+                    tx.from.as_ref().encode(&mut buf);
+                    tx.nonce.encode(&mut buf);
+                    let hash = Keccak256::digest(&buf[..]);
+                    hash[12..32].to_vec()
+                } else {
+                    vec![]
+                },
+                logs: vec![], // TODO: event logs are not yet implemented in gRPC v2 (experimental)
+                success: true, // Assume success if in block
+                return_data: vec![],
+            };
+            return Ok(Response::new(GetTransactionReceiptResponse {
+                receipt: Some(receipt),
+            }));
         }
 
         Ok(Response::new(GetTransactionReceiptResponse {
@@ -835,6 +821,64 @@ mod tests {
             .await
             .unwrap();
         assert!(receipt.into_inner().receipt.is_none());
+    }
+
+    /// A transaction that applied is found by hash through the chain's index, with
+    /// a receipt naming the block it applied in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_applied_transaction_and_receipt_are_found_by_hash() {
+        let (service, genesis, _) = one_block_service().await;
+        let account = crate::pqc::PqAccount::new_dilithium3();
+        let fee = 21_000 * crate::mining::BASE_FEE_INITIAL;
+        let tx = BlockchainTx::new(account.address(), [9u8; 20], 100, fee, 0)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(&account)
+            .unwrap();
+        let block = {
+            let mut chain = service.blockchain.write().await;
+            chain.set_balance(account.address(), 100 + fee).unwrap();
+            let mut header = crate::blockchain::BlockHeader::new(
+                vec![genesis.hash],
+                1,
+                crate::types::StreamType::StreamA,
+                4,
+                crate::mining::BASE_FEE_INITIAL,
+            );
+            header.cumulative_work = chain
+                .expected_cumulative_work(&header.parent_hashes, header.stream_type, 4)
+                .unwrap();
+            let block = Block::new(header, vec![tx.clone()]);
+            chain.add_block_unchecked(block.clone()).await.unwrap();
+            block
+        };
+
+        let found = service
+            .get_transaction_by_hash(Request::new(GetTransactionByHashRequest {
+                hash: tx.hash.to_vec(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .transaction
+            .expect("transaction");
+        assert_eq!(found.hash, tx.hash.to_vec());
+        assert_eq!(found.from, account.address().to_vec());
+        assert_eq!(found.nonce, 0);
+
+        let receipt = service
+            .get_transaction_receipt(Request::new(GetTransactionReceiptRequest {
+                hash: tx.hash.to_vec(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .receipt
+            .expect("receipt");
+        assert_eq!(receipt.transaction_hash, tx.hash.to_vec());
+        assert_eq!(receipt.block_number, 1);
+        assert_eq!(receipt.block_hash, block.hash.to_vec());
+        assert_eq!(receipt.transaction_index, 0);
+        assert_eq!(receipt.gas_used, tx.gas_limit);
     }
 
     /// Addresses must be 20 bytes and hashes 32: anything else is InvalidArgument.

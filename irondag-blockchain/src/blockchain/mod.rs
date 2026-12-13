@@ -147,6 +147,13 @@ pub fn covers_base_fee(tx: &Transaction, base_fee: u128) -> bool {
 /// acceptance would need more is refused (D3b-3).
 pub const MAX_REORG_UNDO: usize = 200;
 
+/// A chain with a database keeps a block in memory as a slim copy (`Block::slim`:
+/// no signature or public key bytes) once it is this many block numbers below the
+/// highest number held. The full block stays in the block store and is read from
+/// there when asked for. Far past `MAX_REORG_UNDO` and the windows the RPC reads
+/// recent blocks from, so the paths that run all the time never go to disk.
+pub const SLIM_DEPTH: u64 = 1000;
+
 /// Persisted receipt for a processed transaction.
 /// Stored in sled under RECEIPT key prefix, indexed by tx hash.
 /// Covers both EVM contract calls and plain native transfers.
@@ -300,6 +307,17 @@ struct BlocksData {
     /// Each block as (block number, Vec index), for serving a peer the blocks
     /// from a number onwards without a scan.
     by_number: BTreeSet<(u64, usize)>,
+    /// For each Vec index, whether `blocks` holds a slim copy (`Block::is_slim`).
+    /// Such a block never leaves this struct: readers that return blocks go
+    /// through `Blockchain::full_block`.
+    slim: Vec<bool>,
+    /// Blocks this many numbers below the highest held are slimmed (`SLIM_DEPTH`).
+    /// `None` on a chain without a database, which has nowhere to read them back
+    /// from and so never slims.
+    slim_depth: Option<u64>,
+    /// Where slimming continues in `by_number`: every entry before it has been
+    /// slimmed.
+    slim_from: (u64, usize),
 }
 
 impl BlocksData {
@@ -313,7 +331,63 @@ impl BlocksData {
         self.by_stream[stream_slot(block.header.stream_type)].insert((Reverse(number), idx));
         self.by_time.insert((block.header.timestamp, idx));
         self.by_number.insert((number, idx));
+        self.slim.push(block.is_slim());
         self.blocks.push(block);
+        self.slim_old_blocks(number, idx);
+    }
+
+    /// Slim the blocks that the block just pushed (`number`, `idx`) left
+    /// `slim_depth` or more below the highest number held. `slim_from` passes each
+    /// `by_number` entry once, so a push slims one block on average.
+    fn slim_old_blocks(&mut self, number: u64, idx: usize) {
+        let Some(depth) = self.slim_depth else {
+            return;
+        };
+        let highest = self.by_number.last().map_or(0, |&(highest, _)| highest);
+        let Some(limit) = highest.checked_sub(depth) else {
+            return;
+        };
+        loop {
+            let next = self.by_number.range(self.slim_from..).next().copied();
+            let Some((old_number, old_idx)) = next.filter(|&(n, _)| n <= limit) else {
+                break;
+            };
+            self.slim_at(old_idx);
+            self.slim_from = (old_number, old_idx + 1);
+        }
+        // A block that arrived late, numbered below blocks already slimmed, sorts
+        // before `slim_from`.
+        if number <= limit {
+            self.slim_at(idx);
+        }
+    }
+
+    fn slim_at(&mut self, idx: usize) {
+        if !self.slim[idx] {
+            self.blocks[idx].slim();
+            self.slim[idx] = self.blocks[idx].is_slim();
+        }
+    }
+
+    /// Put back the full blocks of the slim copies that are not `slim_depth` below
+    /// the highest number held, reading each with `fetch`. Startup loads every
+    /// block slim and then calls this. A block `fetch` cannot give stays slim.
+    fn restore_recent(&mut self, fetch: impl Fn(&crate::types::Hash) -> Option<Block>) {
+        for &(_, idx) in self.by_number.range(self.slim_from..) {
+            if !self.slim[idx] {
+                continue;
+            }
+            match fetch(&self.blocks[idx].hash) {
+                Some(full) => {
+                    self.blocks[idx] = full;
+                    self.slim[idx] = false;
+                }
+                None => warn!(
+                    block = %self.blocks[idx].hash,
+                    "Could not read a recent block back from the block store: it stays slim"
+                ),
+            }
+        }
     }
 }
 
@@ -504,6 +578,25 @@ impl Blockchain {
         database: Arc<Database>,
         ghostdag_k: usize,
     ) -> crate::error::BlockchainResult<Self> {
+        Self::open(database, ghostdag_k, SLIM_DEPTH)
+    }
+
+    /// A chain on `database` that slims blocks `slim_depth` below its highest, for
+    /// tests: `SLIM_DEPTH` is more blocks than a test builds.
+    #[cfg(test)]
+    pub(crate) fn with_storage_and_slim_depth(
+        database: Arc<Database>,
+        slim_depth: u64,
+    ) -> crate::error::BlockchainResult<Self> {
+        Self::open(database, 4, slim_depth)
+    }
+
+    /// A chain on `database`, loaded from the blocks and state stored there.
+    fn open(
+        database: Arc<Database>,
+        ghostdag_k: usize,
+        slim_depth: u64,
+    ) -> crate::error::BlockchainResult<Self> {
         // Create GhostDAG with database for hybrid storage
         let ghostdag = Some(Arc::new(RwLock::new(GhostDAG::with_database_and_k(
             database.clone(),
@@ -513,7 +606,10 @@ impl Blockchain {
         let mut bc = Self {
             database: Some(database),
             ghostdag,
-            blocks: Arc::new(RwLock::new(BlocksData::default())),
+            blocks: Arc::new(RwLock::new(BlocksData {
+                slim_depth: Some(slim_depth),
+                ..Default::default()
+            })),
             accounts: Arc::new(DashMap::new()),
             cached_latest_block_number: Arc::new(AtomicU64::new(0)),
             cached_total_tx_count: Arc::new(AtomicU64::new(0)),
@@ -674,8 +770,13 @@ impl Blockchain {
             use crate::storage::BlockStore;
             let block_store = BlockStore::new(db);
 
-            // Load all blocks from disk
-            let stored_blocks = block_store.get_all_blocks()?;
+            // Load all blocks from disk, each as a slim copy from the moment it is
+            // decoded: the full blocks are never all in memory. The recent ones
+            // are read again in full below (`restore_recent`).
+            let stored_blocks = block_store.get_all_blocks_mapped(|mut block| {
+                block.slim();
+                block
+            })?;
 
             if !stored_blocks.is_empty() {
                 info!("Loading {} blocks from storage...", stored_blocks.len());
@@ -701,6 +802,7 @@ impl Blockchain {
 
                     blocks_data.push(block);
                 }
+                blocks_data.restore_recent(|hash| block_store.get(hash).ok().flatten());
 
                 // The canonical order's view of the DAG, and the order the stored
                 // state was built in (D3b-3). Only transactions that applied are
@@ -1590,13 +1692,15 @@ impl Blockchain {
             return Vec::new();
         };
         let blocks_data = self.blocks_read();
+        // Stops at a block that cannot be read in full: the blocks after it build
+        // on it, so the peer could not add them.
         self.applied.as_slice()[fork + 1..]
             .iter()
             .skip(offset)
             .take(max)
-            .filter_map(|hash| {
+            .map_while(|hash| {
                 let &idx = blocks_data.block_by_hash.get(hash)?;
-                Some(blocks_data.blocks[idx].clone())
+                self.full_block(&blocks_data, idx)
             })
             .collect()
     }
@@ -3480,11 +3584,47 @@ impl Blockchain {
         Arc::clone(&self.cached_latest_block_number)
     }
 
+    /// The block at `idx` in full. A slim copy (an old block held without its
+    /// signature bytes, `SLIM_DEPTH`) is never handed out: the full block is read
+    /// from the block store instead. `None`, with a warning, if the store cannot
+    /// give it.
+    fn full_block(&self, data: &BlocksData, idx: usize) -> Option<Block> {
+        let block = &data.blocks[idx];
+        if !data.slim[idx] {
+            return Some(block.clone());
+        }
+        let stored = match &self.database {
+            Some(db) => crate::storage::BlockStore::new(db).get(&block.hash),
+            None => Ok(None),
+        };
+        match stored {
+            Ok(Some(full)) => Some(full),
+            Ok(None) => {
+                warn!(
+                    block = %block.hash,
+                    "A block held slim in memory is missing from the block store"
+                );
+                None
+            }
+            Err(e) => {
+                warn!(
+                    block = %block.hash,
+                    error = %e,
+                    "Could not read a block held slim in memory from the block store"
+                );
+                None
+            }
+        }
+    }
+
     /// Get block by hash — O(1) via index.
+    ///
+    /// An old block is read from the block store (`full_block`). To test that a
+    /// block is known, `has_block_hash` is cheaper.
     pub fn get_block_by_hash(&self, hash: &crate::types::Hash) -> Option<Block> {
         let blocks_data = self.blocks_read();
         if let Some(&idx) = blocks_data.block_by_hash.get(hash) {
-            return Some(blocks_data.blocks[idx].clone());
+            return self.full_block(&blocks_data, idx);
         }
         drop(blocks_data);
 
@@ -3504,7 +3644,11 @@ impl Blockchain {
     pub fn get_latest_block(&self) -> Option<Block> {
         match self.applied.last() {
             Some(tip) => self.get_block_by_hash(&tip),
-            None => self.blocks_read().blocks.last().cloned(),
+            None => {
+                let data = self.blocks_read();
+                let last = data.blocks.len().checked_sub(1)?;
+                self.full_block(&data, last)
+            }
         }
     }
 
@@ -3526,13 +3670,18 @@ impl Blockchain {
         blocks_data
             .block_by_number
             .get(&number)
-            .map(|&idx| blocks_data.blocks[idx].clone())
+            .and_then(|&idx| self.full_block(&blocks_data, idx))
     }
 
-    /// Get all blocks (safe to call from both async and sync contexts)
+    /// Get all blocks (safe to call from both async and sync contexts).
+    ///
+    /// Every block is returned in full, so on a long chain this reads all the old
+    /// blocks from the block store and holds them at once. Only tests call it.
     pub fn get_blocks(&self) -> Vec<Block> {
         let blocks_data = self.blocks_read();
-        blocks_data.blocks.clone()
+        (0..blocks_data.blocks.len())
+            .filter_map(|idx| self.full_block(&blocks_data, idx))
+            .collect()
     }
 
     /// Get block count without cloning (efficient for hot paths)
@@ -3567,6 +3716,12 @@ impl Blockchain {
 
     /// Execute a closure with a reference to the blocks slice (efficient for filtering/iterating)
     /// The read lock is held only for the duration of the closure
+    ///
+    /// The slice lends the chain's in-memory copies, and the old ones are slim
+    /// (`Block::is_slim`): their `pq_signature` signature and public key bytes are
+    /// empty. Read hashes, header fields and the other transaction fields only.
+    /// Never hash, verify, size, store or send a block from this slice, or copy
+    /// one out; get it with `get_block_by_hash` for that.
     pub fn with_blocks<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&[Block]) -> R,
@@ -3580,7 +3735,9 @@ impl Blockchain {
         let blocks_data = self.blocks_read();
         let len = blocks_data.blocks.len();
         let start = len.saturating_sub(n);
-        blocks_data.blocks[start..].to_vec()
+        (start..len)
+            .filter_map(|idx| self.full_block(&blocks_data, idx))
+            .collect()
     }
 
     /// Whether the transaction applied in this block. A transaction a block skipped
@@ -3605,8 +3762,8 @@ impl Blockchain {
     ) -> Option<(Block, Transaction, usize)> {
         let blocks_data = self.blocks_read();
         let &(block_idx, tx_idx) = blocks_data.tx_by_hash.get(hash)?;
-        let block = blocks_data.blocks[block_idx].clone();
-        let tx = block.transactions[tx_idx].clone();
+        let block = self.full_block(&blocks_data, block_idx)?;
+        let tx = block.transactions.get(tx_idx)?.clone();
         Some((block, tx, tx_idx))
     }
 
@@ -4103,7 +4260,7 @@ impl Blockchain {
         blocks_data.by_stream[stream_slot(stream)]
             .iter()
             .take(count)
-            .map(|&(_, idx)| blocks_data.blocks[idx].clone())
+            .filter_map(|&(_, idx)| self.full_block(&blocks_data, idx))
             .collect()
     }
 

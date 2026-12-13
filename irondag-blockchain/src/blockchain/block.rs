@@ -1546,6 +1546,76 @@ mod tests {
         assert_eq!(tx.verify_signature_for_consensus(1, true), Ok(true));
         assert_eq!(tx.verify_signature_for_consensus(1, false), Ok(false));
     }
+
+    /// Genesis and a signed block are not slim. `slim` empties the signature and
+    /// public key bytes and nothing else, and only then is a block slim.
+    #[test]
+    fn test_only_a_slimmed_block_is_slim() {
+        use crate::pqc::{PqAccount, SignaturePurpose};
+
+        // Genesis: an unsigned header and the unsigned system transaction.
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![Transaction::new([0u8; 20], [1u8; 20], 1_000, 0, 0)],
+        );
+        assert!(!genesis.is_slim());
+        let mut slimmed_genesis = genesis.clone();
+        slimmed_genesis.slim();
+        assert!(!slimmed_genesis.is_slim(), "nothing to empty");
+        assert_eq!(
+            bincode::serialize(&slimmed_genesis).unwrap(),
+            bincode::serialize(&genesis).unwrap()
+        );
+
+        // A block as a miner makes it: a signed transaction and a signed header.
+        let account = PqAccount::new_dilithium3();
+        let tx = Transaction::new(account.address(), [2u8; 20], 1, 21_000_000_000_000, 0)
+            .sign_pq(&account)
+            .unwrap();
+        let mut block = Block::new(
+            BlockHeader::new(vec![genesis.hash], 1, StreamType::StreamA, 4, 1_000_000_000),
+            vec![tx],
+        );
+        let miner = PqAccount::new_ml_dsa_87();
+        block.header.pq_signature = Some(
+            miner
+                .sign(
+                    SignaturePurpose::BlockHeader,
+                    &block.header.calculate_signing_hash(),
+                )
+                .unwrap(),
+        );
+        assert!(!block.is_slim());
+
+        let mut slim = block.clone();
+        slim.slim();
+        assert!(slim.is_slim());
+        for (slim_sig, full_sig) in [
+            (&slim.header.pq_signature, &block.header.pq_signature),
+            (
+                &slim.transactions[0].pq_signature,
+                &block.transactions[0].pq_signature,
+            ),
+        ] {
+            let (slim_sig, full_sig) = (slim_sig.as_ref().unwrap(), full_sig.as_ref().unwrap());
+            assert_eq!(slim_sig.account_type, full_sig.account_type);
+            assert!(slim_sig.signature.is_empty() && slim_sig.public_key.is_empty());
+            assert!(full_sig.verify_size());
+        }
+        // Everything else is as it was: putting the bytes back gives the block.
+        assert_eq!(slim.hash, block.hash);
+        let mut restored = slim.clone();
+        restored.header.pq_signature = block.header.pq_signature.clone();
+        restored.transactions[0].pq_signature = block.transactions[0].pq_signature.clone();
+        assert_eq!(
+            bincode::serialize(&restored).unwrap(),
+            bincode::serialize(&block).unwrap()
+        );
+        // The hash commits to the transaction signatures, so a slim block must
+        // never be hashed again.
+        assert_eq!(block.calculate_hash(), block.hash);
+        assert_ne!(slim.calculate_hash(), block.hash);
+    }
 }
 
 /// Block
@@ -1575,6 +1645,39 @@ impl Block {
             header,
             transactions,
             hash,
+        }
+    }
+
+    /// Whether this is a slim copy (`slim`): the header or a transaction has a
+    /// `pq_signature` with no signature bytes. A block that passed validation never
+    /// looks slim: every signature it carries was verified, and where there is none
+    /// (the genesis header, its system transaction) the field is `None`, not empty.
+    /// A slim block must not be hashed, verified, sized, stored or sent; the block
+    /// store refuses it.
+    pub fn is_slim(&self) -> bool {
+        let emptied = |sig: &Option<crate::pqc::PqSignature>| {
+            sig.as_ref().is_some_and(|sig| sig.signature.is_empty())
+        };
+        emptied(&self.header.pq_signature)
+            || self.transactions.iter().any(|tx| emptied(&tx.pq_signature))
+    }
+
+    /// Make this a slim copy: empty the signature and public key bytes of the
+    /// header's and every transaction's `pq_signature` and free their memory. They
+    /// are nearly all of a block's size (about 7.2 KB each for ML-DSA-87). The
+    /// account types and every other field, `hash` included, stay as they are.
+    /// The chain keeps old blocks this way in memory and reads the full block from
+    /// the block store when one is asked for (`Blockchain::full_block`).
+    pub(crate) fn slim(&mut self) {
+        let empty = |sig: &mut Option<crate::pqc::PqSignature>| {
+            if let Some(sig) = sig {
+                sig.signature = Vec::new();
+                sig.public_key = Vec::new();
+            }
+        };
+        empty(&mut self.header.pq_signature);
+        for tx in &mut self.transactions {
+            empty(&mut tx.pq_signature);
         }
     }
 
