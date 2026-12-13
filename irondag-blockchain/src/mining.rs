@@ -1200,8 +1200,25 @@ impl MiningManager {
         self.fairness_analyzer.write().await.clear_old_data(cutoff);
         self.ordering_context.write().await.prune_before(cutoff);
 
+        // Queued transactions whose earlier nonce a peer's block applied go to the
+        // pool first, so they are not cleaned up as stale below.
+        self.promote_ready_future_txs().await;
+
         // ARC-008: Also clean up stale future-nonce transactions
         self.cleanup_stale_future_txs().await;
+    }
+
+    /// Move queued future-nonce transactions whose sender's nonce has caught up into
+    /// the pool. This node's own blocks promote them as they apply, but a peer's
+    /// block or a branch switch applies the earlier nonce without passing through
+    /// this manager, and the queued transaction then waited until it expired.
+    // shortcut: one chain read per queued sender on every template; batch the reads
+    // if the future queue regularly holds thousands of senders.
+    async fn promote_ready_future_txs(&self) {
+        let senders: Vec<Address> = self.future_txs.read().await.keys().copied().collect();
+        for sender in senders {
+            self.promote_future_txs(sender).await;
+        }
     }
 
     /// QUA-009: Add transaction directly to pool (internal helper)
@@ -3766,6 +3783,47 @@ mod block_processor_tests {
         let chain = blockchain.read().await;
         assert_eq!(chain.get_balance(RECEIVER), 2_000);
         assert_eq!(chain.get_nonce(sender.address()), 2);
+    }
+
+    /// A transaction waiting for an earlier nonce moves into the pool when a peer's
+    /// block applies that nonce, not only when this node's own block does. Without
+    /// it the transaction sat in the future queue until it expired: under load a
+    /// relayed transaction often arrives before the block with its predecessor, and
+    /// the 2026-12-13 load test lost 520 transfers this way.
+    #[tokio::test]
+    async fn test_future_transaction_is_promoted_after_a_peer_block() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
+        let (first, second) = (signed(&sender, 0), signed(&sender, 1));
+        let manager = single_stream_manager(&blockchain);
+        // Relayed before this node has the block with nonce 0: it waits.
+        manager.add_transaction(second.clone()).await.unwrap();
+        assert!(stream_a_pool_hashes(&manager).await.is_empty());
+
+        // A peer's block applies nonce 0, without passing through this node's pool
+        // or block processor.
+        {
+            let mut chain = blockchain.write().await;
+            let mut header =
+                BlockHeader::new(vec![genesis], 1, StreamType::StreamA, 10, 1_000_000_000);
+            header.cumulative_work = chain
+                .expected_cumulative_work(&[genesis], StreamType::StreamA, 10)
+                .expect("parent known");
+            chain
+                .add_block_unchecked(Block::new(header, vec![first]))
+                .await
+                .unwrap();
+            assert_eq!(chain.get_nonce(sender.address()), 1);
+        }
+
+        // What each stream loop runs before it draws a block template.
+        manager.evict_expired_transactions().await;
+
+        assert_eq!(
+            stream_a_pool_hashes(&manager).await,
+            HashSet::from([second.hash])
+        );
+        assert!(manager.future_txs.read().await.is_empty());
     }
 }
 
