@@ -44,6 +44,8 @@ const MAX_SENDS_IN_FLIGHT: usize = 64;
 /// How often the senders waiting on a transaction have their nonces read. At 150 TPS
 /// about 2,500 wait, and the node allows at most 100,000 requests a minute per IP.
 const POLL: Duration = Duration::from_secs(2);
+/// How long a funding transfer is retried while the node refuses its nonce.
+const FUNDING_NONCE_RETRY: Duration = Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() {
@@ -87,6 +89,22 @@ impl Node {
         self.call("irondag_sendRawTransaction", json!([tx]))
             .await
             .map(|_| ())
+    }
+
+    /// Send a funding transfer, retrying while the node refuses its nonce. A
+    /// payment the tool saw mined can be undone for a few seconds when the best
+    /// tip moves to another branch, and the node takes only the chain's next
+    /// nonce, so the sender's next transfer is refused until the payment is back.
+    async fn send_funding(&self, tx: &Transaction) -> Result<(), String> {
+        let deadline = Instant::now() + FUNDING_NONCE_RETRY;
+        loop {
+            match self.send(tx).await {
+                Err(e) if e.starts_with("Invalid nonce") && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     async fn balance(&self, addr: Address) -> Result<u128, String> {
@@ -402,7 +420,7 @@ async fn run() -> Result<(), String> {
                     nonce[from],
                 )?;
                 let node = node.clone();
-                sends.spawn(async move { node.send(&tx).await });
+                sends.spawn(async move { node.send_funding(&tx).await });
             }
             while let Some(sent) = sends.join_next().await {
                 sent.map_err(|e| e.to_string())?
