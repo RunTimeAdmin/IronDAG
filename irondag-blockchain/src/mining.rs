@@ -971,9 +971,26 @@ impl MiningManager {
         stream_type: StreamType,
         stream_name: &str,
     ) -> Vec<Transaction> {
-        let kept = trim_block_transactions(header_template, &txs, stream_name);
+        let sized = self.with_signature_room(header_template);
+        let kept = trim_block_transactions(&sized, &txs, stream_name);
         self.requeue(&txs[kept.len()..], stream_type).await;
         kept
+    }
+
+    /// The template with a placeholder header signature of the final length, for
+    /// sizing only. The miner signs the header after mining, so a block trimmed
+    /// without it came out over the limit and every node refused it.
+    fn with_signature_room(&self, header_template: &BlockHeader) -> BlockHeader {
+        let mut header = header_template.clone();
+        if let Some(keypair) = &self.dilithium_keypair {
+            let account_type = keypair.account_type();
+            header.pq_signature = Some(crate::pqc::PqSignature::new(
+                account_type,
+                vec![0; account_type.signature_size()],
+                keypair.public_key().to_vec(),
+            ));
+        }
+        header
     }
 
     /// Put transactions the stream drew but will not mine now back where it draws
@@ -3321,6 +3338,54 @@ mod block_processor_tests {
         let in_flight = manager.in_flight_txs.read().await;
         assert!(cut.iter().all(|h| !in_flight.contains(h)));
         assert!(kept.iter().all(|tx| in_flight.contains(&tx.hash)));
+    }
+
+    /// A block trimmed to the size limit still fits once the miner adds its ML-DSA-87
+    /// header signature. The 2026-12-13 load test filled blocks to 4,198,589 bytes,
+    /// and the node discarded every block it mined.
+    #[tokio::test]
+    async fn test_trimmed_block_fits_with_the_header_signature() {
+        let (blockchain, genesis) = funded_chain(&[]).await;
+        let manager = single_stream_manager(&blockchain);
+        // 3 KB transactions, so the trimmed block ends within 3 KB of the limit,
+        // less than the signature and public key add.
+        let txs: Vec<Transaction> = (0..1600)
+            .map(|nonce| {
+                Transaction::with_data(
+                    Address([1u8; 20]),
+                    RECEIVER,
+                    0,
+                    FEE,
+                    nonce,
+                    vec![7u8; 3 * 1024],
+                    21_000,
+                )
+            })
+            .collect();
+        let header = BlockHeader::new(vec![genesis], 1, StreamType::StreamA, 4, 1_000_000_000);
+
+        let kept = manager
+            .trim_to_block_size(&header, txs.clone(), StreamType::StreamA, "Stream A")
+            .await;
+        assert!(kept.len() < txs.len());
+
+        let mut block = Block::new(header, kept);
+        let keypair = manager.dilithium_keypair.as_ref().unwrap();
+        block.header.pq_signature = Some(
+            keypair
+                .sign(
+                    crate::pqc::SignaturePurpose::BlockHeader,
+                    &block.header.calculate_signing_hash(),
+                )
+                .unwrap(),
+        );
+        let size = bincode::serialized_size(&block).unwrap();
+        assert!(
+            size <= MAX_BLOCK_SIZE as u64,
+            "the signed block is {} bytes, over {}",
+            size,
+            MAX_BLOCK_SIZE
+        );
     }
 
     async fn stream_a_pool_hashes(manager: &MiningManager) -> HashSet<Hash> {
