@@ -913,12 +913,14 @@ impl MiningManager {
     /// Keep the candidates a block with this base fee can take: those whose fee pays
     /// the base fee for their declared gas, in order, up to the block gas limit (SEC-01).
     /// The rest go back where the stream draws from, to wait for a later block.
+    /// Candidates whose nonce the chain has passed are dropped first.
     async fn take_for_template(
         &self,
         txs: Vec<Transaction>,
         stream_type: StreamType,
         base_fee: u128,
     ) -> Vec<Transaction> {
+        let txs = self.drop_applied(txs, stream_type).await;
         let (fit, rest) = split_for_template(txs, base_fee);
         if !rest.is_empty() {
             debug!(
@@ -929,6 +931,35 @@ impl MiningManager {
             self.requeue(&rest, stream_type).await;
         }
         fit
+    }
+
+    /// Drop candidates whose nonce is below the sender's nonce in the chain: another
+    /// block already applied them (a peer's, or one of ours that was on a side
+    /// branch when mined and went back to the pool). Mined again, a copy is skipped
+    /// when its block applies and only takes block space. A branch switch that undoes
+    /// one gives it back through `Node::return_reorged_transactions`.
+    async fn drop_applied(
+        &self,
+        txs: Vec<Transaction>,
+        stream_type: StreamType,
+    ) -> Vec<Transaction> {
+        let (fresh, applied): (Vec<_>, Vec<_>) = {
+            let chain = self.blockchain.read().await;
+            txs.into_iter()
+                .partition(|tx| tx.nonce >= chain.get_nonce(tx.from))
+        };
+        if !applied.is_empty() {
+            debug!(
+                "{:?}: dropping {} transactions the chain already applied",
+                stream_type,
+                applied.len()
+            );
+            let mut in_flight = self.in_flight_txs.write().await;
+            for tx in &applied {
+                in_flight.remove(&tx.hash);
+            }
+        }
+        fresh
     }
 
     /// Trim the candidates to the block size limit, and put the ones cut back where
@@ -3374,6 +3405,40 @@ mod block_processor_tests {
             .await
             .take_reorged_transactions()
             .is_empty());
+    }
+
+    /// A transaction another block already applied is left out of the next block
+    /// and dropped from the pool, instead of being mined again as a skipped copy.
+    /// A transaction from the same sender with the next nonce is still taken.
+    #[tokio::test]
+    async fn test_applied_transaction_is_not_mined_again() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let (applied, next) = (signed(&sender, 0), signed(&sender, 1));
+        manager.add_transaction(applied.clone()).await.unwrap();
+
+        // Another block applies it while this node's pool still holds it.
+        let block = submit(&manager, genesis, 1, vec![applied.clone()]).await;
+        wait_until("the block is added", || async {
+            blockchain.read().await.has_block_hash(&block.hash)
+        })
+        .await;
+        assert_eq!(blockchain.read().await.get_nonce(sender.address()), 1);
+        manager.add_transaction(next.clone()).await.unwrap();
+
+        let drawn = take_stream_a_pool(&manager).await;
+        assert_eq!(drawn.len(), 2);
+        let kept = manager
+            .take_for_template(drawn, StreamType::StreamA, MIN_BASE_FEE_PER_GAS)
+            .await;
+
+        assert_eq!(
+            kept.iter().map(|tx| tx.hash).collect::<Vec<_>>(),
+            vec![next.hash]
+        );
+        assert!(stream_a_pool_hashes(&manager).await.is_empty());
+        assert!(!manager.in_flight_txs.read().await.contains(&applied.hash));
     }
 
     /// New transactions go only to the pools of streams that mine: A and B take
