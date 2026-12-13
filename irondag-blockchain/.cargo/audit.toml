@@ -10,6 +10,6 @@ ignore = [
     "RUSTSEC-2026-0620",
     # crypto-bigint 0.5.5 (via k256): timing variability. Affects secret-key operations;
     # the node binary only verifies ECDSA over public data. k256 signing appears only in
-    # tests and the load_test / sig_test dev tools.
+    # tests and the sig_test dev tool.
     "RUSTSEC-2026-0387",
 ]
