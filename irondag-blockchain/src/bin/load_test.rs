@@ -18,11 +18,20 @@
 //! again once its nonce has moved; nonces are polled every 2 s in batches. That
 //! counts a transaction in any block of the DAG, not only on the main chain.
 //!
+//! A refused sender is parked, not retired: once the chain's nonce for it reaches the
+//! nonce the tool holds (a tip that moved back has applied its last transfer again,
+//! or a full pool has room), it is used again. A sender parked longer than 120 s is
+//! retired.
+//!
+//! To hold blocks full, offer more than the chain mines for several minutes, for
+//! example `--senders 16384 --rates 200 --phase-secs 600`. The report gives how full
+//! the blocks were, from the entry node's DAG counts before and after the load.
+//!
 //! A high-rate run needs the node's limits raised: --rpc-tx-submit-limit for the
 //! sends, and --rpc-rate-limit and --rpc-burst-size for everything, since each item
 //! of a poll batch counts as one request.
 
-use irondag::blockchain::Transaction;
+use irondag::blockchain::{Transaction, MAX_BLOCK_SIZE};
 use irondag::pqc::PqAccount;
 use irondag::types::Address;
 use serde_json::{json, Value};
@@ -41,6 +50,10 @@ const VALUE: u128 = 1;
 /// The node's RPC_MAX_BATCH_SIZE.
 const BATCH: usize = 100;
 const MAX_SENDS_IN_FLIGHT: usize = 64;
+/// Nonce batches asked at once, so a poll of many senders stays near 2 s.
+const POLL_BATCHES_IN_FLIGHT: usize = 8;
+/// How long a refused sender may wait for the chain's nonce before it is retired.
+const PARK_LIMIT: Duration = Duration::from_secs(120);
 /// How often the senders waiting on a transaction have their nonces read. At 150 TPS
 /// about 2,500 wait, and the node allows at most 100,000 requests a minute per IP.
 const POLL: Duration = Duration::from_secs(2);
@@ -126,40 +139,70 @@ impl Node {
         Ok(quantity(&self.call("eth_blockNumber", json!([])).await?)? as u64)
     }
 
-    /// Latest nonces of `addrs`, asked in batches.
+    /// Latest nonces of `addrs`, asked in batches, several batches at a time.
     async fn nonces(&self, addrs: &[Address]) -> Result<Vec<u64>, String> {
-        let mut out = Vec::with_capacity(addrs.len());
-        for chunk in addrs.chunks(BATCH) {
-            let body: Vec<Value> = chunk
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    json!({"jsonrpc": "2.0", "id": i, "method": "eth_getTransactionCount",
-                           "params": [hex_addr(*a), "latest"]})
-                })
-                .collect();
-            let reply = self
-                .post(Value::Array(body))
-                .await
-                .map_err(|e| format!("nonce batch: {}", e))?;
-            let replies = reply
-                .as_array()
-                .ok_or_else(|| format!("nonce batch: {}", reply))?;
-            let mut by_id = vec![None; chunk.len()];
-            for r in replies {
-                let id = r
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .ok_or("nonce batch: reply without id")? as usize;
-                if id < by_id.len() {
-                    by_id[id] = Some(quantity(&result_of(r)?)? as u64);
+        let mut replies: Vec<Option<Vec<u64>>> = vec![None; addrs.len().div_ceil(BATCH)];
+        let mut batches = JoinSet::new();
+        for (i, chunk) in addrs.chunks(BATCH).enumerate() {
+            while batches.len() >= POLL_BATCHES_IN_FLIGHT {
+                if let Some(done) = batches.join_next().await {
+                    let (j, nonces) = done.map_err(|e| e.to_string())?;
+                    replies[j] = Some(nonces?);
                 }
             }
-            for n in by_id {
-                out.push(n.ok_or("nonce batch: missing reply")?);
+            let (node, chunk) = (self.clone(), chunk.to_vec());
+            batches.spawn(async move { (i, node.nonce_batch(&chunk).await) });
+        }
+        while let Some(done) = batches.join_next().await {
+            let (j, nonces) = done.map_err(|e| e.to_string())?;
+            replies[j] = Some(nonces?);
+        }
+        Ok(replies.into_iter().flatten().flatten().collect())
+    }
+
+    /// Latest nonces of at most `BATCH` addresses, in one batch request.
+    async fn nonce_batch(&self, chunk: &[Address]) -> Result<Vec<u64>, String> {
+        let body: Vec<Value> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                json!({"jsonrpc": "2.0", "id": i, "method": "eth_getTransactionCount",
+                       "params": [hex_addr(*a), "latest"]})
+            })
+            .collect();
+        let reply = self
+            .post(Value::Array(body))
+            .await
+            .map_err(|e| format!("nonce batch: {}", e))?;
+        let replies = reply
+            .as_array()
+            .ok_or_else(|| format!("nonce batch: {}", reply))?;
+        let mut by_id = vec![None; chunk.len()];
+        for r in replies {
+            let id = r
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or("nonce batch: reply without id")? as usize;
+            if id < by_id.len() {
+                by_id[id] = Some(quantity(&result_of(r)?)? as u64);
             }
         }
-        Ok(out)
+        by_id
+            .into_iter()
+            .map(|n| n.ok_or_else(|| "nonce batch: missing reply".to_string()))
+            .collect()
+    }
+
+    /// Blocks on the node's DAG, and transactions in them (`irondag_getDagStats`).
+    async fn dag_counts(&self) -> Result<(u64, u64), String> {
+        let stats = self.call("irondag_getDagStats", json!([])).await?;
+        let field = |name: &str| {
+            stats
+                .get(name)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("irondag_getDagStats: no {}", name))
+        };
+        Ok((field("total_blocks")?, field("total_transactions")?))
     }
 
     /// Wait until every `addrs[i]` has nonce at least `targets[i]`.
@@ -276,6 +319,11 @@ struct Load {
     idle: VecDeque<usize>,
     /// Senders with a transaction in flight, and when it was sent.
     out: HashMap<usize, Instant>,
+    /// Refused senders, and when they were refused. Each waits for the chain's
+    /// nonce to reach the tool's, then is used again.
+    parked: HashMap<usize, Instant>,
+    /// Senders parked longer than `PARK_LIMIT`.
+    retired: u64,
     nonce: Vec<u64>,
     accepted: u64,
     refused: BTreeMap<String, u64>,
@@ -455,6 +503,9 @@ async fn run() -> Result<(), String> {
 
     // Load.
     let height_start = node.height().await?;
+    let dag_start = (node.dag_counts().await?, Instant::now());
+    let tx_bytes = bincode::serialized_size(&build(&accounts[0], SINK, VALUE, 0)?)
+        .map_err(|e| e.to_string())?;
     let state = Arc::new(Mutex::new(Load {
         idle: (0..senders).collect(),
         nonce,
@@ -467,7 +518,10 @@ async fn run() -> Result<(), String> {
         tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 tokio::time::sleep(POLL).await;
-                let waiting: Vec<usize> = state.lock().unwrap().out.keys().copied().collect();
+                let waiting: Vec<usize> = {
+                    let s = state.lock().unwrap();
+                    s.out.keys().chain(s.parked.keys()).copied().collect()
+                };
                 let wait_addrs: Vec<Address> = waiting.iter().map(|&k| addrs[k]).collect();
                 // A failed poll is retried on the next tick.
                 let Ok(nonces) = node.nonces(&wait_addrs).await else {
@@ -476,12 +530,22 @@ async fn run() -> Result<(), String> {
                 let now = Instant::now();
                 let mut s = state.lock().unwrap();
                 for (&k, n) in waiting.iter().zip(nonces) {
-                    if n > s.nonce[k] {
-                        if let Some(sent) = s.out.remove(&k) {
+                    if let Some(&sent) = s.out.get(&k) {
+                        if n > s.nonce[k] {
+                            s.out.remove(&k);
                             s.nonce[k] = n;
                             s.latency.push(now.duration_since(sent).as_secs_f64());
                             s.mined_at.push(now.duration_since(start).as_secs_f64());
                             s.idle.push_back(k);
+                        }
+                    } else if let Some(&parked) = s.parked.get(&k) {
+                        if n >= s.nonce[k] {
+                            s.parked.remove(&k);
+                            s.nonce[k] = n;
+                            s.idle.push_back(k);
+                        } else if now.duration_since(parked) > PARK_LIMIT {
+                            s.parked.remove(&k);
+                            s.retired += 1;
                         }
                     }
                 }
@@ -533,10 +597,9 @@ async fn run() -> Result<(), String> {
                     let mut s = state.lock().unwrap();
                     match sent {
                         Ok(()) => s.accepted += 1,
-                        // shortcut: a refused sender sits out the rest of the run;
-                        // retry it if refusals grow common.
                         Err(e) => {
                             s.out.remove(&k);
+                            s.parked.insert(k, Instant::now());
                             let reason: String = e.chars().take(90).collect();
                             *s.refused.entry(reason).or_default() += 1;
                         }
@@ -580,6 +643,8 @@ async fn run() -> Result<(), String> {
     stop.store(true, Ordering::Relaxed);
     let _ = poller.await;
     let height_end = node.height().await?;
+    let dag_end = node.dag_counts().await?;
+    let dag_secs = dag_start.1.elapsed().as_secs_f64();
 
     let mut s = state.lock().unwrap();
     let in_window = |a: f64, b: f64| s.mined_at.iter().filter(|t| **t >= a && **t < b).count();
@@ -642,8 +707,38 @@ async fn run() -> Result<(), String> {
         "Heights {} to {} on the node sent to.",
         height_start, height_end
     );
+    let blocks = dag_end.0.saturating_sub(dag_start.0 .0);
+    let in_blocks = dag_end.1.saturating_sub(dag_start.0 .1);
+    let per_block = in_blocks as f64 / blocks.max(1) as f64;
+    let _ = writeln!(
+        out,
+        "Blocks: {} added to the DAG of the node sent to in {:.0} s ({:.2} a second), holding {} transactions, {:.0} a block. A transfer is {} bytes, so about {} fit a {} MiB block: blocks averaged {:.0}% full.",
+        blocks,
+        dag_secs,
+        blocks as f64 / dag_secs,
+        in_blocks,
+        per_block,
+        tx_bytes,
+        MAX_BLOCK_SIZE as u64 / tx_bytes.max(1),
+        MAX_BLOCK_SIZE / (1024 * 1024),
+        100.0 * per_block * tx_bytes as f64 / MAX_BLOCK_SIZE as f64
+    );
+    let extra = in_blocks.saturating_sub(total_mined as u64);
+    let _ = writeln!(
+        out,
+        "Transactions in blocks beyond the {} transfers mined: {} ({:.1}%), counting a transfer included in more than one parallel block and any other traffic.",
+        total_mined,
+        extra,
+        100.0 * extra as f64 / in_blocks.max(1) as f64
+    );
     if !s.refused.is_empty() {
-        let _ = writeln!(out, "\nRefusals (each retired its sender):");
+        let _ = writeln!(
+            out,
+            "\nRefusals (each parked its sender until the chain's nonce reached the tool's; {} senders retired after {} s parked, {} still parked at the end):",
+            s.retired,
+            PARK_LIMIT.as_secs(),
+            s.parked.len()
+        );
         for (reason, count) in &s.refused {
             let _ = writeln!(out, "- {} x {}", count, reason);
         }
