@@ -287,7 +287,7 @@ cd irondag-blockchain
 - [ ] Transaction propagation (submit to Node 1, verify on Node 2/3)
 - [ ] Fork resolution (simulate network partition)
 - [ ] Node restart recovery (kill Node 2, restart, verify sync)
-- [ ] High-load test (submit 1000+ transactions)
+- [x] High-load test (submit 1000+ transactions); see [docs/testnet/LOAD_TEST.md](../docs/testnet/LOAD_TEST.md)
 
 ---
 

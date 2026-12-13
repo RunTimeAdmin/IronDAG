@@ -547,9 +547,7 @@ struct GenesisBlock {
 
 ### **Throughput**
 
-- **Target TPS**: 1,000+ (without sharding)
-- **Peak TPS**: 5,000+ (Streams A and B)
-- **With Sharding**: 10,000+ TPS (10 shards)
+These were early targets and were never measured. Sharding was removed in era 4. The block limits cap ML-DSA-87 transfers near 170 a second; see the whitepaper, section 13, for the ceiling and the measured load-test results.
 
 ### **Latency**
 
