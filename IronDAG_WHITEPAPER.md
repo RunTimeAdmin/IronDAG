@@ -9,7 +9,7 @@
 > - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BLOCKHASH reads the selected-parent chain and PREVRANDAO is derived from the selected parent's hash, so both differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
 > - **Signatures:** transactions are signed with ML-DSA-87 (the wallet default from era 4), ML-DSA-65, SLH-DSA-SHA2-192s or, from Fork 3, the opt-in SQIsign level III (isogeny based, smaller, not a NIST standard). Block headers and peer authentication use ML-DSA-87 only (era 4; ML-DSA-65 before). There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
 > - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
-> - **Sharding:** off by default and not enabled in `irondagd`. No throughput figure has been measured on the testnet; section 13 gives a ceiling worked out from the block limits.
+> - **Sharding, Verkle trees, privacy and gas sponsorship:** removed in era 4 (roadmap 3.7); none ever ran on the testnet. Section 13 gives the throughput ceiling worked out from the block limits and the load tests measured so far.
 
 IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quantum cryptography and BraidCore mining architecture. Currently ready for testnet deployment, IronDAG integrates advanced features at the protocol level rather than as afterthoughts.
 
@@ -18,10 +18,8 @@ IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quant
 **Key Differentiators:**
 - BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered by GHOSTDAG (k-cluster colouring, live since Fork 3)
 - Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-1024), FIPS 204 (ML-DSA-87, ML-DSA-65), FIPS 205 (SLH-DSA)
-- Verkle trees for stateless validation (experimental, off by default)
 - Rule-Based Fraud Detection & Forensics
 - MEV-Aware Transaction Ordering
-- Sharding with cross-shard support (code exists, off by default and not enabled in `irondagd`)
 - EVM via SputnikVM (Shanghai opcodes; precompiles 0x01 to 0x09)
 
 ---
@@ -102,12 +100,14 @@ Every node advertises its supported algorithms when connecting:
 |-----|----------|---------|
 | 0 | `CAP_BLAKE3_POW` | BLAKE3 proof-of-work |
 | 1 | `CAP_B3MEMHASH` | Retired (B3MemHash); never reused |
-| 2 | `CAP_ML_KEM_768` | FIPS 203 key encapsulation |
+| 2 | `CAP_ML_KEM_768` | Retired (a separate ML-KEM-768 layer, replaced by ML-KEM-1024 in TLS) |
 | 3 | `CAP_ML_DSA_65` | FIPS 204 signatures |
 | 4 | `CAP_SLH_DSA` | FIPS 205 signatures |
 | 5 | `CAP_COMPACT_BLOCKS` | Compact block relay |
-| 6 | `CAP_SHARDING` | Cross-shard routing |
+| 6 | `CAP_SHARDING` | Retired (sharding, removed in era 4) |
 | 7 | `CAP_ARGON2D_POW` | Argon2d Stream B mining (required) |
+| 8 | `CAP_NETWORK_ERA_3` | Retired (era 3, chain ID 11568); no longer sent |
+| 9 | `CAP_NETWORK_ERA_4` | Era 4 rules, chain ID 11569 (required) |
 
 This lets the network negotiate a safe upgrade window before requiring a new capability and rejecting peers that don't support it.
 
@@ -115,30 +115,7 @@ This lets the network negotiate a safe upgrade window before requiring a new cap
 
 ## 3. Verkle Trees & Stateless Validation
 
-### The Future of Blockchain State
-
-IronDAG implements Verkle trees for efficient state management:
-
-**Benefits:**
-- **Compact Proofs**: 10-100x smaller than Merkle proofs
-- **Stateless Clients**: Verify transactions without full state
-- **Scalability**: Reduced storage requirements
-- **Fast Sync**: New nodes sync in minutes, not days
-
-**Light Client Support:**
-```rust
-LightClient::verify_balance(address, balance, proof)
-LightClient::verify_storage(address, key, value, proof)
-```
-
-### State Proof System
-
-- KZG commitments for polynomial verification
-- Cryptographic state proofs
-- Cross-shard state verification
-- Fraud proof generation
-
-**Implementation**: `src/verkle/`, `src/light_client.rs`
+Removed in era 4 (roadmap 3.7), with the light client. No node build turned Verkle state on, and its proofs were placeholders that checked nothing.
 
 ---
 
@@ -267,39 +244,7 @@ SecurityPolicy {
 
 ## 7. Sharding Architecture
 
-### Horizontal Scalability
-
-IronDAG has sharding code. It is off by default (`enable_sharding = false`), `irondagd` does not turn it on, and it has not run on the testnet:
-
-**Features:**
-- Configurable shard count (10 when enabled)
-- Consistent hashing for address assignment
-- Cross-shard transaction support
-- Shard-aware block propagation
-- Per-shard transaction pools
-
-**Assignment Strategies:**
-- **Consistent Hashing**: Deterministic address-to-shard mapping
-- **Random**: Load balancing
-- **RoundRobin**: Even distribution
-
-**Cross-Shard Transactions:**
-```rust
-CrossShardTransaction {
-    from_shard: 2,
-    to_shard: 7,
-    transaction: tx,
-    status: Pending
-}
-```
-
-**Metrics Per Shard:**
-- Transaction count
-- Cross-shard tx count
-- Shard utilization
-- Load balancing stats
-
-**Implementation**: `src/sharding/`
+Removed in era 4 (roadmap 3.7). It never ran on the testnet, and its P2P messages and the `CAP_SHARDING` bit are retired.
 
 ---
 
@@ -372,16 +317,13 @@ Complete observability out of the box:
 - Mining rewards
 - Network peers
 - Transaction pool size
-- Shard statistics
-- Cross-shard transactions
 - Block size distribution
 
 **Pre-built Dashboards:**
 1. IronDAG Blockchain Overview
 2. Mining Metrics (per-stream)
 3. Network Metrics
-4. Sharding Metrics
-5. Transaction Metrics
+4. Transaction Metrics
 
 **Access:**
 - Prometheus: `http://localhost:9090`
@@ -396,9 +338,9 @@ Complete observability out of the box:
 ### Complete API Suite
 
 **JSON-RPC API:**
-- 129 JSON-RPC methods: 108 IronDAG-specific (`irondag_*`), 19 `eth_*` and 2 `net_*`
+- 69 JSON-RPC methods: 48 IronDAG-specific (`irondag_*`), 19 `eth_*` and 2 `net_*`
 - An Ethereum-compatible subset (no `eth_getLogs`, filters or `web3_*` yet)
-- Security, forensics, sharding, PQ accounts, DAG stats
+- Security, forensics, PQ accounts, DAG stats
 - HTTP only (no WebSocket or `eth_subscribe` yet)
 - Rate limiting built-in
 
@@ -443,10 +385,8 @@ Complete observability out of the box:
 │             ↓                               │
 │  ┌─────────────────────────────────────┐   │
 │  │       Blockchain State              │   │
-│  │  • Verkle Trees                     │   │
 │  │  • Account balances                 │   │
 │  │  • Smart contracts (EVM)            │   │
-│  │  • Shard states                     │   │
 │  └─────────────────────────────────────┘   │
 │             ↓                               │
 │  ┌─────────────────────────────────────┐   │
@@ -478,14 +418,14 @@ Complete observability out of the box:
 
 ### Throughput
 
-No throughput figure has been measured on the testnet, and there has been no load test. The block limits give a ceiling:
+The block limits give a ceiling:
 
 - A block holds at most 30,000,000 gas (`MAX_BLOCK_GAS`) and 4 MiB (`MAX_BLOCK_SIZE`).
 - An ML-DSA-65 transfer costs 21,000 gas and takes about 5 KB, so size binds first: about 800 transfers per block.
 - The streams target one block every 10 s (Stream A) and every 5 s (Stream B), 0.3 blocks a second together.
 - That puts the ceiling near 240 ML-DSA-65 transfers a second. An ML-DSA-87 transfer takes about 7.4 KB and 27,000 gas, so about 560 fit a block, near 170 a second (estimated from key and signature sizes). SLH-DSA (about 16 KB a signature) and SQIsign (790,000 extra gas a check) transactions lower it.
 
-Sharding would raise the ceiling, but it is off by default and has not run on the testnet.
+Measured on the testnet (two nodes run by the maintainer, ML-DSA-87 transfers, 13 December 2026): a peak of 105 transfers a second over 30 s, and 28 a second on average over a five-minute run, with every accepted transfer mined. Those runs were limited by the load tool's sender count and the time to mining, not by full blocks. Results and method are in [docs/testnet/LOAD_TEST.md](docs/testnet/LOAD_TEST.md).
 
 ### Latency
 
@@ -496,7 +436,6 @@ Sharding would raise the ceiling, but it is off by default and has not run on th
 
 - **Block size:** at most 4 MiB.
 - **Transaction size:** about 7.4 KB for ML-DSA-87, 5 KB for ML-DSA-65, 435 bytes for SQIsign level III.
-- **Verkle proofs:** experimental, off by default.
 
 ---
 
@@ -504,7 +443,7 @@ Sharding would raise the ceiling, but it is off by default and has not run on th
 
 ### Threat Resistance
 
-**Quantum Attacks:** Transaction signatures are post-quantum (ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s, or the opt-in SQIsign level III from Fork 3), and block signatures are ML-DSA-87. P2P peers are authenticated with ML-DSA-87 node keys, and the TLS key exchange is ML-KEM-1024 with AES-256-GCM, so recorded traffic stays confidential as long as ML-KEM-1024 holds (era 4; there is no classical second layer). Gossip and sync messages no longer carry Ed25519 signatures (D5-5); the authenticated channel covers them. Other open items: the experimental Verkle/KZG and Groth16 features (pairing-based, off by default), and the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
+**Quantum Attacks:** Transaction signatures are post-quantum (ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s, or the opt-in SQIsign level III from Fork 3), and block signatures are ML-DSA-87. P2P peers are authenticated with ML-DSA-87 node keys, and the TLS key exchange is ML-KEM-1024 with AES-256-GCM, so recorded traffic stays confidential as long as ML-KEM-1024 holds (era 4; there is no classical second layer). Gossip and sync messages no longer carry Ed25519 signatures (D5-5); the authenticated channel covers them. Other open items: the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
 **51% Attacks:** ✅ Mitigated (BraidCore)
 **MEV Exploitation:** ✅ Detected & mitigated
 **Front-Running:** ✅ Preventable (ordering policies)
@@ -517,7 +456,6 @@ Sharding would raise the ceiling, but it is off by default and has not run on th
 - **Hashing**: Blake3, SHA-256, Keccak-256
 - **Signatures**: ML-DSA-87 and ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205). Ed25519 and ECDSA are not accepted by consensus.
 - **Key Exchange**: ML-KEM-1024 (FIPS 203) in QUIC/TLS 1.3, the only group P2P accepts, with AES-256-GCM the only cipher suite
-- **Commitments**: KZG (for Verkle)
 
 ---
 
@@ -953,11 +891,9 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 |---------|-------|----------|--------|---------|-------|
 | **Post-Quantum** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
 | **MEV Protection** | ✅ Built-in | 🟡 External | ❌ | ❌ | ✅ |
-| **Verkle Trees** | 🟡 Experimental, off by default | 🟡 Planned | ❌ | ❌ | ❌ |
 | **Rule-Based Security** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
 | **DAG Consensus** | ✅ GHOSTDAG k-cluster (k = 24 from era 4, Fork 3) | ❌ | ❌ | ❌ | ✅ |
 | **EVM Compatible** | 🟡 Precompiles 0x01-0x09; block context differs | ✅ | ❌ | ❌ | ❌ |
-| **Sharding** | 🟡 Code exists, off by default | 🟡 Planned | ❌ | ✅ | ❌ |
 | **TPS** | Not measured; ceiling about 240 (section 13) | 15-30 | 65,000 | 250 | 32,000+ |
 | **Block Time** | 5-10s | 12s | 0.4s | 20s | 1s |
 
@@ -1005,20 +941,17 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 - GHOSTDAG k-cluster colouring ✅ (Fork 3; k = 24 from era 4)
 - P2P networking ✅
 - Storage persistence ✅
-- JSON-RPC API (129 methods) ✅
+- JSON-RPC API (69 methods) ✅
 
 ### Phase 2: Advanced Features ✅
 - Post-quantum crypto ✅
-- Verkle trees (experimental, off by default)
 - MEV protection ✅
 - Security forensics ✅
-- Sharding (code exists, off by default, not enabled in `irondagd`)
 - Block explorer ✅
 - Monitoring (Prometheus/Grafana) ✅
 
 ### Phase 3: Testnet Launch (Current)
 - ✅ Testnet-ready deployment
-- ⚠️ Sharding, Verkle and the privacy features are off by default
 - ⚠️ Multi-node testing (recommended)
 - ⚠️ Documentation polish
 - ⚠️ Testnet configuration guide
@@ -1082,27 +1015,22 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 ```powershell
 # Clone repository
 git clone https://github.com/RunTimeAdmin/IronDAG
-cd irondag/irondag-blockchain
+cd IronDAG/irondag-blockchain
 
 # Build node
 cargo build --release
 
 # Run node
-./target/release/node
+./target/release/irondagd --config irondag.toml
 ```
 
 ### Configuration
 
 ```toml
-[node]
-port = 8080
+# irondag.toml: top-level keys, no [sections]
+port = 30480
 rpc_port = 8545
 miner_address = "0x0101010101010101010101010101010101010101"
-
-[features]
-enable_sharding = true
-shard_count = 10
-enable_verkle = true
 ```
 
 ### Running Services
@@ -1180,7 +1108,7 @@ curl -X POST http://localhost:8546 \
 ## 23. Community & Support
 
 ### Resources
-- **Website**: https://IronDAG.io (currently a "development paused" notice)
+- **Website**: https://IronDAG.io
 - **GitHub**: https://github.com/RunTimeAdmin/IronDAG
 - **Documentation**: https://docs.IronDAG.io 
 - **Discord**: https://discord.gg/IronDAG (Coming soon)
@@ -1225,9 +1153,7 @@ IronDAG is a Layer 1 blockchain that integrates:
 ✅ **Quantum Resistance** - Future-proof cryptography
 ✅ **Rule-Based Security** - Protocol-level fraud detection  
 ✅ **BraidCore Mining** - Multi-stream architecture
-🟡 **Advanced State Management** - Verkle trees (experimental, off by default)
 ✅ **Fair Transaction Ordering** - MEV protection
-🟡 **Horizontal Scaling** - sharding code, off by default
 🟡 **EVM** - SputnikVM, Shanghai opcodes, precompiles 0x01 to 0x09; block context not yet Ethereum-equal
 
 **IronDAG delivers post-quantum security with BraidCore mining architecture.**
@@ -1254,10 +1180,6 @@ IronDAG/
 │   │   ├── rpc.rs, rpc/             # JSON-RPC API
 │   │   ├── storage.rs               # Sled persistence
 │   │   ├── security/                # Risk scoring, forensics, policies
-│   │   ├── sharding/                # Sharding (off by default)
-│   │   ├── verkle/                  # Verkle trees (experimental)
-│   │   ├── privacy/, zk/            # Privacy features (off by default)
-│   │   ├── oracles/                 # Oracle registry and price feeds
 │   │   └── metrics.rs               # Prometheus metrics
 │   ├── fuzz/                        # cargo-fuzz targets
 │   └── Cargo.toml
@@ -1314,15 +1236,6 @@ All 19 `eth_*` and both `net_*` methods are listed above.
 - `irondag_traceFunds`, `irondag_getAddressSummary`
 - `irondag_findRelatedAddresses`
 
-**Sharding:**
-- `irondag_getShardStats`, `irondag_getCrossShardTransaction`
-- `irondag_getShardForAddress`, `irondag_getShardTransactions`
-- `irondag_getShardBlock`, `irondag_getShardBalance`
-
-**Verkle & Light Client:**
-- `irondag_getStateRoot`, `irondag_getStateProof`
-- `irondag_verifyStateProof`
-
 **Post-Quantum:**
 - `irondag_getPqAccountType`
 
@@ -1330,13 +1243,13 @@ All 19 `eth_*` and both `net_*` methods are listed above.
 - `irondag_addSecurityPolicy`, `irondag_removeSecurityPolicy`
 - `irondag_getSecurityPolicies`
 
-*129 methods in all, 108 of them `irondag_*`. See `wiki/API-Reference.md` for the rest.*
+*69 methods in all, 48 of them `irondag_*`. See `wiki/API-Reference.md` for the rest.*
 
 ---
 
 **Document Version**: 1.1
 **Last Updated**: December 2026
-**Status**: Public testnet (era 3)
+**Status**: Public testnet (era 4)
 
 ---
 

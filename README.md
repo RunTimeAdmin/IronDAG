@@ -7,7 +7,7 @@
 **Post-Quantum Layer 1 BlockDAG**
 
 [![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL--1.1-lightgrey.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.90+-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.100.1-orange.svg)](https://www.rust-lang.org/)
 [![EVM](https://img.shields.io/badge/EVM-SputnikVM%2C_Shanghai-blue.svg)](#other-features)
 [![Chain ID](https://img.shields.io/badge/Chain%20ID-11569-purple.svg)](https://irondag.io)
 [![Status](https://img.shields.io/badge/Status-Public_testnet_(alpha)-orange.svg)](https://explorer.irondag.io)
@@ -43,6 +43,7 @@ The testnet has run since 6 December 2026 as two always-on nodes. Watch it on th
 - Since 12 December 2026 it runs era 4 (chain ID 11569, genesis `0x71279f33…3069`): GHOSTDAG k-cluster colouring with k = 24, ML-DSA-87 block headers and node identities, ML-KEM-1024 and AES-256-GCM on P2P, Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. The nodes run image `testnet24`, built from main ac26e3b.
 - **No more planned resets.** Before era 4 the testnet restarted from genesis at each consensus fork. From the era-4 genesis it doesn't: consensus changes ship as forks activated at a block height, and any reset gets a public post-mortem. See the [testnet policy](docs/testnet/POLICY.md) and the [incidents](docs/testnet/incidents/README.md).
 - **Attack it.** The [adversarial testnet program](docs/testnet/ADVERSARIAL.md) invites outside nodes and attacks (orphan floods, bad Stream B blocks, reorg attempts and more), with public credit for participants and findings. Status, counters and peer addresses are on the [status page](https://explorer.irondag.io/status).
+- **Load tested.** On 13 December 2026 the two nodes took ML-DSA-87 transfers at up to 105 a second over 30 s, with every accepted transfer mined. The ceiling from the block limits is about 170 a second. Method, results and limits are in [LOAD_TEST.md](docs/testnet/LOAD_TEST.md).
 - There is no faucet. The node refuses faucet requests; you get testnet coins by mining.
 - The explorer's RPC is read-only: it answers public read methods and refuses everything that needs an API key.
 
