@@ -89,12 +89,15 @@ impl GhostDAG {
             hot_cache_size: 1000,
             finalized_depth: 500,
         };
+        // The DAG holds every stored block, in any order (`CanonicalDag::new`). It
+        // needs only header fields, so each block is dropped as soon as it is read.
+        let nodes = crate::storage::BlockStore::new(&database)
+            .get_all_blocks_mapped(|block| DagNode::of(&block));
         let storage = storage::HybridDagStorage::with_database(database, config);
 
-        // The DAG holds every stored block, in any order (`CanonicalDag::new`).
-        let dag = match storage.get_all_blocks() {
-            Ok(blocks) => {
-                let dag = CanonicalDag::new(blocks.iter().map(DagNode::of));
+        let dag = match nodes {
+            Ok(nodes) => {
+                let dag = CanonicalDag::new(nodes);
                 if !dag.is_empty() {
                     info!("[GhostDAG] Built the DAG from {} stored blocks", dag.len());
                 }
