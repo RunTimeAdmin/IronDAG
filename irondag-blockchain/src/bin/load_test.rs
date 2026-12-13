@@ -15,11 +15,12 @@
 //!
 //! The RPC accepts only a sender's next nonce, so each sender has one transaction in
 //! flight, and a run reaches at most about senders / inclusion time. A sender is free
-//! again once its nonce has moved; nonces are polled every second in batches. That
+//! again once its nonce has moved; nonces are polled every 2 s in batches. That
 //! counts a transaction in any block of the DAG, not only on the main chain.
 //!
-//! Raise the node's --rpc-rate-limit before a high-rate run: each send is one request
-//! and each poll a batch of up to 100.
+//! A high-rate run needs the node's limits raised: --rpc-tx-submit-limit for the
+//! sends, and --rpc-rate-limit and --rpc-burst-size for everything, since each item
+//! of a poll batch counts as one request.
 
 use irondag::blockchain::Transaction;
 use irondag::pqc::PqAccount;
@@ -40,6 +41,9 @@ const VALUE: u128 = 1;
 /// The node's RPC_MAX_BATCH_SIZE.
 const BATCH: usize = 100;
 const MAX_SENDS_IN_FLIGHT: usize = 64;
+/// How often the senders waiting on a transaction have their nonces read. At 150 TPS
+/// about 2,500 wait, and the node allows at most 100,000 requests a minute per IP.
+const POLL: Duration = Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() {
@@ -437,7 +441,7 @@ async fn run() -> Result<(), String> {
         let (node, state, stop, addrs) = (node.clone(), state.clone(), stop.clone(), addrs.clone());
         tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(POLL).await;
                 let waiting: Vec<usize> = state.lock().unwrap().out.keys().copied().collect();
                 let wait_addrs: Vec<Address> = waiting.iter().map(|&k| addrs[k]).collect();
                 // A failed poll is retried on the next tick.
@@ -601,7 +605,7 @@ async fn run() -> Result<(), String> {
     );
     let _ = writeln!(
         out,
-        "Peak: {} mined in 30 s ({:.1} TPS). Send to seen mined: median {:.1} s, 90th percentile {:.1} s, max {:.1} s (polled each second).",
+        "Peak: {} mined in 30 s ({:.1} TPS). Send to seen mined: median {:.1} s, 90th percentile {:.1} s, max {:.1} s (polled every 2 s).",
         peak,
         peak as f64 / 30.0,
         pct(0.5),
