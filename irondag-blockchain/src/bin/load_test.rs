@@ -44,8 +44,9 @@ const MAX_SENDS_IN_FLIGHT: usize = 64;
 /// How often the senders waiting on a transaction have their nonces read. At 150 TPS
 /// about 2,500 wait, and the node allows at most 100,000 requests a minute per IP.
 const POLL: Duration = Duration::from_secs(2);
-/// How long a funding transfer is retried while the node refuses its nonce.
-const FUNDING_NONCE_RETRY: Duration = Duration::from_secs(60);
+/// How long a funding transfer is retried while the node refuses its nonce or
+/// its sender's balance.
+const FUNDING_RETRY: Duration = Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() {
@@ -91,15 +92,21 @@ impl Node {
             .map(|_| ())
     }
 
-    /// Send a funding transfer, retrying while the node refuses its nonce. A
-    /// payment the tool saw mined can be undone for a few seconds when the best
-    /// tip moves to another branch, and the node takes only the chain's next
-    /// nonce, so the sender's next transfer is refused until the payment is back.
+    /// Send a funding transfer, retrying while the node refuses its nonce or its
+    /// sender's balance. A payment the tool saw mined can be undone for a few
+    /// seconds when the best tip moves to another branch. Until it is back, the
+    /// node refuses the sender's next transfer: for its nonce if the undone
+    /// payment was one the sender made, for its balance if it was the one that
+    /// funded the sender.
     async fn send_funding(&self, tx: &Transaction) -> Result<(), String> {
-        let deadline = Instant::now() + FUNDING_NONCE_RETRY;
+        let deadline = Instant::now() + FUNDING_RETRY;
         loop {
             match self.send(tx).await {
-                Err(e) if e.starts_with("Invalid nonce") && Instant::now() < deadline => {
+                Err(e)
+                    if (e.starts_with("Invalid nonce")
+                        || e.starts_with("Insufficient balance"))
+                        && Instant::now() < deadline =>
+                {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 other => return other,
