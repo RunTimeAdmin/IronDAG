@@ -1278,6 +1278,89 @@ async fn test_gossiped_transaction_reaches_peer_mempool() {
     let _ = acceptor.shutdown().await;
 }
 
+/// A peer that relays valid transactions the receiver's pool cannot take is not
+/// banned for it. Peers see the chain at different moments, so under load a relayed
+/// transaction can be already mined, or its nonce too far ahead, for the receiver.
+/// Here 60 correctly signed transactions each have a nonce far past their sender's;
+/// a transaction sent after them still reaches the receiver's mempool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_relayed_transactions_the_pool_refuses_do_not_ban_the_peer() {
+    let sender = TestNode::new(1, 50661, 51661, false)
+        .await
+        .expect("Failed to create sender");
+    let receiver = TestNode::new(2, 50671, 51671, false)
+        .await
+        .expect("Failed to create receiver");
+    sender.start().await.expect("Failed to start sender");
+    receiver.start().await.expect("Failed to start receiver");
+    sender
+        .connect_peer(receiver.p2p_addr())
+        .await
+        .expect("Failed to connect");
+    receiver
+        .wait_for_peers(1, 10)
+        .await
+        .expect("receiver never saw the sender");
+
+    let gas_limit = 21_000u64;
+    let fee = gas_limit as u128 * irondag::blockchain::MIN_BASE_FEE_PER_GAS;
+    let transfer = |key: &irondag::pqc::PqAccount, nonce: u64| {
+        Transaction::with_data(
+            key.address(),
+            Address([9u8; 20]),
+            1_000,
+            fee,
+            nonce,
+            vec![],
+            gas_limit,
+        )
+        .with_chain_id(irondag::types::DEFAULT_CHAIN_ID)
+        .sign_pq(key)
+        .unwrap()
+    };
+    // More than the 50 invalid transactions that ban a peer.
+    for _ in 0..60 {
+        let key = irondag::pqc::PqAccount::new_dilithium3();
+        sender
+            .network_manager()
+            .broadcast_transaction(&transfer(&key, 100))
+            .await
+            .expect("broadcast failed");
+    }
+
+    let last = irondag::pqc::PqAccount::new_dilithium3();
+    receiver
+        .blockchain()
+        .write()
+        .await
+        .set_balance(last.address(), 1_000 + fee)
+        .unwrap();
+    let last_tx = transfer(&last, 0);
+    sender
+        .network_manager()
+        .broadcast_transaction(&last_tx)
+        .await
+        .expect("broadcast failed");
+    let arrived = timeout(Duration::from_secs(20), async {
+        while !receiver
+            .mining_manager()
+            .get_mempool_hashes()
+            .await
+            .contains(&last_tx.hash)
+        {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    assert!(
+        arrived.is_ok(),
+        "after 60 transactions with nonces too far ahead, the next transaction never reached the receiver"
+    );
+
+    let _ = sender.shutdown().await;
+    let _ = receiver.shutdown().await;
+}
+
 // =============================================================================
 // Test 7: High TPS Stress Test
 // =============================================================================

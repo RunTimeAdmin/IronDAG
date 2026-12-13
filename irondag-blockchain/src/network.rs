@@ -5244,16 +5244,30 @@ async fn process_message(
                     tx_seen.write().await.remove(&claimed_hash);
                     return Ok(());
                 }
-                if let Err(e) = mining_mgr.add_transaction(transaction).await {
-                    warn!("Failed to add received transaction to pool: {}", e);
-                    // The hash was claimed by the sender, not verified. Forget it so an
-                    // invalid copy cannot block the genuine transaction with that hash.
-                    tx_seen.write().await.remove(&claimed_hash);
-                    // Penalize peer for sending invalid transaction
-                    let mut scores = peer_scores.write().await;
-                    penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidTransaction);
-                } else {
-                    debug!("Transaction added to pool");
+                match mining_mgr.add_transaction(transaction).await {
+                    // A valid transaction the pool cannot take now (already held,
+                    // already mined, nonce too far ahead): drop it, no penalty.
+                    Err(crate::error::BlockchainError::PoolRejected(reason)) => {
+                        debug!(
+                            "Dropping relayed transaction 0x{} from {}: {}",
+                            hex::encode(&claimed_hash.0[..8]),
+                            from_addr,
+                            reason
+                        );
+                        tx_seen.write().await.remove(&claimed_hash);
+                    }
+                    Err(e) => {
+                        warn!("Failed to add received transaction to pool: {}", e);
+                        // The hash was claimed by the sender, not verified. Forget it so
+                        // an invalid copy cannot block the genuine transaction with that hash.
+                        tx_seen.write().await.remove(&claimed_hash);
+                        // Penalize peer for sending invalid transaction
+                        let mut scores = peer_scores.write().await;
+                        penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidTransaction);
+                    }
+                    Ok(()) => {
+                        debug!("Transaction added to pool");
+                    }
                 }
             } else {
                 warn!("No mining manager available - transaction not added to pool");
