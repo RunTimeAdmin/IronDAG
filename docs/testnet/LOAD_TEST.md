@@ -4,7 +4,7 @@ Dated results from `irondag-blockchain/src/bin/load_test.rs` against the public 
 
 ## Setup
 
-- **Network:** the public era-4 testnet (chain ID 11569). Two mining nodes, node A and node B, both run by the maintainer, on small cloud servers, each node container capped at 2 GiB of memory. This is not a global validator set: two nodes under one operator, with low latency between them.
+- **Network:** the public era-4 testnet (chain ID 11569). Two mining nodes, node A and node B, both run by the maintainer, on small cloud servers, each node container capped at 2 GiB of memory (4 GiB from run 4 on). This is not a global validator set: two nodes under one operator, with low latency between them.
 - **Entry point:** a third node that does not mine, synced to the same chain. Every transfer was sent to it, and it relayed them to A and B.
 - **Transfers:** ML-DSA-87 (the default scheme), 27,000 gas each, about 7.4 KB on the wire, from 4,096 sender accounts funded at the start of the run.
 - **Rates:** 25, 50, 100 and 150 transfers a second offered, 60 s each, then up to 180 s for the rest to be mined.
@@ -12,6 +12,25 @@ Dated results from `irondag-blockchain/src/bin/load_test.rs` against the public 
 - **One transfer in flight per sender.** The RPC accepts only a sender's next nonce, so a sender waits for its last transfer to be mined before sending again. With 4,096 senders and a median of 95 s from send to mined, the tool cannot offer more than about 43 a second for long. "No free sender" in the tables counts the sends skipped for that reason.
 
 ## Results
+
+### Run 4: testnet25, 2026-12-13 22:07 UTC (main 1da2fa8)
+
+The first run since the node stopped holding old blocks' signatures in memory (#224).
+
+| Target TPS | Offered | Accepted | Refused | No free sender | Mined in phase | Mined TPS |
+|---|---|---|---|---|---|---|
+| 25 | 1484 | 1484 | 0 | 0 | 1106 | 18.0 |
+| 50 | 2783 | 2783 | 0 | 0 | 1458 | 21.1 |
+| 100 | 3017 | 2517 | 500 | 2979 | 1050 | 17.5 |
+| 150 | 2379 | 2379 | 0 | 6616 | 1953 | 26.2 |
+
+- **All 9,163 accepted transfers were mined;** none was left in flight. The chain's transaction count rose by 13,285: this run's 4,096 funding transfers and 9,163 transfers, plus 26 funding transfers from a first try that stopped (below).
+- **Peak:** 3,203 mined in 30 s, 107 a second.
+- **Average:** 33 a second over the 275 s from the first send to the last transfer mined.
+- **Latency:** send to mined, median 66 s, 90th percentile 116 s, max 139 s.
+- **Refused:** 500 sends, 491 of them "Invalid nonce: expected 0, got 1" and 9 "expected 1, got 2", the same moved-back tip as in run 3. The senders were retired; their earlier transfers were not lost.
+- **First try:** stopped in funding round 4 with "Insufficient balance: have 0". The entry node's best tip moved to another branch one second before, undoing the payment that funded the sender for a moment. The tool retries a funding transfer refused for its nonce (#219) but not one refused for its balance. The run was started again with fresh senders.
+- **Nodes:** no restarts, bans, errors or oversized blocks. A trimmed 68 block templates to fit the size limit, B 4. Memory went from 817 MiB to 938 MiB on A and from 1.07 to 1.40 GiB on B, against about 1.8 GiB on both after run 3 on a shorter chain. In the idle hour before the run A stayed at about 812 MiB while B rose from 840 to 953 MiB; B's extra use is not explained yet.
 
 ### Run 3: testnet24, 2026-12-13 17:30 UTC (main ac26e3b)
 
@@ -42,7 +61,7 @@ Dated results from `irondag-blockchain/src/bin/load_test.rs` against the public 
 
 A block holds at most 4 MiB. The two streams target one block every 10 s (Stream A) and every 5 s (Stream B), 0.3 blocks a second together. An ML-DSA-87 transfer is about 7.4 KB, so about 560 fit a block: about 170 transfers a second at most. About 7.2 KB of each transfer is the signature and public key.
 
-The measured peak, 105 a second over 30 s, is below that ceiling. The runs above were limited by the sender count and the time to mining, not by full blocks. On these two nodes the chain also advanced at about 0.21 heights a second, not the 0.3 target.
+The measured peak, 107 a second over 30 s, is below that ceiling. The runs above were limited by the sender count and the time to mining, not by full blocks. On these two nodes the chain also advanced at about 0.21 heights a second, not the 0.3 target.
 
 ## Not measured yet
 

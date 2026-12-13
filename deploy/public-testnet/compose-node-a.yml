@@ -1,6 +1,6 @@
 name: irondag-testnet
 
-# IronDAG public testnet node A, always on. Image irondag-node:testnet24, main ac26e3b, rolled in with data kept on 2026-12-13 (a transaction waiting for its predecessor now moves to the pool when a peer's block applies that predecessor, instead of expiring, #220; testnet23 before it, main 7349bf6, made a full block fit once the miner signs its header, #215; testnet22 before it, main 27c7a10, stopped counting a relayed transaction the pool cannot take, such as one already mined, against the relaying peer, #210; testnet21 before it, main 37d779c, gave gossiped transactions their own per-peer budget so a relaying peer is no longer banned for volume, #208; testnet20 before it, main d80fb21, left already-applied transactions out of block templates, #206; testnet19 before it, main 63cb825, made peers put gossiped transactions in the mempool, #201, and made peer exchange and the peer limit work on dialled connections, #202; testnet18 before it, main 7664a9d, fixed RPC balance and nonce reads after a restart, #199, and relayed transactions sent with irondag_sendRawTransaction, #200; testnet17 fixed GET /metrics, testnet16 added the roadmap 4.3 peer-block counters and irondag_getNetworkHealth). Era 4 began as testnet15, main ac6711b (genesis restart: Fork 4 EVM rules, H-1 SELFDESTRUCT, H-2 header state digest, GHOSTDAG k = 24, ML-DSA-87 headers and node identities, ML-KEM-1024 + AES-256-GCM P2P TLS, era-4 removals; chain ID 11569).
+# IronDAG public testnet node A, always on. Image irondag-node:testnet25, main 1da2fa8, rolled in with data kept on 2026-12-13 (the node keeps blocks more than 1,000 below its highest without their signature and public key bytes in memory, reading them in full from disk when asked, #224; testnet24 before it, main ac26e3b, moved a transaction waiting for its predecessor to the pool when a peer's block applies that predecessor, instead of letting it expire, #220; testnet23 before it, main 7349bf6, made a full block fit once the miner signs its header, #215; testnet22 before it, main 27c7a10, stopped counting a relayed transaction the pool cannot take, such as one already mined, against the relaying peer, #210; testnet21 before it, main 37d779c, gave gossiped transactions their own per-peer budget so a relaying peer is no longer banned for volume, #208; testnet20 before it, main d80fb21, left already-applied transactions out of block templates, #206; testnet19 before it, main 63cb825, made peers put gossiped transactions in the mempool, #201, and made peer exchange and the peer limit work on dialled connections, #202; testnet18 before it, main 7664a9d, fixed RPC balance and nonce reads after a restart, #199, and relayed transactions sent with irondag_sendRawTransaction, #200; testnet17 fixed GET /metrics, testnet16 added the roadmap 4.3 peer-block counters and irondag_getNetworkHealth). Era 4 began as testnet15, main ac6711b (genesis restart: Fork 4 EVM rules, H-1 SELFDESTRUCT, H-2 header state digest, GHOSTDAG k = 24, ML-DSA-87 headers and node identities, ML-KEM-1024 + AES-256-GCM P2P TLS, era-4 removals; chain ID 11569).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 # .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
@@ -8,13 +8,14 @@ name: irondag-testnet
 
 services:
   node:
-    image: irondag-node:testnet24
+    image: irondag-node:testnet25
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0
     cpu_shares: 256
-    # shortcut: the node keeps every block in RAM, so memory grows with the chain;
-    # raise this or ship the change that reads old blocks from disk before it fills.
+    # shortcut: old blocks stay in RAM without their signatures (#224), so memory
+    # still grows slowly with the chain; raise this or keep old blocks on disk only
+    # before it fills.
     mem_limit: 4g
     environment:
       IRONDAG_API_KEY: ${IRONDAG_API_KEY:?set in .env}
