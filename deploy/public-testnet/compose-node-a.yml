@@ -1,6 +1,6 @@
 name: irondag-testnet
 
-# IronDAG public testnet node A, always on. Image irondag-node:testnet20, main d80fb21, rolled in with data kept on 2026-12-13 (a block template leaves out transactions the chain already applied, #206; testnet19 before it, main 63cb825, made peers put gossiped transactions in the mempool, #201, and made peer exchange and the peer limit work on dialled connections, #202; testnet18 before it, main 7664a9d, fixed RPC balance and nonce reads after a restart, #199, and relayed transactions sent with irondag_sendRawTransaction, #200; testnet17 fixed GET /metrics, testnet16 added the roadmap 4.3 peer-block counters and irondag_getNetworkHealth). Era 4 began as testnet15, main ac6711b (genesis restart: Fork 4 EVM rules, H-1 SELFDESTRUCT, H-2 header state digest, GHOSTDAG k = 24, ML-DSA-87 headers and node identities, ML-KEM-1024 + AES-256-GCM P2P TLS, era-4 removals; chain ID 11569).
+# IronDAG public testnet node A, always on. Image irondag-node:testnet21, main 37d779c, rolled in with data kept on 2026-12-13 (gossiped transactions take from their own per-peer budget and no longer get a relaying peer banned, #208; testnet20 before it, main d80fb21, left already-applied transactions out of block templates, #206; testnet19 before it, main 63cb825, made peers put gossiped transactions in the mempool, #201, and made peer exchange and the peer limit work on dialled connections, #202; testnet18 before it, main 7664a9d, fixed RPC balance and nonce reads after a restart, #199, and relayed transactions sent with irondag_sendRawTransaction, #200; testnet17 fixed GET /metrics, testnet16 added the roadmap 4.3 peer-block counters and irondag_getNetworkHealth). Era 4 began as testnet15, main ac6711b (genesis restart: Fork 4 EVM rules, H-1 SELFDESTRUCT, H-2 header state digest, GHOSTDAG k = 24, ML-DSA-87 headers and node identities, ML-KEM-1024 + AES-256-GCM P2P TLS, era-4 removals; chain ID 11569).
 # Capped at 1 CPU with low CPU weight so the host's other services keep priority.
 # P2P is UDP 30480; RPC is on host loopback only. Remove with: docker compose down -v
 # .env next to this file sets IRONDAG_API_KEY, IRONDAG_ADVERTISE (this node's public IP:30480)
@@ -8,7 +8,7 @@ name: irondag-testnet
 
 services:
   node:
-    image: irondag-node:testnet20
+    image: irondag-node:testnet21
     container_name: irondag-testnet-node
     restart: unless-stopped
     cpus: 1.0
