@@ -84,6 +84,7 @@ struct TomlConfig {
     // RPC Rate Limiting
     rpc_rate_limit: Option<u32>,
     rpc_burst_size: Option<u32>,
+    rpc_tx_submit_limit: Option<u32>,
 
     // Public IP
     public_ip: Option<String>,
@@ -214,6 +215,7 @@ fn print_help() {
     println!("    --ghostdag-k <K>                 GhostDAG K parameter: max tips/parents (default: 4, range: 1-64)");
     println!("    --rpc-rate-limit <N>             RPC rate limit: requests per minute per IP (default: 1000)");
     println!("    --rpc-burst-size <N>             RPC burst size: burst allowance for rate limiting (default: 50)");
+    println!("    --rpc-tx-submit-limit <N>        Raw transaction submissions per minute per IP (default: 100)");
     println!("    --enable-grpc-v2                 Enable experimental gRPC v2 server (some methods unimplemented)");
     println!(
         "    --public-ip <IP>                 Public IP for P2P handshake (skips UDP discovery)"
@@ -499,6 +501,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(rpc_burst_size) = cfg.rpc_burst_size {
             config.rpc_burst_size = rpc_burst_size;
             info!("[config] rpc_burst_size = {}", rpc_burst_size);
+        }
+        if let Some(limit) = cfg.rpc_tx_submit_limit {
+            config.rpc_tx_submit_limit = limit;
+            info!("[config] rpc_tx_submit_limit = {}", limit);
         }
 
         // Public IP config
@@ -948,6 +954,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
+        } else if arg == "--rpc-tx-submit-limit" && idx + 1 < args.len() {
+            match args[idx + 1].parse::<u32>() {
+                Ok(limit) if (1..=100_000).contains(&limit) => {
+                    config.rpc_tx_submit_limit = limit;
+                    info!("RPC transaction submissions: {} per minute per IP", limit);
+                }
+                _ => {
+                    eprintln!(
+                        "--rpc-tx-submit-limit must be from 1 to 100000, got {}",
+                        args[idx + 1]
+                    );
+                    std::process::exit(1);
+                }
+            }
+            skip_indices.insert(idx + 1);
+            skip_next = true;
         } else if arg == "--enable-grpc-v2" {
             config.enable_grpc_v2 = true;
             warn!("gRPC v2 server enabled (experimental - some methods are unimplemented)");
@@ -1037,6 +1059,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--ghostdag-k",
         "--rpc-rate-limit",
         "--rpc-burst-size",
+        "--rpc-tx-submit-limit",
     ];
     let mut skip_flag_value = false;
 
@@ -1501,6 +1524,7 @@ mod tests {
             ghostdag_k = 8
             rpc_rate_limit = 500
             rpc_burst_size = 25
+            rpc_tx_submit_limit = 600
             public_ip = "192.168.1.1"
             quic_idle_timeout_secs = 45
         "#;
@@ -1523,6 +1547,7 @@ mod tests {
         assert_eq!(cfg.genesis_file, Some("genesis.json".to_string()));
         assert_eq!(cfg.data_dir, Some("data".to_string()));
         assert_eq!(cfg.quic_idle_timeout_secs, Some(45));
+        assert_eq!(cfg.rpc_tx_submit_limit, Some(600));
     }
 
     // =========================================================================

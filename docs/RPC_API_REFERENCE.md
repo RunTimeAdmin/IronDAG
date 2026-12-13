@@ -661,7 +661,7 @@ When rate limited, the server returns:
 }
 ```
 
-Transaction submission rate limit:
+Transaction submission rate limit (100 `eth_sendRawTransaction` or `irondag_sendRawTransaction` calls per minute per IP by default, `--rpc-tx-submit-limit`):
 
 ```json
 {

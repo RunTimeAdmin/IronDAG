@@ -87,6 +87,8 @@ pub struct NodeConfig {
     pub rpc_rate_limit: u32,
     /// RPC burst size: burst allowance for rate limiting (default: 50)
     pub rpc_burst_size: u32,
+    /// Raw transaction submissions allowed per IP per minute (default: 100)
+    pub rpc_tx_submit_limit: u32,
     /// Pruning batch size: number of blocks to process per pruning cycle (default: 200)
     pub prune_batch_size: usize,
     /// Enable experimental gRPC v2 server (some methods unimplemented)
@@ -138,6 +140,7 @@ impl Default for NodeConfig {
             ghostdag_k: 4,              // Default: K=4 (Kaspa standard)
             rpc_rate_limit: 1000,       // Default: 1000 requests/minute per IP
             rpc_burst_size: 50,         // Default: 50 burst allowance
+            rpc_tx_submit_limit: TX_SUBMIT_PER_MINUTE,
             prune_batch_size: 200,      // Default: 200 blocks per pruning batch
             enable_grpc_v2: false,      // Default: disabled (experimental)
             quic_idle_timeout_secs: 30, // Default: 30 seconds
@@ -397,8 +400,8 @@ impl Node {
         // Separate, tighter budget for raw transaction submission per IP.
         rpc_server.set_tx_submission_rate_limiter(Arc::new(
             crate::rpc::rate_limit::PerIpRateLimiter::new(
-                TX_SUBMIT_BURST,
-                TX_SUBMIT_PER_MINUTE as f64 / 60.0,
+                tx_submit_burst(config.rpc_tx_submit_limit),
+                config.rpc_tx_submit_limit as f64 / 60.0,
             ),
         ));
         info!(
@@ -1071,9 +1074,16 @@ impl Node {
     }
 }
 
-/// Raw transaction submissions allowed per IP per minute, and the burst allowance.
+/// Raw transaction submissions allowed per IP per minute by default, and the
+/// smallest burst allowance.
 const TX_SUBMIT_PER_MINUTE: u32 = 100;
 const TX_SUBMIT_BURST: u32 = 20;
+
+/// Burst allowance for a submission limit of `per_minute`: one second's worth,
+/// and never below `TX_SUBMIT_BURST`.
+fn tx_submit_burst(per_minute: u32) -> u32 {
+    TX_SUBMIT_BURST.max(per_minute / 60)
+}
 /// Largest JSON-RPC request body accepted (large contract deployments fit).
 const RPC_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Total time a client gets to send its headers, and then its body.
@@ -2237,6 +2247,15 @@ mod rpc_exposure_tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The default allows 100 raw transaction submissions a minute per IP with a
+    /// burst of 20. A higher `--rpc-tx-submit-limit` gets one second's worth of burst.
+    #[test]
+    fn tx_submission_limit_defaults_and_burst() {
+        assert_eq!(NodeConfig::default().rpc_tx_submit_limit, 100);
+        assert_eq!(tx_submit_burst(100), 20);
+        assert_eq!(tx_submit_burst(12_000), 200);
+    }
 
     #[test]
     fn rpc_binds_to_loopback_by_default() {

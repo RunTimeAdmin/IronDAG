@@ -33,7 +33,7 @@ Request limits:
 | Time to send headers / body | 10 s / 30 s |
 | Open connections | 256 (more are closed on accept) |
 | Requests per IP | 1000 per minute, burst 50 (`--rpc-rate-limit`, `--rpc-burst-size`) |
-| `eth_sendRawTransaction` and `irondag_sendRawTransaction` per IP | 100 per minute, burst 20 |
+| `eth_sendRawTransaction` and `irondag_sendRawTransaction` per IP | 100 per minute, burst 20 or one second's worth if more (`--rpc-tx-submit-limit`) |
 | Processing time per request | 15 s for reads, 30 s for other methods |
 | Response size | 10 MiB |
 
@@ -90,6 +90,7 @@ Requests are rate limited per client IP with a token bucket. Each request in a b
 |------|---------|
 | `--rpc-rate-limit <N>` | 1000 requests per minute per IP (max 100000) |
 | `--rpc-burst-size <N>` | 50 (max 10000) |
+| `--rpc-tx-submit-limit <N>` | 100 raw transaction submissions per minute per IP (max 100000). Submissions also count toward `--rpc-rate-limit`. |
 
 Over the limit, the node returns error `-32005` "Rate limit exceeded".
 
