@@ -1,671 +1,632 @@
-//! Load Testing Binary for IronDAG Blockchain
-//!
-//! Generates signed EIP-155 transactions and benchmarks TPS
+//! Load test for an era-4 node. Sends signed post-quantum transfers through one
+//! node's RPC at a ramp of set rates, and measures how many the chain mines and how
+//! long each one takes.
 //!
 //! Usage:
-//!   load_test [options]
+//!   load_test --rpc-url <url> --seed-file <path> [--api-key-file <path>]
+//!             [--scheme ml-dsa-87|ml-dsa-65] [--senders 2048]
+//!             [--rates 25,50,100,150] [--phase-secs 60] [--drain-secs 180]
+//!             [--report <path>]
 //!
-//! Options:
-//!   --rpc-url <url>       RPC endpoint (default: http://127.0.0.1:8546)
-//!   --target-tps <n>      Target transactions per second (default: 100)
-//!   --duration <secs>     Test duration in seconds (default: 60)
-//!   --accounts <n>        Number of sender accounts to generate (default: 10)
-//!   --value <wei>         Value per transaction in wei (default: 1000000000000000)
-//!   --chain-id <N>        Chain ID (default: the era's chain ID, 11569)
-//!   --ramp-up             Enable ramp-up phases (100->500->1000 TPS)
-//!   --json                Output results in JSON format
+//! The seed file holds the funder's 32-byte seed in hex, as for tx_scenario. Each run
+//! derives fresh sending accounts from it and the run's start time, and funds them
+//! along a doubling tree: the funder pays sender 0, then in round r every funded
+//! sender j pays sender j + 2^r, so 2048 senders take 11 rounds.
+//!
+//! The RPC accepts only a sender's next nonce, so each sender has one transaction in
+//! flight, and a run reaches at most about senders / inclusion time. A sender is free
+//! again once its nonce has moved; nonces are polled every second in batches. That
+//! counts a transaction in any block of the DAG, not only on the main chain.
+//!
+//! Raise the node's --rpc-rate-limit before a high-rate run: each send is one request
+//! and each poll a batch of up to 100.
 
-use alloy_rlp::{BytesMut, Encodable};
-use k256::ecdsa::SigningKey;
+use irondag::blockchain::Transaction;
+use irondag::pqc::PqAccount;
+use irondag::types::Address;
+use serde_json::{json, Value};
 use sha3::{Digest, Keccak256};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
-use tokio::time::{interval, sleep};
-use tracing::{error, info};
+use tokio::task::JoinSet;
 
-/// Account with keypair and nonce tracking
-#[derive(Clone)]
-struct Account {
-    signing_key: SigningKey,
-    address: [u8; 20],
-    nonce: u64,
-}
-
-impl Account {
-    fn new(rng: &mut rand::rngs::ThreadRng) -> Self {
-        let signing_key = SigningKey::random(rng);
-        let verifying_key = signing_key.verifying_key();
-
-        // Derive address (Ethereum-style: last 20 bytes of Keccak256(pubkey))
-        let pubkey_bytes = verifying_key.to_sec1_bytes();
-        let mut hasher = Keccak256::new();
-        hasher.update(&pubkey_bytes[1..]); // Skip 0x04 prefix
-        let hash = hasher.finalize();
-
-        let mut address = [0u8; 20];
-        address.copy_from_slice(&hash[12..]);
-
-        Account {
-            signing_key,
-            address,
-            nonce: 0,
-        }
-    }
-}
-
-/// Transaction for signing (EIP-155 format)
-#[derive(Debug, Clone)]
-struct UnsignedTransaction {
-    nonce: u64,
-    gas_price: u128,
-    gas_limit: u64,
-    to: [u8; 20],
-    value: u128,
-    data: Vec<u8>,
-    chain_id: u64,
-}
-
-impl UnsignedTransaction {
-    /// Create signing hash using EIP-155 format
-    fn signing_hash(&self) -> [u8; 32] {
-        // EIP-155: RLP([nonce, gasPrice, gasLimit, to, value, data, chainId, 0, 0])
-        let mut buf = BytesMut::new();
-        self.nonce.encode(&mut buf);
-        self.gas_price.encode(&mut buf);
-        self.gas_limit.encode(&mut buf);
-        if self.to == [0u8; 20] {
-            let empty: &[u8] = &[];
-            empty.encode(&mut buf);
-        } else {
-            self.to.as_ref().encode(&mut buf);
-        }
-        self.value.encode(&mut buf);
-        self.data.encode(&mut buf);
-        self.chain_id.encode(&mut buf);
-        0u8.encode(&mut buf);
-        0u8.encode(&mut buf);
-
-        let mut hasher = Keccak256::new();
-        hasher.update(&buf[..]);
-        let hash = hasher.finalize();
-
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&hash);
-        result
-    }
-
-    /// Sign transaction and return RLP-encoded signed transaction
-    fn sign_and_encode(&self, signing_key: &SigningKey, chain_id: u64) -> (Vec<u8>, u8) {
-        let hash = self.signing_hash();
-
-        // Sign with recovery
-        let (signature, recovery_id) = signing_key
-            .sign_prehash_recoverable(&hash)
-            .expect("Signing should never fail with valid key");
-
-        let sig_bytes = signature.to_bytes();
-        let mut r = [0u8; 32];
-        let mut s = [0u8; 32];
-        r.copy_from_slice(&sig_bytes[..32]);
-        s.copy_from_slice(&sig_bytes[32..]);
-
-        // EIP-155: v = chain_id * 2 + 35 + recovery_id
-        let v = chain_id * 2 + 35 + recovery_id.to_byte() as u64;
-
-        // RLP encode: [nonce, gasPrice, gasLimit, to, value, data, v, r, s]
-        let mut buf = BytesMut::new();
-        self.nonce.encode(&mut buf);
-        self.gas_price.encode(&mut buf);
-        self.gas_limit.encode(&mut buf);
-        if self.to == [0u8; 20] {
-            let empty: &[u8] = &[];
-            empty.encode(&mut buf);
-        } else {
-            self.to.as_ref().encode(&mut buf);
-        }
-        self.value.encode(&mut buf);
-        self.data.encode(&mut buf);
-        v.encode(&mut buf);
-        r.as_ref().encode(&mut buf);
-        s.as_ref().encode(&mut buf);
-
-        (buf.to_vec(), recovery_id.to_byte())
-    }
-}
-
-/// Metrics for load testing
-#[derive(Debug, Default)]
-#[allow(dead_code)]
-struct Metrics {
-    submitted_count: AtomicU64,
-    success_count: AtomicU64,
-    error_count: AtomicU64,
-    latencies: RwLock<Vec<Duration>>,
-    start_block: AtomicU64,
-    end_block: AtomicU64,
-}
-
-impl Metrics {
-    #[allow(dead_code)]
-    fn new() -> Self {
-        Self {
-            submitted_count: AtomicU64::new(0),
-            success_count: AtomicU64::new(0),
-            error_count: AtomicU64::new(0),
-            latencies: RwLock::new(Vec::new()),
-            start_block: AtomicU64::new(0),
-            end_block: AtomicU64::new(0),
-        }
-    }
-
-    #[allow(dead_code)]
-    fn reset(&self) {
-        self.submitted_count.store(0, Ordering::SeqCst);
-        self.success_count.store(0, Ordering::SeqCst);
-        self.error_count.store(0, Ordering::SeqCst);
-        self.start_block.store(0, Ordering::SeqCst);
-        self.end_block.store(0, Ordering::SeqCst);
-    }
-}
-
-/// CLI arguments
-#[derive(Clone)]
-struct Config {
-    rpc_url: String,
-    target_tps: u64,
-    duration: u64,
-    accounts: usize,
-    value: u128,
-    chain_id: u64,
-    ramp_up: bool,
-    json_output: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            rpc_url: "http://127.0.0.1:8546".to_string(),
-            target_tps: 100,
-            duration: 60,
-            accounts: 10,
-            value: 1_000_000_000_000_000, // 0.001 ETH
-            chain_id: irondag::types::DEFAULT_CHAIN_ID,
-            ramp_up: false,
-            json_output: false,
-        }
-    }
-}
-
-fn parse_args() -> Config {
-    let args: Vec<String> = std::env::args().collect();
-    let mut config = Config::default();
-    let mut skip_next = false;
-
-    for (idx, arg) in args.iter().enumerate() {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-
-        if arg == "--rpc-url" && idx + 1 < args.len() {
-            config.rpc_url = args[idx + 1].clone();
-            skip_next = true;
-        } else if arg == "--target-tps" && idx + 1 < args.len() {
-            config.target_tps = args[idx + 1].parse().unwrap_or(100);
-            skip_next = true;
-        } else if arg == "--duration" && idx + 1 < args.len() {
-            config.duration = args[idx + 1].parse().unwrap_or(60);
-            skip_next = true;
-        } else if arg == "--accounts" && idx + 1 < args.len() {
-            config.accounts = args[idx + 1].parse().unwrap_or(10);
-            skip_next = true;
-        } else if arg == "--value" && idx + 1 < args.len() {
-            config.value = args[idx + 1].parse().unwrap_or(1_000_000_000_000_000);
-            skip_next = true;
-        } else if arg == "--chain-id" && idx + 1 < args.len() {
-            config.chain_id = args[idx + 1]
-                .parse()
-                .unwrap_or(irondag::types::DEFAULT_CHAIN_ID);
-            skip_next = true;
-        } else if arg == "--ramp-up" {
-            config.ramp_up = true;
-        } else if arg == "--json" {
-            config.json_output = true;
-        }
-    }
-
-    config
-}
-
-/// Send JSON-RPC request
-async fn send_rpc_request(
-    client: &reqwest::Client,
-    rpc_url: &str,
-    method: &str,
-    params: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": params,
-        "id": 1
-    });
-
-    let response = client
-        .post(rpc_url)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP error: {}", e))?;
-
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("JSON parse error: {}", e))?;
-
-    Ok(json)
-}
-
-/// Get current block number
-async fn get_block_number(client: &reqwest::Client, rpc_url: &str) -> Result<u64, String> {
-    let result =
-        send_rpc_request(client, rpc_url, "eth_blockNumber", serde_json::json!([])).await?;
-
-    let hex = result["result"]
-        .as_str()
-        .ok_or("Missing block number result")?;
-
-    u64::from_str_radix(hex.trim_start_matches("0x"), 16).map_err(|e| format!("Parse error: {}", e))
-}
-
-/// Send raw transaction
-async fn send_raw_transaction(
-    client: &reqwest::Client,
-    rpc_url: &str,
-    raw_tx: &[u8],
-) -> Result<String, String> {
-    let hex_tx = format!("0x{}", hex::encode(raw_tx));
-    let result = send_rpc_request(
-        client,
-        rpc_url,
-        "eth_sendRawTransaction",
-        serde_json::json!([hex_tx]),
-    )
-    .await?;
-
-    if let Some(error) = result.get("error") {
-        return Err(format!("RPC error: {}", error));
-    }
-
-    result["result"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or("Missing transaction hash".to_string())
-}
-
-/// Calculate percentile from sorted durations
-fn percentile(sorted: &[Duration], p: f64) -> Duration {
-    if sorted.is_empty() {
-        return Duration::from_millis(0);
-    }
-    let idx = ((sorted.len() as f64) * p / 100.0) as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
-/// Print results table
-fn print_results_table(
-    phases: &[(String, u64, f64, u64)],
-    latencies: &[Duration],
-    total_txs: u64,
-    blocks_produced: u64,
-) {
-    info!("");
-    info!("LOAD TEST RESULTS");
-    info!("Phase      | Target TPS | Actual TPS | Errors");
-
-    for (phase, target_tps, actual_tps, errors) in phases {
-        info!(
-            "{:<10} | {:<10} | {:<10.1} | {:<18}",
-            phase, target_tps, actual_tps, errors
-        );
-    }
-
-    // Calculate latency percentiles
-    let mut sorted_latencies: Vec<Duration> = latencies.to_vec();
-    sorted_latencies.sort();
-
-    let p50 = percentile(&sorted_latencies, 50.0);
-    let p95 = percentile(&sorted_latencies, 95.0);
-    let p99 = percentile(&sorted_latencies, 99.0);
-
-    let success_rate = if total_txs > 0 {
-        let success_count = phases.iter().map(|(_, _, _, e)| *e as f64).sum::<f64>();
-        let total_attempts = phases.iter().map(|(_, _, _, e)| *e).sum::<u64>();
-        // success_rate = (total - errors) / total * 100
-        100.0 - (success_count / total_attempts as f64 * 100.0)
-    } else {
-        100.0
-    };
-
-    let avg_block_size = total_txs.checked_div(blocks_produced).unwrap_or(0);
-
-    info!(
-        "Latency p50: {}ms  p95: {}ms  p99: {}ms",
-        p50.as_millis(),
-        p95.as_millis(),
-        p99.as_millis()
-    );
-    info!(
-        "Total Txs: {:<6}  Success Rate: {:.1}%",
-        total_txs, success_rate
-    );
-    info!(
-        "Blocks Produced: {:<4}  Avg Block Size: {:<6} txs",
-        blocks_produced, avg_block_size
-    );
-}
-
-/// Print JSON results
-fn print_json_results(
-    phases: &[(String, u64, f64, u64)],
-    latencies: &[Duration],
-    total_txs: u64,
-    blocks_produced: u64,
-) {
-    let mut sorted_latencies: Vec<Duration> = latencies.to_vec();
-    sorted_latencies.sort();
-
-    let p50 = percentile(&sorted_latencies, 50.0);
-    let p95 = percentile(&sorted_latencies, 95.0);
-    let p99 = percentile(&sorted_latencies, 99.0);
-
-    let phase_results: Vec<serde_json::Value> = phases
-        .iter()
-        .map(|(phase, target_tps, actual_tps, errors)| {
-            serde_json::json!({
-                "phase": phase,
-                "target_tps": target_tps,
-                "actual_tps": actual_tps,
-                "errors": errors
-            })
-        })
-        .collect();
-
-    let total_errors: u64 = phases.iter().map(|(_, _, _, e)| *e).sum();
-    let success_rate = if total_txs > 0 {
-        100.0 * (total_txs - total_errors) as f64 / total_txs as f64
-    } else {
-        100.0
-    };
-
-    let result = serde_json::json!({
-        "phases": phase_results,
-        "latency": {
-            "p50_ms": p50.as_millis(),
-            "p95_ms": p95.as_millis(),
-            "p99_ms": p99.as_millis()
-        },
-        "total_transactions": total_txs,
-        "success_rate": success_rate,
-        "blocks_produced": blocks_produced,
-        "avg_block_size": total_txs.checked_div(blocks_produced).unwrap_or(0)
-    });
-
-    // For JSON output, we still use println since it's the structured output format
-    println!("{}", serde_json::to_string_pretty(&result).unwrap());
-}
+const IDAG: u128 = 1_000_000_000_000_000_000;
+/// Where every load transfer goes.
+const SINK: Address = Address([0x5e; 20]);
+const VALUE: u128 = 1;
+/// The node's RPC_MAX_BATCH_SIZE.
+const BATCH: usize = 100;
+const MAX_SENDS_IN_FLIGHT: usize = 64;
 
 #[tokio::main]
 async fn main() {
-    // Initialize tracing subscriber
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("irondag=info".parse().unwrap()),
-        )
-        .init();
+    if let Err(e) = run().await {
+        eprintln!("load_test: {}", e);
+        std::process::exit(1);
+    }
+}
 
-    let config = parse_args();
+#[derive(Clone)]
+struct Node {
+    client: reqwest::Client,
+    url: String,
+    key: Option<String>,
+}
 
-    info!("IronDAG Load Test - TPS Benchmark");
-    info!("Configuration:");
-    info!("RPC URL:    {}", config.rpc_url);
-    info!("Target TPS: {}", config.target_tps);
-    info!("Duration:   {}s", config.duration);
-    info!("Accounts:   {}", config.accounts);
-    info!("Value:      {} wei", config.value);
-    info!("Chain ID:   {}", config.chain_id);
-    info!("Ramp-up:    {}", config.ramp_up);
-
-    // Create HTTP client
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("Failed to create HTTP client");
-
-    // Check RPC connectivity
-    info!("Testing RPC connection...");
-    match get_block_number(&client, &config.rpc_url).await {
-        Ok(block) => info!("Connected. Current block: {}", block),
-        Err(e) => {
-            error!("Failed to connect to RPC: {}", e);
-            std::process::exit(1);
+impl Node {
+    async fn post(&self, body: Value) -> Result<Value, String> {
+        let mut req = self.client.post(&self.url).json(&body);
+        if let Some(key) = &self.key {
+            req = req.header("X-API-Key", key);
         }
+        req.send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    // Generate accounts
-    info!("Generating {} accounts...", config.accounts);
-    let mut rng = rand::thread_rng();
-    let mut accounts: Vec<Account> = (0..config.accounts)
-        .map(|_| Account::new(&mut rng))
-        .collect();
-
-    for (i, account) in accounts.iter().enumerate().take(5) {
-        info!("Account {}: 0x{}", i, hex::encode(account.address));
-    }
-    if accounts.len() > 5 {
-        info!("... and {} more", accounts.len() - 5);
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let body = self
+            .post(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .await
+            .map_err(|e| format!("{}: {}", method, e))?;
+        result_of(&body)
     }
 
-    // Fund accounts (send initial balance from faucet/coinbase)
-    info!("Funding accounts (via node's faucet)...");
-    let _coinbase: [u8; 20] = [1u8; 20]; // Default miner address
+    async fn send(&self, tx: &Transaction) -> Result<(), String> {
+        let tx = serde_json::to_value(tx).map_err(|e| e.to_string())?;
+        self.call("irondag_sendRawTransaction", json!([tx]))
+            .await
+            .map(|_| ())
+    }
 
-    // First, check if we can use the first account's address for funding
-    // In a real scenario, the node should have funded these accounts
-    // For now, we assume the node is running with test mode enabled
-    // or accounts have been pre-funded
+    async fn balance(&self, addr: Address) -> Result<u128, String> {
+        quantity(
+            &self
+                .call("eth_getBalance", json!([hex_addr(addr), "latest"]))
+                .await?,
+        )
+    }
 
-    info!("Note: Ensure accounts have sufficient balance before running load test");
-    info!("You may need to manually fund test accounts or use --test-txs on node");
+    async fn height(&self) -> Result<u64, String> {
+        Ok(quantity(&self.call("eth_blockNumber", json!([])).await?)? as u64)
+    }
 
-    // Initialize metrics
-    let metrics = Arc::new(Metrics::new());
-
-    // Define phases
-    let phases: Vec<(&str, u64, u64)> = if config.ramp_up {
-        vec![
-            ("Ramp 100", 100, 30),
-            ("Ramp 500", 500, 30),
-            ("Sustained", config.target_tps, config.duration),
-        ]
-    } else {
-        vec![("Sustained", config.target_tps, config.duration)]
-    };
-
-    // Track results per phase
-    let mut phase_results: Vec<(String, u64, f64, u64)> = Vec::new();
-    let mut all_latencies: Vec<Duration> = Vec::new();
-    let mut total_txs = 0u64;
-
-    // Get starting block
-    let start_block = get_block_number(&client, &config.rpc_url)
-        .await
-        .unwrap_or(0);
-    metrics.start_block.store(start_block, Ordering::SeqCst);
-
-    info!("Starting load test...");
-
-    // Run each phase
-    for (phase_name, target_tps, duration_secs) in &phases {
-        info!(
-            "Phase: {} (Target: {} TPS, Duration: {}s)",
-            phase_name, target_tps, duration_secs
-        );
-
-        let phase_metrics = Arc::new(Metrics::new());
-        let phase_start = Instant::now();
-        let phase_duration = Duration::from_secs(*duration_secs);
-
-        // Spawn block monitor
-        let monitor_client = client.clone();
-        let monitor_rpc_url = config.rpc_url.clone();
-        let monitor_metrics = phase_metrics.clone();
-        let monitor_handle = tokio::spawn(async move {
-            let mut last_block = get_block_number(&monitor_client, &monitor_rpc_url)
+    /// Latest nonces of `addrs`, asked in batches.
+    async fn nonces(&self, addrs: &[Address]) -> Result<Vec<u64>, String> {
+        let mut out = Vec::with_capacity(addrs.len());
+        for chunk in addrs.chunks(BATCH) {
+            let body: Vec<Value> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    json!({"jsonrpc": "2.0", "id": i, "method": "eth_getTransactionCount",
+                           "params": [hex_addr(*a), "latest"]})
+                })
+                .collect();
+            let reply = self
+                .post(Value::Array(body))
                 .await
-                .unwrap_or(0);
-            monitor_metrics
-                .start_block
-                .store(last_block, Ordering::SeqCst);
-
-            loop {
-                sleep(Duration::from_secs(2)).await;
-                if let Ok(block) = get_block_number(&monitor_client, &monitor_rpc_url).await {
-                    if block > last_block {
-                        info!(
-                            "Block {} produced ({} txs submitted)",
-                            block,
-                            monitor_metrics.submitted_count.load(Ordering::SeqCst)
-                        );
-                        last_block = block;
-                    }
+                .map_err(|e| format!("nonce batch: {}", e))?;
+            let replies = reply
+                .as_array()
+                .ok_or_else(|| format!("nonce batch: {}", reply))?;
+            let mut by_id = vec![None; chunk.len()];
+            for r in replies {
+                let id = r
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or("nonce batch: reply without id")? as usize;
+                if id < by_id.len() {
+                    by_id[id] = Some(quantity(&result_of(r)?)? as u64);
                 }
             }
-        });
+            for n in by_id {
+                out.push(n.ok_or("nonce batch: missing reply")?);
+            }
+        }
+        Ok(out)
+    }
 
-        // Spawn transaction sender
-        let sender_client = client.clone();
-        let sender_rpc_url = config.rpc_url.clone();
-        let sender_metrics = phase_metrics.clone();
-        let sender_accounts = Arc::new(RwLock::new(accounts.clone()));
-        let sender_accounts_clone = sender_accounts.clone();
-        let sender_config = config.clone();
-        let sender_target_tps = *target_tps;
-        let sender_duration = phase_duration;
+    /// Wait until every `addrs[i]` has nonce at least `targets[i]`.
+    async fn wait_nonces(
+        &self,
+        addrs: &[Address],
+        targets: &[u64],
+        limit: Duration,
+    ) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            let nonces = self.nonces(addrs).await?;
+            let behind = nonces.iter().zip(targets).filter(|(n, t)| n < t).count();
+            if behind == 0 {
+                return Ok(());
+            }
+            if start.elapsed() > limit {
+                return Err(format!(
+                    "{} of {} funding transfers not mined after {} s",
+                    behind,
+                    addrs.len(),
+                    limit.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
 
-        let sender_handle = tokio::spawn(async move {
-            let interval_duration = Duration::from_micros(1_000_000 / sender_target_tps);
-            let mut interval_timer = interval(interval_duration);
-            let start = Instant::now();
+fn result_of(body: &Value) -> Result<Value, String> {
+    match body.get("error") {
+        Some(err) => Err(err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error")
+            .to_string()),
+        None => Ok(body.get("result").cloned().unwrap_or(Value::Null)),
+    }
+}
 
-            let mut account_idx = 0usize;
-            let gas_price = 1_000_000_000u128; // 1 Gwei
-            let gas_limit = 21000u64;
+fn quantity(v: &Value) -> Result<u128, String> {
+    match v {
+        Value::String(s) if s.starts_with("0x") => {
+            let digits = s.trim_start_matches("0x");
+            if digits.is_empty() {
+                return Ok(0);
+            }
+            u128::from_str_radix(digits, 16).map_err(|e| format!("{}: {}", s, e))
+        }
+        Value::String(s) => s.parse().map_err(|e| format!("{}: {}", s, e)),
+        Value::Number(n) => n
+            .as_u64()
+            .map(u128::from)
+            .ok_or_else(|| format!("not a quantity: {}", n)),
+        other => Err(format!("not a quantity: {}", other)),
+    }
+}
 
-            while start.elapsed() < sender_duration {
-                interval_timer.tick().await;
+fn hex_addr(a: Address) -> String {
+    format!("0x{}", hex::encode(a.0))
+}
 
-                // Get accounts length and recipient info first (before mutable borrow)
-                let accounts_len = sender_accounts.read().await.len();
-                let sender_idx = account_idx % accounts_len;
-                let recipient_idx = (account_idx + 1) % accounts_len;
-                account_idx += 1;
+fn idag(v: u128) -> String {
+    format!("{}.{:06}", v / IDAG, (v % IDAG) / 1_000_000_000_000)
+}
 
-                // Get recipient address
-                let recipient = sender_accounts.read().await[recipient_idx].address;
+/// Lowest gas a plain transfer may declare: 21,000 plus the signature surcharge
+/// (ML-DSA-87 adds 6,000).
+fn transfer_gas(acct: &PqAccount) -> u64 {
+    if acct.public_key().len() == 2592 {
+        27_000
+    } else {
+        21_000
+    }
+}
 
-                // Get sender account info and increment nonce
-                let (signing_key, nonce) = {
-                    let mut accounts_guard = sender_accounts.write().await;
-                    let account = &mut accounts_guard[sender_idx];
-                    let key = account.signing_key.clone();
-                    let n = account.nonce;
-                    account.nonce += 1;
-                    (key, n)
+fn new_account(scheme: &str, seed: &[u8; 32]) -> Result<PqAccount, String> {
+    match scheme {
+        "ml-dsa-87" => Ok(PqAccount::from_ml_dsa_87_seed(seed)),
+        "ml-dsa-65" => Ok(PqAccount::from_ml_dsa_seed(seed)),
+        other => Err(format!("unknown --scheme {}", other)),
+    }
+}
+
+/// Seed of sender `index` in run `run_id`.
+fn sender_seed(seed: &[u8; 32], run_id: u64, index: usize) -> [u8; 32] {
+    let mut h = Keccak256::new();
+    h.update(b"load_test");
+    h.update(seed);
+    h.update(run_id.to_le_bytes());
+    h.update((index as u64).to_le_bytes());
+    h.finalize().into()
+}
+
+/// What sender `k`, funded before round `from`, must receive: its own `need` plus
+/// what it pays on in later rounds and the fees for those payments.
+fn tree_cost(k: usize, from: u32, n: usize, need: u128, fee: u128) -> u128 {
+    let mut total = need;
+    let mut r = from;
+    while (1usize << r) < n {
+        let to = k + (1usize << r);
+        if to < n {
+            total += fee + tree_cost(to, r + 1, n, need, fee);
+        }
+        r += 1;
+    }
+    total
+}
+
+/// Shared state of the load phase.
+#[derive(Default)]
+struct Load {
+    /// Senders whose last transaction is mined.
+    idle: VecDeque<usize>,
+    /// Senders with a transaction in flight, and when it was sent.
+    out: HashMap<usize, Instant>,
+    nonce: Vec<u64>,
+    accepted: u64,
+    refused: BTreeMap<String, u64>,
+    /// Seconds into the load phase at which each mined transaction was seen.
+    mined_at: Vec<f64>,
+    /// Seconds from send to seen mined.
+    latency: Vec<f64>,
+}
+
+struct Phase {
+    rate: f64,
+    start: f64,
+    end: f64,
+    offered: u64,
+    no_sender: u64,
+    accepted: u64,
+    refused: u64,
+}
+
+async fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let num = |name: &str, default: u64| -> Result<u64, String> {
+        flag(name).map_or(Ok(default), |v| {
+            v.parse().map_err(|_| format!("{} must be a number", name))
+        })
+    };
+    let url = flag("--rpc-url").ok_or("--rpc-url is required")?;
+    let seed_file = flag("--seed-file").ok_or("--seed-file is required")?;
+    let scheme = flag("--scheme").unwrap_or_else(|| "ml-dsa-87".to_string());
+    let senders = num("--senders", 2048)? as usize;
+    let phase_secs = num("--phase-secs", 60)?;
+    let drain_secs = num("--drain-secs", 180)?;
+    let rates: Vec<f64> = flag("--rates")
+        .unwrap_or_else(|| "25,50,100,150".to_string())
+        .split(',')
+        .map(|r| r.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| "--rates must be numbers separated by commas")?;
+    if senders == 0 || rates.is_empty() || rates.iter().any(|r| *r <= 0.0) {
+        return Err("--senders and every rate must be above zero".to_string());
+    }
+    let report = flag("--report");
+    let key = match flag("--api-key-file") {
+        Some(path) => Some(
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("{}: {}", path, e))?
+                .trim()
+                .to_string(),
+        ),
+        None => None,
+    };
+    let text = std::fs::read_to_string(&seed_file).map_err(|e| format!("{}: {}", seed_file, e))?;
+    let seed: [u8; 32] = hex::decode(text.trim())
+        .map_err(|_| "seed must be 64 hex characters")?
+        .try_into()
+        .map_err(|_| "seed must be 32 bytes")?;
+    let funder = new_account(&scheme, &seed)?;
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let accounts: Arc<Vec<PqAccount>> = Arc::new(
+        (0..senders)
+            .map(|i| new_account(&scheme, &sender_seed(&seed, run_id, i)))
+            .collect::<Result<_, _>>()?,
+    );
+    let addrs: Vec<Address> = accounts.iter().map(PqAccount::address).collect();
+
+    let node = Node {
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?,
+        url,
+        key: key.filter(|k| !k.is_empty()),
+    };
+    let chain_id = quantity(&node.call("eth_chainId", json!([])).await?)? as u64;
+    // Twice the quoted price, so a rising base fee does not strand the run.
+    let gas_price = 2 * quantity(&node.call("eth_gasPrice", json!([])).await?)?;
+    let gas = transfer_gas(&accounts[0]);
+    let fee = gas_price * gas as u128;
+    let build = move |acct: &PqAccount, to: Address, value: u128, nonce: u64| {
+        let gas = transfer_gas(acct);
+        Transaction::with_data(
+            acct.address(),
+            to,
+            value,
+            gas_price * gas as u128,
+            nonce,
+            vec![],
+            gas,
+        )
+        .with_chain_id(chain_id)
+        .sign_pq(acct)
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# Load test\n\nRun {}, chain ID {}, {} senders ({}), fee {} wei per transfer ({} gas at twice eth_gasPrice).\nRates {:?} TPS, {} s each, then up to {} s to drain.\n",
+        run_id, chain_id, senders, scheme, fee, gas, rates, phase_secs, drain_secs
+    );
+
+    // Funding. Each sender may send its share of all slots, plus two spare.
+    let slots: f64 = rates.iter().map(|r| r * phase_secs as f64).sum();
+    let per_sender = (slots / senders as f64).ceil() as u128 + 2;
+    let need = per_sender * (fee + VALUE);
+    let total = tree_cost(0, 0, senders, need, fee);
+    let funder_fee = gas_price * transfer_gas(&funder) as u128;
+    let funder_balance = node.balance(funder.address()).await?;
+    if funder_balance < total + funder_fee {
+        return Err(format!(
+            "funder holds {} IDAG, the run needs {} IDAG",
+            idag(funder_balance),
+            idag(total + funder_fee)
+        ));
+    }
+    let funding = Instant::now();
+    let funder_nonce = node.nonces(&[funder.address()]).await?[0];
+    node.send(&build(&funder, addrs[0], total, funder_nonce)?)
+        .await
+        .map_err(|e| format!("funding sender 0: {}", e))?;
+    node.wait_nonces(
+        &[funder.address()],
+        &[funder_nonce + 1],
+        Duration::from_secs(300),
+    )
+    .await?;
+    let mut nonce = vec![0u64; senders];
+    let mut r = 0u32;
+    while (1usize << r) < senders {
+        let step = 1usize << r;
+        let pairs: Vec<(usize, usize)> = (0..step)
+            .filter(|j| j + step < senders)
+            .map(|j| (j, j + step))
+            .collect();
+        for chunk in pairs.chunks(MAX_SENDS_IN_FLIGHT) {
+            let mut sends = JoinSet::new();
+            for &(from, to) in chunk {
+                let tx = build(
+                    &accounts[from],
+                    addrs[to],
+                    tree_cost(to, r + 1, senders, need, fee),
+                    nonce[from],
+                )?;
+                let node = node.clone();
+                sends.spawn(async move { node.send(&tx).await });
+            }
+            while let Some(sent) = sends.join_next().await {
+                sent.map_err(|e| e.to_string())?
+                    .map_err(|e| format!("funding round {}: {}", r, e))?;
+            }
+        }
+        let payers: Vec<usize> = pairs.iter().map(|p| p.0).collect();
+        for &p in &payers {
+            nonce[p] += 1;
+        }
+        let payer_addrs: Vec<Address> = payers.iter().map(|&p| addrs[p]).collect();
+        let targets: Vec<u64> = payers.iter().map(|&p| nonce[p]).collect();
+        node.wait_nonces(&payer_addrs, &targets, Duration::from_secs(300))
+            .await?;
+        r += 1;
+    }
+    let _ = writeln!(
+        out,
+        "Funding: {} IDAG to sender 0, then {} rounds; {} s.\n",
+        idag(total),
+        r,
+        funding.elapsed().as_secs()
+    );
+    println!("{}", out.trim_end());
+
+    // Load.
+    let height_start = node.height().await?;
+    let state = Arc::new(Mutex::new(Load {
+        idle: (0..senders).collect(),
+        nonce,
+        ..Load::default()
+    }));
+    let start = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let poller = {
+        let (node, state, stop, addrs) = (node.clone(), state.clone(), stop.clone(), addrs.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let waiting: Vec<usize> = state.lock().unwrap().out.keys().copied().collect();
+                let wait_addrs: Vec<Address> = waiting.iter().map(|&k| addrs[k]).collect();
+                // A failed poll is retried on the next tick.
+                let Ok(nonces) = node.nonces(&wait_addrs).await else {
+                    continue;
                 };
-
-                // Create unsigned transaction
-                let tx = UnsignedTransaction {
-                    nonce,
-                    gas_price,
-                    gas_limit,
-                    to: recipient,
-                    value: sender_config.value,
-                    data: vec![],
-                    chain_id: sender_config.chain_id,
-                };
-
-                // Sign and encode
-                let (raw_tx, _) = tx.sign_and_encode(&signing_key, sender_config.chain_id);
-
-                // Send transaction
-                sender_metrics
-                    .submitted_count
-                    .fetch_add(1, Ordering::SeqCst);
-                let submit_start = Instant::now();
-
-                match send_raw_transaction(&sender_client, &sender_rpc_url, &raw_tx).await {
-                    Ok(_hash) => {
-                        sender_metrics.success_count.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(e) => {
-                        sender_metrics.error_count.fetch_add(1, Ordering::SeqCst);
-                        if sender_metrics.error_count.load(Ordering::SeqCst) < 10 {
-                            error!("Error: {}", e);
+                let now = Instant::now();
+                let mut s = state.lock().unwrap();
+                for (&k, n) in waiting.iter().zip(nonces) {
+                    if n > s.nonce[k] {
+                        if let Some(sent) = s.out.remove(&k) {
+                            s.nonce[k] = n;
+                            s.latency.push(now.duration_since(sent).as_secs_f64());
+                            s.mined_at.push(now.duration_since(start).as_secs_f64());
+                            s.idle.push_back(k);
                         }
                     }
                 }
-
-                let latency = submit_start.elapsed();
-                sender_metrics.latencies.write().await.push(latency);
             }
-        });
+        })
+    };
 
-        // Wait for phase to complete
-        sender_handle.await.expect("Sender task failed");
-        monitor_handle.abort(); // Stop block monitor
-
-        // Collect phase metrics
-        let phase_elapsed = phase_start.elapsed();
-        let phase_submitted = phase_metrics.submitted_count.load(Ordering::SeqCst);
-        let phase_success = phase_metrics.success_count.load(Ordering::SeqCst);
-        let phase_errors = phase_metrics.error_count.load(Ordering::SeqCst);
-        let actual_tps = phase_success as f64 / phase_elapsed.as_secs_f64();
-
-        let mut phase_latencies = phase_metrics.latencies.write().await.clone();
-        all_latencies.append(&mut phase_latencies);
-
-        phase_results.push((
-            phase_name.to_string(),
-            *target_tps,
-            actual_tps,
-            phase_errors,
-        ));
-        total_txs += phase_success;
-
-        info!(
-            "Completed: {} txs submitted, {} errors, {:.1} actual TPS",
-            phase_submitted, phase_errors, actual_tps
+    let mut phases = Vec::new();
+    let mut sends: JoinSet<()> = JoinSet::new();
+    for &rate in &rates {
+        let p0 = Instant::now();
+        let (accepted0, refused0) = {
+            let s = state.lock().unwrap();
+            (s.accepted, s.refused.values().sum::<u64>())
+        };
+        let mut phase = Phase {
+            rate,
+            start: p0.duration_since(start).as_secs_f64(),
+            end: 0.0,
+            offered: 0,
+            no_sender: 0,
+            accepted: 0,
+            refused: 0,
+        };
+        while p0.elapsed() < Duration::from_secs(phase_secs) {
+            let due = (rate * p0.elapsed().as_secs_f64()) as u64;
+            while phase.offered + phase.no_sender < due {
+                let picked = {
+                    let mut s = state.lock().unwrap();
+                    s.idle.pop_front().inspect(|&k| {
+                        s.out.insert(k, Instant::now());
+                    })
+                };
+                let Some(k) = picked else {
+                    phase.no_sender += 1;
+                    continue;
+                };
+                phase.offered += 1;
+                while sends.len() >= MAX_SENDS_IN_FLIGHT {
+                    let _ = sends.join_next().await;
+                }
+                let n = state.lock().unwrap().nonce[k];
+                let (node, state, accounts) = (node.clone(), state.clone(), accounts.clone());
+                sends.spawn(async move {
+                    let sent = match build(&accounts[k], SINK, VALUE, n) {
+                        Ok(tx) => node.send(&tx).await,
+                        Err(e) => Err(e),
+                    };
+                    let mut s = state.lock().unwrap();
+                    match sent {
+                        Ok(()) => s.accepted += 1,
+                        // shortcut: a refused sender sits out the rest of the run;
+                        // retry it if refusals grow common.
+                        Err(e) => {
+                            s.out.remove(&k);
+                            let reason: String = e.chars().take(90).collect();
+                            *s.refused.entry(reason).or_default() += 1;
+                        }
+                    }
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        while sends.join_next().await.is_some() {}
+        let s = state.lock().unwrap();
+        phase.end = start.elapsed().as_secs_f64();
+        phase.accepted = s.accepted - accepted0;
+        phase.refused = s.refused.values().sum::<u64>() - refused0;
+        println!(
+            "{} TPS: offered {}, accepted {}, refused {}, no free sender {}",
+            rate, phase.offered, phase.accepted, phase.refused, phase.no_sender
         );
-
-        // Update accounts for next phase
-        accounts = sender_accounts_clone.read().await.clone();
+        phases.push(phase);
     }
 
-    // Get final block
-    let end_block = get_block_number(&client, &config.rpc_url)
-        .await
+    // Drain: wait for what is in flight, while it still moves.
+    let load_end = start.elapsed().as_secs_f64();
+    let drain = Instant::now();
+    let mut last = (0usize, Instant::now());
+    loop {
+        let (waiting, mined) = {
+            let s = state.lock().unwrap();
+            (s.out.len(), s.mined_at.len())
+        };
+        if mined != last.0 {
+            last = (mined, Instant::now());
+        }
+        if waiting == 0
+            || drain.elapsed() > Duration::from_secs(drain_secs)
+            || last.1.elapsed() > Duration::from_secs(60)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = poller.await;
+    let height_end = node.height().await?;
+
+    let mut s = state.lock().unwrap();
+    let in_window = |a: f64, b: f64| s.mined_at.iter().filter(|t| **t >= a && **t < b).count();
+    let _ = writeln!(
+        out,
+        "| Target TPS | Offered | Accepted | Refused | No free sender | Mined in phase | Mined TPS |\n|---|---|---|---|---|---|---|"
+    );
+    for p in &phases {
+        let mined = in_window(p.start, p.end);
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {:.1} |",
+            p.rate,
+            p.offered,
+            p.accepted,
+            p.refused,
+            p.no_sender,
+            mined,
+            mined as f64 / (p.end - p.start)
+        );
+    }
+    let total_mined = s.mined_at.len();
+    let after = total_mined - in_window(0.0, load_end);
+    // Highest count of mined transactions seen in any 30 s window. `mined_at` is in
+    // the order the poller saw them, so it is sorted.
+    let peak = (0..total_mined)
+        .map(|i| {
+            let t = s.mined_at[i];
+            s.mined_at.partition_point(|x| *x < t + 30.0) - i
+        })
+        .max()
         .unwrap_or(0);
-    let blocks_produced = end_block.saturating_sub(start_block);
-
-    // Print results
-    if config.json_output {
-        print_json_results(&phase_results, &all_latencies, total_txs, blocks_produced);
-    } else {
-        print_results_table(&phase_results, &all_latencies, total_txs, blocks_produced);
+    s.latency.sort_by(f64::total_cmp);
+    let pct = |p: f64| {
+        s.latency
+            .get(((s.latency.len() as f64 * p) as usize).min(s.latency.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let _ = writeln!(
+        out,
+        "\nMined in all: {} of {} accepted, {} of them after the last phase ({:.0} s of drain). Still in flight: {}.",
+        total_mined,
+        s.accepted,
+        after,
+        drain.elapsed().as_secs_f64(),
+        s.out.len()
+    );
+    let _ = writeln!(
+        out,
+        "Peak: {} mined in 30 s ({:.1} TPS). Send to seen mined: median {:.1} s, 90th percentile {:.1} s, max {:.1} s (polled each second).",
+        peak,
+        peak as f64 / 30.0,
+        pct(0.5),
+        pct(0.9),
+        s.latency.last().copied().unwrap_or(0.0)
+    );
+    let _ = writeln!(
+        out,
+        "Heights {} to {} on the node sent to.",
+        height_start, height_end
+    );
+    if !s.refused.is_empty() {
+        let _ = writeln!(out, "\nRefusals (each retired its sender):");
+        for (reason, count) in &s.refused {
+            let _ = writeln!(out, "- {} x {}", count, reason);
+        }
     }
+    let tail = out
+        .split_once("| Target TPS")
+        .map(|(_, t)| format!("| Target TPS{}", t))
+        .unwrap_or_default();
+    println!("\n{}", tail.trim_end());
+    if let Some(path) = report {
+        std::fs::write(&path, &out).map_err(|e| format!("{}: {}", path, e))?;
+        println!("report written to {}", path);
+    }
+    Ok(())
 }
