@@ -27,7 +27,7 @@ Dated results from `irondag-blockchain/src/bin/load_test.rs` against the public 
 - **Average:** 28 a second over the 297 s from the first send to the last transfer mined.
 - **Latency:** send to mined, median 95.5 s, 90th percentile 130.5 s, max 147 s.
 - **Refused:** 100 sends, all "Invalid nonce: expected 0, got 1". The entry node's best tip briefly moved back past the block that held those senders' first transfers. The first transfers were not lost; the senders were retired.
-- **Nodes:** no restarts, bans, errors or oversized blocks. A trimmed 14 block templates to fit the size limit. Memory rose from about 1.3 to 1.8 GiB of the 2 GiB cap on both A and B, and stayed there after the run.
+- **Nodes:** no restarts, bans, errors or oversized blocks. A trimmed 14 block templates to fit the size limit. Memory rose from about 1.3 to 1.8 GiB of the 2 GiB cap on both A and B, and stayed there after the run. An hour later both were near 1.9 GiB and still growing, so at 18:35 UTC the cap was raised to 4 GiB and glibc limited to two malloc arenas (`MALLOC_ARENA_MAX=2`); after the restart each used about 1.4 GiB. The node keeps every block in memory, so its use grows with the chain.
 - The 100 TPS phase looks slow because the transfers it sent were mined late, in the next phase and the drain; the chain height rose at the same pace throughout.
 
 ### Run 2: testnet23, 2026-12-13 15:10 UTC (main 7349bf6)

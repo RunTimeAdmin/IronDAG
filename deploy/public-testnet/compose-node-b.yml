@@ -13,9 +13,14 @@ services:
     restart: unless-stopped
     cpus: 1.0
     cpu_shares: 256
-    mem_limit: 2g
+    # shortcut: the node keeps every block in RAM, so memory grows with the chain;
+    # raise this or ship the change that reads old blocks from disk before it fills.
+    mem_limit: 4g
     environment:
       IRONDAG_API_KEY: ${IRONDAG_API_KEY:?set in .env}
+      # glibc keeps one malloc arena per thread and rarely returns freed memory;
+      # two arenas cut RSS by about 330 MB.
+      MALLOC_ARENA_MAX: "2"
     ports:
       - "30480:30480/udp"
       - "127.0.0.1:28546:8546"
