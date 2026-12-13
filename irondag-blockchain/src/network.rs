@@ -371,6 +371,9 @@ pub struct PeerScore {
     // Clock drift tracking
     pub clock_drift_penalties: f64, // Accumulated reputation penalty from timestamp drift
     pub last_clock_drift_check: Option<Instant>, // Last time clock drift penalty was applied (rate-limited)
+    // Gossiped transactions this peer may still send, refilled at TX_GOSSIP_PER_SEC
+    pub tx_gossip_budget: f64,
+    pub tx_gossip_budget_at: Instant,
 }
 
 impl Default for PeerScore {
@@ -404,6 +407,8 @@ impl Default for PeerScore {
             last_bandwidth_reset: Instant::now(),
             clock_drift_penalties: 0.0,
             last_clock_drift_check: None,
+            tx_gossip_budget: TX_GOSSIP_MAX,
+            tx_gossip_budget_at: Instant::now(),
         }
     }
 }
@@ -573,6 +578,14 @@ impl PeerScores {
 
 // Rate limiting and reputation constants
 const MAX_MESSAGES_PER_MINUTE: u64 = 3000; // ~50 messages/sec per peer (increased for sync)
+/// Gossiped transactions one peer may send at once, and how many it regains per
+/// second. They do not count toward `MAX_MESSAGES_PER_MINUTE`: each travels as its
+/// own message, so a node relaying more than about 50 a second got banned by its
+/// peer. 300 a second is about twice what blocks can carry (a 4 MiB block holds
+/// about 566 ML-DSA-87 transfers, at about 0.23 blocks a second). One over the
+/// budget is dropped, without a ban: the sender still holds it in its own pool.
+const TX_GOSSIP_MAX: f64 = 6_000.0;
+const TX_GOSSIP_PER_SEC: f64 = 300.0;
 const MAX_INVALID_MESSAGES: u32 = 5; // ban after 5 invalid messages
 const MAX_INVALID_BLOCKS: u64 = 3; // ban after 3 invalid blocks
 /// Stream B blocks a peer may have pre-checked at once, and how many it regains per
@@ -920,6 +933,47 @@ fn check_peer_rate_limit(peer_scores: &mut PeerScores, addr: &SocketAddr) -> boo
         return false;
     }
 
+    true
+}
+
+/// Whether to process a message from the peer (BPR-005). A gossiped transaction
+/// takes from the peer's transaction budget, anything else counts toward the
+/// message limit, which bans past `MAX_MESSAGES_PER_MINUTE`.
+fn admit_message(
+    peer_scores: &mut PeerScores,
+    addr: &SocketAddr,
+    message: &NetworkMessage,
+    now: Instant,
+) -> bool {
+    match message {
+        NetworkMessage::NewTransaction { .. } => take_gossiped_transaction(peer_scores, addr, now),
+        _ => check_peer_rate_limit(peer_scores, addr),
+    }
+}
+
+/// Take a gossiped transaction from the peer's budget (`TX_GOSSIP_MAX`, refilled at
+/// `TX_GOSSIP_PER_SEC`). False if the peer is banned or the budget is spent, and
+/// then the transaction is dropped. Transactions never count toward the message
+/// limit and never get the peer banned.
+fn take_gossiped_transaction(
+    peer_scores: &mut PeerScores,
+    addr: &SocketAddr,
+    now: Instant,
+) -> bool {
+    if peer_scores.is_banned(addr) {
+        return false;
+    }
+    let score = peer_scores.entry(*addr).or_insert_with(PeerScore::default);
+    let refill = now
+        .saturating_duration_since(score.tx_gossip_budget_at)
+        .as_secs_f64()
+        * TX_GOSSIP_PER_SEC;
+    score.tx_gossip_budget = (score.tx_gossip_budget + refill).min(TX_GOSSIP_MAX);
+    score.tx_gossip_budget_at = now;
+    if score.tx_gossip_budget < 1.0 {
+        return false;
+    }
+    score.tx_gossip_budget -= 1.0;
     true
 }
 
@@ -3604,13 +3658,9 @@ async fn handle_peer(
                     }
                 }
 
-                // BPR-005: Check rate limit before processing any message
-                {
-                    let mut scores = ctx.peer_scores.write().await;
-                    if !check_peer_rate_limit(&mut scores, &addr) {
-                        debug!("Rate limit triggered for peer {}", addr);
-                        continue; // Drop message and wait for next
-                    }
+                // Nothing from a banned peer is decoded
+                if is_peer_banned(&*ctx.peer_scores.read().await, &addr) {
+                    continue;
                 }
 
                 // Process message based on frame byte
@@ -3624,6 +3674,17 @@ async fn handle_peer(
 
                 if let Ok(authenticated) = bincode::deserialize::<TimestampedMessage>(message_bytes)
                 {
+                    // BPR-005: rate limit before processing. A gossiped transaction
+                    // takes from its own budget and is dropped, not banned, past it.
+                    if !admit_message(
+                        &mut *ctx.peer_scores.write().await,
+                        &addr,
+                        &authenticated.message,
+                        Instant::now(),
+                    ) {
+                        debug!("Rate limit triggered for peer {}", addr);
+                        continue; // Drop message and wait for next
+                    }
                     let current_time = unix_now_secs();
                     match gossip_time(authenticated.timestamp, current_time) {
                         GossipTime::InWindow => {}
@@ -8294,6 +8355,43 @@ mod peer_block_check_tests {
         let other = SocketAddr::from(([10, 0, 0, 10], 9000));
         assert!(!is_peer_banned(&scores, &other));
         assert!(check_peer_rate_limit(&mut scores, &other));
+    }
+
+    /// More gossiped transactions than `MAX_MESSAGES_PER_MINUTE` do not ban the
+    /// peer relaying them: they take from their own budget, and past it they are
+    /// dropped until it refills. Other messages still count toward the message
+    /// limit and ban past it.
+    #[test]
+    fn gossiped_transactions_have_their_own_budget_and_no_ban() {
+        let mut scores = PeerScores::default();
+        let relay = SocketAddr::from(([10, 0, 0, 12], 9000));
+        let now = Instant::now();
+        let tx = NetworkMessage::NewTransaction {
+            transaction: Transaction::new(
+                crate::types::Address([1u8; 20]),
+                crate::types::Address([2u8; 20]),
+                1,
+                1,
+                0,
+            ),
+        };
+        let burst = TX_GOSSIP_MAX as usize;
+        assert!(burst as u64 > MAX_MESSAGES_PER_MINUTE);
+        for _ in 0..burst {
+            assert!(admit_message(&mut scores, &relay, &tx, now));
+        }
+        assert!(!admit_message(&mut scores, &relay, &tx, now));
+        assert!(!is_peer_banned(&scores, &relay));
+        let later = now + std::time::Duration::from_secs(1);
+        assert!(admit_message(&mut scores, &relay, &tx, later));
+
+        let ping = NetworkMessage::Ping { nonce: 1 };
+        for _ in 0..MAX_MESSAGES_PER_MINUTE {
+            assert!(admit_message(&mut scores, &relay, &ping, later));
+        }
+        assert!(!admit_message(&mut scores, &relay, &ping, later));
+        assert!(is_peer_banned(&scores, &relay));
+        assert!(!admit_message(&mut scores, &relay, &tx, later));
     }
 
     /// N-4: the offense count belongs to the address, so a repeat offender on a
