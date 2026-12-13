@@ -1324,7 +1324,7 @@ impl MiningManager {
                     "Duplicate transaction {} rejected at pool insertion",
                     hex::encode(&tx_hash.0[..8])
                 );
-                return Err(crate::error::BlockchainError::Validation(
+                return Err(crate::error::BlockchainError::PoolRejected(
                     "duplicate transaction".to_string(),
                 ));
             }
@@ -1379,7 +1379,7 @@ impl MiningManager {
             if sender_queue.len() >= MAX_FUTURE_TXS_PER_SENDER {
                 // Remove from pool_tx_hashes since we're rejecting
                 self.pool_tx_hashes.write().await.remove(&tx_hash);
-                return Err(crate::error::BlockchainError::Validation(
+                return Err(crate::error::BlockchainError::PoolRejected(
                     "too many future-nonce transactions queued for sender".to_string(),
                 ));
             }
@@ -1387,7 +1387,7 @@ impl MiningManager {
             // Check if this nonce is already queued
             if sender_queue.contains_key(&tx.nonce) {
                 self.pool_tx_hashes.write().await.remove(&tx_hash);
-                return Err(crate::error::BlockchainError::Validation(
+                return Err(crate::error::BlockchainError::PoolRejected(
                     "transaction with this nonce already queued".to_string(),
                 ));
             }
@@ -1403,13 +1403,13 @@ impl MiningManager {
         } else if tx.nonce < expected_nonce {
             // Nonce too low - reject
             self.pool_tx_hashes.write().await.remove(&tx_hash);
-            return Err(crate::error::BlockchainError::Validation(
+            return Err(crate::error::BlockchainError::PoolRejected(
                 "nonce too low".to_string(),
             ));
         } else {
             // Nonce too far ahead - reject
             self.pool_tx_hashes.write().await.remove(&tx_hash);
-            return Err(crate::error::BlockchainError::Validation(
+            return Err(crate::error::BlockchainError::PoolRejected(
                 "nonce too far ahead".to_string(),
             ));
         }

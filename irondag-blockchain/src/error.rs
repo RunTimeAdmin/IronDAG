@@ -58,6 +58,14 @@ pub enum BlockchainError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// A well-formed, correctly signed transaction the pool cannot take now: a
+    /// duplicate, a nonce below or too far above the sender's, or a full future
+    /// queue. It says nothing bad about a peer that relayed it, since peers see the
+    /// chain at different moments. Shown like `Validation` so RPC callers see the
+    /// same text as before.
+    #[error("Validation error: {0}")]
+    PoolRejected(String),
+
     #[error("Configuration error: {0}")]
     Config(String),
 
