@@ -2815,10 +2815,20 @@ impl NetworkManager {
             {
                 match result {
                     Ok(true) => self.record_send_success(peer_addr).await,
-                    Ok(false) => warn!(
-                        "No gossip stream to {}: own block #{} not sent to it",
-                        peer_addr, block.header.block_number
-                    ),
+                    Ok(false) => {
+                        let connection = self.get_peer_connection(peer_addr).await;
+                        if is_live(connection.as_ref()) {
+                            warn!(
+                                "No gossip stream to {}: own block #{} not sent to it",
+                                peer_addr, block.header.block_number
+                            );
+                        } else {
+                            debug!(
+                                "Not connected to {}: own block #{} not sent to it",
+                                peer_addr, block.header.block_number
+                            );
+                        }
+                    }
                     Err(e) => {
                         self.record_send_failure(peer_addr).await;
                         warn!("Failed to send block to {}: {}", peer_addr, e);
@@ -4448,6 +4458,15 @@ async fn write_gossip_to_all_within(
     .await
 }
 
+/// Whether `connection` is a connection that has not closed. A known peer with no
+/// connection has no gossip stream either, which is normal: the known peers can
+/// include addresses this node is not connected to, such as a peer's old ports.
+/// Only a live connection without a stream is worth a warning (testnet26 logged
+/// 16 warnings a block for old addresses, 2026-12-14).
+fn is_live(connection: Option<&quinn::Connection>) -> bool {
+    connection.is_some_and(|c| c.close_reason().is_none())
+}
+
 /// Close the connection to each peer in `connected` that had no gossip stream on
 /// this check and the one before (`missing`, kept between calls). A write that
 /// times out drops the peer's stream (`write_gossip_within`), and a connection
@@ -4475,7 +4494,7 @@ async fn close_gossipless_connections(
     let mut closed = Vec::new();
     for &addr in now_missing.intersection(missing) {
         let connection = connections.lock().await.get(&addr).cloned();
-        if let Some(connection) = connection.filter(|c| c.close_reason().is_none()) {
+        if let Some(connection) = connection.filter(|c| is_live(Some(c))) {
             warn!(
                 "No gossip stream to {} on two checks: closing its connection so it is set up again",
                 addr
@@ -6340,6 +6359,11 @@ mod tests {
         let closed =
             close_gossipless_connections(&connections, &streams, &connected, &mut missing).await;
         assert!(closed.is_empty());
+
+        // Only a live connection without a stream is worth a warning on a block send.
+        assert!(is_live(Some(&healthy_conn)));
+        assert!(!is_live(Some(&lost_conn)));
+        assert!(!is_live(None));
     }
 
     /// A peer that stops reading must not hold up gossip to the others: the healthy
