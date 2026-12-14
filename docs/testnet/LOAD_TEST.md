@@ -13,7 +13,7 @@ Dated results from `irondag-blockchain/src/bin/load_test.rs` against the public 
 
 ## Results
 
-### Run 5: testnet25, 2026-12-14 02:19 UTC (main d8959ba, plus `--poll-secs` from branch loadtest/poll-secs)
+### Run 5: testnet25, 2026-12-14 02:19 UTC (main d8959ba, plus `--poll-secs` and paced funding from #228)
 
 An attempt to hold blocks full: 8,192 senders, 200 transfers a second offered for 600 s, nonces polled every 6 s to stay under the node's limit of 100,000 RPC requests a minute.
 
@@ -28,7 +28,7 @@ An attempt to hold blocks full: 8,192 senders, 200 transfers a second offered fo
 - **Latency:** send to mined, median 155 s, 90th percentile 226 s, max 254 s.
 - **Block fill:** 268 blocks at 0.30 a second, averaging 100 transactions, 18% of the 564 that fit. Node A trimmed 45 Stream A templates to the size limit, and 8 of the last 100 Stream A blocks held 563, so blocks were full only in bursts.
 - **Node B mined almost nothing:** in the last 100 blocks of each stream, all 22 of B's blocks were empty and A mined every block that held transactions. B paused mining for catch-up 159 times during the run, each time A's tip had more work than its own, and its log counts 50 blocks with transactions out of 152 mined. Throughput rested on node A alone. Why B's blocks stay empty is not explained yet.
-- **Funding:** 8.76 IDAG, 13 rounds, 927 s. A first try stopped in funding with "Rate limit exceeded": waiting on a round of 4,096 payers read every payer's nonce once a second, over the node's limit, and a refused read ended the run. Its senders were funded from the same account and the money stays in their throwaway accounts. The branch above paces those reads and retries refused ones.
+- **Funding:** 8.76 IDAG, 13 rounds, 927 s. A first try stopped in funding with "Rate limit exceeded": waiting on a round of 4,096 payers read every payer's nonce once a second, over the node's limit, and a refused read ended the run. Its senders were funded from the same account and the money stays in their throwaway accounts. #228 paces those reads and retries refused ones.
 - **Nodes:** no restarts, bans or errors. B dropped one oversized message and penalized one malformed message, both from an address outside the testnet. Memory went from 1,008 MiB to 1.64 GiB on A and from 1.42 to 1.93 GiB on B, of the 4 GiB cap.
 
 ### Run 4: testnet25, 2026-12-13 22:07 UTC (main 1da2fa8)
