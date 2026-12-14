@@ -2283,6 +2283,37 @@ impl NetworkManager {
     /// # Arguments
     /// * `addr` - The socket address of the peer to connect to
     pub async fn connect_peer(&self, addr: SocketAddr) -> crate::error::BlockchainResult<()> {
+        let result = self.try_connect_peer(addr).await;
+        if result.is_err() {
+            self.forget_saved_peer(addr).await;
+        }
+        result
+    }
+
+    /// Drop a saved peer that could not be dialled from the peer list, its score and
+    /// storage. Startup puts every saved peer in `peers`, uncounted, and only a
+    /// connection's cleanup took an address out again, so a saved peer that never
+    /// answered stayed there: blocks and peer exchange went to it, and it was saved
+    /// again for the next restart. Saved inbound peers are often a NAT source port
+    /// that no longer answers; on the testnet each node kept 16 old ports of one
+    /// home address. A configured peer is still redialled from the config.
+    ///
+    /// An address with a connection, live or closed, is left to that connection's
+    /// cleanup, which keeps the peer count right. `peers` is locked first, so a
+    /// connection recorded meanwhile finds the address gone and counts it.
+    async fn forget_saved_peer(&self, addr: SocketAddr) {
+        let mut peers = self.peers.write().await;
+        if self.peer_quic_connections.lock().await.contains_key(&addr) || !peers.remove(&addr) {
+            return;
+        }
+        drop(peers);
+        self.peer_scores.write().await.remove(&addr);
+        remove_persisted_peer(&self.blockchain, &addr).await;
+        *self.cached_fanout_peers.write().await = None;
+        info!("Dropped saved peer {}: it could not be dialled", addr);
+    }
+
+    async fn try_connect_peer(&self, addr: SocketAddr) -> crate::error::BlockchainResult<()> {
         // Already connected: a second connection to the same address would replace the
         // stored one while the first one's tasks keep running, crossing streams and
         // pinned keys so the peer rejects every message. irondagd connects to each
@@ -6364,6 +6395,70 @@ mod tests {
         assert!(is_live(Some(&healthy_conn)));
         assert!(!is_live(Some(&lost_conn)));
         assert!(!is_live(None));
+    }
+
+    /// A saved peer that cannot be dialled leaves the peer list, its score and
+    /// storage, so the node stops sending it blocks and saving it again. A peer with
+    /// a connection, even a closed one, is left to that connection's cleanup.
+    #[tokio::test]
+    async fn test_a_saved_peer_that_cannot_be_dialled_is_forgotten() {
+        crate::quic_transport::init_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+        let chain = Arc::new(RwLock::new(Blockchain::with_storage(db).unwrap()));
+        // No endpoint is started, so every dial fails at once.
+        let network = NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap());
+
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let dialer = crate::quic_transport::create_endpoint(any, 30).unwrap();
+        let listener = crate::quic_transport::create_endpoint(any, 30).unwrap();
+        let connected = listener.local_addr().unwrap();
+        let connecting = dialer
+            .connect_with(
+                crate::quic_transport::get_or_init_client_config(),
+                connected,
+                "irondag",
+            )
+            .unwrap();
+        let accepting = async { listener.accept().await.unwrap().await.unwrap() };
+        let (connection, _theirs) = tokio::join!(connecting, accepting);
+        let connection = connection.unwrap();
+        connection.close(0u32.into(), b"test");
+
+        // As startup leaves them: a saved peer with no connection, uncounted, and a
+        // counted peer whose closed connection is not cleaned up yet.
+        let stale: SocketAddr = "203.0.113.9:52114".parse().unwrap();
+        let id = crate::types::Hash([7; 32]);
+        for addr in [stale, connected] {
+            persist_peer(&chain, &addr, &id).await;
+            network.peers.write().await.insert(addr);
+            network
+                .peer_scores
+                .write()
+                .await
+                .insert(addr, PeerScore::default());
+        }
+        network
+            .peer_quic_connections
+            .lock()
+            .await
+            .insert(connected, connection);
+        network.peer_count_atomic.store(1, Ordering::Relaxed);
+
+        for addr in [stale, connected] {
+            assert!(network.connect_peer(addr).await.is_err());
+        }
+
+        assert_eq!(network.get_peers().await, vec![connected]);
+        assert!(!network.peer_scores.read().await.contains_key(&stale));
+        assert!(network.peer_scores.read().await.contains_key(&connected));
+        let saved: Vec<SocketAddr> = load_persisted_peers(&chain)
+            .await
+            .into_iter()
+            .map(|(addr, _)| addr)
+            .collect();
+        assert_eq!(saved, vec![connected]);
+        assert_eq!(network.peer_count_atomic.load(Ordering::Relaxed), 1);
     }
 
     /// A peer that stops reading must not hold up gossip to the others: the healthy
