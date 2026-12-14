@@ -5,7 +5,7 @@
 //! Usage:
 //!   load_test --rpc-url <url> --seed-file <path> [--api-key-file <path>]
 //!             [--scheme ml-dsa-87|ml-dsa-65] [--senders 2048]
-//!             [--rates 25,50,100,150] [--phase-secs 60] [--drain-secs 180]
+//!             [--rates 25,50,100,150] [--phase-secs 60] [--drain-secs 180] [--poll-secs 2]
 //!             [--report <path>]
 //!
 //! The seed file holds the funder's 32-byte seed in hex, as for tx_scenario. Each run
@@ -15,7 +15,7 @@
 //!
 //! The RPC accepts only a sender's next nonce, so each sender has one transaction in
 //! flight, and a run reaches at most about senders / inclusion time. A sender is free
-//! again once its nonce has moved; nonces are polled every 2 s in batches. That
+//! again once its nonce has moved; nonces are polled every 2 s in batches (--poll-secs). That
 //! counts a transaction in any block of the DAG, not only on the main chain.
 //!
 //! A refused sender is parked, not retired: once the chain's nonce for it reaches the
@@ -24,12 +24,15 @@
 //! retired.
 //!
 //! To hold blocks full, offer more than the chain mines for several minutes, for
-//! example `--senders 16384 --rates 200 --phase-secs 600`. The report gives how full
-//! the blocks were, from the entry node's DAG counts before and after the load.
+//! example `--senders 8192 --rates 200 --phase-secs 600 --poll-secs 6`. The report
+//! gives how full the blocks were, from the entry node's DAG counts before and after
+//! the load.
 //!
 //! A high-rate run needs the node's limits raised: --rpc-tx-submit-limit for the
 //! sends, and --rpc-rate-limit and --rpc-burst-size for everything, since each item
-//! of a poll batch counts as one request.
+//! of a poll batch counts as one request. The node allows at most 100,000 requests a
+//! minute (about 1,660 a second), and a poll that meets the limit fails whole, so
+//! keep senders / poll seconds plus the send rate under that.
 
 use irondag::blockchain::{Transaction, MAX_BLOCK_SIZE};
 use irondag::pqc::PqAccount;
@@ -54,11 +57,8 @@ const MAX_SENDS_IN_FLIGHT: usize = 64;
 const POLL_BATCHES_IN_FLIGHT: usize = 8;
 /// How long a refused sender may wait for the chain's nonce before it is retired.
 const PARK_LIMIT: Duration = Duration::from_secs(120);
-/// How often the senders waiting on a transaction have their nonces read. At 150 TPS
-/// about 2,500 wait, and the node allows at most 100,000 requests a minute per IP.
-const POLL: Duration = Duration::from_secs(2);
-/// How long a funding transfer is retried while the node refuses its nonce or
-/// its sender's balance.
+/// How long a funding transfer is retried while the node refuses its nonce, its
+/// sender's balance, or the request rate.
 const FUNDING_RETRY: Duration = Duration::from_secs(60);
 
 #[tokio::main]
@@ -117,7 +117,8 @@ impl Node {
             match self.send(tx).await {
                 Err(e)
                     if (e.starts_with("Invalid nonce")
-                        || e.starts_with("Insufficient balance"))
+                        || e.starts_with("Insufficient balance")
+                        || e.to_lowercase().contains("rate limit"))
                         && Instant::now() < deadline =>
                 {
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -213,21 +214,26 @@ impl Node {
         limit: Duration,
     ) -> Result<(), String> {
         let start = Instant::now();
+        // About 1,000 nonces a second, under the node's limit of 100,000 a minute.
+        let pause = Duration::from_secs_f64((addrs.len() as f64 / 1000.0).max(1.0));
         loop {
-            let nonces = self.nonces(addrs).await?;
-            let behind = nonces.iter().zip(targets).filter(|(n, t)| n < t).count();
+            // A refused poll (the node's rate limit) is retried until the deadline.
+            let behind = match self.nonces(addrs).await {
+                Ok(nonces) => nonces.iter().zip(targets).filter(|(n, t)| n < t).count(),
+                Err(_) => addrs.len(),
+            };
             if behind == 0 {
                 return Ok(());
             }
             if start.elapsed() > limit {
                 return Err(format!(
-                    "{} of {} funding transfers not mined after {} s",
+                    "{} of {} funding transfers not seen mined after {} s",
                     behind,
                     addrs.len(),
                     limit.as_secs()
                 ));
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(pause).await;
         }
     }
 }
@@ -361,14 +367,16 @@ async fn run() -> Result<(), String> {
     let senders = num("--senders", 2048)? as usize;
     let phase_secs = num("--phase-secs", 60)?;
     let drain_secs = num("--drain-secs", 180)?;
+    // How often the senders waiting on a transaction have their nonces read.
+    let poll_secs = num("--poll-secs", 2)?;
     let rates: Vec<f64> = flag("--rates")
         .unwrap_or_else(|| "25,50,100,150".to_string())
         .split(',')
         .map(|r| r.trim().parse::<f64>())
         .collect::<Result<_, _>>()
         .map_err(|_| "--rates must be numbers separated by commas")?;
-    if senders == 0 || rates.is_empty() || rates.iter().any(|r| *r <= 0.0) {
-        return Err("--senders and every rate must be above zero".to_string());
+    if senders == 0 || poll_secs == 0 || rates.is_empty() || rates.iter().any(|r| *r <= 0.0) {
+        return Err("--senders, --poll-secs and every rate must be above zero".to_string());
     }
     let report = flag("--report");
     let key = match flag("--api-key-file") {
@@ -517,7 +525,7 @@ async fn run() -> Result<(), String> {
         let (node, state, stop, addrs) = (node.clone(), state.clone(), stop.clone(), addrs.clone());
         tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                tokio::time::sleep(POLL).await;
+                tokio::time::sleep(Duration::from_secs(poll_secs)).await;
                 let waiting: Vec<usize> = {
                     let s = state.lock().unwrap();
                     s.out.keys().chain(s.parked.keys()).copied().collect()
@@ -695,12 +703,13 @@ async fn run() -> Result<(), String> {
     );
     let _ = writeln!(
         out,
-        "Peak: {} mined in 30 s ({:.1} TPS). Send to seen mined: median {:.1} s, 90th percentile {:.1} s, max {:.1} s (polled every 2 s).",
+        "Peak: {} mined in 30 s ({:.1} TPS). Send to seen mined: median {:.1} s, 90th percentile {:.1} s, max {:.1} s (polled every {} s).",
         peak,
         peak as f64 / 30.0,
         pct(0.5),
         pct(0.9),
-        s.latency.last().copied().unwrap_or(0.0)
+        s.latency.last().copied().unwrap_or(0.0),
+        poll_secs
     );
     let _ = writeln!(
         out,
