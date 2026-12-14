@@ -57,8 +57,8 @@ const MAX_SENDS_IN_FLIGHT: usize = 64;
 const POLL_BATCHES_IN_FLIGHT: usize = 8;
 /// How long a refused sender may wait for the chain's nonce before it is retired.
 const PARK_LIMIT: Duration = Duration::from_secs(120);
-/// How long a funding transfer is retried while the node refuses its nonce or
-/// its sender's balance.
+/// How long a funding transfer is retried while the node refuses its nonce, its
+/// sender's balance, or the request rate.
 const FUNDING_RETRY: Duration = Duration::from_secs(60);
 
 #[tokio::main]
@@ -117,7 +117,8 @@ impl Node {
             match self.send(tx).await {
                 Err(e)
                     if (e.starts_with("Invalid nonce")
-                        || e.starts_with("Insufficient balance"))
+                        || e.starts_with("Insufficient balance")
+                        || e.to_lowercase().contains("rate limit"))
                         && Instant::now() < deadline =>
                 {
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -213,21 +214,26 @@ impl Node {
         limit: Duration,
     ) -> Result<(), String> {
         let start = Instant::now();
+        // About 1,000 nonces a second, under the node's limit of 100,000 a minute.
+        let pause = Duration::from_secs_f64((addrs.len() as f64 / 1000.0).max(1.0));
         loop {
-            let nonces = self.nonces(addrs).await?;
-            let behind = nonces.iter().zip(targets).filter(|(n, t)| n < t).count();
+            // A refused poll (the node's rate limit) is retried until the deadline.
+            let behind = match self.nonces(addrs).await {
+                Ok(nonces) => nonces.iter().zip(targets).filter(|(n, t)| n < t).count(),
+                Err(_) => addrs.len(),
+            };
             if behind == 0 {
                 return Ok(());
             }
             if start.elapsed() > limit {
                 return Err(format!(
-                    "{} of {} funding transfers not mined after {} s",
+                    "{} of {} funding transfers not seen mined after {} s",
                     behind,
                     addrs.len(),
                     limit.as_secs()
                 ));
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(pause).await;
         }
     }
 }
