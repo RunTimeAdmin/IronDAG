@@ -987,8 +987,9 @@ impl Node {
 
     /// Sync from peers (D3b-5). Every 2 s it syncs from the peers asked for (one
     /// sent a block whose parents this node lacks, or was just dialled); every 16 s
-    /// from every connected peer, inbound and discovered ones included, and it
-    /// redials dialled peers whose connection dropped. A sync only downloads when
+    /// from every connected peer, inbound and discovered ones included, it closes
+    /// connections that lost their gossip stream, and it redials dialled peers
+    /// whose connection dropped. A sync only downloads when
     /// the peer's tip claims more work (`SyncClient::full_sync_quic`), and one sync
     /// per peer runs at a time.
     fn sync_with_peers(&self) {
@@ -1001,11 +1002,18 @@ impl Node {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
             let mut round: u64 = 0;
+            // Connected peers seen without a gossip stream on the last check.
+            let mut gossip_missing: HashSet<SocketAddr> = HashSet::new();
             loop {
                 interval.tick().await;
                 round += 1;
                 let mut peers = network_manager.take_sync_wanted().await;
                 if round % 8 == 0 {
+                    // A peer whose gossip stream was lost is disconnected here and
+                    // redialled below, or by the peer if it dialled.
+                    network_manager
+                        .close_connections_without_gossip(&mut gossip_missing)
+                        .await;
                     peers.extend(network_manager.get_peers().await);
                     for addr in dialled.read().await.iter().copied().collect::<Vec<_>>() {
                         // A dial to a dead peer takes several seconds, so it runs on

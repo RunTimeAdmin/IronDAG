@@ -1644,6 +1644,23 @@ impl NetworkManager {
             .cloned()
     }
 
+    /// Close the connections of connected peers that have lost their gossip stream
+    /// (`close_gossipless_connections`). `missing` carries the peers found without
+    /// one from each call to the next. Returns the peers whose connection was closed.
+    pub async fn close_connections_without_gossip(
+        &self,
+        missing: &mut HashSet<SocketAddr>,
+    ) -> Vec<SocketAddr> {
+        let connected = self.get_peers().await;
+        close_gossipless_connections(
+            &self.peer_quic_connections,
+            &self.peer_gossip_streams,
+            &connected,
+            missing,
+        )
+        .await
+    }
+
     /// Penalise a sync peer that sent a block failing `Blockchain::check_block`,
     /// as gossip does (`check_peer_block`, N-7). A bad proof of work bans it at
     /// once; a banned peer's connection is closed. Returns whether it is banned.
@@ -2798,7 +2815,10 @@ impl NetworkManager {
             {
                 match result {
                     Ok(true) => self.record_send_success(peer_addr).await,
-                    Ok(false) => {}
+                    Ok(false) => warn!(
+                        "No gossip stream to {}: own block #{} not sent to it",
+                        peer_addr, block.header.block_number
+                    ),
                     Err(e) => {
                         self.record_send_failure(peer_addr).await;
                         warn!("Failed to send block to {}: {}", peer_addr, e);
@@ -4105,6 +4125,9 @@ const DUPLICATE_CONNECTION_CLOSE: u32 = 2;
 const BANNED_PEER_CLOSE: u32 = 3;
 /// QUIC close code sent to every peer when this node shuts down.
 const SHUTDOWN_CLOSE: u32 = 4;
+/// QUIC close code for a connection that lost its gossip stream
+/// (`close_gossipless_connections`).
+const GOSSIP_LOST_CLOSE: u32 = 6;
 
 /// Of two live connections to one peer, whether to keep the new one. Both nodes
 /// must keep the same connection, or each closes the one the other kept and both
@@ -4423,6 +4446,46 @@ async fn write_gossip_to_all_within(
         (addr, result)
     }))
     .await
+}
+
+/// Close the connection to each peer in `connected` that had no gossip stream on
+/// this check and the one before (`missing`, kept between calls). A write that
+/// times out drops the peer's stream (`write_gossip_within`), and a connection
+/// takes only its first gossip stream, so nothing replaces it: the peer stays
+/// connected and syncs, but gets no blocks or transactions pushed from this node.
+/// Node A sent node B none for almost six hours on the testnet (2026-12-13).
+/// Closing the connection lets the peer that dialled it dial again
+/// (`Node::sync_with_peers`), which sets up new streams. Two checks in a row
+/// spare a connection whose stream is still being set up. Returns the peers whose
+/// connection was closed.
+async fn close_gossipless_connections(
+    connections: &Mutex<HashMap<SocketAddr, quinn::Connection>>,
+    streams: &Mutex<HashMap<SocketAddr, GossipStream>>,
+    connected: &[SocketAddr],
+    missing: &mut HashSet<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let now_missing: HashSet<SocketAddr> = {
+        let streams = streams.lock().await;
+        connected
+            .iter()
+            .copied()
+            .filter(|addr| !streams.contains_key(addr))
+            .collect()
+    };
+    let mut closed = Vec::new();
+    for &addr in now_missing.intersection(missing) {
+        let connection = connections.lock().await.get(&addr).cloned();
+        if let Some(connection) = connection.filter(|c| c.close_reason().is_none()) {
+            warn!(
+                "No gossip stream to {} on two checks: closing its connection so it is set up again",
+                addr
+            );
+            connection.close(GOSSIP_LOST_CLOSE.into(), b"gossip stream lost");
+            closed.push(addr);
+        }
+    }
+    *missing = now_missing;
+    closed
 }
 
 /// Write one length-prefixed frame with the given frame byte.
@@ -6210,6 +6273,73 @@ mod tests {
             write_gossip(&streams, unknown, MSG_FRAME_PLAINTEXT, b"x").await,
             Ok(false)
         );
+    }
+
+    /// A connected peer whose gossip stream is gone has its connection closed on the
+    /// second check in a row, so it can be dialled again; a peer with a stream, or
+    /// one missing it on a single check, keeps its connection. On the testnet
+    /// (2026-12-13) node A dropped its stream to node B after a slow write and sent
+    /// it no blocks for almost six hours.
+    #[tokio::test]
+    async fn test_a_connection_that_lost_its_gossip_stream_is_closed() {
+        crate::quic_transport::init_crypto_provider();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let dialer = crate::quic_transport::create_endpoint(any, 30).unwrap();
+        let mut dialed = Vec::new();
+        let mut accepted = Vec::new();
+        for _ in 0..2 {
+            let listener = crate::quic_transport::create_endpoint(any, 30).unwrap();
+            let peer = listener.local_addr().unwrap();
+            let connecting = dialer
+                .connect_with(
+                    crate::quic_transport::get_or_init_client_config(),
+                    peer,
+                    "irondag",
+                )
+                .unwrap();
+            let accepting = async { listener.accept().await.unwrap().await.unwrap() };
+            let (connection, theirs) = tokio::join!(connecting, accepting);
+            dialed.push((peer, connection.unwrap()));
+            accepted.push((listener, theirs));
+        }
+        let (lost, lost_conn) = dialed[0].clone();
+        let (healthy, healthy_conn) = dialed[1].clone();
+        let connections = Mutex::new(HashMap::from([
+            (lost, lost_conn.clone()),
+            (healthy, healthy_conn.clone()),
+        ]));
+        let streams: Mutex<HashMap<SocketAddr, GossipStream>> = Mutex::new(HashMap::from([(
+            healthy,
+            Arc::new(Mutex::new(healthy_conn.open_bi().await.unwrap().0)),
+        )]));
+        let connected = [lost, healthy];
+        let mut missing = HashSet::new();
+
+        // The first check only notes the peer without a stream.
+        let closed =
+            close_gossipless_connections(&connections, &streams, &connected, &mut missing).await;
+        assert!(closed.is_empty());
+        assert!(lost_conn.close_reason().is_none());
+
+        // The second in a row closes its connection, and only its.
+        let closed =
+            close_gossipless_connections(&connections, &streams, &connected, &mut missing).await;
+        assert_eq!(closed, vec![lost]);
+        assert!(healthy_conn.close_reason().is_none());
+        let reason =
+            tokio::time::timeout(std::time::Duration::from_secs(5), accepted[0].1.closed())
+                .await
+                .expect("the peer must see the connection close");
+        assert!(
+            matches!(reason, quinn::ConnectionError::ApplicationClosed(ref c)
+                if c.error_code == quinn::VarInt::from_u32(GOSSIP_LOST_CLOSE)),
+            "{reason:?}"
+        );
+
+        // A closed connection is not closed again.
+        let closed =
+            close_gossipless_connections(&connections, &streams, &connected, &mut missing).await;
+        assert!(closed.is_empty());
     }
 
     /// A peer that stops reading must not hold up gossip to the others: the healthy
