@@ -65,6 +65,10 @@ const RPC_MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024;
 const RPC_MAX_BATCH_SIZE: usize = 100;
 
 /// Reply for the removed key-handling methods. The node never holds account secrets.
+/// Transaction relays the send methods leave running in the background at once.
+/// Past this a send waits for its own relay, so a flood still meets backpressure.
+const MAX_TX_RELAYS_IN_FLIGHT: usize = 1024;
+
 const CLIENT_SIDE_KEYS_MESSAGE: &str = "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction";
 
 /// Hex address length constant (0x + 40 hex chars = 42 chars)
@@ -519,6 +523,9 @@ pub struct RpcServer {
     rpc_errors_total: Arc<AtomicU64>,
     /// Trace ID counter for request observability (atomic u64 for unique IDs)
     trace_id_counter: Arc<AtomicU64>,
+    /// Permits for transaction relays running in the background
+    /// (`relay_without_waiting`).
+    tx_relays: Arc<tokio::sync::Semaphore>,
 }
 
 impl RpcServer {
@@ -599,6 +606,7 @@ impl RpcServer {
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
             rpc_errors_total: Arc::new(AtomicU64::new(0)),
             trace_id_counter: Arc::new(AtomicU64::new(0)),
+            tx_relays: Arc::new(tokio::sync::Semaphore::new(MAX_TX_RELAYS_IN_FLIGHT)),
         }
     }
 
@@ -687,6 +695,7 @@ impl RpcServer {
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
             rpc_errors_total: Arc::new(AtomicU64::new(0)),
             trace_id_counter: Arc::new(AtomicU64::new(0)),
+            tx_relays: Arc::new(tokio::sync::Semaphore::new(MAX_TX_RELAYS_IN_FLIGHT)),
         }
     }
 
@@ -1744,6 +1753,21 @@ impl RpcServer {
         })
     }
 
+    /// Gossip a transaction this node just accepted, without holding up the reply.
+    /// A write to a peer waits its turn on that peer's gossip stream, behind blocks
+    /// and other transactions; under load that held each send's reply about 1.4 s
+    /// (testnet load test 5, 2026-12-14), so a client with one transaction in
+    /// flight per sender could offer the node about 33 a second.
+    async fn relay_transaction(&self, tx: &Transaction) {
+        if let Some(ref network_manager) = self.network_manager {
+            let (network_manager, tx) = (network_manager.clone(), tx.clone());
+            relay_without_waiting(&self.tx_relays, async move {
+                let _ = network_manager.broadcast_transaction(&tx).await;
+            })
+            .await;
+        }
+    }
+
     /// eth_sendRawTransaction - Send a raw signed transaction
     ///
     /// This method accepts a raw signed transaction in RLP-encoded hex format.
@@ -2073,9 +2097,7 @@ impl RpcServer {
             });
         }
 
-        if let Some(ref network_manager) = self.network_manager {
-            let _ = network_manager.broadcast_transaction(&tx).await;
-        }
+        self.relay_transaction(&tx).await;
 
         Ok(Value::String(format!("0x{}", hex::encode(tx.hash))))
     }
@@ -3309,9 +3331,7 @@ impl RpcServer {
 
         // Gossip it, as eth_sendRawTransaction does: without this a transaction
         // reached a block only if this node mined one.
-        if let Some(ref network_manager) = self.network_manager {
-            let _ = network_manager.broadcast_transaction(&tx).await;
-        }
+        self.relay_transaction(&tx).await;
 
         // Return the transaction hash
         Ok(json!({ "hash": format!("0x{}", hex::encode(tx.hash)) }))
@@ -5237,8 +5257,64 @@ fn tx_to_json(tx: &Transaction, block_number: u64) -> Value {
 // TESTS: RPC Core Functionality (TEST-01)
 // ============================================================================
 
+/// Run `relay` on its own task while a permit is free, or wait for it here when
+/// all are taken.
+async fn relay_without_waiting<F>(relays: &Arc<tokio::sync::Semaphore>, relay: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    match relays.clone().try_acquire_owned() {
+        Ok(permit) => {
+            tokio::spawn(async move {
+                relay.await;
+                drop(permit);
+            });
+        }
+        Err(_) => relay.await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A send does not wait for its relay while a permit is free; once all are
+    /// taken it waits for its own, and a finished relay frees its permit.
+    #[tokio::test]
+    async fn test_a_send_does_not_wait_for_its_relay() {
+        let relays = Arc::new(tokio::sync::Semaphore::new(1));
+        let wait = std::time::Duration::from_millis(300);
+
+        let (release_first, first) = tokio::sync::oneshot::channel::<()>();
+        tokio::time::timeout(
+            wait,
+            relay_without_waiting(&relays, async move {
+                let _ = first.await;
+            }),
+        )
+        .await
+        .expect("a send with a free permit must not wait for its relay");
+        assert_eq!(relays.available_permits(), 0);
+
+        let (release_second, second) = tokio::sync::oneshot::channel::<()>();
+        let mut inline = Box::pin(relay_without_waiting(&relays, async move {
+            let _ = second.await;
+        }));
+        assert!(
+            tokio::time::timeout(wait, &mut inline).await.is_err(),
+            "with no permit free a send waits for its relay"
+        );
+        release_second.send(()).unwrap();
+        tokio::time::timeout(wait, inline).await.unwrap();
+
+        release_first.send(()).unwrap();
+        tokio::time::timeout(wait, async {
+            while relays.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a finished relay frees its permit");
+    }
+
     use super::*;
 
     // =========================================================================
@@ -6290,8 +6366,8 @@ mod tests {
     }
 
     /// irondag_sendRawTransaction gossips the transaction, as eth_sendRawTransaction
-    /// does. It used to only queue it locally, so it reached a block only if this
-    /// node mined one.
+    /// does, on its own task after the reply. It used to only queue it locally, so
+    /// it reached a block only if this node mined one.
     #[tokio::test]
     async fn irondag_send_raw_transaction_broadcasts() {
         let key = crate::pqc::PqAccount::new_dilithium3();
@@ -6334,7 +6410,14 @@ mod tests {
         )
         .await;
         assert!(sent.error.is_none(), "{:?}", sent.error);
-        assert!(network.has_seen_transaction(&tx.hash).await);
+        // The relay runs on its own task after the reply.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !network.has_seen_transaction(&tx.hash).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the transaction must be relayed");
     }
 
     #[test]
