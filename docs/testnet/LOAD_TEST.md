@@ -26,7 +26,7 @@ The first run with an optimised build of the tool, which offers 996 transfers a 
 
 The run was stopped by a memory guard at 19:38 UTC, when node B's memory reached 3.71 GiB of its 4 GiB cap. The tool writes its report at the end, so there is none: no latency, peak or refusal reasons for this run. The last column comes from node A's count of applied transactions, read at the nearest whole minutes, so it is approximate and includes transfers sent in the step before.
 
-- **All 77,109 transfers the chain applied are accounted for:** the count went from 205,693 to 282,802 on both A and B, which is 8,192 funding transfers plus 68,917 of load. The three finished steps account for 62,698 of those; the rest came from the step that was cut short.
+- **All 77,109 transfers sent were mined:** the entry node logged 77,109 sends to node A, and the count of applied transactions went from 205,693 to 282,802 on both A and B, a rise of 77,109. That is 8,192 funding transfers plus 68,917 of load. The three finished steps account for 62,698 of those; the rest came from the step that was cut short.
 - **The chain kept up at 50 a second and fell behind at 100.** At 150, senders still waiting for their last transfer left more than half of the sends without a free sender.
 - **Average:** 57 a second from the first load transfer to the last one mined, against 35 in run 7. From 19:27 to 19:41, with transfers always waiting, about 63.
 - **Node A mined nearly all of it.** Its blocks carried 85,373 transactions and node B's 286. A node passes on a transfer it receives over RPC, but not one it receives from a peer, so B got almost none. 63 a second is therefore close to one miner's rate, not two.
