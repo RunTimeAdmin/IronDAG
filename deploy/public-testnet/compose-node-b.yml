@@ -16,9 +16,10 @@ services:
     cpus: 2.0
     cpu_shares: 256
     # shortcut: old blocks stay in RAM without their signatures (#224), so memory
-    # still grows slowly with the chain; raise this or keep old blocks on disk only
-    # before it fills.
-    mem_limit: 4g
+    # still grows with the chain and its transfers. Load test 8 took node B to
+    # 3.8 GiB of 4 (2026-12-15); raise this or keep old blocks on disk only before
+    # it fills.
+    mem_limit: 6g
     environment:
       IRONDAG_API_KEY: ${IRONDAG_API_KEY:?set in .env}
       # glibc keeps one malloc arena per thread and rarely returns freed memory;
