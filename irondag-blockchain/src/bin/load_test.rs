@@ -60,6 +60,10 @@ const PARK_LIMIT: Duration = Duration::from_secs(120);
 /// How long a funding transfer is retried while the node refuses its nonce, its
 /// sender's balance, or the request rate.
 const FUNDING_RETRY: Duration = Duration::from_secs(60);
+/// How often one transfer is sent when the connection fails or the node times out.
+const SEND_ATTEMPTS: usize = 3;
+/// Starts the text of every HTTP failure, as opposed to an answer from the node.
+const HTTP_FAILED: &str = "HTTP failed: ";
 
 #[tokio::main]
 async fn main() {
@@ -84,10 +88,10 @@ impl Node {
         }
         req.send()
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(http_error)?
             .json()
             .await
-            .map_err(|e| e.to_string())
+            .map_err(http_error)
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -98,11 +102,26 @@ impl Node {
         result_of(&body)
     }
 
+    /// Send a transfer. A failed connection or a node timeout leaves open whether
+    /// the node took it, so the same transfer is sent again. The chain applies it
+    /// once at most: each retry is the same transaction with the same nonce.
     async fn send(&self, tx: &Transaction) -> Result<(), String> {
         let tx = serde_json::to_value(tx).map_err(|e| e.to_string())?;
-        self.call("irondag_sendRawTransaction", json!([tx]))
-            .await
-            .map(|_| ())
+        let mut attempt = 1;
+        loop {
+            match self
+                .call("irondag_sendRawTransaction", json!([tx.clone()]))
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if attempt > 1 && already_taken(&e) => return Ok(()),
+                Err(e) if attempt < SEND_ATTEMPTS && outcome_unknown(&e) => {
+                    eprintln!("sending a transfer again: {}", e);
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Send a funding transfer, retrying while the node refuses its nonce or its
@@ -236,6 +255,35 @@ impl Node {
             tokio::time::sleep(pause).await;
         }
     }
+}
+
+/// An HTTP failure with its causes; reqwest's own text gives only the outermost.
+fn http_error(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut text = format!("{}{}", HTTP_FAILED, e);
+    let mut cause = std::error::Error::source(&e);
+    while let Some(c) = cause {
+        let _ = write!(text, ": {}", c);
+        cause = c.source();
+    }
+    text
+}
+
+/// Whether a send failed without the node saying if it took the transfer.
+fn outcome_unknown(e: &str) -> bool {
+    e.contains(HTTP_FAILED) || e.starts_with("Request timed out")
+}
+
+/// Whether the node refused a repeated transfer because it holds the first copy or
+/// has applied it.
+fn already_taken(e: &str) -> bool {
+    let applied = || {
+        let (expected, got) = e
+            .strip_prefix("Invalid nonce: expected ")?
+            .split_once(", got ")?;
+        Some(expected.parse::<u64>().ok()? > got.parse::<u64>().ok()?)
+    };
+    e.contains("duplicate transaction") || e.contains("nonce too low") || applied() == Some(true)
 }
 
 fn result_of(body: &Value) -> Result<Value, String> {
@@ -762,4 +810,30 @@ async fn run() -> Result<(), String> {
         println!("report written to {}", path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unanswered_sends_are_repeated() {
+        assert!(outcome_unknown(
+            "irondag_sendRawTransaction: HTTP failed: error sending request"
+        ));
+        assert!(outcome_unknown("Request timed out after 15s"));
+        assert!(!outcome_unknown("Invalid nonce: expected 1, got 0"));
+        assert!(!outcome_unknown("Insufficient balance: have 0, need 1"));
+    }
+
+    #[test]
+    fn a_repeat_counts_as_taken_only_if_the_first_copy_got_through() {
+        assert!(already_taken(
+            "Failed to add transaction: Validation error: duplicate transaction"
+        ));
+        assert!(already_taken("Invalid nonce: expected 1, got 0"));
+        // The sender's earlier payment was undone: this transfer was not applied.
+        assert!(!already_taken("Invalid nonce: expected 0, got 1"));
+        assert!(!already_taken("Insufficient balance: have 0, need 1"));
+    }
 }
