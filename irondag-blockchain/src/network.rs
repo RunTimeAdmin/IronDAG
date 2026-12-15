@@ -9,6 +9,7 @@
 
 pub mod stun;
 pub mod sync;
+mod tx_relay;
 
 use crate::blockchain::{Block, Blockchain, CheckedBlock, Transaction};
 use crate::quic_transport::{STREAM_TYPE_GOSSIP, STREAM_TYPE_SYNC};
@@ -1291,6 +1292,8 @@ pub struct NetworkContext {
     /// Peers to sync from soon: they sent a block whose parents this node lacks
     /// (D3b-5). The node's sync task drains it (`NetworkManager::take_sync_wanted`).
     pub sync_wanted: Arc<Mutex<HashSet<SocketAddr>>>,
+    /// Sends transactions received from a peer on to the others
+    tx_relay: Arc<tx_relay::TxRelay>,
 }
 
 /// Network manager for P2P communication.
@@ -1527,6 +1530,7 @@ impl NetworkManager {
             quic_connections: peer_quic_connections.clone(),
             cached_fanout_peers: Arc::new(RwLock::new(None)),
             sync_wanted: sync_wanted.clone(),
+            tx_relay: Arc::new(tx_relay::TxRelay::new(peer_gossip_streams.clone())),
         });
 
         Self {
@@ -1824,6 +1828,7 @@ impl NetworkManager {
         // Jaccard Sybil detection
         let peer_exchange_lists = self.peer_exchange_lists.clone();
         let sync_wanted = self.sync_wanted.clone();
+        let tx_relay = self.ctx.tx_relay.clone();
         // Shutdown signal for graceful shutdown
         let mut shutdown_rx = self.shutdown_rx.clone();
 
@@ -2007,6 +2012,7 @@ impl NetworkManager {
                                     quic_connections: quic_connections.clone(),
                                     cached_fanout_peers: Arc::new(RwLock::new(None)),
                                     sync_wanted: sync_wanted.clone(),
+                                    tx_relay: tx_relay.clone(),
                                 });
 
                                 let connection_clone = connection.clone();
@@ -3834,6 +3840,7 @@ async fn handle_peer(
                         &ctx.peer_request_peers_time,
                         &ctx.peer_exchange_lists,
                         &ctx.sync_wanted,
+                        &ctx.tx_relay,
                     )
                     .await
                     {
@@ -4749,6 +4756,7 @@ async fn process_message_with_arc(
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
     // Peers to sync from soon (D3b-5)
     sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
+    tx_relay: &Arc<tx_relay::TxRelay>,
 ) -> crate::error::BlockchainResult<()> {
     process_message(
         message,
@@ -4773,6 +4781,7 @@ async fn process_message_with_arc(
         peer_request_peers_time,
         peer_exchange_lists,
         sync_wanted,
+        tx_relay,
     )
     .await
 }
@@ -4960,6 +4969,7 @@ async fn process_message(
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
     // Peers to sync from soon (D3b-5)
     sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
+    tx_relay: &Arc<tx_relay::TxRelay>,
 ) -> crate::error::BlockchainResult<()> {
     match message {
         NetworkMessage::Handshake {
@@ -5396,7 +5406,7 @@ async fn process_message(
                     tx_seen.write().await.remove(&claimed_hash);
                     return Ok(());
                 }
-                match mining_mgr.add_transaction(transaction).await {
+                match mining_mgr.add_transaction(transaction.clone()).await {
                     // A valid transaction the pool cannot take now (already held,
                     // already mined, nonce too far ahead): drop it, no penalty.
                     Err(crate::error::BlockchainError::PoolRejected(reason)) => {
@@ -5419,6 +5429,7 @@ async fn process_message(
                     }
                     Ok(()) => {
                         debug!("Transaction added to pool");
+                        tx_relay.forward(transaction, from_addr).await;
                     }
                 }
             } else {
