@@ -3484,6 +3484,7 @@ impl NetworkManager {
             Err(e) => {
                 self.record_send_failure(*addr).await;
                 warn!("Failed to send via QUIC stream to {}: {}", addr, e);
+                return Ok(());
             }
         }
         warn!("No stored QUIC stream for peer {}, skipping send", addr);
@@ -4408,12 +4409,21 @@ async fn cleanup_peer_state_on_error(
     was_present
 }
 
+/// Longest a reply on the gossip stream may take to write. Replies can carry blocks,
+/// up to `MAX_MESSAGE_SIZE`, so they get longer than a push. Without a limit, a peer
+/// that stops reading would hold the stream for good.
+const REPLY_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Write framed data to a send stream (length-prefixed with frame byte)
 async fn write_framed(send_stream: &mut quinn::SendStream, data: &[u8]) -> Result<(), String> {
-    write_frame(send_stream, MSG_FRAME_PLAINTEXT, data).await
+    let write = write_frame(send_stream, MSG_FRAME_PLAINTEXT, data);
+    tokio::time::timeout(REPLY_WRITE_TIMEOUT, write)
+        .await
+        .unwrap_or_else(|_| Err(format!("write timed out after {:?}", REPLY_WRITE_TIMEOUT)))
 }
 
-/// Longest one gossip write may wait, mostly on the peer's flow control.
+/// Longest one gossip write may take, mostly waiting on the peer's flow control, and
+/// longest it may wait for its turn before that.
 const GOSSIP_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Write one frame to a peer's gossip stream. Returns `Ok(false)` when there is
@@ -4423,7 +4433,9 @@ const GOSSIP_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// that stops reading must not hold up gossip to every other peer, nor the miner
 /// that broadcasts through here. A write that takes longer than
 /// `GOSSIP_WRITE_TIMEOUT` is abandoned and the stream dropped, since a frame cut
-/// off part way leaves it unreadable. Sync still reaches that peer.
+/// off part way leaves it unreadable. Sync still reaches that peer. A write that
+/// waits that long for its turn behind others is skipped and the stream kept: it is
+/// busy, not stalled.
 async fn write_gossip(
     streams: &Mutex<HashMap<SocketAddr, GossipStream>>,
     addr: SocketAddr,
@@ -4444,23 +4456,25 @@ async fn write_gossip_within(
     let Some(stream) = streams.lock().await.get(&addr).cloned() else {
         return Ok(false);
     };
-    let write = async {
-        let mut send_stream = stream.lock().await;
-        write_frame(&mut send_stream, frame_byte, data).await
+    let Ok(mut send_stream) = tokio::time::timeout(timeout, stream.lock()).await else {
+        return Err(format!(
+            "gossip stream busy for {:?}; message not sent",
+            timeout
+        ));
     };
-    match tokio::time::timeout(timeout, write).await {
-        Ok(result) => result.map(|()| true),
-        Err(_) => {
-            let mut map = streams.lock().await;
-            if map.get(&addr).is_some_and(|s| Arc::ptr_eq(s, &stream)) {
-                map.remove(&addr);
-            }
-            Err(format!(
-                "write timed out after {:?}; gossip stream dropped",
-                timeout
-            ))
-        }
+    let write = write_frame(&mut send_stream, frame_byte, data);
+    let result = tokio::time::timeout(timeout, write)
+        .await
+        .unwrap_or_else(|_| Err(format!("write timed out after {:?}", timeout)));
+    drop(send_stream);
+    let Err(e) = result else {
+        return Ok(true);
+    };
+    let mut map = streams.lock().await;
+    if map.get(&addr).is_some_and(|s| Arc::ptr_eq(s, &stream)) {
+        map.remove(&addr);
     }
+    Err(format!("{}; gossip stream dropped", e))
 }
 
 /// Write one frame to several peers at once. A stalled peer can take up to
@@ -4538,7 +4552,24 @@ async fn close_gossipless_connections(
     closed
 }
 
-/// Write one length-prefixed frame with the given frame byte.
+/// Resets its stream when dropped before the frame is `whole`.
+struct FrameInProgress<'a> {
+    stream: &'a mut quinn::SendStream,
+    whole: bool,
+}
+
+impl Drop for FrameInProgress<'_> {
+    fn drop(&mut self) {
+        if !self.whole {
+            // Fails only if the stream is already closed.
+            let _ = self.stream.reset(GOSSIP_LOST_CLOSE.into());
+        }
+    }
+}
+
+/// Write one length-prefixed frame with the given frame byte. If the frame is cut
+/// off, by an error, a timeout or a caller that goes away, the stream is reset:
+/// whatever is written next would be read as the rest of this frame.
 async fn write_frame(
     send_stream: &mut quinn::SendStream,
     frame_byte: u8,
@@ -4546,18 +4577,26 @@ async fn write_frame(
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let total_len = 1 + data.len();
-    send_stream
+    let mut frame = FrameInProgress {
+        stream: send_stream,
+        whole: false,
+    };
+    frame
+        .stream
         .write_u32(total_len as u32)
         .await
         .map_err(|e| format!("Failed to write length: {}", e))?;
-    send_stream
+    frame
+        .stream
         .write_u8(frame_byte)
         .await
         .map_err(|e| format!("Failed to write frame byte: {}", e))?;
-    send_stream
+    frame
+        .stream
         .write_all(data)
         .await
         .map_err(|e| format!("Failed to write data: {}", e))?;
+    frame.whole = true;
     Ok(())
 }
 
@@ -6323,6 +6362,118 @@ mod tests {
             write_gossip(&streams, unknown, MSG_FRAME_PLAINTEXT, b"x").await,
             Ok(false)
         );
+    }
+
+    /// A connection whose accepting side reads nothing until told to, with a gossip
+    /// stream to it in the map. Returns the map, the peer, its side and both endpoints.
+    async fn gossip_stream_to_a_silent_peer() -> (
+        Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
+        SocketAddr,
+        quinn::Connection,
+        [quinn::Endpoint; 2],
+    ) {
+        crate::quic_transport::init_crypto_provider();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let dialer = crate::quic_transport::create_endpoint(any, 30).unwrap();
+        let listener = crate::quic_transport::create_endpoint(any, 30).unwrap();
+        let peer = listener.local_addr().unwrap();
+        let connecting = dialer
+            .connect_with(
+                crate::quic_transport::get_or_init_client_config(),
+                peer,
+                "irondag",
+            )
+            .unwrap();
+        let accepting = async { listener.accept().await.unwrap().await.unwrap() };
+        let (dialed, accepted) = tokio::join!(connecting, accepting);
+        let (send, _recv) = dialed.unwrap().open_bi().await.unwrap();
+        let streams = Arc::new(Mutex::new(HashMap::from([(
+            peer,
+            Arc::new(Mutex::new(send)),
+        )])));
+        (streams, peer, accepted, [dialer, listener])
+    }
+
+    /// A write that waits too long for its turn on a busy stream is given up on, but
+    /// the stream is kept: in load test 6 (2026-12-14) the queue on a slow but
+    /// working stream passed the timeout, and each write that did dropped the stream.
+    #[tokio::test]
+    async fn test_waiting_for_a_busy_gossip_stream_does_not_drop_it() {
+        let (streams, peer, _accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+        let stream = streams.lock().await.get(&peer).unwrap().clone();
+        let timeout = std::time::Duration::from_millis(200);
+        let write = || write_gossip_within(&streams, peer, MSG_FRAME_PLAINTEXT, b"x", timeout);
+
+        let busy = stream.lock().await;
+        assert!(write().await.unwrap_err().contains("busy"));
+        drop(busy);
+
+        assert_eq!(write().await, Ok(true), "the stream must still be there");
+    }
+
+    /// Nothing is written after a frame that was cut off part way: a write already
+    /// waiting for the stream fails, and the peer sees the stream reset. Written
+    /// after it, the peer would read the next frame from the middle of the cut one.
+    #[tokio::test]
+    async fn test_nothing_follows_a_gossip_frame_that_timed_out() {
+        let (streams, peer, accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+        let write = |data: Vec<u8>, timeout_ms: u64| {
+            let streams = streams.clone();
+            tokio::spawn(async move {
+                let timeout = std::time::Duration::from_millis(timeout_ms);
+                write_gossip_within(&streams, peer, MSG_FRAME_PLAINTEXT, &data, timeout).await
+            })
+        };
+        // More than the peer's window, so it stalls part way.
+        let cut = write(vec![0u8; 16 * 1024 * 1024], 500);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let waiting = write(vec![1u8; 100], 5_000);
+
+        assert!(cut.await.unwrap().unwrap_err().contains("timed out"));
+        // The peer reads again, so a write after the cut frame would go through.
+        let (_send, mut recv) = accepted.accept_bi().await.unwrap();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            recv.read_to_end(32 * 1024 * 1024),
+        );
+        let (read, waiting) = tokio::join!(read, waiting);
+        assert!(waiting.unwrap().is_err(), "wrote after a cut frame");
+        let read = read.expect("the peer must see the stream end");
+        assert!(
+            matches!(
+                read,
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))
+            ),
+            "the peer must see a reset, not a frame"
+        );
+    }
+
+    /// The same when the caller goes away in the middle of a write, as an RPC
+    /// request does when its client disconnects. The next write finds the stream
+    /// unusable and drops it, so the connection is set up again.
+    #[tokio::test]
+    async fn test_nothing_follows_a_gossip_frame_whose_writer_went_away() {
+        let (streams, peer, accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+        let write = tokio::spawn({
+            let streams = streams.clone();
+            async move {
+                let big = vec![0u8; 16 * 1024 * 1024];
+                write_gossip(&streams, peer, MSG_FRAME_PLAINTEXT, &big).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        write.abort();
+        let _ = write.await;
+
+        let (_send, mut recv) = accepted.accept_bi().await.unwrap();
+        tokio::spawn(async move { recv.read_to_end(32 * 1024 * 1024).await });
+        assert!(
+            write_gossip(&streams, peer, MSG_FRAME_PLAINTEXT, b"x")
+                .await
+                .is_err(),
+            "wrote after a cut frame"
+        );
+        assert!(!streams.lock().await.contains_key(&peer));
     }
 
     /// A connected peer whose gossip stream is gone has its connection closed on the
