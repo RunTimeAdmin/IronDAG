@@ -4,14 +4,40 @@ Dated results from `irondag-blockchain/src/bin/load_test.rs` against the public 
 
 ## Setup
 
-- **Network:** the public era-4 testnet (chain ID 11569). Two mining nodes, node A and node B, both run by the maintainer, on small cloud servers, each node container capped at 1 CPU and 2 GiB of memory (4 GiB from run 4 on, 2 CPUs in run 7). This is not a global validator set: two nodes under one operator, with low latency between them.
-- **Entry point:** a third node that does not mine, synced to the same chain. Every transfer was sent to it, and it relayed them to A and B.
-- **Transfers:** ML-DSA-87 (the default scheme), 27,000 gas each, about 7.4 KB on the wire, from 4,096 sender accounts funded at the start of the run (8,192 in runs 5 to 7).
-- **Rates:** 25, 50, 100 and 150 transfers a second offered, 60 s each, then up to 180 s for the rest to be mined. Runs 5 to 7 list their own.
-- **How a transfer counts as mined:** the tool polls each sender's nonce every 2 s (6 s in runs 5 to 7). A transfer counts once the chain the entry node follows has applied it, so a transfer included in two parallel blocks counts once, and one in a block the chain later drops does not count.
+- **Network:** the public era-4 testnet (chain ID 11569). Two mining nodes, node A and node B, both run by the maintainer, on small cloud servers, each node container capped at 1 CPU and 2 GiB of memory (4 GiB from run 4 on, 2 CPUs from run 7 on). This is not a global validator set: two nodes under one operator, with low latency between them.
+- **Entry point:** a third node that does not mine, synced to the same chain. Every transfer was sent to it, and it relayed them to A and B (in run 8, to A only).
+- **Transfers:** ML-DSA-87 (the default scheme), 27,000 gas each, about 7.4 KB on the wire, from 4,096 sender accounts funded at the start of the run (8,192 from run 5 on).
+- **Rates:** 25, 50, 100 and 150 transfers a second offered, 60 s each, then up to 180 s for the rest to be mined. Runs 5 to 8 list their own.
+- **How a transfer counts as mined:** the tool polls each sender's nonce every 2 s (6 s from run 5 on). A transfer counts once the chain the entry node follows has applied it, so a transfer included in two parallel blocks counts once, and one in a block the chain later drops does not count.
 - **One transfer in flight per sender.** The RPC accepts only a sender's next nonce, so a sender waits for its last transfer to be mined before sending again. With 4,096 senders and a median of 95 s from send to mined, the tool cannot offer more than about 43 a second for long. "No free sender" in the tables counts the sends skipped for that reason.
 
 ## Results
+
+### Run 8: testnet30, 2026-12-15 19:13 UTC (main d91ba43, tool from #245)
+
+The first run with an optimised build of the tool, which offers 996 transfers a second to a fake node that accepts everything, against 79 for the debug build. Four steps of 300 s each, with no wait between them. The entry node was connected to node A only, because the link from its computer to node B was losing 19 to 28% of packets that day.
+
+| Target TPS | Offered | Accepted | Refused | No free sender | Applied, about |
+|---|---|---|---|---|---|
+| 50 | 14999 | 14999 | 0 | 0 | 44 a second |
+| 100 | 28022 | 26291 | 1731 | 1776 | 69 a second |
+| 150 | 21634 | 21408 | 226 | 23361 | 63 a second |
+| 200 | stopped after about 2 minutes | | | | |
+
+The run was stopped by a memory guard at 19:38 UTC, when node B's memory reached 3.71 GiB of its 4 GiB cap. The tool writes its report at the end, so there is none: no latency, peak or refusal reasons for this run. The last column comes from node A's count of applied transactions, read at the nearest whole minutes, so it is approximate and includes transfers sent in the step before.
+
+- **All 77,109 transfers the chain applied are accounted for:** the count went from 205,693 to 282,802 on both A and B, which is 8,192 funding transfers plus 68,917 of load. The three finished steps account for 62,698 of those; the rest came from the step that was cut short.
+- **The chain kept up at 50 a second and fell behind at 100.** At 150, senders still waiting for their last transfer left more than half of the sends without a free sender.
+- **Average:** 57 a second from the first load transfer to the last one mined, against 35 in run 7. From 19:27 to 19:41, with transfers always waiting, about 63.
+- **Node A mined nearly all of it.** Its blocks carried 85,373 transactions and node B's 286. A node passes on a transfer it receives over RPC, but not one it receives from a peer, so B got almost none. 63 a second is therefore close to one miner's rate, not two.
+- **About 10% of block space repeated a transfer.** The blocks of both nodes carried 85,659 transactions, 8,550 more than the chain applied. The copies may sit in parallel blocks or in blocks whose transactions were not applied; this was not traced.
+- **Block fill:** during the load, 198 of A's 342 blocks held transactions and 107 were full. The largest held 563.
+- **CPU:** A hit its 2 CPU cap in 79% of scheduler periods during the load, against 42% before it. B, with almost nothing to mine, went from 34% to 37%. The computer running the tool and the entry node averaged over 90% CPU, so it may have held the run back too.
+- **Memory:** the nodes' own memory went from 2.34 to 3.30 GiB on A and from 2.57 to 3.77 GiB on B, and had not fallen an hour later. The cause is not known yet. The cap was raised to 6 GiB afterwards (#244).
+- **Nodes:** no restarts, bans or errors. A trimmed 728 block templates to the size limit and dropped 7 gossip streams. B dropped one oversized message and paused mining for catch-up 33 times, A once.
+- **Repeated sends:** 46 requests from the tool to the entry node, on the same computer, failed to connect and were sent again.
+- **Funding:** 10.71 IDAG, 13 rounds, 442 s.
+- **Two earlier tries failed during funding,** one on a node timeout while the entry node was sending to B, one on a single failed HTTP request. Every transfer they sent was mined. #245 makes the tool send again instead.
 
 ### Run 7: testnet30, 2026-12-15 13:33 UTC (main d91ba43)
 
@@ -122,13 +148,14 @@ The first run since the node stopped holding old blocks' signatures in memory (#
 
 A block holds at most 4 MiB. The two streams target one block every 10 s (Stream A) and every 5 s (Stream B), 0.3 blocks a second together. An ML-DSA-87 transfer is about 7.4 KB, so about 560 fit a block: about 170 transfers a second at most. About 7.2 KB of each transfer is the signature and public key.
 
-The measured peak, 132 a second over 30 s in run 5, is below that ceiling. Runs 1 to 4 were limited by the sender count and the time to mining. Run 5 had senders to spare but was limited by the rate the tool could offer, and by node B, whose blocks carried almost none. Run 6 took away the wait for the relay, and the entry node's sends to its peers then timed out. Run 7 lost nothing and mined more on average. The tool, as built and run for runs 5 to 7, offers 79 transfers a second at most, so none of them shows what the network itself can sustain. Blocks were full only in bursts. The chain advanced at about 0.21 heights a second in runs 1 to 4, 0.22 in run 5 and 0.24 in run 7. In runs 5 and 7 the entry node's DAG gained 0.30 blocks a second, the two streams' combined target, counting parallel blocks at the same height.
+The measured peak, 132 a second over 30 s in run 5, is below that ceiling. Runs 1 to 4 were limited by the sender count and the time to mining. Run 5 had senders to spare but was limited by the rate the tool could offer, and by node B, whose blocks carried almost none. Run 6 took away the wait for the relay, and the entry node's sends to its peers then timed out. Run 7 lost nothing and mined more on average. The tool, as built and run for runs 5 to 7, offers 79 transfers a second at most, so none of them shows what the network itself can sustain. Run 8 offered enough, and held about 63 a second with only node A mining transfers. Blocks were full only in bursts. The chain advanced at about 0.21 heights a second in runs 1 to 4, 0.22 in run 5 and 0.24 in run 7. In runs 5 and 7 the entry node's DAG gained 0.30 blocks a second, the two streams' combined target, counting parallel blocks at the same height.
 
 ## Not measured yet
 
-- Sustained throughput with blocks kept full. Runs 5 to 7 could not offer enough. The next run needs an optimised build of the tool, and better a separate computer from the entry node.
+- Sustained throughput with both miners' blocks kept full. Runs 5 to 7 could not offer enough, and in run 8 only node A received the transfers. The next run needs nodes that pass on transfers from peers, and better a separate computer for the tool.
+- Why node memory grows with the transfers mined, and whether it levels off.
 - What makes the entry node's sends to a peer stall at times: its own upload, or peers that read slowly. In run 6, 86% of its timed-out writes were to node B, and in run 7 so was every send that gave up on a busy stream. Both nodes hit their CPU cap more often under load in run 7, which fits slow readers but does not prove it.
-- Transfers included twice in parallel blocks under load. Run 2 suggested about 12% of block slots, counted from the explorer's per-height view; run 5 counted none from the DAG totals, but with node B's blocks empty there was little chance of it. Run 7 also counted none, with both nodes' blocks carrying transfers, so this looks rarer than run 2 suggested.
+- Transfers included twice in parallel blocks under load. Run 2 suggested about 12% of block slots, counted from the explorer's per-height view; run 5 counted none from the DAG totals, but with node B's blocks empty there was little chance of it. Run 7 also counted none, with both nodes' blocks carrying transfers, so this looked rarer than run 2 suggested. Run 8 had about 10% repeated space, nearly all of it in node A's own blocks, not traced yet.
 - Behaviour with outside nodes, longer distances or more than two miners.
 
 ## Reproduce
@@ -138,4 +165,4 @@ load_test --rpc-url http://127.0.0.1:<rpc-port> --seed-file <funder.seed> --api-
   --senders 4096 --rates 25,50,100,150 --phase-secs 60 --drain-secs 180 --report load.md
 ```
 
-The funding account needs about 2 IDAG for 4,096 senders at these settings. Runs 5 to 7 used `--senders 8192 --rates 200 --phase-secs 600 --drain-secs 300 --poll-secs 6` and about 9 IDAG. They used a debug build, which is too slow to offer 200 a second; build with `--release`. See the tool's header comment for every flag.
+The funding account needs about 2 IDAG for 4,096 senders at these settings. Runs 5 to 7 used `--senders 8192 --rates 200 --phase-secs 600 --drain-secs 300 --poll-secs 6` and about 9 IDAG. They used a debug build, which is too slow to offer 200 a second; build with `--release`. Run 8 used `--senders 8192 --rates 50,100,150,200 --phase-secs 300 --drain-secs 300 --poll-secs 6` and about 11 IDAG. See the tool's header comment for every flag.
