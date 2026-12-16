@@ -206,7 +206,7 @@ graph TB
         POOL["Transaction Pool<br/>SegQueue + RwLock&lt;Vec&gt;<br/>Fee-based eviction<br/>10-min TTL"]
         INFLIGHT["In-Flight Dedup<br/>HashSet&lt;[u8;32]&gt;"]
         POOLDEDUP["Pool Dedup<br/>pool_tx_hashes"]
-        FUTURE["Future Nonce Queue<br/>BTreeMap per sender<br/>Max 64 ahead, 16/sender"]
+        FUTURE["Future Nonce Queue<br/>BTreeMap per sender<br/>Max 16 ahead, 16/sender, 128 MiB in all"]
     end
     
     subgraph "Stream A - Primary (Active)"
