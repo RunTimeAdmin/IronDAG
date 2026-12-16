@@ -108,8 +108,6 @@ Post-LBP, $IDAG SPL holders govern protocol parameters via **Realms**:
 - Council: Squads 3-of-5 multisig (core team)
 - Governance votes relay to IronDAG native chain via ZK bridge (see Phase 7)
 
-See `docs/SOLANA_HYBRID_ARCHITECTURE.md` for full hybrid architecture specification.
-
 ---
 
 ## 5. Design Rationale (Comparables)
@@ -136,10 +134,10 @@ Tokenomics were informed by PoW L1s with similar architecture or philosophy:
 
 | Aspect | Testnet (current) | Mainnet (post-IKO) |
 |--------|-------------------|--------------------|
-| **Supply** | 10B hard cap enforced in code (same as mainnet); rewards for testing | 10B cap; 30% genesis + 70% emission |
-| **Block rewards** | 50 IDAG (single-stream, CPU-only implementation) | BraidCore split (45% GPU, 35% ASIC, 20% ZK) — target for mainnet |
-| **Fee burn** | Not implemented | 50% burned, 50% to miners |
-| **Emission curve** | Fixed reward | Chromatic monthly decay |
+| **Supply** | 10B cap planned, not enforced by the node yet; no genesis allocations | 10B cap; 30% genesis + 70% emission |
+| **Block rewards** | Stream A 50 IDAG, Stream B 25 IDAG (both CPU) | BraidCore split (45% GPU, 35% ASIC, 20% ZK) — target for mainnet |
+| **Fee burn** | The base fee and half of the tip are burned; the other half of the tip goes to the miner | 50% burned, 50% to miners |
+| **Emission curve** | Halves every 12,614,400 block numbers | Chromatic monthly decay |
 
 The technical overview, one-pager and roadmap documents are kept outside this repository.
 
@@ -151,5 +149,5 @@ The Word reference documents (tokenomics, one-pager, technical overview, roadmap
 
 ---
 
-**Tokenomics are operational on testnet; mainnet/IKO parameters follow the above and the canonical Word documents.**
+**The testnet pays block rewards and burns fees as in section 6. Everything else here is a plan for mainnet.**
 

@@ -97,8 +97,8 @@ Returns the nonce for an address.
 Returns block information by block number.
 
 **Parameters**:
-- `blockNumber`: String ("latest", "earliest", "pending", or hex)
-- `fullTransactions`: Boolean (true = full tx objects, false = tx hashes only)
+- `blockNumber`: String ("latest", "pending", "safe", "finalized", or hex). "earliest" is not supported; use "0x0".
+- `fullTransactions`: Boolean. Ignored: `transactions` always holds transaction hashes.
 
 **Returns**: `Object` - Block data. Some fields differ from Ethereum:
 
@@ -123,7 +123,7 @@ Returns block information by block hash.
 
 **Parameters**:
 - `blockHash`: String (0x + 64 hex chars)
-- `fullTransactions`: Boolean
+- `fullTransactions`: Boolean. Ignored, as above.
 
 **Returns**: `Object` - Block data
 

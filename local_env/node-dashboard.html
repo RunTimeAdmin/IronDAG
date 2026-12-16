@@ -149,7 +149,7 @@
                     <span class="node-badge down" id="badge-2">Checking...</span>
                 </div>
                 <div class="node-body">
-                    <div class="node-row"><label>RPC</label><span>http://127.0.0.1:8546</span></div>
+                    <div class="node-row"><label>RPC</label><span>http://127.0.0.1:8547</span></div>
                     <div class="node-row"><label>Block</label><span id="block-2">--</span></div>
                     <div class="node-row"><label>Peers</label><span id="peers-2">--</span></div>
                     <div class="node-row"><label>TPS (10s)</label><span id="tps-2">--</span></div>
@@ -157,11 +157,11 @@
             </div>
             <div class="node-card" id="card-3">
                 <div class="node-header">
-                    <span class="node-title">Node 3 (RPC-only)</span>
+                    <span class="node-title">Node 3 (Mining)</span>
                     <span class="node-badge down" id="badge-3">Checking...</span>
                 </div>
                 <div class="node-body">
-                    <div class="node-row"><label>RPC</label><span>http://127.0.0.1:8547</span></div>
+                    <div class="node-row"><label>RPC</label><span>http://127.0.0.1:8548</span></div>
                     <div class="node-row"><label>Block</label><span id="block-3">--</span></div>
                     <div class="node-row"><label>Peers</label><span id="peers-3">--</span></div>
                     <div class="node-row"><label>TPS (10s)</label><span id="tps-3">--</span></div>
@@ -170,12 +170,12 @@
         </div>
 
         <div class="footer-note">
-            <strong>To see live data</strong>: Open this page via a local server (browsers block file:// from calling localhost). In PowerShell run: <code>cd irondag\local_env</code> then <code>python -m http.server 8888</code>. Open <strong>http://localhost:8888/node-dashboard.html</strong> in your browser. Start nodes with <code>.\local_env\start_local_testnet.ps1</code>.
+            <strong>To see live data</strong>: Open this page via a local server (browsers block file:// from calling localhost). In PowerShell run: <code>cd local_env</code> then <code>python -m http.server 3000</code>. Open <strong>http://localhost:3000/node-dashboard.html</strong> in your browser. Start nodes with <code>.\scripts\local_multinode.ps1</code>.
         </div>
     </div>
 
     <script>
-        const PORTS = [8545, 8546, 8547];
+        const PORTS = [8546, 8547, 8548];
         const INTERVAL_MS = 10000;
         const RPC_TIMEOUT_MS = 3000;
 

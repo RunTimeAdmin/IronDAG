@@ -2,7 +2,7 @@
 
 Guide to setting up and running an IronDAG node.
 
-The public testnet is retired and a relaunch is in progress, so there is no public RPC endpoint or explorer. This guide runs a local node.
+This guide runs a local node. The public testnet has a [block explorer](https://explorer.irondag.io); to join it, see the [testnet docs](https://github.com/RunTimeAdmin/IronDAG/tree/main/docs/testnet).
 
 ---
 
