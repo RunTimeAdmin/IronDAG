@@ -3,7 +3,8 @@ import { useQuery } from '@tanstack/react-query'
 import { getBlockByHash, getBlockByNumber } from '@/lib/rpc'
 import { HashBadge } from '@/components/HashBadge'
 import { TxRow } from '@/components/TxRow'
-import { hexToDecimal, timeAgo, formatTimestamp, streamLabel, streamClass } from '@/lib/utils'
+import { LoadError } from '@/components/ui/EmptyState'
+import { hexToDecimal, isHash, timeAgo, formatTimestamp, streamLabel, streamClass } from '@/lib/utils'
 import type { RpcTransaction } from '@/lib/types'
 
 export function BlockDetailPage() {
@@ -13,8 +14,8 @@ export function BlockDetailPage() {
     queryKey: ['block', id],
     queryFn: () => {
       if (!id) return null
-      if (id.startsWith('0x')) return getBlockByHash(id)
-      return getBlockByNumber(parseInt(id, 10))
+      if (isHash(id)) return getBlockByHash(id)
+      return /^\d+$/.test(id) ? getBlockByNumber(parseInt(id, 10)) : null
     },
     enabled: !!id,
   })
@@ -22,7 +23,8 @@ export function BlockDetailPage() {
   const block = blockQ.data
 
   if (blockQ.isPending) return <LoadingState />
-  if (blockQ.isError || !block) return (
+  if (blockQ.isError && !block) return <LoadError what="this block" onRetry={() => void blockQ.refetch()} />
+  if (!block) return (
     <div className="card text-center py-16 space-y-3">
       <p className="text-xl text-gray-400">Block not found</p>
       <Link to="/blocks" className="btn-ghost inline-block">← Back to blocks</Link>
@@ -33,7 +35,6 @@ export function BlockDetailPage() {
   const ts  = hexToDecimal(block.timestamp)
   const gasUsed = hexToDecimal(block.gasUsed)
   const gasLimit = hexToDecimal(block.gasLimit)
-  const difficulty = hexToDecimal(block.difficulty)
   const stream = block.streamType ?? block.stream
   const txs = (block.transactions ?? []) as RpcTransaction[]
 
@@ -47,7 +48,7 @@ export function BlockDetailPage() {
       : <HashBadge hash={block.parentHash as string} type="block" />
     ],
     ['Miner', <HashBadge hash={block.miner} type="address" chars={20} />],
-    ['Difficulty', difficulty.toLocaleString()],
+    ['Difficulty', BigInt(block.difficulty).toLocaleString()],
     ['Nonce', block.nonce],
     ['Gas Used', `${gasUsed.toLocaleString()} / ${gasLimit.toLocaleString()}`],
     ['Transactions', `${txs.length}`],

@@ -12,6 +12,14 @@ export function formatHex(hex: string): bigint {
   return BigInt(hex)
 }
 
+export function isHash(s: string): boolean {
+  return /^0x[0-9a-fA-F]{64}$/.test(s)
+}
+
+export function isAddress(s: string): boolean {
+  return /^0x[0-9a-fA-F]{40}$/.test(s)
+}
+
 export function shortHash(hash: string, chars = 8): string {
   if (hash.length < chars * 2 + 2) return hash
   return `${hash.slice(0, chars + 2)}…${hash.slice(-chars)}`

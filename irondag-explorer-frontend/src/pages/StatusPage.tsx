@@ -73,9 +73,10 @@ export function StatusPage() {
   const latest = latestQ.data
   const latestTs = latest ? hexToDecimal(latest.timestamp) : null
   const genesis = genesisQ.data
-  const blue = dagQ.data?.blue_blocks ?? 0
-  const red = dagQ.data?.red_blocks ?? 0
-  const redShare = blue + red > 0 ? `${((red / (blue + red)) * 100).toFixed(1)}%` : '—'
+  const blue = dagQ.data?.blue_blocks
+  const red = dagQ.data?.red_blocks
+  const known = blue != null && red != null && blue + red > 0
+  const redShare = known ? `${((red / (blue + red)) * 100).toFixed(1)}%` : '—'
   const peers = peersQ.data ?? []
 
   return (
@@ -120,7 +121,7 @@ export function StatusPage() {
           <Stat label="Height" value={latest ? fmt(hexToDecimal(latest.number)) : '—'} />
           <Stat label="Newest block" value={latestTs ? timeAgo(latestTs, now) : '—'} />
           <Stat label="Peers" value={fmt(health?.peers_connected)} note={health ? `${fmt(health.peers_banned)} banned` : undefined} />
-          <Stat label="Red share" value={redShare} note={`${fmt(red)} red of ${fmt(blue + red)}`} />
+          <Stat label="Red share" value={redShare} note={known ? `${fmt(red)} red of ${fmt(blue + red)}` : undefined} />
         </div>
       </section>
 

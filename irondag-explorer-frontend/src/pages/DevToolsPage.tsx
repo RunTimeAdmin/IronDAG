@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { getBlockNumber, getChainId, getPeerCount, getDagStats, RPC_URL } from '@/lib/rpc'
+import { getBlockNumber, getChainId, getPeerCount, RPC_URL } from '@/lib/rpc'
 
 export function DevToolsPage() {
   const [method, setMethod] = useState('eth_blockNumber')
@@ -14,7 +14,6 @@ export function DevToolsPage() {
       blockNumber: await getBlockNumber(),
       chainId: await getChainId(),
       peers: await getPeerCount(),
-      dagStats: await getDagStats(),
     }),
     refetchInterval: 30_000,
   })
@@ -74,9 +73,13 @@ export function DevToolsPage() {
         ))}
       </div>
 
-      {/* MetaMask config */}
+      {/* Connection details */}
       <div className="card space-y-3">
-        <h2 className="font-semibold text-white">Add to MetaMask</h2>
+        <h2 className="font-semibold text-white">Connection details</h2>
+        <p className="text-sm text-brand-muted">
+          This endpoint answers the read methods the explorer uses, without an API key. Wallets such as MetaMask can't use
+          it: transactions need a post-quantum signature, so send them with the IronDAG desktop wallet and your own node.
+        </p>
         <div className="grid sm:grid-cols-2 gap-3 text-sm">
           {[
             ['Network Name', 'IronDAG Testnet'],
