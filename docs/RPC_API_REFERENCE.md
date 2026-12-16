@@ -333,7 +333,7 @@ Returns the blue score for a block.
 Returns transactions per second over a duration.
 
 **Parameters**:
-- `durationSeconds`: Number (default: 60)
+- `durationSeconds`: Number (default: 60, at most 3600)
 
 **Returns**: `Number` - TPS value
 

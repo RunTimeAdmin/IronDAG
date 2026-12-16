@@ -48,7 +48,7 @@ impl RateLimiter {
         let tokens_to_add = (elapsed.as_secs_f64() * self.refill_rate) as u32;
 
         if tokens_to_add > 0 {
-            *tokens = (*tokens + tokens_to_add).min(self.max_tokens);
+            *tokens = tokens.saturating_add(tokens_to_add).min(self.max_tokens);
             *last_refill = now;
         }
 
@@ -111,8 +111,13 @@ impl PerIpRateLimiter {
 
         let max_tokens = self.max_tokens;
         let idle_ttl = self.idle_ttl;
+        let refill_rate = self.refill_rate;
         self.buckets.retain(|_, (tokens, last_refill)| {
-            *tokens < max_tokens && last_refill.elapsed() < idle_ttl
+            // The stored count is from the bucket's last request; add what has
+            // refilled since.
+            let idle = now.saturating_duration_since(*last_refill);
+            let refilled = (idle.as_secs_f64() * refill_rate) as u32;
+            tokens.saturating_add(refilled) < max_tokens && idle < idle_ttl
         });
     }
 
@@ -145,6 +150,23 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
     use tokio::time::sleep;
+
+    /// The sweep drops an address whose bucket has refilled since its last request,
+    /// and keeps one that has not.
+    #[tokio::test]
+    async fn sweep_drops_refilled_buckets_only() {
+        let limiter = PerIpRateLimiter::new(50, 1.0);
+        let once = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let often = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        limiter.try_acquire(once).await;
+        let now = Instant::now();
+        limiter
+            .buckets
+            .insert(often, (0, now + Duration::from_secs(30)));
+        limiter.maybe_sweep(now + Duration::from_secs(61));
+        assert!(!limiter.buckets.contains_key(&once));
+        assert!(limiter.buckets.contains_key(&often));
+    }
 
     // =========================================================================
     // Rate Limiter Tests (TEST-04)

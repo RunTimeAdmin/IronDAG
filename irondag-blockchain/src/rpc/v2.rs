@@ -471,7 +471,8 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
                 0, // No fee for calls
                 0, // Nonce doesn't matter for calls
                 call.data.clone(),
-                call.gas_limit.max(1_000_000),
+                call.gas_limit
+                    .clamp(1_000_000, crate::blockchain::MAX_BLOCK_GAS),
             );
 
             // Get block context

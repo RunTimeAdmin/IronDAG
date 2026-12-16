@@ -89,6 +89,9 @@ pub struct NodeConfig {
     pub rpc_burst_size: u32,
     /// Raw transaction submissions allowed per IP per minute (default: 100)
     pub rpc_tx_submit_limit: u32,
+    /// Reverse proxy whose `X-Real-IP` header names the client, for the per-IP
+    /// limits (default: none)
+    pub rpc_trusted_proxy: Option<std::net::IpAddr>,
     /// Pruning batch size: number of blocks to process per pruning cycle (default: 200)
     pub prune_batch_size: usize,
     /// Enable experimental gRPC v2 server (some methods unimplemented)
@@ -141,6 +144,7 @@ impl Default for NodeConfig {
             rpc_rate_limit: 1000,       // Default: 1000 requests/minute per IP
             rpc_burst_size: 50,         // Default: 50 burst allowance
             rpc_tx_submit_limit: TX_SUBMIT_PER_MINUTE,
+            rpc_trusted_proxy: None,
             prune_batch_size: 200,      // Default: 200 blocks per pruning batch
             enable_grpc_v2: false,      // Default: disabled (experimental)
             quic_idle_timeout_secs: 30, // Default: 30 seconds
@@ -371,6 +375,7 @@ impl Node {
 
         rpc_server.set_allow_unsigned_eth_send(config.allow_unsigned_eth_send);
         rpc_server.set_miner_address(config.miner_address);
+        rpc_server.set_trusted_proxy(config.rpc_trusted_proxy);
 
         // Set security scorer in RPC server
         rpc_server.set_security_scorer(security_scorer.clone());
@@ -639,6 +644,18 @@ impl Node {
         // Start JSON-RPC server before bootstrap so RPC is immediately available
         // even if all bootstrap peers are unreachable or slow to respond.
         let rpc_port = self.config.rpc_port;
+        // The gRPC servers listen 1000 and 1001 ports above it.
+        let grpc_offset = if self.config.enable_grpc_v2 {
+            1001
+        } else {
+            1000
+        };
+        if rpc_port.checked_add(grpc_offset).is_none() {
+            return Err(format!(
+                "RPC port {} is too high: gRPC uses the port {} above it",
+                rpc_port, grpc_offset
+            ));
+        }
         let rpc_server = self.rpc_server.clone();
         let metrics = self.metrics.clone();
         let ready_flag = self.ready.clone(); // Pass ready flag to RPC server
@@ -1098,8 +1115,42 @@ const RPC_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Total time a client gets to send its headers, and then its body.
 const RPC_HEADER_DEADLINE_SECS: u64 = 10;
 const RPC_BODY_DEADLINE_SECS: u64 = 30;
+/// Total time a client gets to take its reply (10 MiB at most).
+const RPC_REPLY_DEADLINE_SECS: u64 = 60;
 /// Open RPC connections at once; further connections are closed on accept.
 const RPC_MAX_CONNECTIONS: usize = 256;
+
+/// Where the headers end: just after the first blank line. A later blank line is
+/// part of the body.
+fn http_header_end(received: &[u8]) -> Option<usize> {
+    (0..received.len()).find_map(|i| {
+        let rest = &received[i..];
+        if rest.starts_with(b"\r\n\r\n") {
+            Some(i + 4)
+        } else if rest.starts_with(b"\n\n") {
+            Some(i + 2)
+        } else {
+            None
+        }
+    })
+}
+
+/// Send a reply, giving up on a client that does not read it in time. The
+/// connection closes after it either way.
+async fn send_reply<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S, reply: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let send = async {
+        stream.write_all(reply).await?;
+        // TLS may still hold the end of the reply.
+        stream.flush().await
+    };
+    let limit = std::time::Duration::from_secs(RPC_REPLY_DEADLINE_SECS);
+    match tokio::time::timeout(limit, send).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => debug!("RPC reply not sent: {}", e),
+        Err(_) => debug!("RPC reply not read within {}s", RPC_REPLY_DEADLINE_SECS),
+    }
+}
 
 /// Connect to a peer and ask the sync task to check its tip soon (D3b-5).
 /// Dialled peers are redialled when their connection drops.
@@ -1493,7 +1544,7 @@ async fn start_rpc_server(
             use std::pin::Pin;
             use std::task::{Context, Poll};
             use tokio::io::ReadBuf;
-            use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+            use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
             // Define an enum to hold either a plain TCP stream or TLS stream
             enum Stream {
@@ -1549,10 +1600,15 @@ async fn start_rpc_server(
 
             let mut stream = if let Some(acceptor) = tls_acceptor_clone {
                 // TLS enabled - perform TLS handshake
-                match acceptor.accept(tcp_stream).await {
-                    Ok(tls_stream) => Stream::Tls(tls_stream),
-                    Err(e) => {
+                let limit = std::time::Duration::from_secs(RPC_HEADER_DEADLINE_SECS);
+                match tokio::time::timeout(limit, acceptor.accept(tcp_stream)).await {
+                    Ok(Ok(tls_stream)) => Stream::Tls(tls_stream),
+                    Ok(Err(e)) => {
                         warn!("TLS handshake failed from {}: {}", peer_addr, e);
+                        return;
+                    }
+                    Err(_) => {
+                        warn!("TLS handshake from {} took too long", peer_addr);
                         return;
                     }
                 }
@@ -1586,21 +1642,10 @@ async fn start_rpc_server(
                     }
                     Ok(Ok(n)) => {
                         total_read += n;
-                        // Check for end of headers (\r\n\r\n or \n\n)
-                        if total_read >= 4 {
-                            // Search backwards from current position for header separator
-                            for i in (3..total_read).rev() {
-                                if (i >= 3 && &header_buffer[i - 3..=i] == b"\r\n\r\n")
-                                    || (i >= 1 && &header_buffer[i - 1..=i] == b"\n\n")
-                                {
-                                    header_end = i + 1;
-                                    headers_complete = true;
-                                    break;
-                                }
-                            }
-                            if headers_complete {
-                                break;
-                            }
+                        if let Some(end) = http_header_end(&header_buffer[..total_read]) {
+                            header_end = end;
+                            headers_complete = true;
+                            break;
                         }
                     }
                     Ok(Err(e)) => {
@@ -1650,17 +1695,13 @@ async fn start_rpc_server(
                 }
                 let Ok(parsed) = value.trim().parse::<usize>() else {
                     warn!("Invalid Content-Length header from {}", peer_addr);
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
+                    send_reply(&mut stream, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
                 };
                 match content_length {
                     Some(existing) if existing != parsed => {
                         warn!("Conflicting Content-Length headers from {}", peer_addr);
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .await;
+                        send_reply(&mut stream, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         return;
                     }
                     Some(_) => {}
@@ -1688,7 +1729,8 @@ async fn start_rpc_server(
             // headers. The allowed origin is echoed back, so `Vary: Origin` tells caches
             // the response differs per origin (audit SEC-13).
             let check_cors_origin = |origin: &str, allowed: &[String]| -> Option<String> {
-                if allowed.is_empty() {
+                // The origin is echoed, so it may not carry line breaks.
+                if allowed.is_empty() || origin.chars().any(char::is_control) {
                     return None;
                 }
                 // Allow all origins if "*" is in the list, else only listed ones
@@ -1713,9 +1755,7 @@ async fn start_rpc_server(
                         "Content-Length {} exceeds limit {} from {}",
                         len, RPC_MAX_BODY_BYTES, peer_addr
                     );
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
+                    send_reply(&mut stream, b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
                 }
                 buffer.resize(len, 0);
@@ -1805,11 +1845,11 @@ async fn start_rpc_server(
                             "HTTP/1.1 204 No Content\r\n{}\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-API-Key\r\nAccess-Control-Max-Age: 86400\r\nConnection: close\r\n\r\n",
                             cors_header
                         );
-                    let _ = stream.write_all(http_response.as_bytes()).await;
+                    send_reply(&mut stream, http_response.as_bytes()).await;
                 } else {
                     // No CORS configured - return 204 without CORS headers
                     let http_response = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(http_response.as_bytes()).await;
+                    send_reply(&mut stream, http_response.as_bytes()).await;
                 }
                 return;
             }
@@ -1848,7 +1888,7 @@ async fn start_rpc_server(
                         response_json.len(),
                         response_json
                     );
-                let _ = stream.write_all(http_response.as_bytes()).await;
+                send_reply(&mut stream, http_response.as_bytes()).await;
                 return;
             }
 
@@ -1883,7 +1923,7 @@ async fn start_rpc_server(
                         response_json.len(),
                         response_json
                     );
-                let _ = stream.write_all(http_response.as_bytes()).await;
+                send_reply(&mut stream, http_response.as_bytes()).await;
                 return;
             }
 
@@ -1996,7 +2036,7 @@ async fn start_rpc_server(
                                 metrics_text.len(),
                                 metrics_text
                             );
-                        let _ = stream.write_all(http_response.as_bytes()).await;
+                        send_reply(&mut stream, http_response.as_bytes()).await;
                     }
                     Err(_) => {
                         let error_msg = "Metrics unavailable";
@@ -2005,7 +2045,7 @@ async fn start_rpc_server(
                                 error_msg.len(),
                                 error_msg
                             );
-                        let _ = stream.write_all(http_response.as_bytes()).await;
+                        send_reply(&mut stream, http_response.as_bytes()).await;
                     }
                 }
                 return;
@@ -2025,7 +2065,7 @@ async fn start_rpc_server(
                         error_response.len(),
                         error_response
                     );
-                let _ = stream.write_all(http_response.as_bytes()).await;
+                send_reply(&mut stream, http_response.as_bytes()).await;
                 return;
             }
 
@@ -2039,12 +2079,18 @@ async fn start_rpc_server(
                         error_response.len(),
                         error_response
                     );
-                let _ = stream.write_all(http_response.as_bytes()).await;
+                send_reply(&mut stream, http_response.as_bytes()).await;
                 return;
             }
 
             // Parse JSON-RPC request (optimized: parse directly from bytes)
-            let client_ip = Some(peer_addr.ip());
+            let client_ip = Some(rpc_server_clone.client_ip(
+                peer_addr.ip(),
+                header_str.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("x-real-ip").then(|| value.trim())
+                }),
+            ));
 
             // Parse the request body into single request or batch
             let parse_result = parse_jsonrpc_request(body);
@@ -2074,7 +2120,7 @@ async fn start_rpc_server(
                     http_response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
                     http_response.extend_from_slice(&response_buffer);
 
-                    let _ = stream.write_all(&http_response).await;
+                    send_reply(&mut stream, &http_response).await;
                 }
                 Ok(JsonRpcRequestType::Batch(requests)) => {
                     // Batch size limit, per-request timeouts and response size limit
@@ -2095,15 +2141,18 @@ async fn start_rpc_server(
                     http_response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
                     http_response.extend_from_slice(&response_json);
 
-                    let _ = stream.write_all(&http_response).await;
+                    send_reply(&mut stream, &http_response).await;
                 }
                 Err(e) => {
                     // Invalid request - provide better error message
                     warn!("[HTTP] Failed to parse JSON-RPC request: {}", e);
-                    let error_response = format!(
-                        r#"{{"jsonrpc":"2.0","error":{{"code":-32700,"message":"Parse error: {}"}},"id":null}}"#,
-                        e.to_string().chars().take(100).collect::<String>()
-                    );
+                    let reason: String = e.to_string().chars().take(100).collect();
+                    let error_response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "error": { "code": -32700, "message": format!("Parse error: {}", reason) },
+                        "id": null
+                    })
+                    .to_string();
                     let content_len = error_response.len();
                     let cors_header_bytes = cors_allow_origin
                         .as_ref()
@@ -2118,7 +2167,7 @@ async fn start_rpc_server(
                     http_response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
                     http_response.extend_from_slice(error_response.as_bytes());
 
-                    let _ = stream.write_all(&http_response).await;
+                    send_reply(&mut stream, &http_response).await;
                 }
             }
         });
@@ -2303,6 +2352,136 @@ mod rpc_exposure_tests {
         .expect("RPC server did not answer within 5s")
         .unwrap();
         String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    /// A node's RPC server with these allowed origins and TLS files, and its port.
+    async fn serve(origins: &[&str], tls: Option<(String, String)>) -> u16 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+        let (cert, key) = tls.unzip();
+        tokio::spawn(start_rpc_server(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            Arc::new(RpcServer::without_auth(blockchain)),
+            None,
+            Arc::new(RwLock::new(true)),
+            cert,
+            key,
+            origins.iter().map(|o| o.to_string()).collect(),
+            None,
+            None,
+            None,
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            None,
+        ));
+        port
+    }
+
+    /// The headers end at the first blank line. One inside the body used to move
+    /// the end there, so the body was cut and its text read as headers.
+    #[tokio::test]
+    async fn a_blank_line_in_the_body_is_not_the_end_of_the_headers() {
+        let port = serve(&["https://ok.example"], None).await;
+        let body = "{\"jsonrpc\":\"2.0\",\r\nOrigin: https://ok.example\r\n\r\n\"id\":7}";
+        let valid = "{\"jsonrpc\":\"2.0\",\r\n\r\n\n\n\"method\":\"eth_chainId\",\"id\":7}";
+        let post = |body: &str| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        };
+        let reply = exchange(port, post(valid).as_bytes()).await;
+        assert!(
+            reply.contains(r#""id":7"#) && reply.contains("result"),
+            "{reply}"
+        );
+        let reply = exchange(port, post(body).as_bytes()).await;
+        assert!(reply.contains("Parse error"), "{reply}");
+        assert!(!reply.contains("Access-Control-Allow-Origin"), "{reply}");
+    }
+
+    /// An error reply is valid JSON even when the reason quotes the request, and an
+    /// origin with a line break in it is not echoed.
+    #[tokio::test]
+    async fn error_replies_do_not_carry_raw_request_text() {
+        let port = serve(&["*"], None).await;
+        let body = r#"{"jsonrpc":"2.0","method":5,"id":"x"}"#;
+        for (origin, echoed) in [
+            ("https://a.example", true),
+            ("https://a\rX-Added: 1", false),
+        ] {
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nOrigin: {}\r\nContent-Length: {}\r\n\r\n{}",
+                origin,
+                body.len(),
+                body
+            );
+            let reply = exchange(port, request.as_bytes()).await;
+            assert_eq!(
+                reply.contains("Access-Control-Allow-Origin"),
+                echoed,
+                "{reply}"
+            );
+            let json = reply.split_once("\r\n\r\n").unwrap().1;
+            let json: serde_json::Value = serde_json::from_str(json).expect(json);
+            assert_eq!(json["error"]["code"], -32700);
+        }
+        let reply = exchange(
+            port,
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n\"x\"",
+        )
+        .await;
+        let json = reply.split_once("\r\n\r\n").unwrap().1;
+        serde_json::from_str::<serde_json::Value>(json).expect(json);
+    }
+
+    /// A client that connects to an HTTPS port and says nothing is dropped.
+    #[tokio::test]
+    async fn a_silent_tls_client_is_dropped() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert, made.cert.pem()).unwrap();
+        std::fs::write(&key, made.key_pair.serialize_pem()).unwrap();
+        let path = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        let port = serve(&[], Some((path(cert), path(key)))).await;
+        let mut client = None;
+        for _ in 0..50 {
+            client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .ok();
+            if client.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let mut client = client.expect("RPC server did not start");
+        tokio::time::pause();
+        let mut byte = [0u8; 1];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(120), client.read(&mut byte))
+                .await
+                .expect("still connected after two minutes");
+        assert!(!matches!(read, Ok(1..)));
+    }
+
+    /// A client that does not read its reply cannot hold the connection's task.
+    #[tokio::test]
+    async fn a_reply_nobody_reads_is_given_up() {
+        tokio::time::pause();
+        let (mut server, _client) = tokio::io::duplex(16);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            send_reply(&mut server, &[0u8; 1024]),
+        )
+        .await
+        .expect("still sending after ten minutes");
     }
 
     #[tokio::test]

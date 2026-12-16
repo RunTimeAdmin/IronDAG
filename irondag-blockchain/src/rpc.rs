@@ -83,6 +83,9 @@ const RPC_SLOW_REQUEST_THRESHOLD_SECS: u64 = 5;
 /// Info-level logging threshold (1 second)
 const RPC_INFO_LOG_THRESHOLD_SECS: u64 = 1;
 
+/// Most blocks one `irondag_getMevMetrics` call analyses.
+const MAX_MEV_BLOCKS: u64 = 100;
+
 /// Check if a method is a read-only operation (for timeout selection)
 /// Read methods get shorter timeouts (5s) vs write methods (30s)
 #[inline]
@@ -477,6 +480,8 @@ pub struct RpcServer {
     rate_limiter: Option<Arc<rate_limit::RateLimiter>>,
     /// Per-IP rate limiter (when set and client IP available, used instead of or in addition to global)
     per_ip_rate_limiter: Option<Arc<rate_limit::PerIpRateLimiter>>,
+    /// Reverse proxy whose `X-Real-IP` header names the client
+    trusted_proxy: Option<std::net::IpAddr>,
     /// Per-IP rate limiter specifically for transaction submission (100 tx/min per IP)
     tx_submission_rate_limiter: Option<Arc<rate_limit::PerIpRateLimiter>>,
     metrics: Option<crate::metrics::MetricsHandle>,
@@ -579,6 +584,7 @@ impl RpcServer {
             network_manager: None,
             rate_limiter: None,
             per_ip_rate_limiter: None,
+            trusted_proxy: None,
             tx_submission_rate_limiter: None,
             metrics: None,
             security_scorer: None,
@@ -667,6 +673,7 @@ impl RpcServer {
                 tokens_per_second,
             ))),
             per_ip_rate_limiter: None,
+            trusted_proxy: None,
             tx_submission_rate_limiter: None,
             metrics: None,
             security_scorer: None,
@@ -717,6 +724,26 @@ impl RpcServer {
         if allow {
             warn!("DEVELOPMENT MODE: unsigned transactions are enabled - DO NOT use in production");
         }
+    }
+
+    /// Take the client's address from `X-Real-IP` on connections from this proxy.
+    pub fn set_trusted_proxy(&mut self, proxy: Option<std::net::IpAddr>) {
+        self.trusted_proxy = proxy;
+    }
+
+    /// The address a request counts against: the one the trusted proxy names, or
+    /// else the connection's own.
+    pub fn client_ip(
+        &self,
+        connection: std::net::IpAddr,
+        x_real_ip: Option<&str>,
+    ) -> std::net::IpAddr {
+        if self.trusted_proxy != Some(connection) {
+            return connection;
+        }
+        x_real_ip
+            .and_then(|ip| ip.parse().ok())
+            .unwrap_or(connection)
     }
 
     /// Set per-IP rate limiter (when set and client IP available, used for rate check)
@@ -2494,7 +2521,8 @@ impl RpcServer {
                 .map(parse_hex_u128)
                 .transpose()?
                 .and_then(|v| u64::try_from(v).ok())
-                .unwrap_or(10_000_000);
+                .unwrap_or(10_000_000)
+                .min(crate::blockchain::MAX_BLOCK_GAS);
 
             let block_num = blockchain.latest_block_number();
             let block_timestamp = blockchain
@@ -2641,7 +2669,8 @@ impl RpcServer {
                 .map(parse_hex_u128)
                 .transpose()?
                 .and_then(|v| u64::try_from(v).ok())
-                .unwrap_or(1_000_000);
+                .unwrap_or(1_000_000)
+                .min(crate::blockchain::MAX_BLOCK_GAS);
 
             let nonce = executor.get_account_nonce(from);
 
@@ -3697,7 +3726,8 @@ impl RpcServer {
                 .as_array()
                 .and_then(|arr| arr.get(0))
                 .and_then(|v| v.as_u64())
-                .unwrap_or(10) as usize
+                .unwrap_or(10)
+                .min(MAX_MEV_BLOCKS) as usize
         } else {
             10
         };
@@ -3835,9 +3865,17 @@ impl RpcServer {
             })?;
         let source = parse_address(address_str)?;
 
-        let max_hops = params_array.get(1).and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+        let max_hops = params_array
+            .get(1)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5)
+            .min(10) as usize;
 
-        let max_paths = params_array.get(2).and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+        let max_paths = params_array
+            .get(2)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .min(100) as usize;
 
         if let Some(forensic) = &self.forensic_analyzer {
             let analyzer = forensic.read().await;
@@ -5210,6 +5248,49 @@ fn tx_to_json(tx: &Transaction, block_number: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a connection from the trusted proxy may name another client address.
+    #[tokio::test]
+    async fn client_address_comes_from_the_trusted_proxy_only() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let proxy = ip("127.0.0.1");
+        let mut server = RpcServer::without_auth(Arc::new(RwLock::new(Blockchain::new())));
+        assert_eq!(server.client_ip(proxy, Some("203.0.113.9")), proxy);
+        server.set_trusted_proxy(Some(proxy));
+        assert_eq!(
+            server.client_ip(proxy, Some("203.0.113.9")),
+            ip("203.0.113.9")
+        );
+        assert_eq!(server.client_ip(proxy, Some("not an address")), proxy);
+        assert_eq!(server.client_ip(proxy, None), proxy);
+        let direct = ip("198.51.100.4");
+        assert_eq!(server.client_ip(direct, Some("203.0.113.9")), direct);
+    }
+
+    /// `eth_call` runs with at most a block's gas, whatever the request asks for.
+    #[tokio::test]
+    async fn eth_call_gas_is_capped_at_a_block() {
+        let mut chain = Blockchain::new();
+        let executor = crate::evm::EvmTransactionExecutor::new();
+        let contract = Address([7u8; 20]);
+        // GAS, then return it as a 32-byte word.
+        executor
+            .state()
+            .store_contract(contract, hex::decode("5a60005260206000f3").unwrap());
+        chain.evm_enabled = true;
+        chain.evm_executor = Some(executor);
+        let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+        let call = json!([{
+            "to": format!("0x{}", hex::encode(contract)),
+            "data": "0x00",
+            "gas": "0xffffffffffffffff"
+        }]);
+        let reply = server.eth_call(Some(call)).await.unwrap();
+        let left = u128::from_str_radix(reply.as_str().unwrap().trim_start_matches("0x"), 16);
+        let left = left.unwrap();
+        let cap = crate::blockchain::MAX_BLOCK_GAS as u128;
+        assert!(left <= cap && left > cap - 100_000, "{left}");
+    }
 
     // =========================================================================
     // parse_block_number() helper tests

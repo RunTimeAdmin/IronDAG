@@ -30,7 +30,8 @@ Request limits:
 | Limit | Value |
 |-------|-------|
 | Request body | 1 MiB (larger `Content-Length` gets HTTP 413) |
-| Time to send headers / body | 10 s / 30 s |
+| Time to send headers / body, and to take the reply | 10 s / 30 s, 60 s |
+| TLS handshake | 10 s |
 | Open connections | 256 (more are closed on accept) |
 | Requests per IP | 1000 per minute, burst 50 (`--rpc-rate-limit`, `--rpc-burst-size`) |
 | `eth_sendRawTransaction` and `irondag_sendRawTransaction` per IP | 100 per minute, burst 20 or one second's worth if more (`--rpc-tx-submit-limit`) |
@@ -91,6 +92,7 @@ Requests are rate limited per client IP with a token bucket. Each request in a b
 | `--rpc-rate-limit <N>` | 1000 requests per minute per IP (max 100000) |
 | `--rpc-burst-size <N>` | 50 (max 10000) |
 | `--rpc-tx-submit-limit <N>` | 100 raw transaction submissions per minute per IP (max 100000). Submissions also count toward `--rpc-rate-limit`. |
+| `--rpc-trusted-proxy <IP>` | None. The address of a reverse proxy in front of the node. On connections from it, the limits count the client named in `X-Real-IP`, not the proxy. The proxy must set that header itself, so a client cannot choose it. |
 
 Over the limit, the node returns error `-32005` "Rate limit exceeded".
 
@@ -731,7 +733,7 @@ Returns the most recent blocks of one stream, newest first, in the `eth_getBlock
 Returns transactions per second over a time window, as a decimal string such as `"1.25"`. Public.
 
 **Parameters:**
-1. `seconds` - Window length (number or hex string, default 60)
+1. `seconds` - Window length (number or hex string, default 60, at most 3600)
 
 ---
 
