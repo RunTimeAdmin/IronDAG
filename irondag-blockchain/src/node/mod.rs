@@ -265,6 +265,9 @@ impl Node {
         let backend_config = pow::MiningBackendConfig::from_str(&config.mining_backend);
         let backend = pow::create_mining_backend(backend_config);
         mining_manager.set_mining_backend(backend);
+        if let Some(ref metrics) = metrics {
+            mining_manager.set_metrics(metrics.clone());
+        }
 
         // Configure pruning
         mining_manager.set_pruning_config(
@@ -1929,46 +1932,39 @@ async fn start_rpc_server(
 
             // Check for /metrics endpoint
             if header_str.starts_with("GET /metrics") {
-                // Collect data synchronously before locking metrics
+                // Collect everything before locking the metrics
                 let peer_count = network_manager_clone
                     .as_ref()
                     .map(|nm| nm.peer_count())
                     .unwrap_or(0);
-                let banned_count = network_manager_clone
-                    .as_ref()
-                    .map(|nm| nm.banned_count_blocking())
-                    .unwrap_or(0);
-                let peer_latencies = network_manager_clone
-                    .as_ref()
-                    .map(|nm| nm.get_peer_latencies_for_metrics_blocking())
-                    .unwrap_or_default();
+                let (banned_count, peer_latencies, orphan_pool) =
+                    match network_manager_clone.as_ref() {
+                        Some(nm) => (
+                            nm.banned_count().await,
+                            nm.get_peer_latencies_for_metrics().await,
+                            nm.orphan_pool_size().await,
+                        ),
+                        None => (0, Vec::new(), (0, 0)),
+                    };
                 let mempool_sizes = mining_manager_clone
                     .as_ref()
                     .map(|mm| mm.get_mempool_sizes())
                     .unwrap_or((0, 0, 0, 0));
-                let (block_height, tx_count, fees_burned) = blockchain_clone
-                    .as_ref()
-                    .and_then(|bc| bc.try_read().ok())
-                    .map(|bc| {
-                        (
-                            bc.latest_block_number(),
-                            bc.transaction_count(),
-                            bc.get_total_fees_burned(),
-                        )
-                    })
-                    .unwrap_or((0, 0, 0));
-                let orphan_pool = match network_manager_clone.as_ref() {
-                    Some(nm) => nm.orphan_pool_size().await,
-                    None => (0, 0),
-                };
-                let dag_colours = blockchain_clone
+                // None while a block is being added: those metrics keep the values
+                // of the last scrape.
+                let chain = blockchain_clone
                     .as_ref()
                     .and_then(|bc| bc.try_read().ok())
                     .map(|bc| {
                         let stats = bc.get_dag_stats();
-                        (stats.blue_blocks as u64, stats.red_blocks as u64)
-                    })
-                    .unwrap_or((0, 0));
+                        (
+                            bc.latest_block_number(),
+                            bc.transaction_count(),
+                            bc.get_total_fees_burned(),
+                            bc.get_tps(60),
+                            (stats.blue_blocks as u64, stats.red_blocks as u64),
+                        )
+                    });
                 let rpc_requests_total = rpc_server_clone.get_rpc_requests_total();
                 let rpc_errors_total = rpc_server_clone.get_rpc_errors_total();
 
@@ -1978,9 +1974,8 @@ async fn start_rpc_server(
                     // Update network metrics
                     metrics_guard.update_peers_connected(peer_count);
                     metrics_guard.update_peers_banned(banned_count);
-                    for (peer, latency) in peer_latencies {
-                        metrics_guard.update_peer_latency(&peer, latency);
-                    }
+                    metrics_guard.update_peer_latencies(&peer_latencies);
+                    metrics_guard.update_peer_traffic(&crate::metrics::PEER_TRAFFIC);
 
                     // Update mempool metrics
                     metrics_guard.update_mempool_sizes(
@@ -1989,24 +1984,30 @@ async fn start_rpc_server(
                         mempool_sizes.2,
                         mempool_sizes.3,
                     );
+                    metrics_guard.update_transaction_pool_size(mempool_sizes.0);
 
                     metrics_guard.update_stream_b_pool(crate::pow::stream_b_pool().stats());
                     metrics_guard.update_peer_blocks(
                         &crate::metrics::PEER_BLOCK_COUNTERS.snapshot(),
                         orphan_pool,
-                        dag_colours,
                     );
 
-                    // Update blockchain metrics
-                    metrics_guard.update_block_height(block_height);
-                    metrics_guard.update_transaction_pool_size(tx_count);
-
-                    // Fee and RPC totals are kept by the chain and the RPC server;
-                    // bring the counters up to them.
-                    crate::metrics::raise_counter_to(
-                        &metrics_guard.total_fees_burned,
-                        fees_burned as f64,
-                    );
+                    // Update blockchain metrics. Transaction, fee and RPC totals are
+                    // kept by the chain and the RPC server; bring the counters up to
+                    // them.
+                    if let Some((height, tx_count, fees_burned, tps, dag_colours)) = chain {
+                        metrics_guard.update_block_height(height);
+                        metrics_guard.update_transactions_per_second(tps);
+                        metrics_guard.update_dag_colours(dag_colours);
+                        crate::metrics::raise_counter_to(
+                            &metrics_guard.transactions_processed,
+                            tx_count as f64,
+                        );
+                        crate::metrics::raise_counter_to(
+                            &metrics_guard.total_fees_burned,
+                            fees_burned as f64,
+                        );
+                    }
                     crate::metrics::raise_counter_to(
                         &metrics_guard.rpc_requests_total.with_label_values(&["all"]),
                         rpc_requests_total as f64,

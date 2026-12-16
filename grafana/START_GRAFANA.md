@@ -31,8 +31,8 @@ docker-compose ps
 ```
 
 You should see:
-- `IronDAG-prometheus` - Running
-- `IronDAG-grafana` - Running
+- `irondag-prometheus` - Running
+- `irondag-grafana` - Running
 
 ### Step 4: Access Services
 
@@ -43,7 +43,7 @@ You should see:
 
 - **Prometheus:** http://localhost:9090
   - Check targets: http://localhost:9090/targets
-  - Verify `IronDAG-node` target is UP
+  - Verify `irondag-node` target is UP
 
 ## Troubleshooting
 
@@ -71,7 +71,7 @@ curl http://localhost:8546/metrics
 
 **Check 3:** Check Prometheus targets
 - Go to http://localhost:9090/targets
-- Click on `IronDAG-node` target
+- Click on `irondag-node` target
 - Check for errors
 
 ### Grafana Shows "No Data"
@@ -88,7 +88,7 @@ curl http://localhost:8546/metrics
 
 3. **Verify metrics are being collected:**
    - Go to Prometheus → Graph
-   - Query: `IronDAG_blocks_mined_total`
+   - Query: `irondag_blocks_mined_total`
    - Should return a value
 
 ### Windows Network Issues

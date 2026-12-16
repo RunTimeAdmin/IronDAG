@@ -815,7 +815,8 @@ pub struct MiningManager {
     ordering_policy: Arc<RwLock<ordering::OrderingPolicy>>, // Transaction ordering policy
     ordering_context: Arc<RwLock<ordering::OrderingContext>>, // Ordering context
     last_update_time: AtomicU64, // Unix millis - atomic timestamp for ordering (PER-003)
-    metrics: Option<crate::metrics::MetricsHandle>, // Optional metrics
+    /// Set once by `set_metrics`; shared with the block processor, which starts first
+    metrics: Arc<std::sync::OnceLock<crate::metrics::MetricsHandle>>,
     block_sender: mpsc::UnboundedSender<BlockSubmission>, // Channel sender for block submissions
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>, // Network manager for block broadcasting (set after construction)
     /// MiningBackend is shared across mining threads via Arc.
@@ -868,7 +869,8 @@ impl MiningManager {
         let blockchain_processor = blockchain.clone();
         let fairness_analyzer_processor =
             Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
-        let metrics_processor = None::<crate::metrics::MetricsHandle>;
+        let metrics = Arc::new(std::sync::OnceLock::new());
+        let metrics_processor = metrics.clone();
         let tx_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
         let tx_pool_size = Arc::new(AtomicUsize::new(0));
 
@@ -959,7 +961,7 @@ impl MiningManager {
                     .unwrap_or_default()
                     .as_millis() as u64,
             ),
-            metrics: None,
+            metrics,
             block_sender,
             network, // Use the SAME Arc that was passed to spawned task
             mining_backend: Arc::new(pow::CpuBackend::new()), // Default to CPU backend
@@ -1002,9 +1004,9 @@ impl MiningManager {
         info!("Network manager set successfully");
     }
 
-    /// Set metrics handle
-    pub fn set_metrics(&mut self, metrics: crate::metrics::MetricsHandle) {
-        self.metrics = Some(metrics);
+    /// Set metrics handle. Only the first call counts.
+    pub fn set_metrics(&self, metrics: crate::metrics::MetricsHandle) {
+        let _ = self.metrics.set(metrics);
     }
 
     /// Set mining backend for Stream B (CPU; GPU via OpenCL planned)
@@ -2821,7 +2823,7 @@ async fn process_blocks(
     mut receiver: mpsc::UnboundedReceiver<BlockSubmission>,
     blockchain: Arc<RwLock<Blockchain>>,
     fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>,
-    metrics: Option<crate::metrics::MetricsHandle>,
+    metrics: Arc<std::sync::OnceLock<crate::metrics::MetricsHandle>>,
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>,
     _parent_coordinator: Arc<ParentHashCoordinator>,
     in_flight_txs: Arc<RwLock<HashSet<Hash>>>, // SEC-015: In-flight transactions to clear on commit
@@ -3101,7 +3103,7 @@ async fn process_blocks(
         };
 
         // Record metrics
-        if let Some(ref metrics) = metrics {
+        if let Some(metrics) = metrics.get() {
             if let Ok(m) = (*metrics).lock() {
                 let stream_name = match stream_type {
                     StreamType::StreamA => "A",
@@ -3474,6 +3476,35 @@ mod block_processor_tests {
             })
             .unwrap();
         block
+    }
+
+    /// A mined block reaches the metrics, with its real size, though the handle is
+    /// set after the block processor started.
+    #[tokio::test]
+    async fn test_mined_block_is_recorded_in_the_metrics() {
+        let (blockchain, genesis) = funded_chain(&[]).await;
+        let manager = single_stream_manager(&blockchain);
+        let metrics = crate::metrics::create_metrics().unwrap();
+        manager.set_metrics(metrics.clone());
+        let block = submit(&manager, genesis, 1, vec![]).await;
+        for _ in 0..200 {
+            if metrics.lock().unwrap().blocks_mined.get() > 0.0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let metrics = metrics.lock().unwrap();
+        assert_eq!(metrics.blocks_mined.get(), 1.0);
+        assert_eq!(metrics.blocks_mined_stream_a.get(), 1.0);
+        assert_eq!(metrics.block_size.get_sample_count(), 1);
+        assert_eq!(
+            metrics.block_size.get_sample_sum(),
+            block.encoded_size() as f64
+        );
+        assert_eq!(
+            metrics.mining_rewards.get(),
+            get_block_reward(1, StreamType::StreamA) as f64
+        );
     }
 
     /// Transactions cut to fit the block size limit go back to the stream's pool

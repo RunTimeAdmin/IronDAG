@@ -4,8 +4,8 @@
 //! including blocks, transactions, network, mining, and RPC metrics.
 
 use prometheus::{
-    Counter, CounterVec, Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts,
-    Registry, TextEncoder,
+    Counter, CounterVec, Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, Opts, Registry,
+    TextEncoder,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -183,6 +183,24 @@ impl PeerBlockCounters {
     }
 }
 
+/// Running totals of the node's traffic with its peers, kept like
+/// `PeerBlockCounters`.
+#[derive(Default)]
+pub struct PeerTraffic {
+    /// Peer blocks added to the chain.
+    pub blocks_received: AtomicU64,
+    /// Messages on the gossip stream. Handshakes and sync pages are not counted.
+    pub messages_sent: AtomicU64,
+    pub messages_received: AtomicU64,
+}
+
+/// The node's peer traffic.
+pub static PEER_TRAFFIC: PeerTraffic = PeerTraffic {
+    blocks_received: AtomicU64::new(0),
+    messages_sent: AtomicU64::new(0),
+    messages_received: AtomicU64::new(0),
+};
+
 impl Default for PeerBlockCounters {
     fn default() -> Self {
         Self::new()
@@ -238,7 +256,6 @@ pub struct Metrics {
     pub blocks_mined_stream_b: Counter,
     pub blocks_mined_stream_c: Counter,
     pub mining_rewards: Counter,
-    pub mining_duration_ms: HistogramVec,
 
     // Stream B hash pool
     pub stream_b_pool_workers: Gauge,
@@ -255,17 +272,13 @@ pub struct Metrics {
 
     // Block validation metrics
     pub block_height: Gauge,
-    pub block_validation_duration_ms: Histogram,
 
     // Fee metrics
     pub total_fees_burned: Counter,
-    pub total_fees_collected: Counter,
 
     // RPC metrics
     pub rpc_requests_total: CounterVec,
-    pub rpc_request_duration: HistogramVec,
     pub rpc_errors_total: CounterVec,
-    pub rpc_active_requests: Gauge,
 
     // Adversarial testnet counters (roadmap 4.3); see `PeerBlockCounters`.
     pub blocks_refused: CounterVec,
@@ -289,246 +302,143 @@ impl Metrics {
         let registry = Registry::new();
 
         // Block metrics
-        let blocks_mined = Counter::with_opts(
-            Opts::new("irondag_blocks_mined_total", "Total number of blocks mined")
-                .namespace("irondag"),
-        )?;
+        let blocks_mined = Counter::with_opts(Opts::new(
+            "irondag_blocks_mined_total",
+            "Total number of blocks mined",
+        ))?;
 
-        let blocks_received = Counter::with_opts(
-            Opts::new(
-                "irondag_blocks_received_total",
-                "Total number of blocks received from network",
-            )
-            .namespace("irondag"),
-        )?;
+        let blocks_received = Counter::with_opts(Opts::new(
+            "irondag_blocks_received_total",
+            "Blocks from peers added to the chain",
+        ))?;
 
         let block_size = Histogram::with_opts(
-            HistogramOpts::new("irondag_block_size_bytes", "Block size in bytes")
-                .namespace("irondag")
-                .buckets(vec![1024.0, 10240.0, 102400.0, 1024000.0, 10240000.0]),
+            HistogramOpts::new(
+                "irondag_block_size_bytes",
+                "Size of the blocks this node mined, in bytes",
+            )
+            .buckets(vec![1024.0, 10240.0, 102400.0, 1024000.0, 10240000.0]),
         )?;
 
         // Transaction metrics
-        let transactions_processed = Counter::with_opts(
-            Opts::new(
-                "irondag_transactions_processed_total",
-                "Total number of transactions processed",
-            )
-            .namespace("irondag"),
-        )?;
+        let transactions_processed = Counter::with_opts(Opts::new(
+            "irondag_transactions_processed_total",
+            "Transactions in the chain",
+        ))?;
 
-        let transaction_pool_size = Gauge::with_opts(
-            Opts::new(
-                "irondag_transaction_pool_size",
-                "Current transaction pool size",
-            )
-            .namespace("irondag"),
-        )?;
+        let transaction_pool_size = Gauge::with_opts(Opts::new(
+            "irondag_transaction_pool_size",
+            "Current transaction pool size",
+        ))?;
 
-        let transactions_per_second = Gauge::with_opts(
-            Opts::new(
-                "irondag_transactions_per_second",
-                "Current transactions per second",
-            )
-            .namespace("irondag"),
-        )?;
+        let transactions_per_second = Gauge::with_opts(Opts::new(
+            "irondag_transactions_per_second",
+            "Current transactions per second",
+        ))?;
 
         // Network metrics
-        let peers_connected = Gauge::with_opts(
-            Opts::new("irondag_peers_connected", "Number of connected peers").namespace("irondag"),
-        )?;
+        let peers_connected = Gauge::with_opts(Opts::new(
+            "irondag_peers_connected",
+            "Number of connected peers",
+        ))?;
 
-        let peers_banned = Gauge::with_opts(
-            Opts::new("irondag_peers_banned", "Number of currently banned peers")
-                .namespace("irondag"),
-        )?;
+        let peers_banned = Gauge::with_opts(Opts::new(
+            "irondag_peers_banned",
+            "Number of currently banned peers",
+        ))?;
 
         let peer_latency_ms = GaugeVec::new(
-            Opts::new("irondag_peer_latency_ms", "Latency to peer in milliseconds")
-                .namespace("irondag"),
+            Opts::new("irondag_peer_latency_ms", "Latency to peer in milliseconds"),
             &["peer"],
         )?;
 
-        let messages_sent = Counter::with_opts(
-            Opts::new(
-                "irondag_messages_sent_total",
-                "Total number of messages sent",
-            )
-            .namespace("irondag"),
-        )?;
+        let messages_sent = Counter::with_opts(Opts::new(
+            "irondag_messages_sent_total",
+            "Messages sent to peers",
+        ))?;
 
-        let messages_received = Counter::with_opts(
-            Opts::new(
-                "irondag_messages_received_total",
-                "Total number of messages received",
-            )
-            .namespace("irondag"),
-        )?;
+        let messages_received = Counter::with_opts(Opts::new(
+            "irondag_messages_received_total",
+            "Messages received from peers",
+        ))?;
 
         // Mining metrics
-        let blocks_mined_stream_a = Counter::with_opts(
-            Opts::new(
-                "irondag_blocks_mined_stream_a_total",
-                "Total blocks mined in Stream A",
-            )
-            .namespace("irondag"),
-        )?;
+        let blocks_mined_stream_a = Counter::with_opts(Opts::new(
+            "irondag_blocks_mined_stream_a_total",
+            "Total blocks mined in Stream A",
+        ))?;
 
-        let blocks_mined_stream_b = Counter::with_opts(
-            Opts::new(
-                "irondag_blocks_mined_stream_b_total",
-                "Total blocks mined in Stream B",
-            )
-            .namespace("irondag"),
-        )?;
+        let blocks_mined_stream_b = Counter::with_opts(Opts::new(
+            "irondag_blocks_mined_stream_b_total",
+            "Total blocks mined in Stream B",
+        ))?;
 
-        let blocks_mined_stream_c = Counter::with_opts(
-            Opts::new(
-                "irondag_blocks_mined_stream_c_total",
-                "Total blocks mined in Stream C",
-            )
-            .namespace("irondag"),
-        )?;
+        let blocks_mined_stream_c = Counter::with_opts(Opts::new(
+            "irondag_blocks_mined_stream_c_total",
+            "Total blocks mined in Stream C",
+        ))?;
 
-        let mining_rewards = Counter::with_opts(
-            Opts::new(
-                "irondag_mining_rewards_total",
-                "Total mining rewards earned (in smallest unit)",
-            )
-            .namespace("irondag"),
-        )?;
-
-        let mining_duration_ms = HistogramVec::new(
-            HistogramOpts::new(
-                "irondag_mining_duration_ms",
-                "Block mining duration in milliseconds",
-            )
-            .namespace("irondag")
-            .buckets(vec![
-                10.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
-            ]),
-            &["stream"],
-        )?;
+        let mining_rewards = Counter::with_opts(Opts::new(
+            "irondag_mining_rewards_total",
+            "Total mining rewards earned (in smallest unit)",
+        ))?;
 
         // Stream B hash pool
-        let stream_b_pool_workers = Gauge::with_opts(
-            Opts::new(
-                "irondag_stream_b_pool_workers",
-                "Stream B hash pool workers, one hashing buffer each",
-            )
-            .namespace("irondag"),
-        )?;
-        let stream_b_pool_queued = Gauge::with_opts(
-            Opts::new(
-                "irondag_stream_b_pool_queued",
-                "Stream B hashes queued or running",
-            )
-            .namespace("irondag"),
-        )?;
-        let stream_b_pool_jobs = Counter::with_opts(
-            Opts::new(
-                "irondag_stream_b_pool_jobs_total",
-                "Stream B hashes run by the pool",
-            )
-            .namespace("irondag"),
-        )?;
-        let stream_b_pool_wait_seconds = Counter::with_opts(
-            Opts::new(
-                "irondag_stream_b_pool_wait_seconds_total",
-                "Total time Stream B hashes waited for a pool worker",
-            )
-            .namespace("irondag"),
-        )?;
-        let stream_b_pool_dropped = Counter::with_opts(
-            Opts::new(
-                "irondag_stream_b_pool_dropped_total",
-                "Peer Stream B blocks dropped because the pool was full",
-            )
-            .namespace("irondag"),
-        )?;
+        let stream_b_pool_workers = Gauge::with_opts(Opts::new(
+            "irondag_stream_b_pool_workers",
+            "Stream B hash pool workers, one hashing buffer each",
+        ))?;
+        let stream_b_pool_queued = Gauge::with_opts(Opts::new(
+            "irondag_stream_b_pool_queued",
+            "Stream B hashes queued or running",
+        ))?;
+        let stream_b_pool_jobs = Counter::with_opts(Opts::new(
+            "irondag_stream_b_pool_jobs_total",
+            "Stream B hashes run by the pool",
+        ))?;
+        let stream_b_pool_wait_seconds = Counter::with_opts(Opts::new(
+            "irondag_stream_b_pool_wait_seconds_total",
+            "Total time Stream B hashes waited for a pool worker",
+        ))?;
+        let stream_b_pool_dropped = Counter::with_opts(Opts::new(
+            "irondag_stream_b_pool_dropped_total",
+            "Peer Stream B blocks dropped because the pool was full",
+        ))?;
 
         // Mempool metrics (per-stream)
-        let mempool_size_total = Gauge::with_opts(
-            Opts::new(
-                "irondag_mempool_size_total",
-                "Total transactions in mempool across all streams",
-            )
-            .namespace("irondag"),
-        )?;
+        let mempool_size_total = Gauge::with_opts(Opts::new(
+            "irondag_mempool_size_total",
+            "Total transactions in mempool across all streams",
+        ))?;
 
-        let mempool_size_stream_a = Gauge::with_opts(
-            Opts::new(
-                "irondag_mempool_size_stream_a",
-                "Transactions in Stream A mempool",
-            )
-            .namespace("irondag"),
-        )?;
+        let mempool_size_stream_a = Gauge::with_opts(Opts::new(
+            "irondag_mempool_size_stream_a",
+            "Transactions in Stream A mempool",
+        ))?;
 
-        let mempool_size_stream_b = Gauge::with_opts(
-            Opts::new(
-                "irondag_mempool_size_stream_b",
-                "Transactions in Stream B mempool",
-            )
-            .namespace("irondag"),
-        )?;
+        let mempool_size_stream_b = Gauge::with_opts(Opts::new(
+            "irondag_mempool_size_stream_b",
+            "Transactions in Stream B mempool",
+        ))?;
 
-        let mempool_size_stream_c = Gauge::with_opts(
-            Opts::new(
-                "irondag_mempool_size_stream_c",
-                "Transactions in Stream C mempool",
-            )
-            .namespace("irondag"),
-        )?;
+        let mempool_size_stream_c = Gauge::with_opts(Opts::new(
+            "irondag_mempool_size_stream_c",
+            "Transactions in Stream C mempool",
+        ))?;
 
         // Block validation metrics
-        let block_height = Gauge::with_opts(
-            Opts::new("irondag_block_height", "Current block height").namespace("irondag"),
-        )?;
-
-        let block_validation_duration_ms = Histogram::with_opts(
-            HistogramOpts::new(
-                "irondag_block_validation_duration_ms",
-                "Block validation duration in milliseconds",
-            )
-            .namespace("irondag")
-            .buckets(vec![
-                0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0,
-            ]),
-        )?;
+        let block_height =
+            Gauge::with_opts(Opts::new("irondag_block_height", "Current block height"))?;
 
         // Fee metrics
-        let total_fees_burned = Counter::with_opts(
-            Opts::new(
-                "irondag_total_fees_burned",
-                "Total transaction fees burned (in smallest unit)",
-            )
-            .namespace("irondag"),
-        )?;
-
-        let total_fees_collected = Counter::with_opts(
-            Opts::new(
-                "irondag_total_fees_collected",
-                "Total transaction fees collected by miners (in smallest unit)",
-            )
-            .namespace("irondag"),
-        )?;
+        let total_fees_burned = Counter::with_opts(Opts::new(
+            "irondag_total_fees_burned",
+            "Total transaction fees burned (in smallest unit)",
+        ))?;
 
         // RPC metrics
         let rpc_requests_total = CounterVec::new(
-            Opts::new("irondag_rpc_requests_total", "Total RPC requests by method")
-                .namespace("irondag"),
-            &["method"],
-        )?;
-
-        let rpc_request_duration = HistogramVec::new(
-            HistogramOpts::new(
-                "irondag_rpc_request_duration_seconds",
-                "RPC request duration",
-            )
-            .namespace("irondag")
-            .buckets(vec![
-                0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
-            ]),
+            Opts::new("irondag_rpc_requests_total", "Total RPC requests by method"),
             &["method"],
         )?;
 
@@ -536,21 +446,11 @@ impl Metrics {
             Opts::new(
                 "irondag_rpc_errors_total",
                 "Total RPC errors by method and code",
-            )
-            .namespace("irondag"),
+            ),
             &["method", "code"],
         )?;
 
-        let rpc_active_requests = Gauge::with_opts(
-            Opts::new(
-                "irondag_rpc_active_requests",
-                "Number of active RPC requests",
-            )
-            .namespace("irondag"),
-        )?;
-
-        // Adversarial testnet counters. No `.namespace()`: the names already
-        // start with irondag_, and a namespace would export irondag_irondag_.
+        // Adversarial testnet counters
         let blocks_refused = CounterVec::new(
             Opts::new(
                 "irondag_blocks_refused_total",
@@ -614,7 +514,6 @@ impl Metrics {
         registry.register(Box::new(blocks_mined_stream_b.clone()))?;
         registry.register(Box::new(blocks_mined_stream_c.clone()))?;
         registry.register(Box::new(mining_rewards.clone()))?;
-        registry.register(Box::new(mining_duration_ms.clone()))?;
         registry.register(Box::new(stream_b_pool_workers.clone()))?;
         registry.register(Box::new(stream_b_pool_queued.clone()))?;
         registry.register(Box::new(stream_b_pool_jobs.clone()))?;
@@ -625,14 +524,10 @@ impl Metrics {
         registry.register(Box::new(mempool_size_stream_b.clone()))?;
         registry.register(Box::new(mempool_size_stream_c.clone()))?;
         registry.register(Box::new(block_height.clone()))?;
-        registry.register(Box::new(block_validation_duration_ms.clone()))?;
         registry.register(Box::new(total_fees_burned.clone()))?;
-        registry.register(Box::new(total_fees_collected.clone()))?;
 
         registry.register(Box::new(rpc_requests_total.clone()))?;
-        registry.register(Box::new(rpc_request_duration.clone()))?;
         registry.register(Box::new(rpc_errors_total.clone()))?;
-        registry.register(Box::new(rpc_active_requests.clone()))?;
 
         registry.register(Box::new(blocks_refused.clone()))?;
         registry.register(Box::new(orphans_stored.clone()))?;
@@ -661,7 +556,6 @@ impl Metrics {
             blocks_mined_stream_b,
             blocks_mined_stream_c,
             mining_rewards,
-            mining_duration_ms,
             stream_b_pool_workers,
             stream_b_pool_queued,
             stream_b_pool_jobs,
@@ -672,13 +566,9 @@ impl Metrics {
             mempool_size_stream_b,
             mempool_size_stream_c,
             block_height,
-            block_validation_duration_ms,
             total_fees_burned,
-            total_fees_collected,
             rpc_requests_total,
-            rpc_request_duration,
             rpc_errors_total,
-            rpc_active_requests,
             blocks_refused,
             orphans_stored,
             orphans_evicted,
@@ -702,14 +592,9 @@ impl Metrics {
         Ok(String::from_utf8_lossy(&buffer).to_string())
     }
 
-    /// Bring the adversarial testnet metrics up to the node's counters, orphan
-    /// pool and DAG colouring.
-    pub fn update_peer_blocks(
-        &self,
-        counters: &PeerBlockSnapshot,
-        orphan_pool: (usize, usize),
-        dag_colours: (u64, u64),
-    ) {
+    /// Bring the adversarial testnet metrics up to the node's counters and orphan
+    /// pool.
+    pub fn update_peer_blocks(&self, counters: &PeerBlockSnapshot, orphan_pool: (usize, usize)) {
         for (reason, total) in &counters.blocks_refused {
             raise_counter_to(
                 &self.blocks_refused.with_label_values(&[reason.as_str()]),
@@ -726,8 +611,12 @@ impl Metrics {
         self.reorg_depth_max.set(counters.reorg_depth_max as f64);
         self.orphan_pool_blocks.set(orphan_pool.0 as f64);
         self.orphan_pool_bytes.set(orphan_pool.1 as f64);
-        self.dag_blue_blocks.set(dag_colours.0 as f64);
-        self.dag_red_blocks.set(dag_colours.1 as f64);
+    }
+
+    /// Update blue and red blocks in the best tip's past
+    pub fn update_dag_colours(&self, (blue, red): (u64, u64)) {
+        self.dag_blue_blocks.set(blue as f64);
+        self.dag_red_blocks.set(red as f64);
     }
 
     /// Bring the Stream B pool metrics up to the pool's counters.
@@ -756,18 +645,7 @@ impl Metrics {
         }
     }
 
-    /// Record a block being received
-    pub fn record_block_received(&self, size: usize) {
-        self.blocks_received.inc();
-        self.block_size.observe(size as f64);
-    }
-
-    /// Record transactions processed
-    pub fn record_transactions_processed(&self, count: usize) {
-        self.transactions_processed.inc_by(count as f64);
-    }
-
-    /// Update transaction pool size
+    /// Update transactions waiting in the pools
     pub fn update_transaction_pool_size(&self, size: usize) {
         self.transaction_pool_size.set(size as f64);
     }
@@ -782,41 +660,6 @@ impl Metrics {
         self.peers_connected.set(count as f64);
     }
 
-    /// Record message sent
-    pub fn record_message_sent(&self) {
-        self.messages_sent.inc();
-    }
-
-    /// Record message received
-    pub fn record_message_received(&self) {
-        self.messages_received.inc();
-    }
-
-    // ========================================================================
-    // RPC Metrics
-    // ========================================================================
-
-    /// Record RPC request start (increment active count)
-    pub fn rpc_request_start(&self, method: &str) {
-        self.rpc_requests_total.with_label_values(&[method]).inc();
-        self.rpc_active_requests.inc();
-    }
-
-    /// Record RPC request completion (duration, decrement active)
-    pub fn rpc_request_complete(&self, method: &str, duration_secs: f64) {
-        self.rpc_request_duration
-            .with_label_values(&[method])
-            .observe(duration_secs);
-        self.rpc_active_requests.dec();
-    }
-
-    /// Record RPC error
-    pub fn rpc_request_error(&self, method: &str, error_code: i32) {
-        self.rpc_errors_total
-            .with_label_values(&[method, &error_code.to_string()])
-            .inc();
-    }
-
     // ========================================================================
     // Network Metrics (Extended)
     // ========================================================================
@@ -826,11 +669,22 @@ impl Metrics {
         self.peers_banned.set(count as f64);
     }
 
-    /// Update latency for a specific peer
-    pub fn update_peer_latency(&self, peer_addr: &str, latency_ms: f64) {
-        self.peer_latency_ms
-            .with_label_values(&[peer_addr])
-            .set(latency_ms);
+    /// Set the latency of every connected peer. A peer that has gone is dropped.
+    pub fn update_peer_latencies(&self, latencies: &[(String, f64)]) {
+        self.peer_latency_ms.reset();
+        for (peer, latency_ms) in latencies {
+            self.peer_latency_ms
+                .with_label_values(&[peer.as_str()])
+                .set(*latency_ms);
+        }
+    }
+
+    /// Bring the traffic counters up to the node's totals.
+    pub fn update_peer_traffic(&self, traffic: &PeerTraffic) {
+        let total = |count: &AtomicU64| count.load(Ordering::Relaxed) as f64;
+        raise_counter_to(&self.blocks_received, total(&traffic.blocks_received));
+        raise_counter_to(&self.messages_sent, total(&traffic.messages_sent));
+        raise_counter_to(&self.messages_received, total(&traffic.messages_received));
     }
 
     // ========================================================================
@@ -858,27 +712,6 @@ impl Metrics {
     /// Update current block height
     pub fn update_block_height(&self, height: u64) {
         self.block_height.set(height as f64);
-    }
-
-    /// Record block validation duration in milliseconds
-    pub fn record_block_validation_duration(&self, duration_ms: f64) {
-        self.block_validation_duration_ms.observe(duration_ms);
-    }
-
-    /// Record mining duration for a stream in milliseconds
-    pub fn record_mining_duration(&self, stream: &str, duration_ms: f64) {
-        self.mining_duration_ms
-            .with_label_values(&[stream])
-            .observe(duration_ms);
-    }
-
-    // ========================================================================
-    // Fee Metrics
-    // ========================================================================
-
-    /// Record fees collected by miners
-    pub fn record_fees_collected(&self, amount: u128) {
-        self.total_fees_collected.inc_by(amount as f64);
     }
 }
 
@@ -919,6 +752,48 @@ mod tests {
         assert_eq!(counter.get(), 25.0);
         raise_counter_to(&counter, 5.0);
         assert_eq!(counter.get(), 25.0, "a counter never goes down");
+    }
+
+    /// Every metric the Grafana dashboards query is one the node exports, under the
+    /// same name.
+    #[test]
+    fn test_dashboards_query_exported_metrics() {
+        let text = Metrics::new().unwrap().gather().unwrap();
+        assert!(!text.contains("irondag_irondag_"), "{text}");
+        let exported: std::collections::BTreeSet<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("# TYPE ")?.split(' ').next())
+            .collect();
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../grafana/dashboards");
+        let mut queried = 0;
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let dashboard = std::fs::read_to_string(&path).unwrap();
+            for (start, _) in dashboard.match_indices("irondag_") {
+                let name: String = dashboard[start..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let name = name.trim_end_matches("_bucket");
+                assert!(exported.contains(name), "{name} in {}", path.display());
+                queried += 1;
+            }
+        }
+        assert!(queried > 20, "{queried}");
+    }
+
+    /// The latency of a peer that has gone is not reported for good.
+    #[test]
+    fn test_latency_of_a_gone_peer_is_dropped() {
+        let metrics = Metrics::new().unwrap();
+        metrics.update_peer_latencies(&[("a".into(), 5.0), ("b".into(), 7.0)]);
+        metrics.update_peer_latencies(&[("b".into(), 8.0)]);
+        let text = metrics.gather().unwrap();
+        assert!(!text.contains("peer=\"a\""), "{text}");
+        assert!(
+            text.contains("irondag_peer_latency_ms{peer=\"b\"} 8"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1005,9 +880,10 @@ mod tests {
         assert_eq!(snap.reorg_depth_max, 7);
 
         let metrics = Metrics::new().unwrap();
-        metrics.update_peer_blocks(&snap, (5, 4096), (900, 12));
+        metrics.update_peer_blocks(&snap, (5, 4096));
+        metrics.update_dag_colours((900, 12));
         // A second scrape with the same totals adds nothing.
-        metrics.update_peer_blocks(&snap, (5, 4096), (900, 12));
+        metrics.update_peer_blocks(&snap, (5, 4096));
         let text = metrics.gather().unwrap();
         for line in [
             "irondag_blocks_refused_total{reason=\"pow_stream_b\"} 2",

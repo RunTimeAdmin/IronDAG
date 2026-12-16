@@ -243,12 +243,12 @@
       },
       "targets": [
         {
-          "expr": "{__name__=~\"irondag_(irondag_)?peers_connected\"}",
+          "expr": "irondag_peers_connected",
           "refId": "A",
           "legendFormat": "connected {{instance}}"
         },
         {
-          "expr": "{__name__=~\"irondag_(irondag_)?peers_banned\"}",
+          "expr": "irondag_peers_banned",
           "refId": "B",
           "legendFormat": "banned {{instance}}"
         }
@@ -257,8 +257,7 @@
         "defaults": {
           "unit": "short"
         }
-      },
-      "description": "The older metrics export with a doubled irondag_ prefix; the query matches both names."
+      }
     }
   ],
   "time": {
