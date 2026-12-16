@@ -152,7 +152,7 @@ impl Default for NodeConfig {
 /// Node
 pub struct Node {
     config: NodeConfig,
-    /// Why the stored chain could not be loaded or brought up to date. `start`
+    /// Why the stored chain could not be opened, loaded or brought up to date. `start`
     /// refuses to run with it, instead of running on an empty in-memory chain.
     storage_error: Option<String>,
     blockchain: Arc<RwLock<Blockchain>>,
@@ -178,6 +178,7 @@ impl Node {
         };
 
         // Create or open database
+        let mut storage_error: Option<String> = None;
         let database = match Database::open_with_config(&config.data_dir, storage_config) {
             Ok(db) => {
                 info!(
@@ -187,7 +188,8 @@ impl Node {
                 Some(Arc::new(db))
             }
             Err(e) => {
-                warn!("Failed to open database: {}. Using in-memory mode.", e);
+                error!("Failed to open database: {}", e);
+                storage_error = Some(e.to_string());
                 None
             }
         };
@@ -206,7 +208,6 @@ impl Node {
 
         // Create blockchain with or without storage
         let ghostdag_k = config.ghostdag_k;
-        let mut storage_error: Option<String> = None;
         let mut blockchain = if let Some(db) = database {
             let db_for_blockchain = db.clone();
             let db_for_evm = db.clone();
