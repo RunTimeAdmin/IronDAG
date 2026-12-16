@@ -3029,19 +3029,13 @@ async fn process_blocks(
 
         // Record metrics
         if let Some(ref metrics) = metrics {
-            let block_size = std::mem::size_of_val(&block)
-                + block
-                    .transactions
-                    .iter()
-                    .map(|tx| std::mem::size_of_val(tx))
-                    .sum::<usize>();
             if let Ok(m) = (*metrics).lock() {
                 let stream_name = match stream_type {
                     StreamType::StreamA => "A",
                     StreamType::StreamB => "B",
                     StreamType::StreamC => "C",
                 };
-                m.record_block_mined(stream_name, block_size, actual_reward);
+                m.record_block_mined(stream_name, block.encoded_size(), actual_reward);
             }
         }
 

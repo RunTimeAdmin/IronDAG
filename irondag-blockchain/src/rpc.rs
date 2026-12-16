@@ -5114,38 +5114,6 @@ fn block_to_json(block: Option<Block>) -> Value {
                 })
                 .sum();
 
-            // Compute block size (header + transactions estimate)
-            let block_size = 512
-                + b.transactions
-                    .iter()
-                    .map(|tx| 200 + tx.data.len())
-                    .sum::<usize>();
-
-            // Derive per-block-varying stateRoot from block hash
-            // TODO: report a real state root once one is stored per block.
-            let state_root_value = {
-                use sha3::{Digest, Keccak256};
-                let mut hasher = Keccak256::new();
-                hasher.update(&b.hash);
-                let hash = hasher.finalize();
-                format!("0x{}", hex::encode(hash))
-            };
-
-            // Derive per-block-varying receiptsRoot
-            // TODO: Compute from actual transaction receipt data once receipts are stored
-            //       per-transaction in the block.
-            let receipts_root_value = if b.transactions.is_empty() {
-                // Empty trie root (same as Ethereum's keccak256(rlp([])))
-                "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421".to_string()
-            } else {
-                use sha3::{Digest, Keccak256};
-                let mut hasher = Keccak256::new();
-                hasher.update(&b.hash);
-                hasher.update(b"receipts");
-                let hash = hasher.finalize();
-                format!("0x{}", hex::encode(hash))
-            };
-
             // The block's coinbase, which every node pays (D2)
             let miner_value = format!("0x{}", hex::encode(b.header.coinbase));
 
@@ -5160,20 +5128,22 @@ fn block_to_json(block: Option<Block>) -> Value {
                     .map(|h| format!("0x{}", hex::encode(h)))
                     .collect::<Vec<_>>(),
                 "streamType": stream_type_str,
-                "nonce": "0x0000000000000000",
+                "nonce": format!("0x{:016x}", b.header.nonce),
                 "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
                 "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
                 "transactionsRoot": transactions_root,
-                "stateRoot": state_root_value,
-                "receiptsRoot": receipts_root_value,
+                // What the header commits (H-2): the state its selected parent left
+                "stateRoot": format!("0x{}", hex::encode(b.header.state_root)),
+                // Blocks commit no receipts
+                "receiptsRoot": format!("0x{}", hex::encode(Hash::zero())),
                 "miner": miner_value,
-                "difficulty": "0x0",
-                "totalDifficulty": "0x0",
+                "difficulty": format!("0x{:x}", b.header.difficulty),
+                "totalDifficulty": format!("0x{:x}", b.header.cumulative_work),
                 // The work the header commits (Fork 1): the block and its whole past
                 "cumulativeWork": format!("0x{:x}", b.header.cumulative_work),
                 "extraData": "0x",
-                "size": format!("0x{:x}", block_size),
-                "gasLimit": "0x1fffffffffffff",
+                "size": format!("0x{:x}", b.encoded_size()),
+                "gasLimit": format!("0x{:x}", crate::blockchain::MAX_BLOCK_GAS),
                 "gasUsed": format!("0x{:x}", gas_used),
                 "timestamp": format!("0x{:x}", b.header.timestamp),
                 "transactions": b.transactions.iter().map(|tx| format!("0x{}", hex::encode(tx.hash))).collect::<Vec<_>>(),
@@ -6221,6 +6191,30 @@ mod tests {
         block.header.cumulative_work = (1u128 << 64) + 0xab;
         let json = block_to_json(Some(block));
         assert_eq!(json["cumulativeWork"], "0x100000000000000ab");
+    }
+
+    /// The reply holds the block's own header values and its real size, signatures
+    /// included, not placeholders.
+    #[test]
+    fn test_block_json_reports_the_blocks_own_values() {
+        let key = crate::pqc::PqAccount::new_dilithium3();
+        let tx = Transaction::new(key.address(), Address([2u8; 20]), 1, 1, 0)
+            .sign_pq(&key)
+            .unwrap();
+        let mut block = create_test_block(1, vec![Hash([0u8; 32])]);
+        block.header.nonce = 0xabc;
+        block.header.difficulty = 1234;
+        block.header.state_root = Hash([7u8; 32]);
+        block.transactions = vec![tx];
+        let size = bincode::serialize(&block).unwrap().len();
+        assert!(size > 5_000, "an ML-DSA-65 transfer alone is over 5 KB");
+
+        let json = block_to_json(Some(block));
+        assert_eq!(json["nonce"], "0x0000000000000abc");
+        assert_eq!(json["difficulty"], "0x4d2");
+        assert_eq!(json["stateRoot"], format!("0x{}", "07".repeat(32)));
+        assert_eq!(json["size"], format!("0x{size:x}"));
+        assert_eq!(json["gasLimit"], "0x1c9c380");
     }
 
     // =========================================================================
