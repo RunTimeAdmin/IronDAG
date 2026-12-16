@@ -364,13 +364,7 @@ impl<'a> Backend for SputnikBackend<'a> {
         // Check if account has balance, nonce, or code
         // CRITICAL: For contracts, we MUST return true if code exists
         // Otherwise SputnikVM will skip code execution
-        let (balance, nonce) = match self.block {
-            Some(block) => (block.balance(native), block.nonce(native)),
-            None => (
-                self.executor.state.get_balance(native),
-                self.executor.state.get_nonce(native),
-            ),
-        };
+        let (balance, nonce) = (self.balance_of(native), self.nonce_of(native));
         // Balance and nonce are cheap; the code lookup copies the whole bytecode,
         // so it runs only when they do not settle it. Contracts get nonce 1 when
         // created, so a deployed contract rarely needs it.
@@ -1530,6 +1524,32 @@ mod tests {
                 hex::encode(address.0)
             );
         }
+    }
+
+    /// After a restart the in-memory state is empty, and outside a block an account
+    /// that is only in the database exists all the same.
+    #[test]
+    fn test_exists_for_an_account_only_in_the_database() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("db")).unwrap());
+        let (funded, used) = (Address([1u8; 20]), Address([2u8; 20]));
+        let store = crate::storage::StateStore::new(&db);
+        store.put_balance(&funded, 5).unwrap();
+        store.put_nonce(&used, 1).unwrap();
+        let executor = EvmTransactionExecutor::with_database(db.clone());
+        let backend = SputnikBackend::new(
+            &executor,
+            SputnikVicinity {
+                block: BlockEnv::at(1, 0),
+                block_gas_limit: crate::blockchain::MAX_BLOCK_GAS,
+                chain_id: DEFAULT_CHAIN_ID,
+                origin: Address::zero(),
+                gas_price: 1,
+            },
+        );
+        assert!(backend.exists(native_to_sputnik_address(funded)));
+        assert!(backend.exists(native_to_sputnik_address(used)));
+        assert!(!backend.exists(native_to_sputnik_address(Address([4u8; 20]))));
     }
 
     /// TST-003: Test EVM state persistence across executor restart

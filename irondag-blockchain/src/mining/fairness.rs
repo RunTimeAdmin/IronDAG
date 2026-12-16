@@ -173,7 +173,9 @@ impl FairnessAnalyzer {
                 if tx2.from != tx1.from && tx2.from != tx3.from {
                     sandwich_count += 1;
                     // Estimate MEV value (simplified: sum of fees from attacker txs)
-                    total_mev_value += tx1.fee + tx3.fee;
+                    total_mev_value = total_mev_value
+                        .saturating_add(tx1.fee)
+                        .saturating_add(tx3.fee);
                 }
             }
         }
@@ -192,11 +194,11 @@ impl FairnessAnalyzer {
                     // tx2 arrived after tx1 (back-running)
                     if time2 > time1 {
                         backrun_count += 1;
-                        total_mev_value += tx2.fee;
+                        total_mev_value = total_mev_value.saturating_add(tx2.fee);
                     } else if time2 < time1 {
                         // tx2 arrived before tx1 but is ordered after (front-running)
                         frontrun_count += 1;
-                        total_mev_value += tx2.fee;
+                        total_mev_value = total_mev_value.saturating_add(tx2.fee);
                     }
                 }
             }
@@ -221,21 +223,19 @@ impl FairnessAnalyzer {
         sorted_fees.sort();
 
         let n = sorted_fees.len() as f64;
-        let sum: u128 = sorted_fees.iter().sum();
-        if sum == 0 {
+        let sum: f64 = sorted_fees.iter().map(|fee| *fee as f64).sum();
+        if sum == 0.0 {
             return 0.0;
         }
 
-        let mean = sum as f64 / n;
-        let mut gini = 0.0;
+        // With the fees sorted, the sum of all pairwise differences is one weighted sum.
+        let weighted: f64 = sorted_fees
+            .iter()
+            .enumerate()
+            .map(|(i, fee)| (2.0 * (i as f64 + 1.0) - n - 1.0) * *fee as f64)
+            .sum();
 
-        for i in 0..sorted_fees.len() {
-            for j in 0..sorted_fees.len() {
-                gini += (sorted_fees[i] as f64 - sorted_fees[j] as f64).abs();
-            }
-        }
-
-        gini / (2.0 * n * n * mean)
+        weighted / (n * sum)
     }
 
     /// Get fairness score for a specific transaction position
@@ -319,6 +319,17 @@ mod tests {
         let mut tx = Transaction::new(from, to, 1000, 100, 0);
         tx.hash = hash;
         tx
+    }
+
+    /// Equal fees give 0, one payer of four gives 3/4, and fees near the u128 limit
+    /// do not overflow.
+    #[test]
+    fn test_fee_concentration() {
+        let gini = |fees: &[u128]| FairnessAnalyzer::new().calculate_gini_coefficient(fees);
+        assert!(gini(&[7, 7, 7]).abs() < 1e-9);
+        assert!((gini(&[0, 10, 0, 0]) - 0.75).abs() < 1e-9);
+        assert!((gini(&[1, 2, 3, 4]) - 0.25).abs() < 1e-9);
+        assert!(gini(&[u128::MAX, u128::MAX]).abs() < 1e-9);
     }
 
     #[test]

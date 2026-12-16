@@ -2971,13 +2971,20 @@ mod tests {
             let tx = transfer(&ALICE, RECEIVER, 100, 0);
             let a1 = block_with_work(vec![genesis.hash], 1, 10, vec![tx.clone()]);
             let side = block_with_work(vec![genesis.hash], 1, 5, vec![]);
-            let (applied, balance) = {
+            let (applied, balance, burned, accounts) = {
                 let mut chain = test_chain(Some(dir.path()), &genesis);
                 chain.set_balance(alice, 10 * FEE).unwrap();
                 block_on(chain.add_block_unchecked(a1.clone())).unwrap();
                 block_on(chain.add_block_unchecked(side.clone())).unwrap();
-                (chain.applied_blocks().to_vec(), chain.get_balance(RECEIVER))
+                (
+                    chain.applied_blocks().to_vec(),
+                    chain.get_balance(RECEIVER),
+                    chain.get_total_fees_burned(),
+                    chain.get_all_accounts(),
+                )
             };
+            assert!(burned > 0);
+            assert!(accounts.contains_key(&alice) && accounts.contains_key(&RECEIVER));
             assert_eq!(applied, vec![genesis.hash, a1.hash]);
 
             let db = reopen(dir.path());
@@ -2985,6 +2992,9 @@ mod tests {
             chain.set_allow_classical_signatures(true);
             chain.exempt_from_state_root_checks([a1.hash, side.hash]);
             assert_eq!(chain.applied_blocks(), &applied[..]);
+            // Nothing is cached yet: the accounts come from the database.
+            assert_eq!(chain.get_all_accounts(), accounts);
+            assert_eq!(chain.get_total_fees_burned(), burned);
             assert_eq!(chain.get_balance(RECEIVER), balance);
             assert!(chain.get_transaction_by_hash(&tx.hash).is_some());
             assert!(chain.has_block_hash(&side.hash) && !chain.is_block_applied(&side.hash));
@@ -2997,6 +3007,7 @@ mod tests {
                 &[genesis.hash, side.hash, heavy.hash]
             );
             assert_eq!(chain.get_balance(RECEIVER), 0);
+            assert_eq!(chain.get_total_fees_burned(), 0);
             assert!(chain.get_transaction_by_hash(&tx.hash).is_none());
         }
 
@@ -3563,6 +3574,42 @@ mod tests {
                 chain.expected_state_root(&[a2.hash]),
                 Some(digest_after(&chain, &a2))
             );
+        }
+
+        /// Which blocks are disqualified is not stored. A restart meets every branch
+        /// with a wrong state root again, and skips them all however many there are.
+        #[test]
+        fn test_resume_skips_many_branches_with_wrong_state_roots() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let (a2, bad) = {
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                let root = digest_after(&chain, &genesis);
+                let a1 = block_with_root(vec![genesis.hash], 1, root, COINBASE);
+                add_checked(&mut chain, a1.clone()).unwrap();
+                let a2 = block_with_root(vec![a1.hash], 2, digest_after(&chain, &a1), COINBASE);
+                add_checked(&mut chain, a2.clone()).unwrap();
+                let s1 = block_with_root(vec![genesis.hash], 1, root, RECEIVER);
+                add_checked(&mut chain, s1.clone()).unwrap();
+                let mut bad = Vec::new();
+                for n in 0..crate::blockchain::MAX_WRONG_ROOT_RETRIES as u8 + 2 {
+                    let s2 = block_with_root(vec![s1.hash], 2, Hash([100 + n; 32]), RECEIVER);
+                    add_checked(&mut chain, s2.clone()).unwrap();
+                    let s3 = block_with_root(vec![s2.hash], 3, Hash::default(), RECEIVER);
+                    add_checked(&mut chain, s3).unwrap();
+                    bad.push(s2.hash);
+                }
+                assert_eq!(chain.applied.last(), Some(a2.hash));
+                (a2, bad)
+            };
+
+            let db = reopen(dir.path());
+            let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+            chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+            block_on(chain.resume()).unwrap();
+            assert!(!chain.needs_resync);
+            assert_eq!(chain.applied.last(), Some(a2.hash));
+            chain.with_dag(|dag| assert!(bad.iter().all(|hash| dag.is_disqualified(hash))));
         }
 
         /// A call that runs out of gas is the sender's own fault: failed receipt, fee

@@ -867,6 +867,7 @@ impl Blockchain {
                     applied.push(crate::types::Hash(hash));
                 }
                 let mut total_tx_count = 0u64;
+                let mut burned_total = 0u128;
                 for hash in &applied {
                     let undo = self.get_block_undo(hash).ok_or_else(|| {
                         crate::error::BlockchainError::Storage(format!(
@@ -892,7 +893,9 @@ impl Blockchain {
                         blocks_data.tx_by_hash.insert(tx_hash, (block_idx, tx_idx));
                     }
                     total_tx_count += undo.tx_hashes.len() as u64;
+                    burned_total = burned_total.saturating_add(undo.burned_fees);
                 }
+                self.total_fees_burned = Arc::new(tokio::sync::RwLock::new(burned_total));
                 if applied.is_empty() {
                     return Err(crate::error::BlockchainError::Storage(
                         "The database holds blocks but no applied-block log: it was written before D3b-3. Start from a fresh database."
@@ -1133,7 +1136,10 @@ impl Blockchain {
         // state cannot reach the best tip now. Each block undone or applied is
         // atomic, so state stopped at a consistent point; the next block repairs
         // it from the whole order.
-        match self.follow_and_skip_wrong_roots(transition).await {
+        match self
+            .follow_and_skip_wrong_roots(transition, MAX_WRONG_ROOT_RETRIES)
+            .await
+        {
             Ok(()) => self.needs_resync = false,
             Err(e) => {
                 error!(
@@ -1173,7 +1179,11 @@ impl Blockchain {
                 "Bringing state to the best tip after a restart"
             );
         }
-        self.follow_and_skip_wrong_roots(transition).await?;
+        // Which blocks are disqualified is not stored, so every bad branch above the
+        // best valid tip is met again here, and stopping part way would keep the node
+        // from starting. Each retry disqualifies a block, so this ends.
+        self.follow_and_skip_wrong_roots(transition, usize::MAX)
+            .await?;
         self.needs_resync = false;
         Ok(())
     }
@@ -1181,14 +1191,15 @@ impl Blockchain {
     /// `follow_transition`, and when a block on the way declares a wrong state root
     /// (H-2), which disqualifies it, follow the new best tip at once instead of
     /// waiting for the next block: that may be the local miner's, which waits for
-    /// state to reach the best tip. Each retry disqualifies another block; the
-    /// count is capped so a run of bad branches cannot hold the lock.
+    /// state to reach the best tip. Each retry disqualifies another block; `retries`
+    /// caps them, so that a run of bad branches cannot hold the lock of a running node.
     async fn follow_and_skip_wrong_roots(
         &mut self,
         transition: crate::consensus::order::Transition,
+        retries: usize,
     ) -> crate::error::BlockchainResult<()> {
         let mut result = self.follow_transition(transition).await;
-        for _ in 0..MAX_WRONG_ROOT_RETRIES {
+        for _ in 0..retries {
             if !matches!(
                 result,
                 Err(crate::error::BlockchainError::UnexpectedStateRoot { .. })
@@ -4181,27 +4192,27 @@ impl Blockchain {
 
         // Also check database for accounts not in cache
         if let Some(db) = &self.database {
-            use crate::storage::StateStore;
+            use crate::storage::{key_prefix, StateStore};
             let state_store = StateStore::new(db);
 
-            // Scan database for balance: prefixed keys
-            for (key, _) in db.scan_prefix("balance:") {
-                let key_str = String::from_utf8_lossy(&key);
-                if let Some(addr_hex) = key_str.strip_prefix("balance:") {
-                    if let Ok(addr_bytes) = hex::decode(addr_hex) {
-                        if addr_bytes.len() == 20 {
-                            let mut addr_arr = [0u8; 20];
-                            addr_arr.copy_from_slice(&addr_bytes);
-                            let addr = Address(addr_arr);
-                            if !result.contains_key(&addr) {
-                                let balance =
-                                    state_store.get_balance(&addr).ok().flatten().unwrap_or(0);
-                                let nonce =
-                                    state_store.get_nonce(&addr).ok().flatten().unwrap_or(0);
-                                result.insert(addr, (balance, nonce));
-                            }
-                        }
-                    }
+            // An account may have only a balance or only a nonce.
+            for tag in [key_prefix::BALANCE, key_prefix::NONCE] {
+                let prefix = make_key(tag, &[]);
+                for (key, _) in db.scan_prefix_bytes(&prefix) {
+                    let Ok(address) = key[prefix.len()..].try_into() else {
+                        continue;
+                    };
+                    let address = Address(address);
+                    result.entry(address).or_insert_with(|| {
+                        (
+                            state_store
+                                .get_balance(&address)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(0),
+                            state_store.get_nonce(&address).ok().flatten().unwrap_or(0),
+                        )
+                    });
                 }
             }
         }
