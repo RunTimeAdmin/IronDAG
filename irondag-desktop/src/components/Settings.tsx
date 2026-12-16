@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useKeystore } from "../hooks/useKeystore";
 import { ConfirmDialog } from "./common/ConfirmDialog";
+import { KeystorePanel } from "./KeystorePanel";
 
 interface SettingsProps {
   setError: (error: string | null) => void;
@@ -20,32 +21,23 @@ interface AppSettings {
 export const Settings: React.FC<SettingsProps> = ({ setError }) => {
   const [rpcUrl, setRpcUrl] = useState<string>("http://127.0.0.1:8546");
   const [loading, setLoading] = useState(false);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
-  const [password, setPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [showChangePassword, setShowChangePassword] = useState(false);
+  const [apiKey, setApiKey] = useState("");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [dataDir] = useState<string>("");
 
-  const {
-    hasKeystore,
-    isUnlocked,
-    walletAddress,
-    deleteKeystore,
-  } = useKeystore();
+  const keystore = useKeystore();
 
   // Load settings on mount
   useEffect(() => {
     invoke<AppSettings>("get_settings")
       .then((s) => {
         setSettings(s);
-        setRpcUrl(s.rpc_url);
       })
       .catch(() => {});
-    
-    // Get data directory
-    invoke<string>("get_rpc_url").catch(() => {});
+
+    // The endpoint in use, which the Dashboard can change without saving it
+    invoke<string>("get_rpc_url").then(setRpcUrl).catch(() => {});
   }, []);
 
   const updateRpcUrl = async (newUrl: string) => {
@@ -80,36 +72,14 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
     }
   };
 
-  const handleDeleteKeystore = async () => {
+  const handleSetApiKey = async () => {
     try {
-      await deleteKeystore();
-      setShowDeleteConfirm(false);
+      await invoke("set_rpc_api_key", { url: rpcUrl, apiKey });
+      setApiKey("");
       setError(null);
+      alert(apiKey.trim() ? `API key set for ${rpcUrl} until the app closes.` : "API key cleared.");
     } catch (e: any) {
-      setError(e?.toString?.() ?? "Failed to delete keystore");
-    }
-  };
-
-  const handleChangePassword = async () => {
-    if (!password || !newPassword) {
-      setError("Both current and new password are required");
-      return;
-    }
-    setLoading(true);
-    try {
-      await invoke("change_keystore_password", {
-        currentPassword: password,
-        newPassword: newPassword,
-      });
-      setPassword("");
-      setNewPassword("");
-      setShowChangePassword(false);
-      setError(null);
-      alert("Password changed successfully!");
-    } catch (e: any) {
-      setError(e?.toString?.() ?? "Failed to change password");
-    } finally {
-      setLoading(false);
+      setError(e?.toString?.() ?? "Failed to set the API key");
     }
   };
 
@@ -139,14 +109,6 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
       setLoading(false);
     }
   };
-
-  const getKeystoreStatus = () => {
-    if (!hasKeystore) return { text: "Not Created", color: "#94a3b8" };
-    if (isUnlocked) return { text: "Unlocked", color: "#10b981" };
-    return { text: "Locked", color: "#f59e0b" };
-  };
-
-  const keystoreStatus = getKeystoreStatus();
 
   return (
     <section
@@ -253,6 +215,49 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
             {loading ? "⏳ Testing..." : "Test Connection"}
           </button>
         </div>
+        <label
+          htmlFor="rpc-api-key"
+          style={{ display: "block", margin: "1rem 0 0.5rem", color: "#94a3b8", fontWeight: "500" }}
+        >
+          API Key
+        </label>
+        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+          <input
+            id="rpc-api-key"
+            type="password"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            autoComplete="off"
+            style={{
+              flex: 1,
+              minWidth: "200px",
+              padding: "0.6rem 0.8rem",
+              borderRadius: 8,
+              border: "1px solid rgba(99, 102, 241, 0.3)",
+              background: "rgba(2, 6, 23, 0.6)",
+              color: "#e5e7eb",
+              fontSize: "0.95rem",
+            }}
+          />
+          <button
+            onClick={handleSetApiKey}
+            style={{
+              padding: "0.6rem 1rem",
+              borderRadius: 8,
+              border: "none",
+              background: "linear-gradient(135deg, #6366f1, #4f46e5)",
+              color: "white",
+              cursor: "pointer",
+              fontWeight: "600",
+            }}
+          >
+            Set
+          </button>
+        </div>
+        <p style={{ color: "#94a3b8", fontSize: "0.85rem", marginTop: "0.5rem" }}>
+          For the endpoint above. The node prints its key at startup; a node started from this app
+          needs none here. The key is not saved, and changing the endpoint clears it.
+        </p>
       </div>
 
       {/* Startup Section */}
@@ -413,169 +418,7 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
           🔐 Keystore
         </h3>
 
-        {/* Keystore Status */}
-        <div
-          style={{
-            marginBottom: "1rem",
-            padding: "0.75rem",
-            borderRadius: 8,
-            background: "rgba(30, 41, 59, 0.5)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <span style={{ color: "#94a3b8" }}>Status:</span>
-          <span
-            style={{
-              color: keystoreStatus.color,
-              fontWeight: "600",
-            }}
-          >
-            {keystoreStatus.text}
-          </span>
-        </div>
-
-        {isUnlocked && walletAddress && (
-          <div
-            style={{
-              marginBottom: "1rem",
-              padding: "0.75rem",
-              borderRadius: 8,
-              background: "rgba(16, 185, 129, 0.1)",
-              border: "1px solid rgba(16, 185, 129, 0.3)",
-            }}
-          >
-            <strong style={{ color: "#94a3b8" }}>Wallet Address:</strong>
-            <div style={{ fontFamily: "monospace", color: "#e2e8f0" }}>
-              {walletAddress}
-            </div>
-          </div>
-        )}
-
-        {/* Change Password Section */}
-        {hasKeystore && !showChangePassword && (
-          <button
-            onClick={() => setShowChangePassword(true)}
-            aria-label="Change keystore password"
-            style={{
-              padding: "0.6rem 1rem",
-              borderRadius: 8,
-              border: "none",
-              background: "linear-gradient(135deg, #6366f1, #4f46e5)",
-              color: "white",
-              cursor: "pointer",
-              fontWeight: "600",
-              marginRight: "0.5rem",
-              marginBottom: "0.5rem",
-            }}
-          >
-            Change Password
-          </button>
-        )}
-
-        {showChangePassword && (
-          <div
-            style={{
-              marginBottom: "1rem",
-              padding: "1rem",
-              borderRadius: 8,
-              background: "rgba(30, 41, 59, 0.5)",
-            }}
-          >
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Current password"
-              aria-label="Current password"
-              style={{
-                width: "100%",
-                padding: "0.6rem 0.8rem",
-                borderRadius: 8,
-                border: "1px solid rgba(99, 102, 241, 0.3)",
-                background: "rgba(2, 6, 23, 0.6)",
-                color: "#e5e7eb",
-                marginBottom: "0.5rem",
-                boxSizing: "border-box",
-              }}
-            />
-            <input
-              type="password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="New password"
-              aria-label="New password"
-              style={{
-                width: "100%",
-                padding: "0.6rem 0.8rem",
-                borderRadius: 8,
-                border: "1px solid rgba(99, 102, 241, 0.3)",
-                background: "rgba(2, 6, 23, 0.6)",
-                color: "#e5e7eb",
-                marginBottom: "0.5rem",
-                boxSizing: "border-box",
-              }}
-            />
-            <div style={{ display: "flex", gap: "0.5rem" }}>
-              <button
-                onClick={handleChangePassword}
-                disabled={loading}
-                aria-label="Save new password"
-                style={{
-                  padding: "0.6rem 1rem",
-                  borderRadius: 8,
-                  border: "none",
-                  background: loading
-                    ? "rgba(99, 102, 241, 0.5)"
-                    : "linear-gradient(135deg, #6366f1, #4f46e5)",
-                  color: "white",
-                  cursor: loading ? "not-allowed" : "pointer",
-                  fontWeight: "600",
-                }}
-              >
-                {loading ? "⏳ Changing..." : "Save"}
-              </button>
-              <button
-                onClick={() => {
-                  setShowChangePassword(false);
-                  setPassword("");
-                  setNewPassword("");
-                }}
-                aria-label="Cancel password change"
-                style={{
-                  padding: "0.6rem 1rem",
-                  borderRadius: 8,
-                  border: "1px solid rgba(148, 163, 184, 0.3)",
-                  background: "transparent",
-                  color: "#94a3b8",
-                  cursor: "pointer",
-                }}
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Delete Keystore Button */}
-        {hasKeystore && (
-          <button
-            onClick={() => setShowDeleteConfirm(true)}
-            aria-label="Delete keystore"
-            style={{
-              padding: "0.6rem 1rem",
-              borderRadius: 8,
-              border: "none",
-              background: "linear-gradient(135deg, #ef4444, #dc2626)",
-              color: "white",
-              cursor: "pointer",
-              fontWeight: "600",
-            }}
-          >
-            🗑️ Delete Keystore
-          </button>
-        )}
+        <KeystorePanel keystore={keystore} />
       </div>
 
       {/* Data Section */}
@@ -665,15 +508,6 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
           A secure desktop wallet for the IronDAG blockchain network.
         </p>
       </div>
-
-      {/* Delete Keystore Confirmation Dialog */}
-      <ConfirmDialog
-        isOpen={showDeleteConfirm}
-        title="Delete Keystore"
-        message="Are you sure you want to delete your keystore? This action cannot be undone and you will lose access to your wallet unless you have a backup."
-        onConfirm={handleDeleteKeystore}
-        onCancel={() => setShowDeleteConfirm(false)}
-      />
 
       {/* Reset Settings Confirmation Dialog */}
       <ConfirmDialog

@@ -35,8 +35,6 @@
 
 ✅ **Transaction History** — View transaction history for any address with detailed information
 
-✅ **Time-Locked Transactions** — Schedule transactions to execute at a future block or timestamp
-
 ✅ **Native Desktop** — Built with Tauri (Rust + React) for Windows, macOS, and Linux
 
 ---
@@ -60,7 +58,7 @@ npm install
 **Terminal 1 — Start the IronDAG node:**
 ```bash
 cd /path/to/irondag-blockchain
-cargo run --bin node
+cargo run --bin irondagd
 ```
 
 Wait for: `RPC server listening on 127.0.0.1:8546`
@@ -87,8 +85,12 @@ The desktop window will open automatically.
 - Balance shown in both raw hex and human-readable IDAG format
 
 ### Send Tab
-- **Create New Wallet**: Generates a new ML-DSA-87 (FIPS 204, NIST category 5) key from a 32-byte seed. ML-DSA-65 keys made before still load and sign, and a backup without a scheme prefix (`0x` and 64 hex digits) is read as ML-DSA-65; new backups carry their scheme (`ml-dsa-87:0x...`). "Create Hash-Based Wallet" uses SLH-DSA-SHA2-192s (FIPS 205) instead. "Create Compact Wallet (Experimental)" uses SQIsign level III (about 435 bytes per transaction, not a NIST standard yet); its key is the 417-byte SQIsign secret key rather than a seed, so its backup is longer. Older Ed25519 keystores are not accepted by the post-quantum chain
-- **Send Transaction**: Enter recipient, value (IDAG), and fee (IDAG)
+- With no key loaded, the tab shows the same key screen as Settings:
+  - **Create a key**: ML-DSA-87 (FIPS 204, NIST category 5) from a 32-byte seed by default. SLH-DSA-SHA2-192s (FIPS 205, hash-based) and, experimentally, SQIsign level III (about 435 bytes per transaction, not a NIST standard yet; its key and backup are the 417-byte secret key rather than a seed) are the other choices
+  - **Import a backup**: a backup names its scheme (`ml-dsa-87:0x...`). One with no prefix (`0x` and 64 hex digits) is read as ML-DSA-65; those keys still load and sign. Ed25519 keystores are not accepted by the post-quantum chain
+  - **Save to keystore**: a new or imported key is only in memory until you save it under a password of at least 12 characters. Only a saved key can send
+  - **Unlock**, **Lock**, **Show backup**, **Change password** and **Delete keystore**
+- **Send Transaction**: Enter recipient, value (IDAG), fee (IDAG) and the keystore password
 - Transaction signed locally and submitted via `irondag_sendRawTransaction`
 
 ### Explorer Tab
@@ -118,9 +120,6 @@ The desktop window will open automatically.
 - **Switch Accounts**: Quickly switch between tracked accounts
 - **Account Overview**: View all accounts and their balances at a glance
 - Data persisted to `accounts.json` in app directory
-
-### Time-Locked Transactions (Send Tab)
-- **Time-Locked**: Schedule transactions to execute at a specific block number or timestamp
 
 ---
 
@@ -176,17 +175,12 @@ Output: `src-tauri/target/release/bundle/appimage/irondag-desktop_0.1.0_amd64.Ap
 
 ## Security Notes
 
-**Current Implementation (MVP):**
-- Keys stored **in memory only** (lost when app closes)
-- Address book and account data stored in JSON files (unencrypted)
-- No encryption at rest
-- No password protection
-
-**For Production:**
-- Implement encrypted keystore on disk
-- Add password/biometric unlock
-- Support hardware wallets
-- Add multi-sig options
+- **Keystore**: the key is encrypted with AES-256-GCM under a key derived from your password with Argon2id (64 MiB, 3 passes). There is no way to recover a forgotten password, so keep a backup of the key. Keystores from before this format still open; changing the password rewrites them.
+- **Contacts and accounts** are encrypted with a key kept in the keystore, and cannot be read or changed while it is locked. Before that, and after you delete the keystore, they are plain JSON.
+- **Sending** asks for the keystore password each time, and only signs for chain 11569.
+- **Node connection**: `https://`, or `http://` to this machine. The node's API key (Settings) is kept in memory only and cleared when the endpoint changes. A node started from the app gets a random key of its own, and stops when the app closes.
+- If the node does not answer a send, the wallet shows the transaction hash and says it may have been sent. Check the hash before sending again.
+- An unlocked key is in this program's memory until you lock it or close the app. Hardware wallets are not supported.
 
 ---
 

@@ -1,17 +1,16 @@
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::io::{BufRead, BufReader};
 use std::thread;
 use tauri::State;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use aes_gcm::aead::Aead;
+use aes_gcm::aead::{Aead, Payload};
 use argon2::{Algorithm, Argon2, Params, Version};
 
 mod pqkeys;
@@ -21,20 +20,39 @@ use pqkeys::{Scheme, WalletKey};
 // Key Management (in-memory keystore)
 // ----------------------------------------------------------------------------
 
+/// An AES-256 key, wiped when dropped.
+type FileKey = Zeroizing<[u8; 32]>;
+
 struct KeyStore {
     /// Post-quantum signing key (ML-DSA-65, SLH-DSA or SQIsign level III)
     secret_key: Option<WalletKey>,
-    /// Derived AES key for encrypting data files (from keystore password)
-    encryption_key: Option<[u8; 32]>,
+    /// The loaded key is the one in the keystore file
+    saved: bool,
+    /// AES key of the contacts and accounts files, from the keystore
+    encryption_key: Option<FileKey>,
 }
 
 impl KeyStore {
     fn new() -> Self {
-        Self { secret_key: None, encryption_key: None }
+        Self { secret_key: None, saved: false, encryption_key: None }
     }
 
-    fn set_key(&mut self, key: WalletKey) {
+    /// Load a created or imported key. Refused while the loaded key exists only in memory,
+    /// because this would destroy it.
+    fn set_new_key(&mut self, key: WalletKey) -> Result<(), String> {
+        if self.secret_key.is_some() && !self.saved {
+            return Err("The loaded key is not saved yet. Save it or discard it first.".to_string());
+        }
         self.secret_key = Some(key);
+        self.saved = false;
+        Ok(())
+    }
+
+    /// Load the key of the keystore file, with the data file key stored beside it.
+    fn set_saved_key(&mut self, key: WalletKey, encryption_key: FileKey) {
+        self.secret_key = Some(key);
+        self.saved = true;
+        self.encryption_key = Some(encryption_key);
     }
 
     /// A copy of the key, so callers can sign without holding the keystore lock.
@@ -42,38 +60,17 @@ impl KeyStore {
         self.secret_key.clone()
     }
 
-    fn has_key(&self) -> bool {
-        self.secret_key.is_some()
+    fn get_encryption_key(&self) -> Option<FileKey> {
+        self.encryption_key.clone()
     }
 
-    fn set_encryption_key(&mut self, key: [u8; 32]) {
-        self.encryption_key = Some(key);
-    }
-
-    fn get_encryption_key(&self) -> Option<[u8; 32]> {
-        self.encryption_key
-    }
-
-    #[allow(dead_code)]
-    // Reserved for future keystore UI integration
-    fn is_unlocked(&self) -> bool {
-        self.encryption_key.is_some()
-    }
-
-    fn clear_key(&mut self) {
-        // WalletKey wipes its secret on drop
-        self.secret_key = None;
-    }
-
-    fn clear_encryption_key(&mut self) {
-        if let Some(ref mut key) = self.encryption_key {
-            key.zeroize();
-        }
+    /// The keystore file is gone: forget its keys, but not a key that was never saved.
+    fn forget_saved(&mut self) {
         self.encryption_key = None;
-    }
-
-    fn get_address(&self) -> Option<[u8; 20]> {
-        self.secret_key.as_ref().map(|k| k.address())
+        if self.saved {
+            self.secret_key = None;
+            self.saved = false;
+        }
     }
 }
 
@@ -82,8 +79,13 @@ impl KeyStore {
 // ----------------------------------------------------------------------------
 
 /// Current keystore format. Version 1 (no `version` field) held an Ed25519 key, which the
-/// post-quantum chain no longer accepts.
-const KEYSTORE_VERSION: u32 = 2;
+/// post-quantum chain no longer accepts. Version 3 uses more Argon2id work than 2 and
+/// authenticates the version and scheme. Version 2 files still open; changing the password
+/// rewrites them as version 3.
+const KEYSTORE_VERSION: u32 = 3;
+
+/// Anyone who copies the keystore file can try passwords without a limit.
+const MIN_PASSWORD_CHARS: usize = 12;
 
 #[derive(Serialize, Deserialize)]
 struct EncryptedKeystore {
@@ -95,13 +97,21 @@ struct EncryptedKeystore {
     salt: String,      // hex-encoded 16-byte salt
     nonce: String,     // hex-encoded 12-byte nonce
     ciphertext: String, // hex-encoded encrypted key secret (32-byte seed, or SQIsign secret key)
+    /// AES key of the contacts and accounts files, encrypted like the secret (from version 3).
+    /// Those files never depend on the password, so changing it replaces this file alone.
+    /// In version 2 the key derived from the password encrypts them directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_key: Option<EncryptedFile>,
 }
 
 /// Refuse keystores this wallet cannot use, rather than reading an old Ed25519 key as a
 /// post-quantum seed (which would silently produce a different, empty account).
 fn keystore_scheme(ks: &EncryptedKeystore) -> Result<Scheme, String> {
     match (ks.version, ks.scheme) {
-        (v, Some(scheme)) if v >= KEYSTORE_VERSION => Ok(scheme),
+        (2..=KEYSTORE_VERSION, Some(scheme)) => Ok(scheme),
+        (v, _) if v > KEYSTORE_VERSION => {
+            Err("This keystore was made by a newer version of the wallet.".to_string())
+        }
         _ => Err(concat!(
             "This keystore holds a legacy Ed25519 key, which IronDAG no longer accepts. ",
             "Create a new post-quantum key; the old keystore file is kept as a backup ",
@@ -130,20 +140,73 @@ fn get_keystore_path() -> Result<PathBuf, String> {
     Ok(get_data_dir()?.join("keystore.enc"))
 }
 
-/// Derive a 32-byte AES key from password using Argon2id
-fn derive_key_from_password(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], String> {
-    let params = Params::new(19456, 2, 1, Some(32))
+/// Write a file that only this user can read. The new content replaces the old in one
+/// step, so a crash leaves one or the other.
+fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let tmp = path.with_extension("tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(data)?;
+            file.sync_all()
+        })
+        .and_then(|_| fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to write {}: {}", path.display(), e)
+        })
+}
+
+/// An unused `<name>.<unix time>.bak.<extension>` beside `path`.
+fn backup_path(path: &Path) -> PathBuf {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    let mut stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut backup = path.to_path_buf();
+    while backup.exists() {
+        backup = path.with_file_name(format!("{}.{}.bak.{}", name, stamp, extension));
+        stamp += 1;
+    }
+    backup
+}
+
+/// Derive a 32-byte AES key from password using Argon2id, with the cost the keystore
+/// version sets.
+fn derive_key_from_password(
+    password: &str,
+    salt: &[u8; 16],
+    version: u32,
+) -> Result<FileKey, String> {
+    let (memory_kib, passes) = if version >= 3 { (65536, 3) } else { (19456, 2) };
+    let params = Params::new(memory_kib, passes, 1, Some(32))
         .map_err(|e| format!("Failed to create Argon2 params: {}", e))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     
-    let mut key = [0u8; 32];
-    argon2.hash_password_into(password.as_bytes(), salt, &mut key)
+    let mut key = FileKey::default();
+    argon2.hash_password_into(password.as_bytes(), salt, key.as_mut_slice())
         .map_err(|e| format!("Key derivation failed: {}", e))?;
     Ok(key)
 }
 
-/// Encrypt data using AES-256-GCM
-fn encrypt_data(key: &[u8; 32], plaintext: &[u8]) -> Result<(Vec<u8>, [u8; 12]), String> {
+/// Encrypt data using AES-256-GCM. `aad` is authenticated, not stored.
+fn encrypt_data(
+    key: &[u8; 32],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<(Vec<u8>, [u8; 12]), String> {
     use rand::Rng;
     
     let cipher = Aes256Gcm::new_from_slice(key)
@@ -154,22 +217,27 @@ fn encrypt_data(key: &[u8; 32], plaintext: &[u8]) -> Result<(Vec<u8>, [u8; 12]),
     rng.fill(&mut nonce_bytes);
     
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let ciphertext = cipher.encrypt(nonce, plaintext)
+    let ciphertext = cipher.encrypt(nonce, Payload { msg: plaintext, aad })
         .map_err(|e| format!("Encryption failed: {}", e))?;
     
     Ok((ciphertext, nonce_bytes))
 }
 
 /// Decrypt data using AES-256-GCM
-fn decrypt_data(key: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+fn decrypt_data(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| format!("Failed to create cipher: {}", e))?;
     
     let nonce = Nonce::from_slice(nonce);
-    let plaintext = cipher.decrypt(nonce, ciphertext)
-        .map_err(|e| format!("Decryption failed: {}", e))?;
-    
-    Ok(plaintext)
+    let plaintext = cipher.decrypt(nonce, Payload { msg: ciphertext, aad })
+        .map_err(|_| "Wrong password, or the file is damaged".to_string())?;
+
+    Ok(Zeroizing::new(plaintext))
 }
 
 // ----------------------------------------------------------------------------
@@ -183,92 +251,137 @@ struct Contact {
     notes: Option<String>,
 }
 
-/// Encrypted file format for address book and accounts
+/// Something encrypted: the address book, the accounts, or the key of both
 #[derive(Serialize, Deserialize)]
 struct EncryptedFile {
     nonce: String,     // hex-encoded 12-byte nonce
-    ciphertext: String, // hex-encoded encrypted JSON
+    ciphertext: String, // hex-encoded
 }
 
+impl EncryptedFile {
+    fn seal(key: &FileKey, plaintext: &[u8], aad: &[u8]) -> Result<Self, String> {
+        let (ciphertext, nonce) = encrypt_data(key, plaintext, aad)?;
+        Ok(Self { nonce: hex::encode(nonce), ciphertext: hex::encode(ciphertext) })
+    }
+
+    fn open(&self, key: &FileKey, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        let nonce: [u8; 12] = hex::decode(&self.nonce)
+            .map_err(|e| format!("Invalid nonce: {}", e))?
+            .try_into()
+            .map_err(|_| "Nonce must be 12 bytes")?;
+        let ciphertext =
+            hex::decode(&self.ciphertext).map_err(|e| format!("Invalid ciphertext: {}", e))?;
+        decrypt_data(key, &nonce, &ciphertext, aad)
+    }
+}
+
+const LOCKED: &str = "Contacts and accounts are encrypted. Unlock the keystore first.";
+
+/// The key for contacts and accounts. `None` only when there is no keystore: while one is
+/// locked, changes are refused rather than written as plain text.
+fn data_file_key(
+    keystore: &Mutex<KeyStore>,
+    keystore_path: &Path,
+) -> Result<Option<FileKey>, String> {
+    let key = keystore.lock().map_err(|e| e.to_string())?.get_encryption_key();
+    if key.is_none() && keystore_path.exists() {
+        return Err(LOCKED.to_string());
+    }
+    Ok(key)
+}
+
+/// Read the JSON of a data file. `key` is needed if it is encrypted.
+fn parse_data_file<T: DeserializeOwned>(json: &str, key: Option<&FileKey>) -> Result<T, String> {
+    let damaged = "The contacts or accounts file is damaged";
+    let Ok(encrypted) = serde_json::from_str::<EncryptedFile>(json) else {
+        // Written while there was no keystore
+        return serde_json::from_str(json).map_err(|_| damaged.to_string());
+    };
+    let plaintext = encrypted
+        .open(key.ok_or(LOCKED)?, b"")
+        .map_err(|_| "The contacts or accounts file belongs to another keystore".to_string())?;
+    serde_json::from_slice(&plaintext).map_err(|_| damaged.to_string())
+}
+
+/// `None` if the file does not exist.
+fn read_data_file(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(json) => Ok(Some(json)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Failed to read {}: {}", path.display(), e)),
+    }
+}
+
+/// Load a data file; a missing one is empty.
+fn load_data_file<T: DeserializeOwned + Default>(
+    path: &Path,
+    key: Option<&FileKey>,
+) -> Result<T, String> {
+    match read_data_file(path)? {
+        Some(json) => parse_data_file(&json, key),
+        None => Ok(T::default()),
+    }
+}
+
+/// Write a data file, encrypted if there is a key.
+fn save_data_file<T: Serialize>(
+    path: &Path,
+    data: &T,
+    key: Option<&FileKey>,
+) -> Result<(), String> {
+    let serialize_error = |e| format!("Serialize error: {}", e);
+    let mut json = serde_json::to_string_pretty(data).map_err(serialize_error)?;
+    if let Some(key) = key {
+        let encrypted = EncryptedFile::seal(key, json.as_bytes(), b"")?;
+        json = serde_json::to_string_pretty(&encrypted).map_err(serialize_error)?;
+    }
+    write_private(path, json.as_bytes())
+}
+
+/// Encrypt the data files that are still plain text, or decrypt them all before the keystore
+/// is deleted. A file `key` does not open belongs to another keystore, so it is renamed to a
+/// backup, as `create_keystore` does with that keystore.
+fn convert_data_files(paths: [&Path; 2], key: &FileKey, encrypt: bool) -> Result<(), String> {
+    for path in paths {
+        let Some(json) = read_data_file(path)? else {
+            continue;
+        };
+        let encrypted = serde_json::from_str::<EncryptedFile>(&json).is_ok();
+        match parse_data_file::<Value>(&json, Some(key)) {
+            Ok(_) if encrypted == encrypt => {}
+            Ok(data) => save_data_file(path, &data, encrypt.then_some(key))?,
+            Err(_) => fs::rename(path, backup_path(path))
+                .map_err(|e| format!("Failed to back up {}: {}", path.display(), e))?,
+        }
+    }
+    Ok(())
+}
+
+/// Contacts by address. The file is read for every call, so a change never starts from a
+/// list that could not be read and overwrites it.
 struct AddressBook {
-    contacts: HashMap<String, Contact>, // key = address
     storage_path: PathBuf,
 }
 
 impl AddressBook {
-    fn new(storage_path: PathBuf) -> Self {
-        let mut book = Self {
-            contacts: HashMap::new(),
-            storage_path,
-        };
-        book.load(None);
-        book
+    fn add_contact(&self, contact: Contact, key: Option<&FileKey>) -> Result<(), String> {
+        let mut contacts: HashMap<String, Contact> = load_data_file(&self.storage_path, key)?;
+        contacts.insert(contact.address.clone(), contact);
+        save_data_file(&self.storage_path, &contacts, key)
     }
 
-    fn load(&mut self, encryption_key: Option<[u8; 32]>) {
-        if let Ok(data) = fs::read_to_string(&self.storage_path) {
-            // Try to parse as encrypted file first
-            if let Ok(encrypted) = serde_json::from_str::<EncryptedFile>(&data) {
-                if let Some(key) = encryption_key {
-                    // Decrypt the data
-                    if let Ok(nonce_bytes) = hex::decode(&encrypted.nonce)
-                        .and_then(|n| n.try_into().map_err(|_| hex::FromHexError::InvalidStringLength))
-                    {
-                        let nonce: [u8; 12] = nonce_bytes;
-                        if let Ok(ciphertext) = hex::decode(&encrypted.ciphertext) {
-                            if let Ok(plaintext) = decrypt_data(&key, &nonce, &ciphertext) {
-                                if let Ok(contacts) = serde_json::from_slice(&plaintext) {
-                                    self.contacts = contacts;
-                                }
-                            }
-                        }
-                    }
-                }
-                // If decryption failed, contacts remain empty
-            } else {
-                // Try to parse as plain JSON (backward compatibility)
-                if let Ok(contacts) = serde_json::from_str(&data) {
-                    self.contacts = contacts;
-                }
-            }
-        }
+    fn remove_contact(&self, address: &str, key: Option<&FileKey>) -> Result<(), String> {
+        let mut contacts: HashMap<String, Contact> = load_data_file(&self.storage_path, key)?;
+        contacts.remove(address);
+        save_data_file(&self.storage_path, &contacts, key)
     }
 
-    fn save(&self, encryption_key: Option<[u8; 32]>) -> Result<(), String> {
-        let data = serde_json::to_string_pretty(&self.contacts)
-            .map_err(|e| format!("Serialize error: {}", e))?;
-        
-        if let Some(key) = encryption_key {
-            // Encrypt the data
-            let (ciphertext, nonce) = encrypt_data(&key, data.as_bytes())?;
-            let encrypted = EncryptedFile {
-                nonce: hex::encode(nonce),
-                ciphertext: hex::encode(&ciphertext),
-            };
-            let json = serde_json::to_string_pretty(&encrypted)
-                .map_err(|e| format!("Failed to serialize encrypted file: {}", e))?;
-            fs::write(&self.storage_path, json)
-                .map_err(|e| format!("Write error: {}", e))?;
-        } else {
-            // Save as plain JSON
-            fs::write(&self.storage_path, data)
-                .map_err(|e| format!("Write error: {}", e))?;
-        }
-        Ok(())
-    }
-
-    fn add_contact(&mut self, contact: Contact, encryption_key: Option<[u8; 32]>) -> Result<(), String> {
-        self.contacts.insert(contact.address.clone(), contact);
-        self.save(encryption_key)
-    }
-
-    fn remove_contact(&mut self, address: &str, encryption_key: Option<[u8; 32]>) -> Result<(), String> {
-        self.contacts.remove(address);
-        self.save(encryption_key)
-    }
-
-    fn get_contacts(&self) -> Vec<Contact> {
-        self.contacts.values().cloned().collect()
+    /// Empty while the file cannot be read, such as before the keystore is unlocked.
+    fn get_contacts(&self, key: Option<&FileKey>) -> Vec<Contact> {
+        load_data_file::<HashMap<String, Contact>>(&self.storage_path, key)
+            .unwrap_or_default()
+            .into_values()
+            .collect()
     }
 }
 
@@ -283,89 +396,31 @@ struct Account {
     // Note: We don't store private keys, only addresses. Keys stay in KeyStore.
 }
 
+/// Read for every call, like the address book.
 struct Accounts {
-    accounts: Vec<Account>,
     storage_path: PathBuf,
 }
 
 impl Accounts {
-    fn new(storage_path: PathBuf) -> Self {
-        let mut accts = Self {
-            accounts: Vec::new(),
-            storage_path,
-        };
-        accts.load(None);
-        accts
-    }
-
-    fn load(&mut self, encryption_key: Option<[u8; 32]>) {
-        if let Ok(data) = fs::read_to_string(&self.storage_path) {
-            // Try to parse as encrypted file first
-            if let Ok(encrypted) = serde_json::from_str::<EncryptedFile>(&data) {
-                if let Some(key) = encryption_key {
-                    // Decrypt the data
-                    if let Ok(nonce_bytes) = hex::decode(&encrypted.nonce)
-                        .and_then(|n| n.try_into().map_err(|_| hex::FromHexError::InvalidStringLength))
-                    {
-                        let nonce: [u8; 12] = nonce_bytes;
-                        if let Ok(ciphertext) = hex::decode(&encrypted.ciphertext) {
-                            if let Ok(plaintext) = decrypt_data(&key, &nonce, &ciphertext) {
-                                if let Ok(accounts) = serde_json::from_slice(&plaintext) {
-                                    self.accounts = accounts;
-                                }
-                            }
-                        }
-                    }
-                }
-                // If decryption failed, accounts remain empty
-            } else {
-                // Try to parse as plain JSON (backward compatibility)
-                if let Ok(accounts) = serde_json::from_str(&data) {
-                    self.accounts = accounts;
-                }
-            }
-        }
-    }
-
-    fn save(&self, encryption_key: Option<[u8; 32]>) -> Result<(), String> {
-        let data = serde_json::to_string_pretty(&self.accounts)
-            .map_err(|e| format!("Serialize error: {}", e))?;
-        
-        if let Some(key) = encryption_key {
-            // Encrypt the data
-            let (ciphertext, nonce) = encrypt_data(&key, data.as_bytes())?;
-            let encrypted = EncryptedFile {
-                nonce: hex::encode(nonce),
-                ciphertext: hex::encode(&ciphertext),
-            };
-            let json = serde_json::to_string_pretty(&encrypted)
-                .map_err(|e| format!("Failed to serialize encrypted file: {}", e))?;
-            fs::write(&self.storage_path, json)
-                .map_err(|e| format!("Write error: {}", e))?;
-        } else {
-            // Save as plain JSON
-            fs::write(&self.storage_path, data)
-                .map_err(|e| format!("Write error: {}", e))?;
-        }
-        Ok(())
-    }
-
-    fn add_account(&mut self, account: Account, encryption_key: Option<[u8; 32]>) -> Result<(), String> {
+    fn add_account(&self, account: Account, key: Option<&FileKey>) -> Result<(), String> {
+        let mut accounts: Vec<Account> = load_data_file(&self.storage_path, key)?;
         // Check for duplicates
-        if !self.accounts.iter().any(|a| a.address == account.address) {
-            self.accounts.push(account);
-            self.save(encryption_key)?;
+        if !accounts.iter().any(|a| a.address == account.address) {
+            accounts.push(account);
+            save_data_file(&self.storage_path, &accounts, key)?;
         }
         Ok(())
     }
 
-    fn remove_account(&mut self, address: &str, encryption_key: Option<[u8; 32]>) -> Result<(), String> {
-        self.accounts.retain(|a| a.address != address);
-        self.save(encryption_key)
+    fn remove_account(&self, address: &str, key: Option<&FileKey>) -> Result<(), String> {
+        let mut accounts: Vec<Account> = load_data_file(&self.storage_path, key)?;
+        accounts.retain(|a| a.address != address);
+        save_data_file(&self.storage_path, &accounts, key)
     }
 
-    fn get_accounts(&self) -> Vec<Account> {
-        self.accounts.clone()
+    /// Empty while the file cannot be read, such as before the keystore is unlocked.
+    fn get_accounts(&self, key: Option<&FileKey>) -> Vec<Account> {
+        load_data_file(&self.storage_path, key).unwrap_or_default()
     }
 }
 
@@ -373,10 +428,62 @@ impl Accounts {
 // RPC Configuration
 // ----------------------------------------------------------------------------
 
+/// The node the wallet talks to.
 #[derive(Clone)]
-struct RpcConfig {
-    url: Arc<Mutex<String>>,
+struct RpcEndpoint {
+    url: String,
+    /// Sent as X-API-Key. Kept in memory only, and dropped when the URL changes, so a key
+    /// never goes to another node.
     api_key: Option<String>,
+}
+
+struct RpcConfig {
+    endpoint: Mutex<RpcEndpoint>,
+    /// API key for every node this app starts, made at each launch
+    node_key: String,
+}
+
+impl RpcConfig {
+    fn set_url(&self, url: String, api_key: Option<String>) -> Result<(), String> {
+        let mut endpoint = self.endpoint.lock().map_err(|e| e.to_string())?;
+        if endpoint.url != url {
+            endpoint.api_key = None;
+            endpoint.url = url;
+        }
+        if api_key.is_some() {
+            endpoint.api_key = api_key;
+        }
+        Ok(())
+    }
+}
+
+/// Accept https, or http to this machine. Over plain http to anywhere else, someone on the
+/// way could read the API key and change balances, nonces and replies.
+fn validate_rpc_url(url: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(url).map_err(|_| format!("'{}' is not a URL", url))?;
+    let host = parsed.host_str().unwrap_or("");
+    let local = host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("The node URL must not hold a user name or password".to_string());
+    }
+    match parsed.scheme() {
+        "https" => Ok(url.to_string()),
+        "http" if local => Ok(url.to_string()),
+        _ => Err(concat!(
+            "Use https:// for a node on another machine, ",
+            "or http://127.0.0.1:<port> for a local one"
+        )
+        .to_string()),
+    }
+}
+
+fn local_rpc_url(port: u16) -> String {
+    format!("http://127.0.0.1:{}", port)
 }
 
 // ----------------------------------------------------------------------------
@@ -525,59 +632,8 @@ fn reset_data_dir(data_dir: String) -> Result<(), String> {
 }
 
 // ----------------------------------------------------------------------------
-// Test Runner
+// JSON-RPC Client
 // ----------------------------------------------------------------------------
-
-#[derive(Serialize, Clone)]
-struct TestDefinition {
-    name: String,
-    label: String,
-    description: String,
-}
-
-struct TestDefinitionInternal {
-    name: String,
-    label: String,
-    description: String,
-    script_path: PathBuf,
-    working_dir: PathBuf,
-}
-
-#[derive(Serialize)]
-struct TestResult {
-    name: String,
-    exit_code: i32,
-    stdout: String,
-    stderr: String,
-    duration_ms: u128,
-}
-
-fn available_tests(repo_root: &PathBuf) -> Vec<TestDefinitionInternal> {
-    let base = repo_root.join("irondag-blockchain");
-    let tests = vec![
-        ("rpc", "RPC Test", "Basic JSON-RPC connectivity checks", base.join("test_rpc.ps1")),
-        ("tx_flow", "Transaction Flow", "End-to-end transaction flow test", base.join("test_transaction_flow.ps1")),
-        ("tx_send", "Transaction Sending", "Send transactions via RPC", base.join("test_transaction_sending.ps1")),
-        ("tx_batch", "Transaction Batch", "Run batch transaction tests", base.join("test_transactions.ps1")),
-        ("metamask", "MetaMask Connection", "Validate MetaMask connectivity", base.join("test_metamask_connection.ps1")),
-        ("contract_deploy", "Contract Deployment", "Deploy a sample contract", base.join("test_contract_deployment.ps1")),
-        ("ecdsa_signature", "ECDSA Signature", "Verify ECDSA signature flow", base.join("test_ecdsa_signature.ps1")),
-        ("crash_test", "Crash Test", "Node crash resilience test", base.join("crash_test.ps1")),
-        ("persistence", "Persistence Check", "Verify block/state persistence", base.join("check_persistence.ps1")),
-    ];
-
-    tests
-        .into_iter()
-        .filter(|(_, _, _, script)| script.exists())
-        .map(|(name, label, description, script_path)| TestDefinitionInternal {
-            name: name.to_string(),
-            label: label.to_string(),
-            description: description.to_string(),
-            script_path,
-            working_dir: base.clone(),
-        })
-        .collect()
-}
 
 #[derive(Serialize)]
 struct JsonRpcRequest<'a> {
@@ -606,22 +662,45 @@ struct JsonRpcError {
     data: Option<Value>,
 }
 
+/// Why an RPC call failed.
+struct RpcFailure {
+    message: String,
+    /// The request may have reached the node, which may have acted on it.
+    maybe_done: bool,
+}
+
 async fn call_rpc(
     cfg: &RpcConfig,
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, String> {
+    post_rpc(cfg, method, params, 3).await.map_err(|e| e.message)
+}
+
+async fn post_rpc(
+    cfg: &RpcConfig,
+    method: &str,
+    params: Option<Value>,
+    timeout_secs: u64,
+) -> Result<Value, RpcFailure> {
     use std::time::Duration;
-    
-    // Get current URL from config
-    let url = cfg.url.lock().map_err(|e| e.to_string())?.clone();
+
+    let not_sent = |message: String| RpcFailure { message, maybe_done: false };
+    let no_answer = |message: String| RpcFailure { message, maybe_done: true };
+    let RpcEndpoint { url, api_key } =
+        cfg.endpoint.lock().map_err(|e| not_sent(e.to_string()))?.clone();
     
     // Create client with timeout to prevent hanging
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
+    let mut client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| e.to_string())?;
+        // A redirect would carry the API key to another server
+        .redirect(reqwest::redirect::Policy::none());
+    if url.starts_with("http://") {
+        // A node on this machine: a system proxy would see the API key
+        client = client.no_proxy();
+    }
+    let client = client.build().map_err(|e| not_sent(e.to_string()))?;
     
     let req = JsonRpcRequest {
         jsonrpc: "2.0",
@@ -631,23 +710,24 @@ async fn call_rpc(
     };
 
     let mut http_req = client.post(&url).json(&req);
-    if let Some(ref key) = cfg.api_key {
+    if let Some(key) = api_key {
         http_req = http_req.header("X-API-Key", key);
     }
 
     let resp = http_req.send().await.map_err(|e| {
-        if e.is_timeout() {
-            "Connection timeout - node may not be running".to_string()
-        } else if e.is_connect() {
-            "Cannot connect to node - ensure it's running".to_string()
+        // Checked first: a connection that times out sent nothing
+        if e.is_connect() {
+            not_sent("Cannot connect to node - ensure it's running".to_string())
+        } else if e.is_timeout() {
+            no_answer("Connection timeout - node may not be running".to_string())
         } else {
-            e.to_string()
+            no_answer(e.to_string())
         }
     })?;
-    let body: JsonRpcResponse = resp.json().await.map_err(|e| e.to_string())?;
+    let body: JsonRpcResponse = resp.json().await.map_err(|e| no_answer(e.to_string()))?;
 
     if let Some(err) = body.error {
-        return Err(format!("RPC error {}: {}", err.code, err.message));
+        return Err(not_sent(format!("RPC error {}: {}", err.code, err.message)));
     }
 
     Ok(body.result.unwrap_or(Value::Null))
@@ -683,10 +763,34 @@ fn validate_private_key(key: &str, len: usize) -> Result<Zeroizing<Vec<u8>>, Str
         .map_err(|e| format!("Invalid private key hex: {}", e))
 }
 
-#[allow(dead_code)]
-// Reserved for future amount validation in send flow
-fn validate_amount(amount: &str) -> Result<u64, String> {
-    amount.parse::<u64>().map_err(|_| format!("Invalid amount '{}': must be a positive integer", amount))
+/// Parse an amount in IDAG, such as `1.5`, into base units (10^-18 IDAG). Exact: no
+/// floating point, and nothing but digits and one point.
+fn parse_idag(amount: &str) -> Result<u128, String> {
+    let amount = amount.trim();
+    let (whole, fraction) = amount.split_once('.').unwrap_or((amount, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || fraction.len() > 18 || !digits(whole) || !digits(fraction) {
+        return Err(format!(
+            "Invalid amount '{}': use a number like 1.5, with up to 18 decimals",
+            amount
+        ));
+    }
+    format!("{}{:0<18}", whole, fraction)
+        .parse()
+        .map_err(|_| format!("Amount '{}' is too large", amount))
+}
+
+/// A peer as the node reads it: `IP:PORT`, or `<node ID, 64 hex digits>@IP:PORT`.
+fn validate_peer(peer: &str) -> Result<(), String> {
+    let (id, addr) = match peer.split_once('@') {
+        Some((id, addr)) => (Some(id.strip_prefix("0x").unwrap_or(id)), addr),
+        None => (None, peer),
+    };
+    let id_ok = id.is_none_or(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !id_ok || addr.parse::<std::net::SocketAddr>().is_err() {
+        return Err(format!("Peer '{}' must be IP:PORT or NODE_ID@IP:PORT", peer));
+    }
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------
@@ -700,15 +804,43 @@ async fn get_node_status(state: State<'_, RpcConfig>) -> Result<Value, String> {
 
 #[tauri::command]
 fn get_rpc_url(state: State<'_, RpcConfig>) -> Result<String, String> {
-    let url = state.url.lock().map_err(|e| e.to_string())?;
-    Ok(url.clone())
+    let endpoint = state.endpoint.lock().map_err(|e| e.to_string())?;
+    Ok(endpoint.url.clone())
 }
 
 #[tauri::command]
-fn set_rpc_url(state: State<'_, RpcConfig>, new_url: String) -> Result<(), String> {
-    let mut url = state.url.lock().map_err(|e| e.to_string())?;
-    *url = new_url.clone();
-    println!("✅ RPC URL updated to: {}", new_url);
+fn set_rpc_url(
+    state: State<'_, RpcConfig>,
+    manager: State<'_, Arc<Mutex<NodeProcessManager>>>,
+    new_url: String,
+) -> Result<(), String> {
+    let url = validate_rpc_url(&new_url)?;
+    let started_here = manager
+        .lock()
+        .map_err(|e| e.to_string())?
+        .processes
+        .values()
+        .any(|node| url == local_rpc_url(node.info.rpc_port));
+    state.set_url(url, started_here.then(|| state.node_key.clone()))
+}
+
+/// Set the node URL and its API key together, so a key never goes to the node set before.
+/// An empty key clears it.
+#[tauri::command]
+fn set_rpc_api_key(
+    state: State<'_, RpcConfig>,
+    url: String,
+    api_key: String,
+) -> Result<(), String> {
+    let url = validate_rpc_url(&url)?;
+    let api_key = api_key.trim();
+    if !api_key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("An API key is letters, digits and symbols, without spaces".to_string());
+    }
+    *state.endpoint.lock().map_err(|e| e.to_string())? = RpcEndpoint {
+        url,
+        api_key: (!api_key.is_empty()).then(|| api_key.to_string()),
+    };
     Ok(())
 }
 
@@ -748,6 +880,44 @@ fn get_node_processes(manager: State<'_, Arc<Mutex<NodeProcessManager>>>) -> Res
     Ok(results)
 }
 
+/// Command line for `irondagd`, run from the repository root. Every value follows its own
+/// flag: the node ignores bare port numbers, and refuses an absolute data directory.
+fn node_args(
+    p2p_port: u16,
+    rpc_port: u16,
+    http_port: Option<u16>,
+    data_dir: Option<&str>,
+    enable_mining: bool,
+    no_test_txs: bool,
+    peers: &[String],
+) -> Result<Vec<String>, String> {
+    let mut args = vec![
+        "--port".to_string(),
+        p2p_port.to_string(),
+        "--rpc-port".to_string(),
+        rpc_port.to_string(),
+    ];
+    if let Some(port) = http_port {
+        args.extend(["--http-api-port".to_string(), port.to_string()]);
+    }
+    if let Some(dir) = data_dir {
+        let relative = resolve_data_dir(&PathBuf::new(), dir)?;
+        args.extend(["--data-dir".to_string(), relative.to_string_lossy().into_owned()]);
+    }
+    // Mining is enabled by default in the node; only add flag to disable
+    if !enable_mining {
+        args.push("--disable-mining".to_string());
+    }
+    if no_test_txs {
+        args.push("--no-test-txs".to_string());
+    }
+    for peer in peers {
+        validate_peer(peer)?;
+        args.extend(["--peer".to_string(), peer.clone()]);
+    }
+    Ok(args)
+}
+
 #[tauri::command]
 fn start_node(
     manager: State<'_, Arc<Mutex<NodeProcessManager>>>,
@@ -773,42 +943,25 @@ fn start_node(
         manager.processes.remove(&node_id);
     }
 
+    let peer_list: Vec<String> = peers
+        .unwrap_or_default()
+        .iter()
+        .map(|peer| peer.trim().to_string())
+        .filter(|peer| !peer.is_empty())
+        .collect();
     let mut command = Command::new(binary);
-    
-    // Node expects positional args: [p2p_port] [rpc_port] [http_api_port]
     command
-        .arg(p2p_port.to_string())
-        .arg(rpc_port.to_string());
-
-    // HTTP port is optional 3rd positional arg
-    if let Some(http) = http_port {
-        command.arg(http.to_string());
-    }
-
-    if let Some(ref dir) = data_dir {
-        let resolved = resolve_data_dir(&repo_root, dir)?;
-        command.arg("--data-dir").arg(resolved);
-    }
-
-    // Mining is enabled by default in the node; only add flag to disable
-    if !enable_mining {
-        command.arg("--disable-mining");
-    }
-
-    if no_test_txs.unwrap_or(false) {
-        command.arg("--no-test-txs");
-    }
-
-    let mut peer_list = Vec::new();
-    if let Some(peers) = peers {
-        for peer in peers {
-            let trimmed = peer.trim();
-            if !trimmed.is_empty() {
-                peer_list.push(trimmed.to_string());
-                command.arg(trimmed);
-            }
-        }
-    }
+        .args(node_args(
+            p2p_port,
+            rpc_port,
+            http_port,
+            data_dir.as_deref(),
+            enable_mining,
+            no_test_txs.unwrap_or(false),
+            &peer_list,
+        )?)
+        // Not an argument: other users can read a process's command line
+        .env("IRONDAG_API_KEY", &rpc_config.node_key);
 
     command
         .current_dir(&repo_root)
@@ -849,10 +1002,7 @@ fn start_node(
     );
     
     // Update RPC config to point to the started node
-    if let Ok(mut url) = rpc_config.url.lock() {
-        *url = format!("http://127.0.0.1:{}", rpc_port);
-        println!("✅ Updated desktop app RPC URL to: {}", *url);
-    }
+    rpc_config.set_url(local_rpc_url(rpc_port), Some(rpc_config.node_key.clone()))?;
 
     Ok(info)
 }
@@ -872,6 +1022,10 @@ fn stop_node(manager: State<'_, Arc<Mutex<NodeProcessManager>>>, node_id: String
 
 #[tauri::command]
 fn stop_all_nodes(manager: State<'_, Arc<Mutex<NodeProcessManager>>>) -> Result<(), String> {
+    stop_nodes(&manager)
+}
+
+fn stop_nodes(manager: &Mutex<NodeProcessManager>) -> Result<(), String> {
     let mut manager = manager.lock().map_err(|e| e.to_string())?;
     let keys: Vec<String> = manager.processes.keys().cloned().collect();
     for key in keys {
@@ -928,61 +1082,6 @@ fn clear_node_logs(
     let mut buffer = entry.log_buffer.lock().map_err(|e| e.to_string())?;
     buffer.lines.clear();
     Ok(())
-}
-
-#[tauri::command]
-fn list_tests() -> Result<Vec<TestDefinition>, String> {
-    let repo_root = find_repo_root()?;
-    let tests = available_tests(&repo_root);
-    Ok(tests
-        .into_iter()
-        .map(|t| TestDefinition {
-            name: t.name,
-            label: t.label,
-            description: t.description,
-        })
-        .collect())
-}
-
-#[tauri::command]
-async fn run_test(name: String) -> Result<TestResult, String> {
-    let repo_root = find_repo_root()?;
-    let tests = available_tests(&repo_root);
-    let test = tests
-        .into_iter()
-        .find(|t| t.name == name)
-        .ok_or_else(|| "Unknown test name".to_string())?;
-
-    let script_path = test.script_path;
-    let working_dir = test.working_dir;
-    let name_clone = test.name.clone();
-
-    let result = tokio::task::spawn_blocking(move || -> Result<TestResult, String> {
-        let start = Instant::now();
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&script_path)
-            .current_dir(&working_dir)
-            .output()
-            .map_err(|e| e.to_string())?;
-
-        Ok(TestResult {
-            name: name_clone,
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            duration_ms: start.elapsed().as_millis(),
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    Ok(result)
 }
 
 #[tauri::command]
@@ -1096,7 +1195,7 @@ fn create_new_key(
     let address = key.address();
 
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-    ks.set_key(key);
+    ks.set_new_key(key)?;
     Ok(format!("0x{}", hex::encode(address)))
 }
 
@@ -1106,23 +1205,33 @@ fn import_key(
     private_key_hex: String,
     scheme: Option<String>,
 ) -> Result<String, String> {
+    let private_key_hex = Zeroizing::new(private_key_hex);
     let (scheme, secret) = parse_key_backup(&private_key_hex, scheme.as_deref())?;
     let key = WalletKey::from_secret(scheme, &secret)?;
     let address = key.address();
 
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-    ks.set_key(key);
+    ks.set_new_key(key)?;
     Ok(format!("0x{}", hex::encode(address)))
 }
 
+#[derive(Serialize)]
+struct WalletStatus {
+    has_keystore: bool,
+    /// Address of the loaded key
+    address: Option<String>,
+    /// The loaded key is the one in the keystore file
+    saved: bool,
+}
+
 #[tauri::command]
-fn get_wallet_address(keystore: State<'_, Arc<Mutex<KeyStore>>>) -> Result<String, String> {
+fn wallet_status(keystore: State<'_, Arc<Mutex<KeyStore>>>) -> Result<WalletStatus, String> {
     let ks = keystore.lock().map_err(|e| e.to_string())?;
-    if !ks.has_key() {
-        return Err("No key loaded. Create or import a key first.".to_string());
-    }
-    let address = ks.get_address().ok_or("Failed to derive address")?;
-    Ok(format!("0x{}", hex::encode(address)))
+    Ok(WalletStatus {
+        has_keystore: get_keystore_path()?.exists(),
+        address: ks.secret_key.as_ref().map(|key| format!("0x{}", hex::encode(key.address()))),
+        saved: ks.saved,
+    })
 }
 
 /// Export the loaded key as `<scheme>:0x<secret>` (a seed, or SQIsign's secret key). Requires the keystore password, so a script
@@ -1132,6 +1241,7 @@ fn export_private_key(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     password: String,
 ) -> Result<String, String> {
+    let password = Zeroizing::new(password);
     let ks = keystore.lock().map_err(|e| e.to_string())?;
     let key = ks.secret_key.as_ref().ok_or("No key loaded")?;
     verify_key_password(&get_keystore_path()?, &password, key)?;
@@ -1142,20 +1252,6 @@ fn export_private_key(
 // Encrypted Keystore Commands
 // ----------------------------------------------------------------------------
 
-#[tauri::command]
-fn has_keystore() -> Result<bool, String> {
-    let keystore_path = get_keystore_path()?;
-    Ok(keystore_path.exists())
-}
-
-/// Read keystore.enc and decrypt it with `password`.
-/// Returns the file contents, the derived AES key and the decrypted seed.
-fn read_and_decrypt_keystore(
-    password: &str,
-) -> Result<(EncryptedKeystore, [u8; 32], Vec<u8>), String> {
-    read_and_decrypt_keystore_at(&get_keystore_path()?, password)
-}
-
 /// Check that `password` opens the keystore at `path` and that the keystore holds `key`.
 /// Signing and key export call this, so a script in the webview cannot use an unlocked
 /// wallet without the password.
@@ -1163,20 +1259,29 @@ fn verify_key_password(path: &Path, password: &str, key: &WalletKey) -> Result<(
     if !path.exists() {
         return Err("Save this key to a password-protected keystore first".to_string());
     }
-    let (_, mut derived_key, mut plaintext) = read_and_decrypt_keystore_at(path, password)?;
-    derived_key.zeroize();
-    let matches = plaintext.as_slice() == key.secret();
-    plaintext.zeroize();
-    if !matches {
+    let (_, _, plaintext) = read_and_decrypt_keystore_at(path, password)?;
+    if plaintext.as_slice() != key.secret() {
         return Err("The loaded key is not the one saved in the keystore".to_string());
     }
     Ok(())
 }
 
+/// What AES-GCM authenticates beside each `part` of a keystore, so an edited version or
+/// scheme, or swapped parts, do not open.
+fn keystore_aad(version: u32, scheme: Option<Scheme>, part: &str) -> Vec<u8> {
+    if version < 3 {
+        return Vec::new();
+    }
+    let scheme = scheme.map_or("", |s| s.name());
+    format!("irondag-keystore-v{}:{}:{}", version, scheme, part).into_bytes()
+}
+
+/// Read a keystore file and decrypt it with `password`.
+/// Returns the file contents, the AES key of the data files and the decrypted secret.
 fn read_and_decrypt_keystore_at(
     keystore_path: &Path,
     password: &str,
-) -> Result<(EncryptedKeystore, [u8; 32], Vec<u8>), String> {
+) -> Result<(EncryptedKeystore, FileKey, Zeroizing<Vec<u8>>), String> {
     let json = fs::read_to_string(keystore_path)
         .map_err(|e| format!("Failed to read keystore: {}", e))?;
     let encrypted: EncryptedKeystore = serde_json::from_str(&json)
@@ -1186,143 +1291,169 @@ fn read_and_decrypt_keystore_at(
         .map_err(|e| format!("Invalid salt: {}", e))?
         .try_into()
         .map_err(|_| "Salt must be 16 bytes")?;
-    let nonce_bytes: [u8; 12] = hex::decode(&encrypted.nonce)
-        .map_err(|e| format!("Invalid nonce: {}", e))?
-        .try_into()
-        .map_err(|_| "Nonce must be 12 bytes")?;
-    let ciphertext = hex::decode(&encrypted.ciphertext)
-        .map_err(|e| format!("Invalid ciphertext: {}", e))?;
+    let derived_key = derive_key_from_password(password, &salt_bytes, encrypted.version)?;
+    let aad = keystore_aad(encrypted.version, encrypted.scheme, "key");
+    let secret = EncryptedFile {
+        nonce: encrypted.nonce.clone(),
+        ciphertext: encrypted.ciphertext.clone(),
+    }
+    .open(&derived_key, &aad)?;
 
-    let derived_key = derive_key_from_password(password, &salt_bytes)?;
-    let plaintext = decrypt_data(&derived_key, &nonce_bytes, &ciphertext)?;
-    Ok((encrypted, derived_key, plaintext))
+    if encrypted.version < 3 {
+        return Ok((encrypted, derived_key, secret));
+    }
+    let aad = keystore_aad(encrypted.version, encrypted.scheme, "data");
+    let opened = encrypted.data_key.as_ref().ok_or("The keystore is damaged")?.open(&derived_key, &aad)?;
+    let mut data_key = FileKey::default();
+    if opened.len() != data_key.len() {
+        return Err("The keystore is damaged".to_string());
+    }
+    data_key.copy_from_slice(&opened);
+    Ok((encrypted, data_key, secret))
+}
+
+/// The keystore file holding `key` and the data file key under a new password.
+fn seal_keystore(key: &WalletKey, data_key: &FileKey, password: &str) -> Result<String, String> {
+    use rand::Rng;
+
+    if password.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(format!("Use a password of at least {} characters", MIN_PASSWORD_CHARS));
+    }
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill(&mut salt);
+    let derived_key = derive_key_from_password(password, &salt, KEYSTORE_VERSION)?;
+    let scheme = Some(key.scheme());
+    let aad = |part| keystore_aad(KEYSTORE_VERSION, scheme, part);
+    let secret = EncryptedFile::seal(&derived_key, key.secret(), &aad("key"))?;
+
+    serde_json::to_string_pretty(&EncryptedKeystore {
+        version: KEYSTORE_VERSION,
+        scheme,
+        salt: hex::encode(salt),
+        nonce: secret.nonce,
+        ciphertext: secret.ciphertext,
+        data_key: Some(EncryptedFile::seal(&derived_key, data_key.as_slice(), &aad("data"))?),
+    })
+    .map_err(|e| format!("Failed to serialize keystore: {}", e))
+}
+
+/// Write a new keystore file. One already there may hold the only copy of another key, so it
+/// is copied to a backup first; a failure at any point leaves it in place.
+fn install_keystore(path: &Path, json: &str) -> Result<(), String> {
+    if path.exists() {
+        let old = fs::read(path).map_err(|e| format!("Failed to read keystore: {}", e))?;
+        write_private(&backup_path(path), &old)?;
+    }
+    write_private(path, json.as_bytes())
+}
+
+/// Encrypt contacts and accounts still in plain text, after the keystore was opened or saved.
+/// The wallet is usable if this fails, and the next unlock tries again.
+fn protect_data_files(
+    address_book: &Mutex<AddressBook>,
+    accounts: &Mutex<Accounts>,
+    key: &FileKey,
+) -> Result<(), String> {
+    let book = address_book.lock().map_err(|e| e.to_string())?;
+    let accts = accounts.lock().map_err(|e| e.to_string())?;
+    convert_data_files([&book.storage_path, &accts.storage_path], key, true)
+        .map_err(|e| format!("The key is ready, but contacts and accounts are not encrypted: {}", e))
 }
 
 #[tauri::command]
 fn create_keystore(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    address_book: State<'_, Arc<Mutex<AddressBook>>>,
+    accounts: State<'_, Arc<Mutex<Accounts>>>,
     password: String,
 ) -> Result<String, String> {
     use rand::Rng;
 
-    // Get the current in-memory signing key
-    let key = {
-        let ks = keystore.lock().map_err(|e| e.to_string())?;
-        ks.get_key().ok_or("No key loaded. Create or import a key first.")?
-    };
-
-    // Generate random 16-byte salt
-    let mut rng = rand::thread_rng();
-    let mut salt = [0u8; 16];
-    rng.fill(&mut salt);
-
-    // Derive 32-byte AES key from password via Argon2id
-    let derived_key = derive_key_from_password(&password, &salt)?;
-
-    // Encrypt the key secret (seed, or SQIsign secret key) with AES-256-GCM (random
-    // 12-byte nonce)
-    let (ciphertext, nonce) = encrypt_data(&derived_key, key.secret())?;
-
-    let encrypted_keystore = EncryptedKeystore {
-        version: KEYSTORE_VERSION,
-        scheme: Some(key.scheme()),
-        salt: hex::encode(salt),
-        nonce: hex::encode(nonce),
-        ciphertext: hex::encode(&ciphertext),
-    };
-
-    // Never overwrite an existing keystore: it may hold the only copy of another key.
-    let keystore_path = get_keystore_path()?;
-    if keystore_path.exists() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let backup = keystore_path.with_file_name(format!("keystore.{}.bak.enc", stamp));
-        fs::rename(&keystore_path, &backup)
-            .map_err(|e| format!("Failed to back up existing keystore: {}", e))?;
-    }
-
-    let json = serde_json::to_string_pretty(&encrypted_keystore)
-        .map_err(|e| format!("Failed to serialize keystore: {}", e))?;
-    fs::write(&keystore_path, json)
-        .map_err(|e| format!("Failed to write keystore: {}", e))?;
-
-    {
-        let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-        ks.set_encryption_key(derived_key);
-    }
-
-    Ok(format!("0x{}", hex::encode(key.address())))
+    let password = Zeroizing::new(password);
+    let mut ks = keystore.lock().map_err(|e| e.to_string())?;
+    let key = ks.get_key().ok_or("No key loaded. Create or import a key first.")?;
+    let data_key = ks
+        .get_encryption_key()
+        .unwrap_or_else(|| FileKey::new(rand::rngs::OsRng.gen()));
+    install_keystore(&get_keystore_path()?, &seal_keystore(&key, &data_key, &password)?)?;
+    let address = format!("0x{}", hex::encode(key.address()));
+    ks.set_saved_key(key, data_key.clone());
+    protect_data_files(&address_book, &accounts, &data_key)?;
+    Ok(address)
 }
 
 #[tauri::command]
 fn unlock_keystore(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    address_book: State<'_, Arc<Mutex<AddressBook>>>,
+    accounts: State<'_, Arc<Mutex<Accounts>>>,
     password: String,
 ) -> Result<String, String> {
-    let (encrypted, derived_key, mut plaintext) = read_and_decrypt_keystore(&password)?;
-    let scheme = keystore_scheme(&encrypted)?;
-
-    let key = WalletKey::from_secret(scheme, &plaintext);
-    plaintext.zeroize();
-    let key = key?;
-    let address = key.address();
-
+    let password = Zeroizing::new(password);
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-    ks.set_key(key);
-    ks.set_encryption_key(derived_key);
-    Ok(format!("0x{}", hex::encode(address)))
+    if ks.secret_key.is_some() {
+        return Err("A key is already loaded. Lock or discard it first.".to_string());
+    }
+    let (encrypted, data_key, secret) =
+        read_and_decrypt_keystore_at(&get_keystore_path()?, &password)?;
+    let key = WalletKey::from_secret(keystore_scheme(&encrypted)?, &secret)?;
+    let address = format!("0x{}", hex::encode(key.address()));
+    ks.set_saved_key(key, data_key.clone());
+    protect_data_files(&address_book, &accounts, &data_key)?;
+    Ok(address)
 }
 
+/// Forget the loaded key. One that was never saved is gone for good.
 #[tauri::command]
 fn lock_keystore(keystore: State<'_, Arc<Mutex<KeyStore>>>) -> Result<(), String> {
-    let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-    ks.clear_key();
-    ks.clear_encryption_key();
+    *keystore.lock().map_err(|e| e.to_string())? = KeyStore::new();
     Ok(())
 }
 
 #[tauri::command]
+fn change_keystore_password(
+    keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    current_password: String,
+    new_password: String,
+) -> Result<(), String> {
+    let (current, new) = (Zeroizing::new(current_password), Zeroizing::new(new_password));
+    // Held so nothing else writes the file meanwhile
+    let _ks = keystore.lock().map_err(|e| e.to_string())?;
+    change_password_at(&get_keystore_path()?, &current, &new)
+}
+
+/// The data file key stays the same, so this is one file replaced in one step.
+fn change_password_at(path: &Path, current: &str, new: &str) -> Result<(), String> {
+    let (encrypted, data_key, secret) = read_and_decrypt_keystore_at(path, current)?;
+    let key = WalletKey::from_secret(keystore_scheme(&encrypted)?, &secret)?;
+    write_private(path, seal_keystore(&key, &data_key, new)?.as_bytes())
+}
+
+/// Delete the keystore file. Contacts and accounts stay, unencrypted.
+#[tauri::command]
 fn delete_keystore(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    address_book: State<'_, Arc<Mutex<AddressBook>>>,
+    accounts: State<'_, Arc<Mutex<Accounts>>>,
     password: String,
 ) -> Result<(), String> {
-    // Read keystore.enc to verify password
-    let keystore_path = get_keystore_path()?;
-    let json = fs::read_to_string(&keystore_path)
-        .map_err(|e| format!("Failed to read keystore: {}", e))?;
-    
-    let encrypted: EncryptedKeystore = serde_json::from_str(&json)
-        .map_err(|e| format!("Failed to parse keystore: {}", e))?;
-    
-    // Parse salt and nonce
-    let salt_bytes: [u8; 16] = hex::decode(&encrypted.salt)
-        .map_err(|e| format!("Invalid salt: {}", e))?
-        .try_into()
-        .map_err(|_| "Salt must be 16 bytes")?;
-    
-    let nonce_bytes: [u8; 12] = hex::decode(&encrypted.nonce)
-        .map_err(|e| format!("Invalid nonce: {}", e))?
-        .try_into()
-        .map_err(|_| "Nonce must be 12 bytes")?;
-    
-    let ciphertext = hex::decode(&encrypted.ciphertext)
-        .map_err(|e| format!("Invalid ciphertext: {}", e))?;
-    
-    // Derive key and attempt to decrypt to verify password
-    let derived_key = derive_key_from_password(&password, &salt_bytes)?;
-    let _ = decrypt_data(&derived_key, &nonce_bytes, &ciphertext)?;
-    
-    // Password verified, delete the keystore file
-    fs::remove_file(&keystore_path)
-        .map_err(|e| format!("Failed to delete keystore: {}", e))?;
-    
-    // Zero out in-memory key
+    let password = Zeroizing::new(password);
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-    ks.clear_key();
-    ks.clear_encryption_key();
-    
+    let keystore_path = get_keystore_path()?;
+    let (_, data_key, _) = read_and_decrypt_keystore_at(&keystore_path, &password)?;
+
+    let book = address_book.lock().map_err(|e| e.to_string())?;
+    let accts = accounts.lock().map_err(|e| e.to_string())?;
+    let paths = [book.storage_path.as_path(), accts.storage_path.as_path()];
+    let deleted = convert_data_files(paths, &data_key, false).and_then(|_| {
+        fs::remove_file(&keystore_path).map_err(|e| format!("Failed to delete keystore: {}", e))
+    });
+    if deleted.is_err() {
+        // The keystore stays, so its files go back under its key
+        let _ = convert_data_files(paths, &data_key, true);
+        return deleted;
+    }
+    ks.forget_saved();
     Ok(())
 }
 
@@ -1354,9 +1485,9 @@ fn add_contact(
     notes: Option<String>,
 ) -> Result<(), String> {
     validate_address(&address)?;
-    let encryption_key = keystore.lock().map_err(|e| e.to_string())?.get_encryption_key();
-    let mut book = address_book.lock().map_err(|e| e.to_string())?;
-    book.add_contact(Contact { name, address, notes }, encryption_key)
+    let encryption_key = data_file_key(&keystore, &get_keystore_path()?)?;
+    let book = address_book.lock().map_err(|e| e.to_string())?;
+    book.add_contact(Contact { name, address, notes }, encryption_key.as_ref())
 }
 
 #[tauri::command]
@@ -1365,9 +1496,9 @@ fn remove_contact(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     address: String,
 ) -> Result<(), String> {
-    let encryption_key = keystore.lock().map_err(|e| e.to_string())?.get_encryption_key();
-    let mut book = address_book.lock().map_err(|e| e.to_string())?;
-    book.remove_contact(&address, encryption_key)
+    let encryption_key = data_file_key(&keystore, &get_keystore_path()?)?;
+    let book = address_book.lock().map_err(|e| e.to_string())?;
+    book.remove_contact(&address, encryption_key.as_ref())
 }
 
 #[tauri::command]
@@ -1375,11 +1506,11 @@ fn get_contacts(
     address_book: State<'_, Arc<Mutex<AddressBook>>>,
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
 ) -> Result<Vec<Contact>, String> {
-    let encryption_key = keystore.lock().map_err(|e| e.to_string())?.get_encryption_key();
-    let mut book = address_book.lock().map_err(|e| e.to_string())?;
-    // Reload with encryption key if available
-    book.load(encryption_key);
-    Ok(book.get_contacts())
+    let Ok(encryption_key) = data_file_key(&keystore, &get_keystore_path()?) else {
+        return Ok(Vec::new());
+    };
+    let book = address_book.lock().map_err(|e| e.to_string())?;
+    Ok(book.get_contacts(encryption_key.as_ref()))
 }
 
 // ----------------------------------------------------------------------------
@@ -1394,9 +1525,9 @@ fn add_account(
     address: String,
 ) -> Result<(), String> {
     validate_address(&address)?;
-    let encryption_key = keystore.lock().map_err(|e| e.to_string())?.get_encryption_key();
-    let mut accts = accounts.lock().map_err(|e| e.to_string())?;
-    accts.add_account(Account { name, address }, encryption_key)
+    let encryption_key = data_file_key(&keystore, &get_keystore_path()?)?;
+    let accts = accounts.lock().map_err(|e| e.to_string())?;
+    accts.add_account(Account { name, address }, encryption_key.as_ref())
 }
 
 #[tauri::command]
@@ -1405,9 +1536,9 @@ fn remove_account(
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     address: String,
 ) -> Result<(), String> {
-    let encryption_key = keystore.lock().map_err(|e| e.to_string())?.get_encryption_key();
-    let mut accts = accounts.lock().map_err(|e| e.to_string())?;
-    accts.remove_account(&address, encryption_key)
+    let encryption_key = data_file_key(&keystore, &get_keystore_path()?)?;
+    let accts = accounts.lock().map_err(|e| e.to_string())?;
+    accts.remove_account(&address, encryption_key.as_ref())
 }
 
 #[tauri::command]
@@ -1415,51 +1546,30 @@ fn get_accounts(
     accounts: State<'_, Arc<Mutex<Accounts>>>,
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
 ) -> Result<Vec<Account>, String> {
-    let encryption_key = keystore.lock().map_err(|e| e.to_string())?.get_encryption_key();
-    let mut accts = accounts.lock().map_err(|e| e.to_string())?;
-    // Reload with encryption key if available
-    accts.load(encryption_key);
-    Ok(accts.get_accounts())
-}
-
-// ----------------------------------------------------------------------------
-// Quick Wins Commands
-// ----------------------------------------------------------------------------
-
-#[tauri::command]
-async fn create_time_locked_transaction(
-    rpc: State<'_, RpcConfig>,
-    from: String,
-    to: String,
-    value: String,
-    fee: String,
-    execute_at_block: Option<u64>,
-    execute_at_timestamp: Option<u64>,
-) -> Result<Value, String> {
-    let mut params_obj = serde_json::json!({
-        "from": from,
-        "to": to,
-        "value": value,
-        "fee": fee
-    });
-    if let Some(block) = execute_at_block {
-        params_obj["execute_at_block"] = serde_json::json!(block);
-    }
-    if let Some(timestamp) = execute_at_timestamp {
-        params_obj["execute_at_timestamp"] = serde_json::json!(timestamp);
-    }
-    let params = Some(params_obj);
-    call_rpc(&rpc, "irondag_createTimeLockedTransaction", params).await
-}
-
-#[tauri::command]
-async fn get_time_locked_transactions(rpc: State<'_, RpcConfig>) -> Result<Value, String> {
-    call_rpc(&rpc, "irondag_getTimeLockedTransactions", None).await
+    let Ok(encryption_key) = data_file_key(&keystore, &get_keystore_path()?) else {
+        return Ok(Vec::new());
+    };
+    let accts = accounts.lock().map_err(|e| e.to_string())?;
+    Ok(accts.get_accounts(encryption_key.as_ref()))
 }
 
 // ----------------------------------------------------------------------------
 // Transaction Signing & Sending
 // ----------------------------------------------------------------------------
+
+/// The chain this wallet signs for (`DEFAULT_CHAIN_ID` in the node's `types.rs`). A node
+/// that names another chain is refused, so it cannot obtain a signature valid elsewhere.
+const CHAIN_ID: u64 = 11569;
+
+fn check_chain_id(chain_id: u64) -> Result<u64, String> {
+    if chain_id != CHAIN_ID {
+        return Err(format!(
+            "This node is on chain {}; the wallet signs for chain {} only",
+            chain_id, CHAIN_ID
+        ));
+    }
+    Ok(chain_id)
+}
 
 /// A transfer in the node's transaction format (`irondag-blockchain/src/blockchain/block.rs`).
 /// Only post-quantum signatures are accepted, and every transaction commits to the chain ID.
@@ -1545,15 +1655,24 @@ fn parse_hex_quantity(s: &str, what: &str) -> Result<u64, String> {
         .map_err(|e| format!("Invalid {} from node: {}", what, e))
 }
 
+#[derive(Serialize)]
+struct SendResult {
+    hash: String,
+    /// False if the node did not answer: it may have the transaction, so sending again could
+    /// pay twice.
+    confirmed: bool,
+}
+
 #[tauri::command]
 async fn send_transaction(
     rpc: State<'_, RpcConfig>,
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     to_address: String,
-    value_hex: String,
-    fee_hex: String,
-    mut password: String,
-) -> Result<String, String> {
+    value: String,
+    fee: String,
+    password: String,
+) -> Result<SendResult, String> {
+    let password = Zeroizing::new(password);
     // Validate to address
     validate_address(&to_address)?;
 
@@ -1567,10 +1686,11 @@ async fn send_transaction(
     to.copy_from_slice(&to_bytes);
 
     // Parse value and fee
-    let value = u128::from_str_radix(value_hex.trim_start_matches("0x"), 16)
-        .map_err(|e| format!("Invalid value: {}", e))?;
-    let fee = u128::from_str_radix(fee_hex.trim_start_matches("0x"), 16)
-        .map_err(|e| format!("Invalid fee: {}", e))?;
+    let value = parse_idag(&value)?;
+    let fee = parse_idag(&fee)?;
+    if value == 0 {
+        return Err("The amount must be more than 0".to_string());
+    }
 
     // Copy the key out so signing (slow for SLH-DSA) does not hold the keystore lock
     let key = {
@@ -1581,9 +1701,7 @@ async fn send_transaction(
     // Every send needs the keystore password (Argon2id is slow, so off the async thread)
     let keystore_path = get_keystore_path()?;
     let key = tauri::async_runtime::spawn_blocking(move || {
-        let checked = verify_key_password(&keystore_path, &password, &key);
-        password.zeroize();
-        checked.map(|_| key)
+        verify_key_password(&keystore_path, &password, &key).map(|_| key)
     })
     .await
     .map_err(|e| format!("Password check failed: {}", e))??;
@@ -1593,10 +1711,10 @@ async fn send_transaction(
     let from_str = format!("0x{}", hex::encode(from));
     let nonce = parse_hex_quantity(&get_nonce(rpc.clone(), from_str).await?, "nonce")?;
     let chain_id_value = call_rpc(&rpc, "eth_chainId", None).await?;
-    let chain_id = parse_hex_quantity(
+    let chain_id = check_chain_id(parse_hex_quantity(
         chain_id_value.as_str().ok_or("Unexpected chain ID format")?,
         "chain ID",
-    )?;
+    )?)?;
 
     let tx = Transaction {
         from,
@@ -1616,13 +1734,11 @@ async fn send_transaction(
 
     // Send via RPC
     let params = Some(serde_json::json!([tx.to_json()?]));
-    let result = call_rpc(&rpc, "irondag_sendRawTransaction", params).await?;
-
-    // Extract tx hash from result
-    if let Some(hash_str) = result.get("hash").and_then(|h| h.as_str()) {
-        Ok(hash_str.to_string())
-    } else {
-        Err("Unexpected response from node".to_string())
+    let hash = format!("0x{}", hex::encode(tx.hash));
+    match post_rpc(&rpc, "irondag_sendRawTransaction", params, 30).await {
+        Ok(_) => Ok(SendResult { hash, confirmed: true }),
+        Err(e) if e.maybe_done => Ok(SendResult { hash, confirmed: false }),
+        Err(e) => Err(e.message),
     }
 }
 
@@ -1692,7 +1808,7 @@ fn update_setting(key: String, value: String) -> Result<AppSettings, String> {
     let mut settings = load_settings();
     
     match key.as_str() {
-        "rpc_url" => settings.rpc_url = value,
+        "rpc_url" => settings.rpc_url = validate_rpc_url(&value)?,
         "active_tab" => settings.active_tab = value,
         "window_width" => {
             settings.window_width = value.parse()
@@ -1751,70 +1867,38 @@ pub fn run() {
         fallback
     });
     
-    let address_book = Arc::new(Mutex::new(AddressBook::new(
-        app_dir.join("address_book.json")
-    )));
-    let accounts = Arc::new(Mutex::new(Accounts::new(
-        app_dir.join("accounts.json")
-    )));
+    let address_book = Arc::new(Mutex::new(AddressBook {
+        storage_path: app_dir.join("address_book.json"),
+    }));
+    let accounts = Arc::new(Mutex::new(Accounts {
+        storage_path: app_dir.join("accounts.json"),
+    }));
     
-    // Clean up any orphaned node processes from previous crashes
-    #[cfg(target_os = "windows")]
-    {
-        use std::process::Command;
-        // Check for orphaned node.exe processes
-        let output = Command::new("powershell")
-            .args([
-                "-Command",
-                "Get-Process | Where-Object {$_.ProcessName -eq 'node' -and $_.Path -like '*irondag-blockchain*'} | Select-Object -ExpandProperty Id"
-            ])
-            .output();
-        
-        if let Ok(output) = output {
-            let pids_str = String::from_utf8_lossy(&output.stdout);
-            let pids: Vec<&str> = pids_str.lines().filter(|s| !s.trim().is_empty()).collect();
-            
-            if !pids.is_empty() {
-                println!("⚠️  Found {} orphaned node process(es) from previous session", pids.len());
-                println!("🧹 Cleaning up orphaned nodes...");
-                for pid in pids {
-                    let _ = Command::new("taskkill")
-                        .args(["/F", "/PID", pid.trim()])
-                        .output();
-                }
-                println!("✅ Cleanup complete");
-            }
-        }
-    }
-    
-    // Register cleanup handler to stop all nodes on app exit
-    let cleanup_manager = node_manager.clone();
+    // Stop the nodes this app started on Ctrl+C in a terminal, and when the window closes.
+    // shortcut: a crash of the app leaves its node running, stop it by hand; use a Windows job
+    // object (and PR_SET_PDEATHSIG on Linux) if that happens in practice.
+    let ctrlc_manager = node_manager.clone();
     ctrlc::set_handler(move || {
-        println!("\n🛑 Shutting down desktop app, stopping all nodes...");
-        if let Ok(mut manager) = cleanup_manager.lock() {
-            let keys: Vec<String> = manager.processes.keys().cloned().collect();
-            for key in keys {
-                if let Some(mut entry) = manager.processes.remove(&key) {
-                    let _ = entry.child.kill();
-                    let _ = entry.child.wait();
-                    println!("✅ Stopped node: {}", key);
-                }
-            }
-        }
+        let _ = stop_nodes(&ctrlc_manager);
         std::process::exit(0);
     }).ok();
+    let exit_manager = node_manager.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(RpcConfig {
-            url: Arc::new(Mutex::new({
+            endpoint: Mutex::new(RpcEndpoint {
                 // Load RPC URL from settings if available
-                let settings = load_settings();
-                settings.rpc_url
-            })),
-            api_key: None,
+                url: validate_rpc_url(&load_settings().rpc_url)
+                    .unwrap_or_else(|_| AppSettings::default().rpc_url),
+                api_key: None,
+            }),
+            node_key: {
+                use rand::Rng;
+                hex::encode(rand::rngs::OsRng.gen::<[u8; 32]>())
+            },
         })
         .manage(keystore)
         .manage(node_manager)
@@ -1824,6 +1908,7 @@ pub fn run() {
             get_node_status,
             get_rpc_url,
             set_rpc_url,
+            set_rpc_api_key,
             get_mining_status,
             start_mining,
             stop_mining,
@@ -1835,19 +1920,17 @@ pub fn run() {
             set_node_log_streaming,
             get_node_logs,
             clear_node_logs,
-            list_tests,
-            run_test,
             get_balance,
             get_nonce,
             create_new_key,
             import_key,
-            get_wallet_address,
+            wallet_status,
             export_private_key,
             // Encrypted Keystore Commands
-            has_keystore,
             create_keystore,
             unlock_keystore,
             lock_keystore,
+            change_keystore_password,
             delete_keystore,
             send_transaction,
             get_latest_blocks,
@@ -1861,16 +1944,18 @@ pub fn run() {
             remove_account,
             get_accounts,
             get_mining_dashboard,
-            // Quick Wins
-            create_time_locked_transaction,
-            get_time_locked_transactions,
             // Settings
             get_settings,
             update_setting,
             reset_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running IronDAG Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while running IronDAG Desktop")
+        .run(move |_, event| {
+            if let tauri::RunEvent::Exit = event {
+                let _ = stop_nodes(&exit_manager);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1980,22 +2065,330 @@ mod node_compat_tests {
 }
 
 #[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn amounts_are_exact() {
+        for (text, units) in [
+            ("1", 1_000_000_000_000_000_000u128),
+            ("0.29", 290_000_000_000_000_000),
+            (" 1.5 ", 1_500_000_000_000_000_000),
+            ("0.000000000000000001", 1),
+            ("18.446744073709551615", u64::MAX as u128),
+            ("0", 0),
+        ] {
+            assert_eq!(parse_idag(text), Ok(units), "{}", text);
+        }
+        for bad in [
+            "", ".", ".5", "-1", "+1", "1.5abc", "Infinity", "NaN", "1e3", "0x10", "1,5",
+            "1.2.3", "1 000", "0.0000000000000000001", "999999999999999999999999",
+        ] {
+            assert!(parse_idag(bad).is_err(), "accepted {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn the_wallet_signs_for_one_chain() {
+        assert_eq!(CHAIN_ID, irondag::types::DEFAULT_CHAIN_ID);
+        assert!(check_chain_id(CHAIN_ID).is_ok());
+        assert!(check_chain_id(1).is_err());
+    }
+
+    #[test]
+    fn plain_http_is_for_this_machine_only() {
+        for good in [
+            "http://127.0.0.1:8546", "http://localhost:8546/", "http://[::1]:8546",
+            "https://node.example.com", "https://192.0.2.1:8546/rpc",
+        ] {
+            assert!(validate_rpc_url(good).is_ok(), "refused {}", good);
+        }
+        for bad in [
+            "", "127.0.0.1:8546", "http://192.0.2.1:8546", "http://localhost.example.com",
+            "http://127.0.0.1.example.com", "http://127.0.0.1@example.com",
+            "https://user:pw@example.com", "file:///etc/passwd", "ftp://127.0.0.1",
+            "javascript:alert(1)",
+        ] {
+            assert!(validate_rpc_url(bad).is_err(), "accepted {}", bad);
+        }
+    }
+
+    #[test]
+    fn an_api_key_is_not_sent_to_another_node() {
+        let config = RpcConfig {
+            endpoint: Mutex::new(RpcEndpoint { url: local_rpc_url(1), api_key: None }),
+            node_key: String::new(),
+        };
+        let key = || config.endpoint.lock().unwrap().api_key.clone();
+        config.set_url(local_rpc_url(1), Some("secret".to_string())).unwrap();
+        config.set_url(local_rpc_url(1), None).unwrap();
+        assert_eq!(key().as_deref(), Some("secret"));
+        config.set_url(local_rpc_url(2), None).unwrap();
+        assert_eq!(key(), None);
+    }
+
+    /// A send that got no answer must not look like one that failed: sending again would pay
+    /// twice.
+    #[test]
+    fn an_unanswered_call_is_told_apart_from_a_refused_one() {
+        use std::io::{Read, Write};
+
+        let call = |reply: Option<&'static str>| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = RpcConfig {
+                endpoint: Mutex::new(RpcEndpoint {
+                    url: local_rpc_url(listener.local_addr().unwrap().port()),
+                    api_key: None,
+                }),
+                node_key: String::new(),
+            };
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                match reply {
+                    Some(body) => {
+                        let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+                        let _ = write!(stream, "{} {}\r\n\r\n{}", head, body.len(), body);
+                    }
+                    // Longer than the client waits
+                    None => std::thread::sleep(std::time::Duration::from_secs(2)),
+                }
+            });
+            let result = tauri::async_runtime::block_on(post_rpc(&config, "m", None, 1));
+            server.join().unwrap();
+            result
+        };
+        assert!(call(Some(r#"{"jsonrpc":"2.0","id":1,"result":1}"#)).is_ok());
+        let refused = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no"}}"#;
+        assert!(!call(Some(refused)).err().unwrap().maybe_done);
+        assert!(call(Some("<html>")).err().unwrap().maybe_done);
+        assert!(call(None).err().unwrap().maybe_done);
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let config = RpcConfig {
+            endpoint: Mutex::new(RpcEndpoint { url: local_rpc_url(closed.port()), api_key: None }),
+            node_key: String::new(),
+        };
+        let result = tauri::async_runtime::block_on(post_rpc(&config, "m", None, 5));
+        assert!(!result.err().unwrap().maybe_done);
+    }
+
+    #[test]
+    fn a_peer_cannot_add_a_flag_to_the_node() {
+        let pinned = format!("{}@127.0.0.1:8080", "ab".repeat(32));
+        for good in ["127.0.0.1:8080", "[::1]:8080", &pinned] {
+            assert!(validate_peer(good).is_ok(), "refused {}", good);
+            assert!(irondag::network::parse_peer(good).is_ok(), "the node refuses {}", good);
+        }
+        for bad in [
+            "--rpc-no-auth", "--rpc-bind=0.0.0.0", "-h", "8080", "example.com:8080",
+            "127.0.0.1", "ab@127.0.0.1:8080", "--config@127.0.0.1:8080",
+        ] {
+            assert!(validate_peer(bad).is_err(), "accepted {}", bad);
+        }
+    }
+
+    #[test]
+    fn every_node_setting_follows_its_flag() {
+        let peers = ["127.0.0.1:8082".to_string()];
+        let args =
+            node_args(8080, 9090, Some(8081), Some("data-node1"), false, true, &peers).unwrap();
+        let dir = PathBuf::from("irondag-blockchain").join("data-node1");
+        assert_eq!(
+            args,
+            [
+                "--port", "8080", "--rpc-port", "9090", "--http-api-port", "8081", "--data-dir",
+                dir.to_str().unwrap(), "--disable-mining", "--no-test-txs", "--peer",
+                "127.0.0.1:8082",
+            ]
+        );
+        assert!(node_args(1, 2, None, Some("../x"), true, false, &[]).is_err());
+        assert!(node_args(1, 2, None, None, true, false, &["--rpc-no-auth".to_string()]).is_err());
+    }
+}
+
+#[cfg(test)]
 mod keystore_password_tests {
     use super::*;
 
     /// Write a keystore holding `key` under `password`, as create_keystore does.
     fn write_keystore(path: &Path, key: &WalletKey, password: &str) {
+        install_keystore(path, &seal_keystore(key, &FileKey::new([9; 32]), password).unwrap()).unwrap();
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("irondag-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_short_password_is_refused() {
+        let key = WalletKey::from_secret(Scheme::MlDsa87, &[1u8; 32]).unwrap();
+        let seal = |password| seal_keystore(&key, &FileKey::default(), password);
+        assert!(seal("").is_err());
+        assert!(seal("elevenchars").is_err());
+        assert!(seal("twelve chars").is_ok());
+    }
+
+    /// Version 2 files, written before version 3, still open.
+    #[test]
+    fn a_version_2_keystore_still_opens() {
+        let dir = test_dir("ks-v2");
+        let path = dir.join("keystore.enc");
+        let key = WalletKey::from_secret(Scheme::MlDsa87, &[3u8; 32]).unwrap();
         let salt = [7u8; 16];
-        let derived_key = derive_key_from_password(password, &salt).unwrap();
-        let (ciphertext, nonce) = encrypt_data(&derived_key, key.secret()).unwrap();
-        let encrypted = EncryptedKeystore {
-            version: KEYSTORE_VERSION,
+        let derived_key = derive_key_from_password("pw", &salt, 2).unwrap();
+        let (ciphertext, nonce) = encrypt_data(&derived_key, key.secret(), b"").unwrap();
+        let v2 = EncryptedKeystore {
+            version: 2,
             scheme: Some(key.scheme()),
             salt: hex::encode(salt),
             nonce: hex::encode(nonce),
             ciphertext: hex::encode(ciphertext),
+            data_key: None,
         };
-        fs::write(path, serde_json::to_string(&encrypted).unwrap()).unwrap();
+        fs::write(&path, serde_json::to_string(&v2).unwrap()).unwrap();
+        let contacts = dir.join("address_book.json");
+        save_data_file(&contacts, &serde_json::json!({"a": 1}), Some(&derived_key)).unwrap();
+
+        let (encrypted, _, secret) = read_and_decrypt_keystore_at(&path, "pw").unwrap();
+        assert_eq!(keystore_scheme(&encrypted).unwrap(), Scheme::MlDsa87);
+        assert_eq!(secret.as_slice(), key.secret());
+
+        // A password change writes format 3, and its contacts still open
+        change_password_at(&path, "pw", "correct horse").unwrap();
+        assert!(read_and_decrypt_keystore_at(&path, "pw").is_err());
+        let (encrypted, data_key, secret) =
+            read_and_decrypt_keystore_at(&path, "correct horse").unwrap();
+        assert_eq!(encrypted.version, 3);
+        assert_eq!(secret.as_slice(), key.secret());
+        let opened: Value = load_data_file(&contacts, Some(&data_key)).unwrap();
+        assert_eq!(opened["a"], 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_password_change_keeps_the_key_of_the_data_files() {
+        let dir = test_dir("ks-change");
+        let path = dir.join("keystore.enc");
+        let key = WalletKey::from_secret(Scheme::MlDsa87, &[3u8; 32]).unwrap();
+        write_keystore(&path, &key, "correct horse");
+        assert!(change_password_at(&path, "wrong password", "battery staple").is_err());
+        assert!(change_password_at(&path, "correct horse", "short").is_err());
+        assert!(read_and_decrypt_keystore_at(&path, "correct horse").is_ok());
+        change_password_at(&path, "correct horse", "battery staple").unwrap();
+        assert!(read_and_decrypt_keystore_at(&path, "correct horse").is_err());
+        let (_, data_key, _) = read_and_decrypt_keystore_at(&path, "battery staple").unwrap();
+        assert_eq!(*data_key, [9; 32]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_keystore_leaves_a_backup_of_the_old_one() {
+        let dir = test_dir("ks-backup");
+        let path = dir.join("keystore.enc");
+        let key = |n| WalletKey::from_secret(Scheme::MlDsa87, &[n; 32]).unwrap();
+        write_keystore(&path, &key(1), "correct horse");
+        write_keystore(&path, &key(2), "battery staple");
+        let backup = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains(".bak."))
+            .unwrap();
+        verify_key_password(&backup, "correct horse", &key(1)).unwrap();
+        verify_key_password(&path, "battery staple", &key(2)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same seed is another account under another scheme, so editing the scheme in the
+    /// file must not work.
+    #[test]
+    fn a_keystore_with_an_edited_scheme_or_version_does_not_open() {
+        let dir = test_dir("ks-aad");
+        let path = dir.join("keystore.enc");
+        let key = WalletKey::from_secret(Scheme::MlDsa87, &[3u8; 32]).unwrap();
+        let json = seal_keystore(&key, &FileKey::default(), "correct horse").unwrap();
+        for (from, to) in [("ml-dsa-87", "ml-dsa-65"), ("\"version\": 3", "\"version\": 2")] {
+            assert!(json.contains(from), "{}", json);
+            fs::write(&path, json.replace(from, to)).unwrap();
+            assert!(read_and_decrypt_keystore_at(&path, "correct horse").is_err(), "{}", to);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unsaved_key_is_not_replaced_or_forgotten() {
+        let key = |n| WalletKey::from_secret(Scheme::MlDsa87, &[n; 32]).unwrap();
+        let mut ks = KeyStore::new();
+        ks.set_new_key(key(1)).unwrap();
+        assert!(ks.set_new_key(key(2)).is_err());
+        ks.forget_saved();
+        assert_eq!(ks.get_key().unwrap().address(), key(1).address());
+
+        ks.set_saved_key(key(1), FileKey::default());
+        ks.set_new_key(key(2)).unwrap();
+        assert!(!ks.saved);
+        ks.set_saved_key(key(2), FileKey::default());
+        ks.forget_saved();
+        assert!(ks.get_key().is_none() && ks.get_encryption_key().is_none());
+    }
+
+    #[test]
+    fn contacts_follow_the_keystore_and_are_never_overwritten_while_locked() {
+        let dir = test_dir("contacts");
+        let book = AddressBook { storage_path: dir.join("address_book.json") };
+        let accounts = dir.join("accounts.json");
+        let paths = [book.storage_path.as_path(), accounts.as_path()];
+        let contact = |address: &str| Contact {
+            name: "Alice".to_string(),
+            address: address.to_string(),
+            notes: None,
+        };
+        let (first, second) = (FileKey::new([1; 32]), FileKey::new([2; 32]));
+
+        // Added before there is a keystore, then encrypted with it
+        book.add_contact(contact("0x1"), None).unwrap();
+        convert_data_files(paths, &first, true).unwrap();
+        assert!(!fs::read_to_string(&book.storage_path).unwrap().contains("Alice"));
+        assert_eq!(book.get_contacts(Some(&first)).len(), 1);
+
+        // Locked, or under another key: nothing to see, and no change is taken
+        for key in [None, Some(&second)] {
+            assert!(book.get_contacts(key).is_empty());
+            assert!(book.add_contact(contact("0x2"), key).is_err());
+            assert!(book.remove_contact("0x1", key).is_err());
+        }
+        assert_eq!(book.get_contacts(Some(&first)).len(), 1);
+
+        // Back to plain text when the keystore is deleted
+        convert_data_files(paths, &first, false).unwrap();
+        assert_eq!(book.get_contacts(None).len(), 1);
+
+        // A file of another keystore is kept, not overwritten
+        convert_data_files(paths, &first, true).unwrap();
+        convert_data_files(paths, &second, true).unwrap();
+        assert!(!book.storage_path.exists());
+        let kept = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert!(kept.to_string_lossy().contains(".bak."), "{}", kept.display());
+        let kept = AddressBook { storage_path: kept };
+        assert_eq!(kept.get_contacts(Some(&first)).len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With no contacts file yet, a contact added while locked would be plain text.
+    #[test]
+    fn a_locked_keystore_gives_no_key_rather_than_plain_text() {
+        let dir = test_dir("locked");
+        let path = dir.join("keystore.enc");
+        let keystore = Mutex::new(KeyStore::new());
+        assert!(data_file_key(&keystore, &path).unwrap().is_none());
+        fs::write(&path, "{}").unwrap();
+        assert!(data_file_key(&keystore, &path).is_err());
+        keystore.lock().unwrap().encryption_key = Some(FileKey::new([1; 32]));
+        assert_eq!(*data_file_key(&keystore, &path).unwrap().unwrap(), [1; 32]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2029,14 +2422,15 @@ mod keystore_password_tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keystore.enc");
         let key = WalletKey::generate(Scheme::SqiSign3);
-        write_keystore(&path, &key, "pw");
+        write_keystore(&path, &key, "correct horse");
 
-        let (encrypted, _, plaintext) = read_and_decrypt_keystore_at(&path, "pw").unwrap();
+        let (encrypted, _, plaintext) =
+            read_and_decrypt_keystore_at(&path, "correct horse").unwrap();
         let scheme = keystore_scheme(&encrypted).unwrap();
         assert_eq!(scheme, Scheme::SqiSign3);
         let loaded = WalletKey::from_secret(scheme, &plaintext).unwrap();
         assert_eq!(loaded.address(), key.address());
-        assert!(verify_key_password(&path, "pw", &key).is_ok());
+        assert!(verify_key_password(&path, "correct horse", &key).is_ok());
 
         fs::remove_dir_all(&dir).unwrap();
     }

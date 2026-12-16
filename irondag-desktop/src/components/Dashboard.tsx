@@ -179,12 +179,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   };
 
-  const updateRpcUrl = async (newUrl: string) => {
-    setRpcUrl(newUrl);
+  const applyRpcUrl = async () => {
     try {
-      await invoke("set_rpc_url", { newUrl });
-    } catch (e) {
-      console.error("Failed to set RPC URL:", e);
+      await invoke("set_rpc_url", { newUrl: rpcUrl });
+      setError(null);
+      onRefresh();
+    } catch (e: any) {
+      setError(e?.toString?.() ?? "Failed to set RPC URL");
     }
   };
 
@@ -216,7 +217,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <input
                 type="text"
                 value={rpcUrl}
-                onChange={(e) => updateRpcUrl(e.target.value)}
+                onChange={(e) => setRpcUrl(e.target.value)}
+                onBlur={applyRpcUrl}
+                onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
                 aria-label="RPC endpoint URL"
                 style={{
                   flex: 1,

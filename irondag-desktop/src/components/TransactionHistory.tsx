@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useKeystore } from "../hooks/useKeystore";
+import { formatIdag } from "../format";
 import type { Transaction } from "../types";
 
 interface TransactionHistoryProps {
@@ -28,7 +29,7 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
         const rows = txHistory.map(tx => {
           const timestamp = parseInt(tx.timestamp, 16);
           const date = new Date(timestamp * 1000).toISOString();
-          const valueIDAG = (Number(BigInt(tx.value)) / 1e18).toFixed(6);
+          const valueIDAG = formatIdag(BigInt(tx.value));
           return `${tx.hash},${tx.from},${tx.to},${valueIDAG},${parseInt(tx.block_number, 16)},${date},${tx.direction || ''}`;
         }).join('\n');
         content = headers + rows;
@@ -39,7 +40,7 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
           const timestamp = parseInt(tx.timestamp, 16);
           return {
             ...tx,
-            value_idag: (Number(BigInt(tx.value)) / 1e18).toFixed(6),
+            value_idag: formatIdag(BigInt(tx.value)),
             block_number_dec: parseInt(tx.block_number, 16),
             timestamp_iso: new Date(timestamp * 1000).toISOString(),
           };
@@ -240,7 +241,7 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
                 const timestamp = parseInt(tx.timestamp, 16);
                 const date = new Date(timestamp * 1000);
                 const value = BigInt(tx.value);
-                const valueIDAG = (Number(value) / 1e18).toFixed(6);
+                const valueIDAG = formatIdag(value);
 
                 return (
                   <div
