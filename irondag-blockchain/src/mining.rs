@@ -20,6 +20,7 @@ use crate::blockchain::{
 use crate::consensus::GhostDAG;
 use crate::pow;
 use crate::types::{Address, Hash, StreamType};
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -236,6 +237,13 @@ const MAX_FUTURE_TXS_PER_SENDER: usize = 16;
 /// Future transactions older than this are evicted
 const FUTURE_TX_TTL_SECS: u64 = 300;
 
+/// Most memory the future-nonce transactions of all senders may take together, about
+/// 17,000 plain ML-DSA-87 transfers. The per-sender limit does not bound it: keys are
+/// free, and one transaction can carry `MAX_TX_DATA_SIZE` bytes.
+// shortcut: a full queue refuses new ones, whatever they pay; let a better-paying one
+// replace a cheaper one once admission checks that the sender can pay.
+const MAX_FUTURE_TX_BYTES: usize = 128 * 1024 * 1024;
+
 /// ARC-008: Shared helper to trim block transactions to fit within MAX_BLOCK_SIZE
 ///
 /// This function efficiently calculates the maximum number of transactions that can fit
@@ -371,6 +379,74 @@ impl PooledTransaction {
     /// Check if this transaction has expired (ERR-005)
     fn is_expired(&self, now: Instant) -> bool {
         now.duration_since(self.submitted_at).as_secs() > TX_TTL_SECS
+    }
+}
+
+/// Future-nonce transactions waiting for an earlier one of their sender (QUA-009), by
+/// sender and nonce, with a running total of the memory they take.
+#[derive(Default)]
+struct FutureTxs {
+    queues: HashMap<Address, BTreeMap<u64, PooledTransaction>>,
+    bytes: usize,
+}
+
+impl FutureTxs {
+    /// About what one queued transaction takes in memory.
+    fn tx_bytes(tx: &Transaction) -> usize {
+        let signature = tx
+            .pq_signature
+            .as_ref()
+            .map_or(0, |sig| sig.signature.len() + sig.public_key.len());
+        std::mem::size_of::<PooledTransaction>() + tx.data.len() + signature
+    }
+
+    /// Whether `tx` fits under `MAX_FUTURE_TX_BYTES`.
+    fn has_room_for(&self, tx: &Transaction) -> bool {
+        self.bytes + Self::tx_bytes(tx) <= MAX_FUTURE_TX_BYTES
+    }
+
+    /// The transactions queued for one sender.
+    fn queue(&self, sender: &Address) -> Option<&BTreeMap<u64, PooledTransaction>> {
+        self.queues.get(sender)
+    }
+
+    /// Queue a transaction. One already queued for that sender and nonce stays.
+    fn insert(&mut self, pooled_tx: PooledTransaction) {
+        let bytes = Self::tx_bytes(&pooled_tx.tx);
+        let queue = self.queues.entry(pooled_tx.tx.from).or_default();
+        if let Entry::Vacant(slot) = queue.entry(pooled_tx.tx.nonce) {
+            slot.insert(pooled_tx);
+            self.bytes += bytes;
+        }
+    }
+
+    fn remove(&mut self, sender: &Address, nonce: u64) -> Option<PooledTransaction> {
+        let queue = self.queues.get_mut(sender)?;
+        let removed = queue.remove(&nonce)?;
+        if queue.is_empty() {
+            self.queues.remove(sender);
+        }
+        self.bytes -= Self::tx_bytes(&removed.tx);
+        Some(removed)
+    }
+
+    /// Drop the transactions queued for `FUTURE_TX_TTL_SECS` or longer; returns their
+    /// hashes.
+    fn remove_stale(&mut self, now: Instant) -> Vec<Hash> {
+        let mut stale = Vec::new();
+        let bytes = &mut self.bytes;
+        self.queues.retain(|_, queue| {
+            queue.retain(|_, p| {
+                let keep = now.duration_since(p.submitted_at).as_secs() < FUTURE_TX_TTL_SECS;
+                if !keep {
+                    stale.push(p.tx.hash);
+                    *bytes -= Self::tx_bytes(&p.tx);
+                }
+                keep
+            });
+            !queue.is_empty()
+        });
+        stale
     }
 }
 
@@ -660,8 +736,7 @@ pub struct MiningManager {
     /// QUA-003: Set of transaction hashes currently in any pool. Prevents duplicate insertion.
     pool_tx_hashes: Arc<RwLock<HashSet<Hash>>>,
     /// QUA-009: Future-nonce transactions waiting to become executable.
-    /// Key: sender address, Value: BTreeMap of nonce -> transaction (sorted by nonce)
-    future_txs: Arc<RwLock<HashMap<Address, BTreeMap<u64, PooledTransaction>>>>,
+    future_txs: Arc<RwLock<FutureTxs>>,
     /// ML-DSA-87 key for block header signing (the only scheme headers accept).
     /// Blocks mined by this node carry its signature.
     dilithium_keypair: Option<crate::pqc::PqAccount>,
@@ -711,10 +786,7 @@ impl MiningManager {
         let pool_tx_hashes = Arc::new(RwLock::new(HashSet::<Hash>::new()));
 
         // QUA-009: Initialize future-nonce transaction queue
-        let future_txs = Arc::new(RwLock::new(HashMap::<
-            Address,
-            BTreeMap<u64, PooledTransaction>,
-        >::new()));
+        let future_txs = Arc::new(RwLock::new(FutureTxs::default()));
 
         let parent_coordinator = Arc::new(ParentHashCoordinator::new());
         let parent_coordinator_processor = parent_coordinator.clone();
@@ -1208,7 +1280,14 @@ impl MiningManager {
     // shortcut: one chain read per queued sender on every template; batch the reads
     // if the future queue regularly holds thousands of senders.
     async fn promote_ready_future_txs(&self) {
-        let senders: Vec<Address> = self.future_txs.read().await.keys().copied().collect();
+        let senders: Vec<Address> = self
+            .future_txs
+            .read()
+            .await
+            .queues
+            .keys()
+            .copied()
+            .collect();
         for sender in senders {
             self.promote_future_txs(sender).await;
         }
@@ -1287,54 +1366,37 @@ impl MiningManager {
     /// Called after a transaction is added to pool or after block commit
     async fn promote_future_txs(&self, sender: Address) {
         let mut futures = self.future_txs.write().await;
-        if let Some(sender_queue) = futures.get_mut(&sender) {
-            let mut next_nonce = self.get_sender_nonce(sender).await;
-            let mut promoted = 0;
+        if futures.queue(&sender).is_none() {
+            return;
+        }
+        let mut next_nonce = self.get_sender_nonce(sender).await;
+        let mut promoted = 0;
 
-            while let Some(pooled_tx) = sender_queue.get(&next_nonce) {
-                // With the pool full it waits in the queue; the next template tries
-                // again (`promote_ready_future_txs`).
-                if !self.add_to_pool_inner(pooled_tx.clone()).await {
-                    break;
-                }
-                sender_queue.remove(&next_nonce);
-                promoted += 1;
-                next_nonce += 1;
+        while let Some(pooled_tx) = futures.queue(&sender).and_then(|q| q.get(&next_nonce)) {
+            // With the pool full it waits in the queue; the next template tries
+            // again (`promote_ready_future_txs`).
+            if !self.add_to_pool_inner(pooled_tx.clone()).await {
+                break;
             }
+            futures.remove(&sender, next_nonce);
+            promoted += 1;
+            next_nonce += 1;
+        }
 
-            if promoted > 0 {
-                debug!(
-                    "Promoted {} future-nonce tx(s) for sender {} (starting at nonce {})",
-                    promoted,
-                    hex::encode(&sender.0[..8]),
-                    next_nonce - promoted as u64
-                );
-            }
-
-            if sender_queue.is_empty() {
-                futures.remove(&sender);
-            }
+        if promoted > 0 {
+            debug!(
+                "Promoted {} future-nonce tx(s) for sender {} (starting at nonce {})",
+                promoted,
+                hex::encode(&sender.0[..8]),
+                next_nonce - promoted as u64
+            );
         }
     }
 
     /// QUA-009: Clean up stale future-nonce transactions (older than TTL)
     pub async fn cleanup_stale_future_txs(&self) {
-        let now = tokio::time::Instant::now();
         let mut futures = self.future_txs.write().await;
-        let mut evicted_hashes = Vec::new();
-
-        // MED-01: Fix retain logic - collect evicted hashes and remove stale entries in one pass
-        futures.retain(|_sender, queue| {
-            queue.retain(|_nonce, tx| {
-                let age = now.duration_since(tx.submitted_at).as_secs();
-                let is_stale = age >= FUTURE_TX_TTL_SECS;
-                if is_stale {
-                    evicted_hashes.push(tx.tx.hash);
-                }
-                !is_stale
-            });
-            !queue.is_empty()
-        });
+        let evicted_hashes = futures.remove_stale(Instant::now());
 
         // Clean up pool_tx_hashes for evicted transactions
         if !evicted_hashes.is_empty() {
@@ -1423,10 +1485,12 @@ impl MiningManager {
         {
             // Future nonce within reasonable gap - queue it
             let mut futures = self.future_txs.write().await;
-            let sender_queue = futures.entry(sender).or_insert_with(BTreeMap::new);
+            let (queued, nonce_taken) = futures
+                .queue(&sender)
+                .map_or((0, false), |q| (q.len(), q.contains_key(&tx.nonce)));
 
             // Limit per-sender future queue to prevent memory abuse
-            if sender_queue.len() >= MAX_FUTURE_TXS_PER_SENDER {
+            if queued >= MAX_FUTURE_TXS_PER_SENDER {
                 // Remove from pool_tx_hashes since we're rejecting
                 self.pool_tx_hashes.write().await.remove(&tx_hash);
                 return Err(crate::error::BlockchainError::PoolRejected(
@@ -1435,20 +1499,27 @@ impl MiningManager {
             }
 
             // Check if this nonce is already queued
-            if sender_queue.contains_key(&tx.nonce) {
+            if nonce_taken {
                 self.pool_tx_hashes.write().await.remove(&tx_hash);
                 return Err(crate::error::BlockchainError::PoolRejected(
                     "transaction with this nonce already queued".to_string(),
                 ));
             }
 
-            sender_queue.insert(tx.nonce, PooledTransaction::new(tx.clone()));
+            if !futures.has_room_for(&tx) {
+                self.pool_tx_hashes.write().await.remove(&tx_hash);
+                return Err(crate::error::BlockchainError::PoolRejected(
+                    "future-nonce queue full".to_string(),
+                ));
+            }
+
             debug!(
                 "Queued future-nonce tx from {} nonce {} (expected {})",
                 hex::encode(&sender.0[..8]),
                 tx.nonce,
                 expected_nonce
             );
+            futures.insert(PooledTransaction::new(tx));
             return Ok(());
         } else if tx.nonce < expected_nonce {
             // Nonce too low - reject
@@ -2671,8 +2742,8 @@ async fn process_blocks(
     _parent_coordinator: Arc<ParentHashCoordinator>,
     in_flight_txs: Arc<RwLock<HashSet<Hash>>>, // SEC-015: In-flight transactions to clear on commit
     pool_tx_hashes: Arc<RwLock<HashSet<Hash>>>, // QUA-003: Pool membership set to clear on commit
-    future_txs: Arc<RwLock<HashMap<Address, BTreeMap<u64, PooledTransaction>>>>, // QUA-009: Future-nonce queue
-    stream_pools: StreamPools, // Where returned and promoted transactions go
+    future_txs: Arc<RwLock<FutureTxs>>,        // QUA-009: Future-nonce queue
+    stream_pools: StreamPools,                 // Where returned and promoted transactions go
 ) {
     // Transactions of a block that is not added, and future-nonce transactions that
     // become executable, go back to the stream pools (return_to_pool), never to the legacy tx_pool, which no stream loop reads.
@@ -2894,44 +2965,35 @@ async fn process_blocks(
                                 later.from == sender && applied.contains(&later.hash)
                             }));
                     if ran_too_early {
-                        futures
-                            .entry(sender)
-                            .or_default()
-                            .entry(tx.nonce)
-                            .or_insert_with(|| PooledTransaction::new(tx.clone()));
+                        // Even past the queue's limit: this node had already taken it.
+                        futures.insert(PooledTransaction::new(tx.clone()));
                     }
                 }
 
                 // Try to promote consecutive transactions from future queue
-                if let Some(sender_queue) = futures.get_mut(&sender) {
-                    let mut next_nonce = current_nonce;
-                    let mut promoted = 0;
+                let mut next_nonce = current_nonce;
+                let mut promoted = 0;
 
-                    // With the pool full they wait in the queue, for
-                    // `promote_ready_future_txs`.
-                    while !stream_pools.is_full(stream_type) {
-                        let Some(pooled_tx) = sender_queue.remove(&next_nonce) else {
-                            break;
-                        };
-                        // Into the pool of the stream that mined this block.
-                        pool_tx_hashes.write().await.insert(pooled_tx.tx.hash);
-                        stream_pools.push(stream_type, pooled_tx).await;
+                // With the pool full they wait in the queue, for
+                // `promote_ready_future_txs`.
+                while !stream_pools.is_full(stream_type) {
+                    let Some(pooled_tx) = futures.remove(&sender, next_nonce) else {
+                        break;
+                    };
+                    // Into the pool of the stream that mined this block.
+                    pool_tx_hashes.write().await.insert(pooled_tx.tx.hash);
+                    stream_pools.push(stream_type, pooled_tx).await;
 
-                        promoted += 1;
-                        next_nonce += 1;
-                    }
+                    promoted += 1;
+                    next_nonce += 1;
+                }
 
-                    if promoted > 0 {
-                        debug!(
-                            "Promoted {} future-nonce tx(s) for sender {} after block commit",
-                            promoted,
-                            hex::encode(&sender.0[..8])
-                        );
-                    }
-
-                    if sender_queue.is_empty() {
-                        futures.remove(&sender);
-                    }
+                if promoted > 0 {
+                    debug!(
+                        "Promoted {} future-nonce tx(s) for sender {} after block commit",
+                        promoted,
+                        hex::encode(&sender.0[..8])
+                    );
                 }
             }
         }
@@ -3634,7 +3696,7 @@ mod block_processor_tests {
         drop(chain);
         // Nothing is waiting to be mined again.
         assert!(stream_a_pool_hashes(&manager).await.is_empty());
-        assert!(manager.future_txs.read().await.is_empty());
+        assert!(manager.future_txs.read().await.queues.is_empty());
         assert!(manager.in_flight_txs.read().await.is_empty());
         assert!(!manager.pool_tx_hashes.read().await.contains(&doomed.hash));
     }
@@ -3736,7 +3798,7 @@ mod block_processor_tests {
             stream_a_pool_hashes(&manager).await,
             HashSet::from([second.hash])
         );
-        assert!(manager.future_txs.read().await.is_empty());
+        assert!(manager.future_txs.read().await.queues.is_empty());
 
         let txs = take_stream_a_pool(&manager).await;
         let block_2 = submit(&manager, block_1.hash, 2, txs).await;
@@ -3812,7 +3874,7 @@ mod block_processor_tests {
             HashSet::from([second.hash])
         );
         assert!(manager.tx_pool.read().await.is_empty());
-        assert!(manager.future_txs.read().await.is_empty());
+        assert!(manager.future_txs.read().await.queues.is_empty());
 
         let txs = take_stream_a_pool(&manager).await;
         let block_2 = submit(&manager, block_1.hash, 2, txs).await;
@@ -3863,7 +3925,7 @@ mod block_processor_tests {
             stream_a_pool_hashes(&manager).await,
             HashSet::from([second.hash])
         );
-        assert!(manager.future_txs.read().await.is_empty());
+        assert!(manager.future_txs.read().await.queues.is_empty());
         // A second copy is still a duplicate.
         assert!(matches!(
             manager.add_transaction(second).await,
@@ -3938,7 +4000,7 @@ mod block_processor_tests {
         manager.promote_ready_future_txs().await;
         assert_eq!(stream_a_pool_len(&manager).await, MAX_STREAM_A_POOL_SIZE);
         assert_eq!(
-            manager.future_txs.read().await[&sender.address()].len(),
+            manager.future_txs.read().await.queues[&sender.address()].len(),
             1,
             "the queued transaction must still wait"
         );
@@ -3950,8 +4012,63 @@ mod block_processor_tests {
             stream_a_pool_hashes(&manager).await,
             HashSet::from([second.hash])
         );
-        assert!(manager.future_txs.read().await.is_empty());
+        assert!(manager.future_txs.read().await.queues.is_empty());
         assert!(manager.pool_tx_hashes.read().await.contains(&second.hash));
+    }
+
+    /// The future-nonce queue stops at its memory limit, however many senders share
+    /// it: past that a transaction is refused and its hash forgotten. It had a limit
+    /// for each sender only, and keys are free.
+    #[tokio::test]
+    async fn test_future_queue_stops_at_its_memory_limit() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, _) = funded_chain(&[(&sender, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let tx = signed(&sender, 1);
+
+        // Other senders, each with one transaction of the largest size allowed.
+        let filler = |i: u32| {
+            let mut from = [0u8; 20];
+            from[..4].copy_from_slice(&i.to_be_bytes());
+            let mut tx = Transaction::new(Address(from), RECEIVER, 1, FEE, 1);
+            tx.data = vec![0; crate::blockchain::MAX_TX_DATA_SIZE];
+            tx
+        };
+        let mut fillers = 0;
+        {
+            let mut futures = manager.future_txs.write().await;
+            while futures.has_room_for(&tx) {
+                futures.insert(PooledTransaction::new(filler(fillers)));
+                fillers += 1;
+            }
+        }
+        assert!(matches!(
+            manager.add_transaction(tx.clone()).await,
+            Err(crate::error::BlockchainError::PoolRejected(_))
+        ));
+        assert!(!manager.pool_tx_hashes.read().await.contains(&tx.hash));
+
+        // With room again the same transaction is queued.
+        manager
+            .future_txs
+            .write()
+            .await
+            .remove(&filler(0).from, 1)
+            .unwrap();
+        manager.add_transaction(tx.clone()).await.unwrap();
+
+        // The running total follows what is queued, down to nothing.
+        let mut futures = manager.future_txs.write().await;
+        let one = FutureTxs::tx_bytes(&filler(0));
+        assert_eq!(
+            futures.bytes,
+            (fillers as usize - 1) * one + FutureTxs::tx_bytes(&tx)
+        );
+        futures.insert(PooledTransaction::new(tx.clone()));
+        let later = Instant::now() + Duration::from_secs(FUTURE_TX_TTL_SECS + 1);
+        assert_eq!(futures.remove_stale(later).len(), fillers as usize);
+        assert_eq!(futures.bytes, 0);
+        assert!(futures.queues.is_empty());
     }
 }
 
