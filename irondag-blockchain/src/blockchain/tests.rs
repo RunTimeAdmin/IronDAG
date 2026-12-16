@@ -1979,9 +1979,7 @@ mod tests {
         else {
             panic!("decoded another message");
         };
-        let (rebuilt, missing) = compact_block.to_block(&Default::default());
-        assert!(missing.is_empty());
-        assert!(same(&rebuilt.unwrap()));
+        assert!(same(&compact_block.to_block(Default::default()).unwrap()));
 
         // A GetBlocksAfter response: the block count, then the blocks, as
         // network.rs writes it and network/sync.rs reads it.

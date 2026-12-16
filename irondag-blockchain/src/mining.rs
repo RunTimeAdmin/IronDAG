@@ -1672,45 +1672,28 @@ impl MiningManager {
         self.stream_c_pool_size.load(Ordering::Acquire)
     }
 
-    /// Get all transactions from pool as HashMap (for mempool lookup)
-    ///
-    /// This creates a snapshot of the current transaction pool for compact block reconstruction.
-    /// Note: This is a snapshot - transactions may be removed from pool after this call.
-    /// QUA-004: Uses read locks for non-destructive iteration - no longer drains pools.
-    pub async fn get_mempool_snapshot(
+    /// The pooled transactions a compact block's short IDs name, by short ID. Each
+    /// pool gives at most a block's worth of bytes: past that the block is invalid.
+    pub async fn transactions_by_short_id(
         &self,
-    ) -> std::collections::HashMap<crate::types::Hash, Transaction> {
-        let mut mempool = std::collections::HashMap::new();
-
-        // Collect from legacy shared pool using read lock (non-destructive)
-        let pool = self.tx_pool.read().await;
-        for pooled in pool.iter() {
-            mempool.insert(pooled.tx.hash, pooled.tx.clone());
+        short_ids: &[[u8; 6]],
+        nonce: u64,
+    ) -> std::collections::HashMap<[u8; 6], Transaction> {
+        let mut found = std::collections::HashMap::new();
+        for pool in [
+            &self.stream_a_pool,
+            &self.stream_b_pool,
+            &self.stream_c_pool,
+        ] {
+            let pool = pool.read().await;
+            found.extend(crate::network::sync::find_transactions_by_short_ids(
+                pool.iter().map(|pooled| &pooled.tx),
+                short_ids,
+                nonce,
+                crate::blockchain::MAX_BLOCK_SIZE,
+            ));
         }
-        drop(pool);
-
-        // Collect from Stream A pool using read lock (non-destructive)
-        let pool = self.stream_a_pool.read().await;
-        for pooled in pool.iter() {
-            mempool.insert(pooled.tx.hash, pooled.tx.clone());
-        }
-        drop(pool);
-
-        // Collect from Stream B pool using read lock (non-destructive)
-        let pool = self.stream_b_pool.read().await;
-        for pooled in pool.iter() {
-            mempool.insert(pooled.tx.hash, pooled.tx.clone());
-        }
-        drop(pool);
-
-        // Collect from Stream C pool using read lock (non-destructive)
-        let pool = self.stream_c_pool.read().await;
-        for pooled in pool.iter() {
-            mempool.insert(pooled.tx.hash, pooled.tx.clone());
-        }
-        drop(pool);
-
-        mempool
+        found
     }
 
     /// Get mempool transaction hashes as a HashSet (for compact block creation)
