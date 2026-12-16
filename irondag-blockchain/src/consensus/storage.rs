@@ -59,7 +59,8 @@ pub struct HybridDagStorage {
     /// Database for persistent storage
     database: Option<Arc<Database>>,
 
-    /// Hot cache: recent blocks in RAM
+    /// Hot cache: recent blocks in RAM. Empty with a database: every block is on
+    /// disk, and the chain holds its own copy of the recent ones.
     hot_blocks: HashMap<Hash, Block>,
 
     /// Eviction order: hashes in insertion order (front = oldest). Kept in sync with hot_blocks.
@@ -142,15 +143,19 @@ impl HybridDagStorage {
     /// Add block to storage
     ///
     /// PERF: Takes &Block reference to avoid expensive clone of transaction data.
-    /// The block is cloned once when inserting into hot_blocks HashMap.
+    /// Without a database the block is cloned once into `hot_blocks`. With one it
+    /// goes to disk only: a copy here would double what each recent transaction
+    /// costs in memory, and the node never reads it.
     pub fn add_block(&mut self, block: &Block) -> crate::error::BlockchainResult<()> {
         let hash = block.hash;
 
         // Add to hot cache; record insertion order only for new blocks (eviction = oldest first)
-        if !self.hot_blocks.contains_key(&hash) {
-            self.hot_blocks_order.push_back(hash);
+        if self.database.is_none() {
+            if !self.hot_blocks.contains_key(&hash) {
+                self.hot_blocks_order.push_back(hash);
+            }
+            self.hot_blocks.insert(hash, block.clone());
         }
-        self.hot_blocks.insert(hash, block.clone());
 
         // PERF (PER-002 TODO): Persist to disk synchronously inside the block processing lock.
         // Future optimization: Use a background task/channel to defer disk writes outside the lock.
@@ -597,6 +602,34 @@ mod tests {
         assert_eq!(blue, [h(1), h(4)].into());
         assert_eq!(ordering, vec![h(4), h(1)]);
         assert_eq!(scores.get(&h(4)), Some(&1));
+    }
+
+    /// With a database a block is written there and not kept in memory too. It is
+    /// read back in full, as are its children.
+    #[test]
+    fn a_block_with_a_database_is_on_disk_only() {
+        use crate::blockchain::BlockHeader;
+        use crate::types::StreamType;
+
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("db")).unwrap());
+        let mut storage = HybridDagStorage::with_database(db, DagStorageConfig::default());
+        let block = |parents, number| {
+            let header = BlockHeader::new(parents, number, StreamType::StreamA, 1, 1_000_000_000);
+            Block::new(header, vec![])
+        };
+        let parent = block(vec![], 0);
+        let child = block(vec![parent.hash], 1);
+        storage.add_block(&parent).unwrap();
+        storage.add_block(&child).unwrap();
+
+        assert!(storage.get_hot_blocks().is_empty());
+        assert_eq!(storage.get_children(&parent.hash).unwrap(), [child.hash]);
+        let stored = storage.get_block(&child.hash).unwrap().unwrap();
+        assert_eq!(
+            bincode::serialize(&stored).unwrap(),
+            bincode::serialize(&child).unwrap()
+        );
     }
 
     #[test]

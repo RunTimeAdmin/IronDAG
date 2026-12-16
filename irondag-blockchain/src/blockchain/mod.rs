@@ -149,10 +149,18 @@ pub const MAX_REORG_UNDO: usize = 200;
 
 /// A chain with a database keeps a block in memory as a slim copy (`Block::slim`:
 /// no signature or public key bytes) once it is this many block numbers below the
-/// highest number held. The full block stays in the block store and is read from
-/// there when asked for. Far past `MAX_REORG_UNDO` and the windows the RPC reads
-/// recent blocks from, so the paths that run all the time never go to disk.
+/// highest number held, or earlier past `FULL_BLOCK_SIGNATURE_BYTES`. The full
+/// block stays in the block store and is read from there when asked for. Far past
+/// `MAX_REORG_UNDO` and the windows the RPC reads recent blocks from, so without a
+/// heavy load the paths that run all the time never go to disk.
 pub const SLIM_DEPTH: u64 = 1000;
+
+/// Most signature and public key bytes the blocks held in full may have together
+/// on a chain with a database. Past it the lowest-numbered are slimmed early,
+/// before they are `SLIM_DEPTH` down: at 60 transfers a second and 0.2 heights a
+/// second, 1,000 heights of full blocks would be over 2 GB. This is about 18,000
+/// ML-DSA-87 signatures, so 1,000 heights of near-empty blocks stay in full.
+pub const FULL_BLOCK_SIGNATURE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Persisted receipt for a processed transaction.
 /// Stored in sled under RECEIPT key prefix, indexed by tx hash.
@@ -315,6 +323,11 @@ struct BlocksData {
     /// `None` on a chain without a database, which has nowhere to read them back
     /// from and so never slims.
     slim_depth: Option<u64>,
+    /// Signature and public key bytes in the blocks held in full.
+    full_signature_bytes: usize,
+    /// Most `full_signature_bytes` may be (`FULL_BLOCK_SIGNATURE_BYTES`) before
+    /// blocks are slimmed early. Unused when `slim_depth` is `None`.
+    full_signature_limit: usize,
     /// Where slimming continues in `by_number`: every entry before it has been
     /// slimmed.
     slim_from: (u64, usize),
@@ -332,53 +345,63 @@ impl BlocksData {
         self.by_time.insert((block.header.timestamp, idx));
         self.by_number.insert((number, idx));
         self.slim.push(block.is_slim());
+        self.full_signature_bytes += block.signature_bytes();
         self.blocks.push(block);
         self.slim_old_blocks(number, idx);
     }
 
     /// Slim the blocks that the block just pushed (`number`, `idx`) left
-    /// `slim_depth` or more below the highest number held. `slim_from` passes each
-    /// `by_number` entry once, so a push slims one block on average.
+    /// `slim_depth` or more below the highest number held, then the lowest-numbered
+    /// full ones while they hold more than `full_signature_limit`. `slim_from`
+    /// passes each `by_number` entry once, so a push slims one block on average.
     fn slim_old_blocks(&mut self, number: u64, idx: usize) {
         let Some(depth) = self.slim_depth else {
             return;
         };
         let highest = self.by_number.last().map_or(0, |&(highest, _)| highest);
-        let Some(limit) = highest.checked_sub(depth) else {
-            return;
-        };
+        // A block that arrived late, numbered below blocks already slimmed, sorts
+        // before `slim_from`.
+        if (number, idx) < self.slim_from {
+            self.slim_at(idx);
+        }
+        let limit = highest.checked_sub(depth);
         loop {
+            let over = self.full_signature_bytes > self.full_signature_limit;
             let next = self.by_number.range(self.slim_from..).next().copied();
-            let Some((old_number, old_idx)) = next.filter(|&(n, _)| n <= limit) else {
+            let Some((old_number, old_idx)) =
+                next.filter(|&(n, _)| over || limit.is_some_and(|limit| n <= limit))
+            else {
                 break;
             };
             self.slim_at(old_idx);
             self.slim_from = (old_number, old_idx + 1);
         }
-        // A block that arrived late, numbered below blocks already slimmed, sorts
-        // before `slim_from`.
-        if number <= limit {
-            self.slim_at(idx);
-        }
     }
 
     fn slim_at(&mut self, idx: usize) {
         if !self.slim[idx] {
+            self.full_signature_bytes -= self.blocks[idx].signature_bytes();
             self.blocks[idx].slim();
             self.slim[idx] = self.blocks[idx].is_slim();
         }
     }
 
     /// Put back the full blocks of the slim copies that are not `slim_depth` below
-    /// the highest number held, reading each with `fetch`. Startup loads every
-    /// block slim and then calls this. A block `fetch` cannot give stays slim.
+    /// the highest number held, reading each with `fetch`, newest first until they
+    /// hold `full_signature_limit`. Startup loads every block slim and then calls
+    /// this. A block `fetch` cannot give stays slim.
     fn restore_recent(&mut self, fetch: impl Fn(&crate::types::Hash) -> Option<Block>) {
-        for &(_, idx) in self.by_number.range(self.slim_from..) {
+        for &(_, idx) in self.by_number.range(self.slim_from..).rev() {
             if !self.slim[idx] {
                 continue;
             }
             match fetch(&self.blocks[idx].hash) {
                 Some(full) => {
+                    let bytes = self.full_signature_bytes + full.signature_bytes();
+                    if bytes > self.full_signature_limit {
+                        break;
+                    }
+                    self.full_signature_bytes = bytes;
                     self.blocks[idx] = full;
                     self.slim[idx] = false;
                 }
@@ -578,17 +601,19 @@ impl Blockchain {
         database: Arc<Database>,
         ghostdag_k: usize,
     ) -> crate::error::BlockchainResult<Self> {
-        Self::open(database, ghostdag_k, SLIM_DEPTH)
+        Self::open(database, ghostdag_k, SLIM_DEPTH, FULL_BLOCK_SIGNATURE_BYTES)
     }
 
-    /// A chain on `database` that slims blocks `slim_depth` below its highest, for
-    /// tests: `SLIM_DEPTH` is more blocks than a test builds.
+    /// A chain on `database` that slims blocks `slim_depth` below its highest, or
+    /// once the full ones hold more than `full_signature_limit`, for tests: the
+    /// node's limits are more blocks than a test builds.
     #[cfg(test)]
-    pub(crate) fn with_storage_and_slim_depth(
+    pub(crate) fn with_storage_and_slim_limits(
         database: Arc<Database>,
         slim_depth: u64,
+        full_signature_limit: usize,
     ) -> crate::error::BlockchainResult<Self> {
-        Self::open(database, 4, slim_depth)
+        Self::open(database, 4, slim_depth, full_signature_limit)
     }
 
     /// A chain on `database`, loaded from the blocks and state stored there.
@@ -596,6 +621,7 @@ impl Blockchain {
         database: Arc<Database>,
         ghostdag_k: usize,
         slim_depth: u64,
+        full_signature_limit: usize,
     ) -> crate::error::BlockchainResult<Self> {
         // Create GhostDAG with database for hybrid storage
         let ghostdag = Some(Arc::new(RwLock::new(GhostDAG::with_database_and_k(
@@ -608,6 +634,7 @@ impl Blockchain {
             ghostdag,
             blocks: Arc::new(RwLock::new(BlocksData {
                 slim_depth: Some(slim_depth),
+                full_signature_limit,
                 ..Default::default()
             })),
             accounts: Arc::new(DashMap::new()),
