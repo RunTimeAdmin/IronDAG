@@ -1662,6 +1662,15 @@ impl Block {
             || self.transactions.iter().any(|tx| emptied(&tx.pq_signature))
     }
 
+    /// Bytes of the signatures and public keys that `slim` drops.
+    pub(crate) fn signature_bytes(&self) -> usize {
+        std::iter::once(&self.header.pq_signature)
+            .chain(self.transactions.iter().map(|tx| &tx.pq_signature))
+            .flatten()
+            .map(|sig| sig.signature.len() + sig.public_key.len())
+            .sum()
+    }
+
     /// Make this a slim copy: empty the signature and public key bytes of the
     /// header's and every transaction's `pq_signature` and free their memory. They
     /// are nearly all of a block's size (about 7.2 KB each for ML-DSA-87). The

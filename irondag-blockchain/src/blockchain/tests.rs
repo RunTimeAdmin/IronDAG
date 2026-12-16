@@ -4028,11 +4028,16 @@ mod tests {
             blocks
         }
 
+        /// A chain on `db` that slims by `TEST_SLIM_DEPTH` alone.
+        fn slim_test_open(db: Arc<Database>) -> Blockchain {
+            Blockchain::with_storage_and_slim_limits(db, TEST_SLIM_DEPTH, usize::MAX).unwrap()
+        }
+
         /// A chain on sled in `dir` that slims blocks `TEST_SLIM_DEPTH` below its
         /// highest, with `blocks` added and `funded` able to pay.
         fn slim_test_chain(dir: &std::path::Path, blocks: &[Block], funded: Address) -> Blockchain {
             let db = Arc::new(Database::open(dir.join("db")).unwrap());
-            let mut chain = Blockchain::with_storage_and_slim_depth(db, TEST_SLIM_DEPTH).unwrap();
+            let mut chain = slim_test_open(db);
             chain.set_balance(funded, 10 * FEE).unwrap();
             for block in blocks {
                 block_on(chain.add_block_unchecked(block.clone())).unwrap();
@@ -4194,9 +4199,7 @@ mod tests {
             assert_eq!(before.applied.len(), 9);
             assert_eq!(before.latest, Some(blocks[8].hash));
 
-            let mut chain =
-                Blockchain::with_storage_and_slim_depth(reopen(dir.path()), TEST_SLIM_DEPTH)
-                    .unwrap();
+            let mut chain = slim_test_open(reopen(dir.path()));
             assert_eq!(chain_summary(&chain), before);
             assert_eq!(
                 slim_in_memory(&chain, &blocks),
@@ -4226,6 +4229,62 @@ mod tests {
             assert_eq!(chain_summary(&chain), before);
             assert_eq!(slim_in_memory(&chain, &blocks), [false; 10]);
             assert_served_in_full(&chain, &blocks);
+        }
+
+        /// Blocks far inside `SLIM_DEPTH` are slimmed, oldest first, once the full
+        /// ones hold more signature bytes than the limit, so memory does not follow
+        /// the transaction rate. A restart keeps to the same limit, and readers
+        /// return every block in full.
+        #[test]
+        fn test_full_blocks_stay_within_the_signature_limit() {
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let mut blocks = slim_test_blocks(&account);
+            let kind = crate::pqc::PqAccountType::MlDsa87;
+            let one = kind.signature_size() + kind.public_key_size();
+            let open = |db| {
+                let depth = crate::blockchain::SLIM_DEPTH;
+                Blockchain::with_storage_and_slim_limits(db, depth, 3 * one).unwrap()
+            };
+            let held = |chain: &Blockchain| {
+                let data = chain.blocks_read();
+                let held: usize = data.blocks.iter().map(Block::signature_bytes).sum();
+                assert_eq!(held, data.full_signature_bytes);
+                held
+            };
+
+            let mut chain = open(Arc::new(Database::open(dir.path().join("db")).unwrap()));
+            chain.set_balance(account.address(), 10 * FEE).unwrap();
+            for block in &blocks {
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
+                assert!(held(&chain) <= 3 * one);
+            }
+            // Genesis has no signature to drop; blocks 6, 7 and 8 fill the limit.
+            let newest_three = [false, true, true, true, true, true, false, false, false];
+            assert_eq!(slim_in_memory(&chain, &blocks), newest_three);
+            assert_served_in_full(&chain, &blocks);
+
+            // A block that arrives late on an old parent does not stay in full.
+            let late = with_header_signature(block_with_work(vec![blocks[0].hash], 1, 2, vec![]));
+            block_on(chain.add_block_unchecked(late.clone())).unwrap();
+            assert_eq!(slim_in_memory(&chain, std::slice::from_ref(&late)), [true]);
+            assert_eq!(slim_in_memory(&chain, &blocks), newest_three);
+            let before = chain_summary(&chain);
+            drop(chain);
+
+            let mut chain = open(reopen(dir.path()));
+            assert_eq!(chain_summary(&chain), before);
+            assert_eq!(slim_in_memory(&chain, &blocks), newest_three);
+            assert_eq!(held(&chain), 3 * one);
+
+            let next = with_header_signature(block_with_work(vec![blocks[8].hash], 9, 1, vec![]));
+            block_on(chain.add_block_unchecked(next.clone())).unwrap();
+            blocks.push(next);
+            assert_eq!(
+                slim_in_memory(&chain, &blocks),
+                [false, true, true, true, true, true, true, false, false, false]
+            );
+            assert_eq!(held(&chain), 3 * one);
         }
 
         /// A chain without a database has nowhere to read a block back from, so it

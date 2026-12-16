@@ -19,9 +19,8 @@ use tracing::{debug, info, warn};
 /// Holds the node's one block DAG (`CanonicalDag`), which owns colouring, work,
 /// score and tips; every consensus answer here reads from it. Block bodies live
 /// in hybrid storage:
-/// - Hot DAG (recent blocks) in RAM for fast access
-/// - Finalized blocks on disk (sled database)
-/// - Prevents memory exhaustion at scale
+/// - With a database, on disk only (the chain holds the recent ones in memory)
+/// - Without one, the recent blocks in RAM
 pub struct GhostDAG {
     // Most tips a miner names as parents (the `ghostdag_k` setting). Not the
     // k-cluster parameter of Fork 3, which is a consensus constant.
