@@ -108,7 +108,11 @@ pub const STREAM_A_TEMPLATE_REFRESH: Duration = Duration::from_secs(2);
 pub const MAX_TX_POOL_SIZE: usize = 100_000; // 100k transactions max
 
 /// Per-stream hard caps (must sum to <= MAX_TX_POOL_SIZE)
-/// These prevent any single stream from monopolizing the pool
+/// These prevent any single stream from monopolizing the pool.
+/// A full pool takes a new transaction only in place of a cheaper one. Transactions
+/// drawn for a block that was not added go back whatever the size, so that none is
+/// lost: new ones can have filled their places, and the pool is then over its cap by
+/// at most what was drawn.
 pub const MAX_STREAM_A_POOL_SIZE: usize = 60_000; // 60% of global
 pub const MAX_STREAM_B_POOL_SIZE: usize = 30_000; // 30% of global
 
@@ -388,6 +392,16 @@ impl StreamPools {
         };
         pool.write().await.push(pooled_tx);
         size.fetch_add(1, Ordering::Release);
+    }
+
+    /// Whether the pool of the given stream is at its cap. Stream C has none: nothing
+    /// new goes to its pool.
+    fn is_full(&self, stream_type: StreamType) -> bool {
+        match stream_type {
+            StreamType::StreamA => self.a.1.load(Ordering::Acquire) >= MAX_STREAM_A_POOL_SIZE,
+            StreamType::StreamB => self.b.1.load(Ordering::Acquire) >= MAX_STREAM_B_POOL_SIZE,
+            StreamType::StreamC => false,
+        }
     }
 }
 
@@ -1011,55 +1025,34 @@ impl MiningManager {
         }
     }
 
-    /// ARC-008: Find and evict the lowest-fee transaction from a pool if new_tx_fee is higher
-    /// Returns true if a transaction was evicted (new_tx_fee > min_fee), false otherwise
+    /// ARC-008: Evict the lowest-fee transaction from a pool if new_tx_fee is higher.
+    /// Returns whether one was evicted. The caller holds the pool's lock, so the place
+    /// it frees cannot be taken before the new transaction goes in.
+    // shortcut: scans the whole pool for each add while it is full; keep the pool
+    // ordered by fee if a full pool slows admission or templates.
     async fn evict_lowest_fee_tx_if_higher(
         &self,
-        pool: &Arc<RwLock<Vec<PooledTransaction>>>,
+        pool: &mut Vec<PooledTransaction>,
         pool_size: &AtomicUsize,
         new_tx_fee: u128,
     ) -> bool {
-        let pool_read = pool.read().await;
-        if pool_read.is_empty() {
+        let Some(lowest) = (0..pool.len()).min_by_key(|&i| pool[i].tx.fee) else {
+            return false;
+        };
+        if new_tx_fee <= pool[lowest].tx.fee {
             return false;
         }
-
-        // Find the lowest-fee transaction
-        if let Some(min_fee_tx) = pool_read.iter().min_by_key(|pt| pt.tx.fee) {
-            let min_fee = min_fee_tx.tx.fee;
-
-            // Only evict if new transaction has higher fee
-            if new_tx_fee > min_fee {
-                drop(pool_read);
-
-                // Remove the lowest-fee transaction from pool
-                let mut pool_write = pool.write().await;
-                // Re-find the min in case pool changed
-                if let Some((idx, evicted)) = pool_write
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, pt)| pt.tx.fee)
-                    .map(|(i, pt)| (i, pt.clone()))
-                {
-                    pool_write.swap_remove(idx);
-                    pool_size.fetch_sub(1, Ordering::Release);
-
-                    // Also remove from pool_tx_hashes to allow re-submission
-                    let mut hashes = self.pool_tx_hashes.write().await;
-                    hashes.remove(&evicted.tx.hash);
-                    drop(hashes);
-
-                    debug!(
-                        "ARC-008: Evicted low-fee tx {} (fee {}) for higher-fee tx (fee {})",
-                        hex::encode(&evicted.tx.hash.0[..8]),
-                        evicted.tx.fee,
-                        new_tx_fee
-                    );
-                    return true;
-                }
-            }
-        }
-        false
+        let evicted = pool.swap_remove(lowest).tx;
+        pool_size.fetch_sub(1, Ordering::Release);
+        // Also remove from pool_tx_hashes to allow re-submission
+        self.pool_tx_hashes.write().await.remove(&evicted.hash);
+        debug!(
+            "ARC-008: Evicted low-fee tx {} (fee {}) for higher-fee tx (fee {})",
+            hex::encode(&evicted.hash.0[..8]),
+            evicted.fee,
+            new_tx_fee
+        );
+        true
     }
 
     /// ARC-008: Evict expired transactions from all pools based on TTL
@@ -1224,12 +1217,13 @@ impl MiningManager {
     /// QUA-009: Add transaction directly to pool (internal helper)
     /// This bypasses nonce checking and is used for promoting future txs
     /// ARC-008: Implements fee-based eviction (lowest-fee-first when pool is full)
-    async fn add_to_pool_inner(&self, pooled_tx: PooledTransaction) {
-        let tx = pooled_tx.tx.clone();
-
+    /// Returns false, with the pools unchanged, if the pool is full and holds nothing
+    /// cheaper. A transaction that goes in has its hash in `pool_tx_hashes`.
+    async fn add_to_pool_inner(&self, pooled_tx: PooledTransaction) -> bool {
         // Route to a stream that is mining: Stream A in single-stream mode, else the
-        // mining streams take turns. Stream C is never mined (peers reject its
-        // blocks), so nothing goes to its pool.
+        // mining streams take turns, or the one with room if the other is full.
+        // Stream C is never mined (peers reject its blocks), so nothing goes to its
+        // pool.
         let mining = if self.single_stream_mode.load(Ordering::Acquire) {
             0b01
         } else {
@@ -1237,10 +1231,19 @@ impl MiningManager {
         };
         let to_stream_a = match mining {
             0b10 => false,
-            0b11 => self
-                .tx_distribution_counter
-                .fetch_add(1, Ordering::AcqRel)
-                .is_multiple_of(2),
+            0b11 => {
+                let a_has_room =
+                    self.stream_a_pool_size.load(Ordering::Acquire) < MAX_STREAM_A_POOL_SIZE;
+                let b_has_room =
+                    self.stream_b_pool_size.load(Ordering::Acquire) < MAX_STREAM_B_POOL_SIZE;
+                if a_has_room == b_has_room {
+                    self.tx_distribution_counter
+                        .fetch_add(1, Ordering::AcqRel)
+                        .is_multiple_of(2)
+                } else {
+                    a_has_room
+                }
+            }
             _ => true,
         };
         let (pool, pool_size, max_size) = if to_stream_a {
@@ -1257,19 +1260,27 @@ impl MiningManager {
             )
         };
 
-        // ARC-008: Check per-stream hard cap and evict lowest-fee transaction if new tx has higher fee
-        if pool_size.load(Ordering::Acquire) >= max_size {
-            self.evict_lowest_fee_tx_if_higher(pool, pool_size, tx.fee)
-                .await;
+        // ARC-008: At the per-stream hard cap, a new transaction needs a cheaper one to
+        // replace. Checked under the pool's lock, so adds at once cannot pass the cap.
+        let (hash, nonce) = (pooled_tx.tx.hash, pooled_tx.tx.nonce);
+        let mut pool = pool.write().await;
+        if pool.len() >= max_size
+            && !self
+                .evict_lowest_fee_tx_if_higher(&mut pool, pool_size, pooled_tx.tx.fee)
+                .await
+        {
+            return false;
         }
-        pool.write().await.push(pooled_tx.clone());
+        self.pool_tx_hashes.write().await.insert(hash);
+        pool.push(pooled_tx);
         pool_size.fetch_add(1, Ordering::Release);
 
         debug!(
             "Transaction {} added to pool (nonce {})",
-            hex::encode(&tx.hash.0[..8]),
-            tx.nonce
+            hex::encode(&hash.0[..8]),
+            nonce
         );
+        true
     }
 
     /// QUA-009: Promote future-nonce transactions that are now executable
@@ -1280,12 +1291,13 @@ impl MiningManager {
             let mut next_nonce = self.get_sender_nonce(sender).await;
             let mut promoted = 0;
 
-            while let Some(pooled_tx) = sender_queue.remove(&next_nonce) {
-                // Remove from pool_tx_hashes since we\'re about to add it to the main pool
-                // (it will be re-added by add_to_pool_inner via dedup check)
-                self.pool_tx_hashes.write().await.remove(&pooled_tx.tx.hash);
-
-                self.add_to_pool_inner(pooled_tx).await;
+            while let Some(pooled_tx) = sender_queue.get(&next_nonce) {
+                // With the pool full it waits in the queue; the next template tries
+                // again (`promote_ready_future_txs`).
+                if !self.add_to_pool_inner(pooled_tx.clone()).await {
+                    break;
+                }
+                sender_queue.remove(&next_nonce);
                 promoted += 1;
                 next_nonce += 1;
             }
@@ -1397,8 +1409,12 @@ impl MiningManager {
 
         if tx.nonce == expected_nonce {
             // Ready to execute - add to pool and promote any unblocked future txs
-            self.add_to_pool_inner(PooledTransaction::new(tx.clone()))
-                .await;
+            if !self.add_to_pool_inner(PooledTransaction::new(tx)).await {
+                self.pool_tx_hashes.write().await.remove(&tx_hash);
+                return Err(crate::error::BlockchainError::PoolRejected(
+                    "pool full and the fee is not above the lowest in it".to_string(),
+                ));
+            }
             // Check if any future txs are now unblocked
             self.promote_future_txs(sender).await;
             return Ok(());
@@ -2891,7 +2907,12 @@ async fn process_blocks(
                     let mut next_nonce = current_nonce;
                     let mut promoted = 0;
 
-                    while let Some(pooled_tx) = sender_queue.remove(&next_nonce) {
+                    // With the pool full they wait in the queue, for
+                    // `promote_ready_future_txs`.
+                    while !stream_pools.is_full(stream_type) {
+                        let Some(pooled_tx) = sender_queue.remove(&next_nonce) else {
+                            break;
+                        };
                         // Into the pool of the stream that mined this block.
                         pool_tx_hashes.write().await.insert(pooled_tx.tx.hash);
                         stream_pools.push(stream_type, pooled_tx).await;
@@ -3415,6 +3436,25 @@ mod block_processor_tests {
             .collect()
     }
 
+    /// Fill Stream A's pool to its cap with transactions paying `fee`.
+    async fn fill_stream_a_pool(manager: &MiningManager, fee: u128) {
+        let filler = Transaction::new(Address([7u8; 20]), RECEIVER, 1, fee, 0);
+        let mut pool = manager.stream_a_pool.write().await;
+        pool.resize_with(MAX_STREAM_A_POOL_SIZE, || {
+            PooledTransaction::new(filler.clone())
+        });
+        manager
+            .stream_a_pool_size
+            .store(MAX_STREAM_A_POOL_SIZE, Ordering::Release);
+    }
+
+    /// Stream A's pool and its size counter agree; returns the size.
+    async fn stream_a_pool_len(manager: &MiningManager) -> usize {
+        let len = manager.stream_a_pool.read().await.len();
+        assert_eq!(manager.stream_a_pool_size.load(Ordering::Acquire), len);
+        len
+    }
+
     async fn wait_until<F, Fut>(what: &str, condition: F)
     where
         F: Fn() -> Fut,
@@ -3824,6 +3864,94 @@ mod block_processor_tests {
             HashSet::from([second.hash])
         );
         assert!(manager.future_txs.read().await.is_empty());
+        // A second copy is still a duplicate.
+        assert!(matches!(
+            manager.add_transaction(second).await,
+            Err(crate::error::BlockchainError::PoolRejected(_))
+        ));
+        assert_eq!(stream_a_pool_len(&manager).await, 1);
+    }
+
+    /// A full pool refuses a transaction that does not pay more than the cheapest
+    /// one it holds, and forgets its hash so it can be sent again. It used to take it
+    /// and grow past the cap; transfers that all pay the same fee never evicted any.
+    #[tokio::test]
+    async fn test_full_pool_refuses_a_transaction_it_has_no_room_for() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, _) = funded_chain(&[(&sender, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let tx = signed(&sender, 0);
+
+        fill_stream_a_pool(&manager, FEE).await;
+        assert!(matches!(
+            manager.add_transaction(tx.clone()).await,
+            Err(crate::error::BlockchainError::PoolRejected(_))
+        ));
+        assert_eq!(stream_a_pool_len(&manager).await, MAX_STREAM_A_POOL_SIZE);
+        assert!(!manager.pool_tx_hashes.read().await.contains(&tx.hash));
+
+        // With cheaper ones in the pool it takes the place of one of them.
+        manager.stream_a_pool.write().await.clear();
+        fill_stream_a_pool(&manager, FEE - 1).await;
+        manager.add_transaction(tx.clone()).await.unwrap();
+        assert_eq!(stream_a_pool_len(&manager).await, MAX_STREAM_A_POOL_SIZE);
+        assert!(stream_a_pool_hashes(&manager).await.contains(&tx.hash));
+        assert!(manager.pool_tx_hashes.read().await.contains(&tx.hash));
+    }
+
+    /// With both streams mining and one pool full, transactions go to the other one
+    /// instead of every second one being refused.
+    #[tokio::test]
+    async fn test_transactions_go_to_the_stream_with_room() {
+        let accounts: Vec<PqAccount> = (0..4).map(|_| PqAccount::new_dilithium3()).collect();
+        let funded: Vec<(&PqAccount, u128)> = accounts.iter().map(|a| (a, FUNDS)).collect();
+        let (blockchain, _) = funded_chain(&funded).await;
+        let manager = MiningManager::new(blockchain.clone(), Address([9u8; 20]));
+        fill_stream_a_pool(&manager, FEE).await;
+
+        for account in &accounts {
+            manager.add_transaction(signed(account, 0)).await.unwrap();
+        }
+        assert_eq!(stream_a_pool_len(&manager).await, MAX_STREAM_A_POOL_SIZE);
+        assert_eq!(manager.stream_b_pool_size.load(Ordering::Acquire), 4);
+    }
+
+    /// A queued transaction whose turn comes while the pool is full waits in the
+    /// queue, both when this node's own block applies the earlier nonce and when the
+    /// next template looks for ready ones. It enters the pool once there is room.
+    #[tokio::test]
+    async fn test_queued_transaction_waits_while_the_pool_is_full() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
+        let (first, second) = (signed(&sender, 0), signed(&sender, 1));
+        let manager = single_stream_manager(&blockchain);
+        manager.add_transaction(second.clone()).await.unwrap();
+        fill_stream_a_pool(&manager, FEE).await;
+
+        submit(&manager, genesis, 1, vec![first]).await;
+        wait_until("nonce 0 applies", || async {
+            blockchain.read().await.get_nonce(sender.address()) == 1
+        })
+        .await;
+        // Long enough for the block processor to get past its promotion step.
+        sleep(Duration::from_millis(200)).await;
+        manager.promote_ready_future_txs().await;
+        assert_eq!(stream_a_pool_len(&manager).await, MAX_STREAM_A_POOL_SIZE);
+        assert_eq!(
+            manager.future_txs.read().await[&sender.address()].len(),
+            1,
+            "the queued transaction must still wait"
+        );
+        assert!(manager.pool_tx_hashes.read().await.contains(&second.hash));
+
+        take_stream_a_pool(&manager).await;
+        manager.promote_ready_future_txs().await;
+        assert_eq!(
+            stream_a_pool_hashes(&manager).await,
+            HashSet::from([second.hash])
+        );
+        assert!(manager.future_txs.read().await.is_empty());
+        assert!(manager.pool_tx_hashes.read().await.contains(&second.hash));
     }
 }
 
