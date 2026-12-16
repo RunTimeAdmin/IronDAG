@@ -189,7 +189,7 @@ export const Layout: React.FC = () => {
       case "wallet":
         return <Wallet setError={setError} setConfirmDialog={setConfirmDialog} addToast={addToast} />;
       case "send":
-        return <SendTransaction setError={setError} setConfirmDialog={setConfirmDialog} />;
+        return <SendTransaction setError={setError} setConfirmDialog={setConfirmDialog} addToast={addToast} />;
       case "history":
         return <TransactionHistory setError={setError} />;
       case "explorer":

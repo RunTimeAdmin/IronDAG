@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { formatIdag } from "../format";
 import type { Contact, Account } from "../types";
 import type { ToastType } from "./common/Toast";
 
@@ -57,12 +58,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
   const formatBalance = (balanceHex: string | null): { raw: string; mshw: string } => {
     if (!balanceHex) return { raw: "-", mshw: "-" };
     try {
-      const v = BigInt(balanceHex);
-      const denom = 10n ** 18n;
-      const whole = v / denom;
-      const frac = v % denom;
-      const fracStr = (frac / (10n ** 12n)).toString().padStart(6, "0");
-      return { raw: balanceHex, mshw: `${whole.toString()}.${fracStr}` };
+      return { raw: balanceHex, mshw: formatIdag(BigInt(balanceHex)) };
     } catch {
       return { raw: balanceHex, mshw: "?" };
     }

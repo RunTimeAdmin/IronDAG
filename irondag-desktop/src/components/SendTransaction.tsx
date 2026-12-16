@@ -1,6 +1,9 @@
 import React, { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useKeystore } from "../hooks/useKeystore";
+import { isValidAmount } from "../format";
+import { KeystorePanel } from "./KeystorePanel";
+import type { SendResult } from "../types";
 import type { ToastType } from "./common/Toast";
 
 interface SendTransactionProps {
@@ -10,66 +13,42 @@ interface SendTransactionProps {
 }
 
 export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setConfirmDialog, addToast }) => {
-  const { walletAddress, createNewKey, loadWalletAddress, loading: keystoreLoading } = useKeystore();
+  const keystore = useKeystore();
+  const { walletAddress, saved } = keystore;
 
   const [sendTo, setSendTo] = useState<string>("");
   const [sendValue, setSendValue] = useState<string>("");
   const [sendFee, setSendFee] = useState<string>("");
-  const [txHash, setTxHash] = useState<string | null>(null);
+  const [result, setResult] = useState<SendResult | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Time-locked state
-  const [isTimeLocked, setIsTimeLocked] = useState<boolean>(false);
-  const [executeAtBlock, setExecuteAtBlock] = useState<string>("");
-  const [executeAtTimestamp, setExecuteAtTimestamp] = useState<string>("");
   const [password, setPassword] = useState<string>("");
-
-  // Only a plain send is signed by this wallet, so only it needs the keystore password.
-  const signsLocally = !(isTimeLocked && (executeAtBlock || executeAtTimestamp));
 
   const isValidAddress = (addr: string): boolean => {
     return /^(0x)?[0-9a-fA-F]{40}$/.test(addr);
   };
 
-  const isValidAmount = (amount: string): boolean => {
-    const val = parseFloat(amount);
-    return !isNaN(val) && val > 0;
-  };
-
   const handleSendTx = async () => {
     setLoading(true);
     setError(null);
-    setTxHash(null);
+    setResult(null);
     try {
-      const valueBigInt = BigInt(Math.floor(parseFloat(sendValue) * 1e18));
-      const feeBigInt = BigInt(Math.floor(parseFloat(sendFee) * 1e18));
-
-      if (isTimeLocked && (executeAtBlock || executeAtTimestamp)) {
-        const executeAtBlockNum = executeAtBlock ? parseInt(executeAtBlock) : undefined;
-        const executeAtTimestampNum = executeAtTimestamp ? parseInt(executeAtTimestamp) : undefined;
-
-        const hash = await invoke<string>("create_time_locked_transaction", {
-          from: walletAddress,
-          to: sendTo,
-          value: `0x${valueBigInt.toString(16)}`,
-          fee: `0x${feeBigInt.toString(16)}`,
-          executeAtBlock: executeAtBlockNum,
-          executeAtTimestamp: executeAtTimestampNum,
-        });
-        setTxHash(hash);
-        addToast?.("Time-locked transaction created", "success");
-      } else {
-        const hash = await invoke<string>("send_transaction", {
-          toAddress: sendTo,
-          valueHex: `0x${valueBigInt.toString(16)}`,
-          feeHex: `0x${feeBigInt.toString(16)}`,
-          password,
-        });
-        setTxHash(hash);
+      const sent = await invoke<SendResult>("send_transaction", {
+        toAddress: sendTo,
+        value: sendValue,
+        fee: sendFee,
+        password,
+      });
+      setResult(sent);
+      if (sent.confirmed) {
         addToast?.("Transaction sent successfully", "success");
+      } else {
+        addToast?.("The node did not answer. Check History before you send again.", "warning");
       }
     } catch (e: any) {
-      setError(e?.toString?.() ?? "Failed to send transaction");
+      const message = e?.toString?.() ?? "Failed to send transaction";
+      setError(message);
+      addToast?.(`Not sent: ${message}`, "error");
     } finally {
       setPassword("");
       setLoading(false);
@@ -87,7 +66,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
     }
     setConfirmDialog({
       title: "Confirm Transaction",
-      message: `Send ${sendValue} IDAG to ${sendTo}?`,
+      message: `Send ${sendValue} IDAG to ${sendTo}, with a fee of ${sendFee} IDAG?`,
       onConfirm: handleSendTx,
     });
   };
@@ -99,7 +78,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
     isValidAmount(sendValue) &&
     sendFee &&
     isValidAmount(sendFee) &&
-    (!signsLocally || password);
+    password;
 
   return (
     <section
@@ -116,92 +95,9 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
         Send Transaction
       </h2>
 
-      {!walletAddress && (
-        <div style={{
-          marginBottom: "1.5rem",
-          padding: "1.25rem",
-          background: "rgba(251, 191, 36, 0.1)",
-          border: "1px solid rgba(251, 191, 36, 0.3)",
-          borderRadius: 12,
-          textAlign: "center"
-        }}>
-          <p style={{ color: "#fbbf24", marginBottom: "1rem", fontSize: "1.05rem" }}>⚠️ No wallet loaded.</p>
-          <div style={{ display: "flex", gap: "0.75rem", justifyContent: "center" }}>
-            <button
-              onClick={() => createNewKey()}
-              disabled={keystoreLoading}
-              aria-label="Create new wallet"
-              style={{
-                padding: "0.65rem 1.5rem",
-                borderRadius: 8,
-                border: "none",
-                background: keystoreLoading ? "rgba(16, 185, 129, 0.5)" : "linear-gradient(135deg, #10b981, #059669)",
-                color: "white",
-                cursor: keystoreLoading ? "not-allowed" : "pointer",
-                fontWeight: "600",
-                fontSize: "0.95rem",
-              }}
-            >
-              {keystoreLoading ? "⏳ Creating..." : "✨ Create New Wallet"}
-            </button>
-            <button
-              onClick={() => createNewKey("slh-dsa-sha2-192s")}
-              disabled={keystoreLoading}
-              aria-label="Create hash-based wallet"
-              title="SLH-DSA (FIPS 205): security rests only on hash functions. Larger, slower signatures; suited to cold storage."
-              style={{
-                padding: "0.65rem 1.5rem",
-                borderRadius: 8,
-                border: "1px solid rgba(16, 185, 129, 0.6)",
-                background: "transparent",
-                color: "#10b981",
-                cursor: keystoreLoading ? "not-allowed" : "pointer",
-                fontWeight: "600",
-                fontSize: "0.95rem",
-              }}
-            >
-              Create Hash-Based Wallet
-            </button>
-            <button
-              onClick={() => createNewKey("sqisign-iii")}
-              disabled={keystoreLoading}
-              aria-label="Create compact SQIsign wallet"
-              title="SQIsign level III: about 435 bytes per transaction instead of about 7.4 KB. Experimental and testnet only: not a NIST standard yet and not audited. Each send costs more gas (811,000 for a transfer) and signing takes a moment."
-              style={{
-                padding: "0.65rem 1.5rem",
-                borderRadius: 8,
-                border: "1px solid rgba(16, 185, 129, 0.6)",
-                background: "transparent",
-                color: "#10b981",
-                cursor: keystoreLoading ? "not-allowed" : "pointer",
-                fontWeight: "600",
-                fontSize: "0.95rem",
-              }}
-            >
-              Create Compact Wallet (Experimental)
-            </button>
-            <button
-              onClick={loadWalletAddress}
-              disabled={keystoreLoading}
-              aria-label="Load existing wallet"
-              style={{
-                padding: "0.65rem 1.5rem",
-                borderRadius: 8,
-                border: "none",
-                background: keystoreLoading ? "rgba(99, 102, 241, 0.5)" : "linear-gradient(135deg, #6366f1, #4f46e5)",
-                color: "white",
-                cursor: keystoreLoading ? "not-allowed" : "pointer",
-                fontWeight: "600",
-                fontSize: "0.95rem",
-              }}
-            >
-              {keystoreLoading ? "⏳" : "🔓"} Load Existing
-            </button>
-          </div>
-        </div>
-      )}
+      {!saved && <KeystorePanel keystore={keystore} />}
 
-      {walletAddress && (
+      {saved && (
         <>
           <div style={{
             padding: "1rem",
@@ -277,7 +173,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
             />
             {sendValue && !isValidAmount(sendValue) && (
               <p style={{ color: "#ef4444", fontSize: "0.85rem", marginTop: "0.25rem" }} role="alert">
-                Invalid amount: must be a positive number
+                Invalid amount: use a number like 1.5, with up to 18 decimals
               </p>
             )}
           </div>
@@ -304,92 +200,30 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
             />
           </div>
 
-          {/* Time-Locked Transaction Options */}
-          <div style={{ marginBottom: "1.25rem", padding: "1rem", background: "rgba(6, 182, 212, 0.1)", border: "1px solid rgba(6, 182, 212, 0.3)", borderRadius: 10 }}>
-            <label style={{ display: "flex", alignItems: "center", cursor: "pointer", color: "#94a3b8", fontWeight: "500" }}>
-              <input
-                type="checkbox"
-                checked={isTimeLocked}
-                onChange={(e) => setIsTimeLocked(e.target.checked)}
-                aria-label="Enable time-locked transaction"
-                style={{ marginRight: "0.5rem", width: "18px", height: "18px", cursor: "pointer" }}
-              />
-              <span>⏰ Time-Locked Transaction</span>
+          <div style={{ marginBottom: "1.25rem" }}>
+            <label style={{ display: "block", marginBottom: "0.5rem", color: "#94a3b8", fontWeight: "500" }}>
+              Keystore Password
             </label>
-            {isTimeLocked && (
-              <div style={{ marginTop: "1rem", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-                <div>
-                  <label style={{ display: "block", marginBottom: "0.5rem", color: "#94a3b8", fontSize: "0.9rem" }}>
-                    Execute at Block Number (optional)
-                  </label>
-                  <input
-                    type="number"
-                    value={executeAtBlock}
-                    onChange={(e) => setExecuteAtBlock(e.target.value)}
-                    placeholder="e.g., 1000"
-                    aria-label="Execute at block number"
-                    style={{
-                      width: "100%",
-                      padding: "0.65rem",
-                      borderRadius: 8,
-                      border: "1px solid rgba(6, 182, 212, 0.3)",
-                      background: "rgba(2, 6, 23, 0.6)",
-                      color: "#e5e7eb",
-                      fontSize: "0.9rem",
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: "block", marginBottom: "0.5rem", color: "#94a3b8", fontSize: "0.9rem" }}>
-                    OR Execute at Timestamp (Unix timestamp, optional)
-                  </label>
-                  <input
-                    type="number"
-                    value={executeAtTimestamp}
-                    onChange={(e) => setExecuteAtTimestamp(e.target.value)}
-                    placeholder="e.g., 1704067200"
-                    aria-label="Execute at unix timestamp"
-                    style={{
-                      width: "100%",
-                      padding: "0.65rem",
-                      borderRadius: 8,
-                      border: "1px solid rgba(6, 182, 212, 0.3)",
-                      background: "rgba(2, 6, 23, 0.6)",
-                      color: "#e5e7eb",
-                      fontSize: "0.9rem",
-                    }}
-                  />
-                </div>
-              </div>
-            )}
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="current-password"
+              aria-label="Keystore password"
+              style={{
+                width: "100%",
+                padding: "0.75rem",
+                borderRadius: 8,
+                border: "1px solid rgba(99, 102, 241, 0.3)",
+                background: "rgba(2, 6, 23, 0.6)",
+                color: "#e5e7eb",
+                fontSize: "0.95rem",
+              }}
+            />
+            <p style={{ color: "#64748b", fontSize: "0.85rem", marginTop: "0.25rem" }}>
+              Needed for every send.
+            </p>
           </div>
-
-          {signsLocally && (
-            <div style={{ marginBottom: "1.25rem" }}>
-              <label style={{ display: "block", marginBottom: "0.5rem", color: "#94a3b8", fontWeight: "500" }}>
-                Keystore Password
-              </label>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
-                aria-label="Keystore password"
-                style={{
-                  width: "100%",
-                  padding: "0.75rem",
-                  borderRadius: 8,
-                  border: "1px solid rgba(99, 102, 241, 0.3)",
-                  background: "rgba(2, 6, 23, 0.6)",
-                  color: "#e5e7eb",
-                  fontSize: "0.95rem",
-                }}
-              />
-              <p style={{ color: "#64748b", fontSize: "0.85rem", marginTop: "0.25rem" }}>
-                Needed for every send. A new or imported key must be saved to a keystore first.
-              </p>
-            </div>
-          )}
 
           <button
             onClick={sendTx}
@@ -415,17 +249,24 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
             {loading ? "⏳ Sending..." : "🚀 Send Transaction"}
           </button>
 
-          {txHash && (
+          {result && (
             <div
               style={{
                 marginTop: "1.5rem",
                 padding: "1.25rem",
                 borderRadius: 12,
-                background: "rgba(16, 185, 129, 0.1)",
-                border: "1px solid rgba(16, 185, 129, 0.3)",
+                background: result.confirmed ? "rgba(16, 185, 129, 0.1)" : "rgba(245, 158, 11, 0.1)",
+                border: `1px solid ${result.confirmed ? "rgba(16, 185, 129, 0.3)" : "rgba(245, 158, 11, 0.4)"}`,
               }}
             >
-              <strong style={{ color: "#10b981", fontSize: "1.1rem" }}>✅ Transaction Sent!</strong>
+              {result.confirmed ? (
+                <strong style={{ color: "#10b981", fontSize: "1.1rem" }}>✅ Transaction Sent!</strong>
+              ) : (
+                <p role="alert" style={{ color: "#fbbf24", margin: 0 }}>
+                  The node did not answer, so this may or may not have been sent. Look for the hash in
+                  History before you send again, or you could pay twice.
+                </p>
+              )}
               <p style={{ color: "#94a3b8", fontSize: "0.9rem", marginTop: "0.5rem", marginBottom: "0.5rem" }}>Transaction Hash</p>
               <p style={{
                 color: "#06b6d4",
@@ -435,7 +276,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
                 background: "rgba(2, 6, 23, 0.8)",
                 padding: "0.75rem",
                 borderRadius: 8,
-              }}>{txHash}</p>
+              }}>{result.hash}</p>
             </div>
           )}
         </>

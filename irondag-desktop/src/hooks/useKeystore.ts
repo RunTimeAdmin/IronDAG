@@ -1,156 +1,47 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import type { WalletStatus } from "../types";
 
 export function useKeystore() {
-  const [hasKeystore, setHasKeystore] = useState(false);
-  const [isUnlocked, setIsUnlocked] = useState(false);
-  const [walletAddress, setWalletAddress] = useState<string>("");
+  const [status, setStatus] = useState<WalletStatus>({
+    has_keystore: false,
+    address: null,
+    saved: false,
+  });
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
-  // Check keystore status on mount
-  useEffect(() => {
-    checkKeystoreStatus();
-  }, []);
-
-  const checkKeystoreStatus = useCallback(async () => {
+  const refresh = useCallback(async () => {
     try {
-      const has = await invoke<boolean>("has_keystore");
-      setHasKeystore(has);
-      if (has) {
-        // Try to get wallet address if unlocked
-        try {
-          const addr = await invoke<string>("get_wallet_address");
-          setWalletAddress(addr);
-          setIsUnlocked(true);
-        } catch {
-          setIsUnlocked(false);
-        }
-      }
-    } catch (e: any) {
+      setStatus(await invoke<WalletStatus>("wallet_status"));
+    } catch (e) {
       console.error("Failed to check keystore status:", e);
     }
   }, []);
 
-  const createKeystore = useCallback(async (password: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      await invoke("create_keystore", { password });
-      setHasKeystore(true);
-      await checkKeystoreStatus();
-    } catch (e: any) {
-      const errorMsg = e?.toString?.() ?? "Failed to create keystore";
-      setError(errorMsg);
-      throw e;
-    } finally {
-      setLoading(false);
-    }
-  }, [checkKeystoreStatus]);
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
 
-  const unlockKeystore = useCallback(async (password: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      await invoke("unlock_keystore", { password });
-      setIsUnlocked(true);
-      const addr = await invoke<string>("get_wallet_address");
-      setWalletAddress(addr);
-    } catch (e: any) {
-      const errorMsg = e?.toString?.() ?? "Failed to unlock keystore";
-      setError(errorMsg);
-      setIsUnlocked(false);
-      throw e;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const lockKeystore = useCallback(async () => {
-    setLoading(true);
-    try {
-      await invoke("lock_keystore");
-      setIsUnlocked(false);
-      setWalletAddress("");
-    } catch (e: any) {
-      const errorMsg = e?.toString?.() ?? "Failed to lock keystore";
-      setError(errorMsg);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const deleteKeystore = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      await invoke("delete_keystore");
-      setHasKeystore(false);
-      setIsUnlocked(false);
-      setWalletAddress("");
-    } catch (e: any) {
-      const errorMsg = e?.toString?.() ?? "Failed to delete keystore";
-      setError(errorMsg);
-      throw e;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  // scheme: "ml-dsa-87" (default), "ml-dsa-65", "slh-dsa-sha2-192s" (hash-based, slower
-  // signing) or "sqisign-iii" (compact, experimental: not a NIST standard yet)
-  const createNewKey = useCallback(async (scheme?: "ml-dsa-87" | "ml-dsa-65" | "slh-dsa-sha2-192s" | "sqisign-iii") => {
-    setLoading(true);
-    setError(null);
-    try {
-      const addr = await invoke<string>("create_new_key", { scheme: scheme ?? null });
-      setWalletAddress(addr);
-      setIsUnlocked(true);
-      return addr;
-    } catch (e: any) {
-      const errorMsg = e?.toString?.() ?? "Failed to create key";
-      setError(errorMsg);
-      throw e;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const loadWalletAddress = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const addr = await invoke<string>("get_wallet_address");
-      setWalletAddress(addr);
-      setIsUnlocked(true);
-      return addr;
-    } catch (e: any) {
-      const errorMsg = e?.toString?.() ?? "No key loaded";
-      setError(errorMsg);
-      setIsUnlocked(false);
-      throw e;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const clearError = useCallback(() => {
-    setError(null);
-  }, []);
+  /** Run a key or keystore command, then read the new status. Throws the command's error. */
+  const run = useCallback(
+    async <T = void>(command: string, args?: Record<string, unknown>): Promise<T> => {
+      setLoading(true);
+      try {
+        return await invoke<T>(command, args);
+      } finally {
+        await refresh();
+        setLoading(false);
+      }
+    },
+    [refresh]
+  );
 
   return {
-    hasKeystore,
-    isUnlocked,
-    walletAddress,
+    hasKeystore: status.has_keystore,
+    walletAddress: status.address ?? "",
+    /** The loaded key is in the keystore file. Only a saved key can send. */
+    saved: status.saved,
     loading,
-    error,
-    createKeystore,
-    unlockKeystore,
-    lockKeystore,
-    deleteKeystore,
-    createNewKey,
-    loadWalletAddress,
-    checkKeystoreStatus,
-    clearError
+    run,
   };
 }

@@ -49,18 +49,16 @@ export type NodeProcessInfo = {
   exit_code?: number | null;
 };
 
-export type TestDefinition = {
-  name: string;
-  label: string;
-  description: string;
+export type WalletStatus = {
+  has_keystore: boolean;
+  address: string | null;
+  saved: boolean;
 };
 
-export type TestResult = {
-  name: string;
-  exit_code: number;
-  stdout: string;
-  stderr: string;
-  duration_ms: number;
+export type SendResult = {
+  hash: string;
+  /** False if the node did not answer: it may still have the transaction. */
+  confirmed: boolean;
 };
 
 export type Contact = {
