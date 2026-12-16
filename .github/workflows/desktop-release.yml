@@ -1,11 +1,22 @@
 name: Desktop Release
 
 # A desktop-v* tag builds the installers and puts them in a draft release. A
-# manual run only builds them, to check the installers before tagging.
+# manual run only builds them, to check the installers before tagging. So does a
+# pull request that changes what the installers are built from.
 on:
   push:
     tags:
       - 'desktop-v*'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'irondag-desktop/package.json'
+      - 'irondag-desktop/package-lock.json'
+      - 'irondag-desktop/src-tauri/Cargo.toml'
+      - 'irondag-desktop/src-tauri/Cargo.lock'
+      - 'irondag-desktop/src-tauri/tauri.conf.json'
+      - 'irondag-desktop/src-tauri/icons/**'
+      - '.github/workflows/desktop-release.yml'
   workflow_dispatch:
 
 permissions:
