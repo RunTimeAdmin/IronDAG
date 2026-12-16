@@ -2638,6 +2638,31 @@ impl Blockchain {
         self.with_dag(|dag| dag.ranked_tips(max))
     }
 
+    /// The transactions in those blocks of `parents` and their past whose state is
+    /// not applied yet: what runs before a new block's own transactions when the
+    /// block has these parents. `mergeable_parents` bounds how many blocks that is.
+    pub fn unapplied_transactions(
+        &self,
+        parents: &[crate::types::Hash],
+    ) -> HashSet<crate::types::Hash> {
+        let data = self.blocks_read();
+        let mut seen = HashSet::new();
+        let mut waiting = parents.to_vec();
+        let mut txs = HashSet::new();
+        while let Some(hash) = waiting.pop() {
+            if self.applied.contains(&hash) || !seen.insert(hash) {
+                continue;
+            }
+            let Some(&index) = data.block_by_hash.get(&hash) else {
+                continue;
+            };
+            let block = &data.blocks[index];
+            txs.extend(block.transactions.iter().map(|tx| tx.hash));
+            waiting.extend(&block.header.parent_hashes);
+        }
+        txs
+    }
+
     /// Cumulative work a new block of `stream_type` and `difficulty` with these
     /// parents must commit in its header.
     ///
