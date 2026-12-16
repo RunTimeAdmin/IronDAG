@@ -20,8 +20,10 @@ use crate::blockchain::{
 use crate::consensus::GhostDAG;
 use crate::pow;
 use crate::types::{Address, Hash, StreamType};
+use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -110,12 +112,24 @@ pub const MAX_TX_POOL_SIZE: usize = 100_000; // 100k transactions max
 
 /// Per-stream hard caps (must sum to <= MAX_TX_POOL_SIZE)
 /// These prevent any single stream from monopolizing the pool.
-/// A full pool takes a new transaction only in place of a cheaper one. Transactions
+/// A full pool takes a new transaction only in place of cheaper ones. Transactions
 /// drawn for a block that was not added go back whatever the size, so that none is
 /// lost: new ones can have filled their places, and the pool is then over its cap by
 /// at most what was drawn.
 pub const MAX_STREAM_A_POOL_SIZE: usize = 60_000; // 60% of global
 pub const MAX_STREAM_B_POOL_SIZE: usize = 30_000; // 30% of global
+
+/// Most memory the transactions of each stream's pool may take. The caps above do
+/// not bound it: one transaction can carry `MAX_TX_DATA_SIZE` bytes, so 90,000 could
+/// take 12 GB. Plain ML-DSA-87 transfers (about 7.6 KB) reach the caps above first.
+const STREAM_A_POOL_LIMITS: PoolLimits = PoolLimits {
+    txs: MAX_STREAM_A_POOL_SIZE,
+    bytes: 512 * 1024 * 1024,
+};
+const STREAM_B_POOL_LIMITS: PoolLimits = PoolLimits {
+    txs: MAX_STREAM_B_POOL_SIZE,
+    bytes: 256 * 1024 * 1024,
+};
 
 /// ERR-005: Transaction time-to-live in seconds (10 minutes)
 /// Transactions older than this are expired and removed from the pool
@@ -241,7 +255,7 @@ const FUTURE_TX_TTL_SECS: u64 = 300;
 /// 17,000 plain ML-DSA-87 transfers. The per-sender limit does not bound it: keys are
 /// free, and one transaction can carry `MAX_TX_DATA_SIZE` bytes.
 // shortcut: a full queue refuses new ones, whatever they pay; let a better-paying one
-// replace a cheaper one once admission checks that the sender can pay.
+// replace a cheaper one if someone fills the queue to keep others out.
 const MAX_FUTURE_TX_BYTES: usize = 128 * 1024 * 1024;
 
 /// ARC-008: Shared helper to trim block transactions to fit within MAX_BLOCK_SIZE
@@ -382,6 +396,104 @@ impl PooledTransaction {
     }
 }
 
+/// About what one transaction takes in a pool or queue.
+fn tx_bytes(tx: &Transaction) -> usize {
+    let pq_signature = tx
+        .pq_signature
+        .as_ref()
+        .map_or(0, |sig| sig.signature.len() + sig.public_key.len());
+    let classical = tx.signature.len() + tx.public_key.len();
+    std::mem::size_of::<PooledTransaction>() + tx.data.len() + pq_signature + classical
+}
+
+/// How many transactions a pool holds, and how much memory they may take.
+#[derive(Clone, Copy)]
+struct PoolLimits {
+    txs: usize,
+    bytes: usize,
+}
+
+/// The transactions a stream draws from, with a running total of the memory they
+/// take. It reads as a slice; every change goes through a method that keeps the total.
+#[derive(Default)]
+struct TxPool {
+    txs: Vec<PooledTransaction>,
+    bytes: usize,
+}
+
+impl std::ops::Deref for TxPool {
+    type Target = [PooledTransaction];
+
+    fn deref(&self) -> &Self::Target {
+        &self.txs
+    }
+}
+
+impl TxPool {
+    fn is_full(&self, limits: PoolLimits) -> bool {
+        self.txs.len() >= limits.txs || self.bytes >= limits.bytes
+    }
+
+    fn push(&mut self, pooled_tx: PooledTransaction) {
+        self.bytes += tx_bytes(&pooled_tx.tx);
+        self.txs.push(pooled_tx);
+    }
+
+    fn pop(&mut self) -> Option<PooledTransaction> {
+        let popped = self.txs.pop()?;
+        self.bytes -= tx_bytes(&popped.tx);
+        Some(popped)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&PooledTransaction) -> bool) {
+        let bytes = &mut self.bytes;
+        self.txs.retain(|p| {
+            let kept = keep(p);
+            if !kept {
+                *bytes -= tx_bytes(&p.tx);
+            }
+            kept
+        });
+    }
+
+    /// Make room for `tx` by taking out the cheapest transactions, if together they
+    /// pay less than it does; returns them. `None`, with the pool unchanged, if not.
+    /// A pool that returned transactions took past its limits gives up no more than
+    /// `tx` needs.
+    // shortcut: reads the whole pool for each add while it is full; keep the pool
+    // ordered by fee if a full pool slows admission or templates.
+    fn make_room(&mut self, tx: &Transaction, limits: PoolLimits) -> Option<Vec<Transaction>> {
+        let size = tx_bytes(tx);
+        let places = usize::from(self.txs.len() >= limits.txs);
+        let bytes = (self.bytes + size).saturating_sub(limits.bytes).min(size);
+        if places == 0 && bytes == 0 {
+            return Some(Vec::new());
+        }
+        let mut cheapest: BinaryHeap<_> = (0..self.txs.len())
+            .map(|i| Reverse((self.txs[i].tx.fee, i)))
+            .collect();
+        let (mut evict, mut fees, mut freed) = (Vec::new(), 0u128, 0);
+        while evict.len() < places || freed < bytes {
+            let Reverse((fee, i)) = cheapest.pop()?;
+            fees = fees.saturating_add(fee);
+            if fees >= tx.fee {
+                return None;
+            }
+            freed += tx_bytes(&self.txs[i].tx);
+            evict.push(i);
+        }
+        self.bytes -= freed;
+        // Last first: `swap_remove` then moves none that is still to go.
+        evict.sort_unstable_by_key(|&i| Reverse(i));
+        Some(
+            evict
+                .into_iter()
+                .map(|i| self.txs.swap_remove(i).tx)
+                .collect(),
+        )
+    }
+}
+
 /// Future-nonce transactions waiting for an earlier one of their sender (QUA-009), by
 /// sender and nonce, with a running total of the memory they take.
 #[derive(Default)]
@@ -391,18 +503,9 @@ struct FutureTxs {
 }
 
 impl FutureTxs {
-    /// About what one queued transaction takes in memory.
-    fn tx_bytes(tx: &Transaction) -> usize {
-        let signature = tx
-            .pq_signature
-            .as_ref()
-            .map_or(0, |sig| sig.signature.len() + sig.public_key.len());
-        std::mem::size_of::<PooledTransaction>() + tx.data.len() + signature
-    }
-
     /// Whether `tx` fits under `MAX_FUTURE_TX_BYTES`.
     fn has_room_for(&self, tx: &Transaction) -> bool {
-        self.bytes + Self::tx_bytes(tx) <= MAX_FUTURE_TX_BYTES
+        self.bytes + tx_bytes(tx) <= MAX_FUTURE_TX_BYTES
     }
 
     /// The transactions queued for one sender.
@@ -412,7 +515,7 @@ impl FutureTxs {
 
     /// Queue a transaction. One already queued for that sender and nonce stays.
     fn insert(&mut self, pooled_tx: PooledTransaction) {
-        let bytes = Self::tx_bytes(&pooled_tx.tx);
+        let bytes = tx_bytes(&pooled_tx.tx);
         let queue = self.queues.entry(pooled_tx.tx.from).or_default();
         if let Entry::Vacant(slot) = queue.entry(pooled_tx.tx.nonce) {
             slot.insert(pooled_tx);
@@ -426,7 +529,7 @@ impl FutureTxs {
         if queue.is_empty() {
             self.queues.remove(sender);
         }
-        self.bytes -= Self::tx_bytes(&removed.tx);
+        self.bytes -= tx_bytes(&removed.tx);
         Some(removed)
     }
 
@@ -440,7 +543,7 @@ impl FutureTxs {
                 let keep = now.duration_since(p.submitted_at).as_secs() < FUTURE_TX_TTL_SECS;
                 if !keep {
                     stale.push(p.tx.hash);
-                    *bytes -= Self::tx_bytes(&p.tx);
+                    *bytes -= tx_bytes(&p.tx);
                 }
                 keep
             });
@@ -453,9 +556,9 @@ impl FutureTxs {
 /// The pools the stream loops draw from, each with its size counter. The block
 /// processor gives transactions back through it after a rejected block.
 struct StreamPools {
-    a: (Arc<RwLock<Vec<PooledTransaction>>>, Arc<AtomicUsize>),
-    b: (Arc<RwLock<Vec<PooledTransaction>>>, Arc<AtomicUsize>),
-    c: (Arc<RwLock<Vec<PooledTransaction>>>, Arc<AtomicUsize>),
+    a: (Arc<RwLock<TxPool>>, Arc<AtomicUsize>),
+    b: (Arc<RwLock<TxPool>>, Arc<AtomicUsize>),
+    c: (Arc<RwLock<TxPool>>, Arc<AtomicUsize>),
 }
 
 impl StreamPools {
@@ -470,12 +573,12 @@ impl StreamPools {
         size.fetch_add(1, Ordering::Release);
     }
 
-    /// Whether the pool of the given stream is at its cap. Stream C has none: nothing
+    /// Whether the pool of the given stream is at a limit. Stream C has none: nothing
     /// new goes to its pool.
-    fn is_full(&self, stream_type: StreamType) -> bool {
+    async fn is_full(&self, stream_type: StreamType) -> bool {
         match stream_type {
-            StreamType::StreamA => self.a.1.load(Ordering::Acquire) >= MAX_STREAM_A_POOL_SIZE,
-            StreamType::StreamB => self.b.1.load(Ordering::Acquire) >= MAX_STREAM_B_POOL_SIZE,
+            StreamType::StreamA => self.a.0.read().await.is_full(STREAM_A_POOL_LIMITS),
+            StreamType::StreamB => self.b.0.read().await.is_full(STREAM_B_POOL_LIMITS),
             StreamType::StreamC => false,
         }
     }
@@ -685,9 +788,9 @@ pub struct MiningManager {
     tx_pool_size: Arc<AtomicUsize>,               // Legacy shared pool size counter
     // Per-stream transaction pools (Task 50: Prevent contention between streams)
     // QUA-004: Changed from SegQueue to RwLock<Vec> for non-destructive iteration
-    stream_a_pool: Arc<RwLock<Vec<PooledTransaction>>>,
-    stream_b_pool: Arc<RwLock<Vec<PooledTransaction>>>,
-    stream_c_pool: Arc<RwLock<Vec<PooledTransaction>>>,
+    stream_a_pool: Arc<RwLock<TxPool>>,
+    stream_b_pool: Arc<RwLock<TxPool>>,
+    stream_c_pool: Arc<RwLock<TxPool>>,
     // Per-stream pool size counters
     stream_a_pool_size: Arc<AtomicUsize>,
     stream_b_pool_size: Arc<AtomicUsize>,
@@ -771,9 +874,9 @@ impl MiningManager {
 
         // Initialize per-stream transaction pools (Task 50)
         // QUA-004: Changed from SegQueue to RwLock<Vec> for non-destructive iteration
-        let stream_a_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let stream_b_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
-        let stream_c_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
+        let stream_a_pool = Arc::new(RwLock::new(TxPool::default()));
+        let stream_b_pool = Arc::new(RwLock::new(TxPool::default()));
+        let stream_c_pool = Arc::new(RwLock::new(TxPool::default()));
         let stream_a_pool_size = Arc::new(AtomicUsize::new(0));
         let stream_b_pool_size = Arc::new(AtomicUsize::new(0));
         let stream_c_pool_size = Arc::new(AtomicUsize::new(0));
@@ -1097,36 +1200,6 @@ impl MiningManager {
         }
     }
 
-    /// ARC-008: Evict the lowest-fee transaction from a pool if new_tx_fee is higher.
-    /// Returns whether one was evicted. The caller holds the pool's lock, so the place
-    /// it frees cannot be taken before the new transaction goes in.
-    // shortcut: scans the whole pool for each add while it is full; keep the pool
-    // ordered by fee if a full pool slows admission or templates.
-    async fn evict_lowest_fee_tx_if_higher(
-        &self,
-        pool: &mut Vec<PooledTransaction>,
-        pool_size: &AtomicUsize,
-        new_tx_fee: u128,
-    ) -> bool {
-        let Some(lowest) = (0..pool.len()).min_by_key(|&i| pool[i].tx.fee) else {
-            return false;
-        };
-        if new_tx_fee <= pool[lowest].tx.fee {
-            return false;
-        }
-        let evicted = pool.swap_remove(lowest).tx;
-        pool_size.fetch_sub(1, Ordering::Release);
-        // Also remove from pool_tx_hashes to allow re-submission
-        self.pool_tx_hashes.write().await.remove(&evicted.hash);
-        debug!(
-            "ARC-008: Evicted low-fee tx {} (fee {}) for higher-fee tx (fee {})",
-            hex::encode(&evicted.hash.0[..8]),
-            evicted.fee,
-            new_tx_fee
-        );
-        true
-    }
-
     /// ARC-008: Evict expired transactions from all pools based on TTL
     /// Called periodically at the start of block assembly
     async fn evict_expired_transactions(&self) {
@@ -1295,7 +1368,7 @@ impl MiningManager {
 
     /// QUA-009: Add transaction directly to pool (internal helper)
     /// This bypasses nonce checking and is used for promoting future txs
-    /// ARC-008: Implements fee-based eviction (lowest-fee-first when pool is full)
+    /// ARC-008: Implements fee-based eviction (lowest-fee-first when the pool is at a limit)
     /// Returns false, with the pools unchanged, if the pool is full and holds nothing
     /// cheaper. A transaction that goes in has its hash in `pool_tx_hashes`.
     async fn add_to_pool_inner(&self, pooled_tx: PooledTransaction) -> bool {
@@ -1311,46 +1384,55 @@ impl MiningManager {
         let to_stream_a = match mining {
             0b10 => false,
             0b11 => {
-                let a_has_room =
-                    self.stream_a_pool_size.load(Ordering::Acquire) < MAX_STREAM_A_POOL_SIZE;
-                let b_has_room =
-                    self.stream_b_pool_size.load(Ordering::Acquire) < MAX_STREAM_B_POOL_SIZE;
-                if a_has_room == b_has_room {
+                let a_full = self
+                    .stream_a_pool
+                    .read()
+                    .await
+                    .is_full(STREAM_A_POOL_LIMITS);
+                let b_full = self
+                    .stream_b_pool
+                    .read()
+                    .await
+                    .is_full(STREAM_B_POOL_LIMITS);
+                if a_full == b_full {
                     self.tx_distribution_counter
                         .fetch_add(1, Ordering::AcqRel)
                         .is_multiple_of(2)
                 } else {
-                    a_has_room
+                    b_full
                 }
             }
             _ => true,
         };
-        let (pool, pool_size, max_size) = if to_stream_a {
+        let (pool, pool_size, limits) = if to_stream_a {
             (
                 &self.stream_a_pool,
                 &self.stream_a_pool_size,
-                MAX_STREAM_A_POOL_SIZE,
+                STREAM_A_POOL_LIMITS,
             )
         } else {
             (
                 &self.stream_b_pool,
                 &self.stream_b_pool_size,
-                MAX_STREAM_B_POOL_SIZE,
+                STREAM_B_POOL_LIMITS,
             )
         };
 
-        // ARC-008: At the per-stream hard cap, a new transaction needs a cheaper one to
-        // replace. Checked under the pool's lock, so adds at once cannot pass the cap.
+        // ARC-008: At a limit of the pool, a new transaction needs cheaper ones to
+        // replace. Checked under the pool's lock, so adds at once cannot pass it.
         let (hash, nonce) = (pooled_tx.tx.hash, pooled_tx.tx.nonce);
         let mut pool = pool.write().await;
-        if pool.len() >= max_size
-            && !self
-                .evict_lowest_fee_tx_if_higher(&mut pool, pool_size, pooled_tx.tx.fee)
-                .await
-        {
+        let Some(evicted) = pool.make_room(&pooled_tx.tx, limits) else {
             return false;
+        };
+        pool_size.fetch_sub(evicted.len(), Ordering::Release);
+        {
+            let mut hashes = self.pool_tx_hashes.write().await;
+            for tx in &evicted {
+                hashes.remove(&tx.hash); // it may be sent again
+            }
+            hashes.insert(hash);
         }
-        self.pool_tx_hashes.write().await.insert(hash);
         pool.push(pooled_tx);
         pool_size.fetch_add(1, Ordering::Release);
 
@@ -1987,7 +2069,7 @@ impl MiningManager {
                     // BPR-005: highest fee first. `pop()` takes from the end in O(1)
                     // and keeps the order (`swap_remove(0)` moved the lowest fee
                     // to the front, so every pick after the first was the cheapest).
-                    sort_highest_fee_last(&mut pool);
+                    sort_highest_fee_last(&mut pool.txs);
 
                     let mut drained = 0;
                     while drained < count {
@@ -2407,7 +2489,7 @@ impl MiningManager {
                     // BPR-005: highest fee first. `pop()` takes from the end in O(1)
                     // and keeps the order (`swap_remove(0)` moved the lowest fee
                     // to the front, so every pick after the first was the cheapest).
-                    sort_highest_fee_last(&mut pool);
+                    sort_highest_fee_last(&mut pool.txs);
 
                     let mut drained = 0;
                     while drained < count {
@@ -2987,7 +3069,7 @@ async fn process_blocks(
 
                 // With the pool full they wait in the queue, for
                 // `promote_ready_future_txs`.
-                while !stream_pools.is_full(stream_type) {
+                while !stream_pools.is_full(stream_type).await {
                     let Some(pooled_tx) = futures.remove(&sender, next_nonce) else {
                         break;
                     };
@@ -3330,8 +3412,7 @@ mod block_processor_tests {
 
     /// What a stream loop does when it takes the whole Stream A pool for a block.
     async fn take_stream_a_pool(manager: &MiningManager) -> Vec<Transaction> {
-        let pooled: Vec<PooledTransaction> =
-            manager.stream_a_pool.write().await.drain(..).collect();
+        let pooled = std::mem::take(&mut *manager.stream_a_pool.write().await).txs;
         manager
             .stream_a_pool_size
             .fetch_sub(pooled.len(), Ordering::Release);
@@ -3513,9 +3594,9 @@ mod block_processor_tests {
     async fn fill_stream_a_pool(manager: &MiningManager, fee: u128) {
         let filler = Transaction::new(Address([7u8; 20]), RECEIVER, 1, fee, 0);
         let mut pool = manager.stream_a_pool.write().await;
-        pool.resize_with(MAX_STREAM_A_POOL_SIZE, || {
-            PooledTransaction::new(filler.clone())
-        });
+        while pool.len() < MAX_STREAM_A_POOL_SIZE {
+            pool.push(PooledTransaction::new(filler.clone()));
+        }
         manager
             .stream_a_pool_size
             .store(MAX_STREAM_A_POOL_SIZE, Ordering::Release);
@@ -3969,7 +4050,7 @@ mod block_processor_tests {
         assert!(!manager.pool_tx_hashes.read().await.contains(&tx.hash));
 
         // With cheaper ones in the pool it takes the place of one of them.
-        manager.stream_a_pool.write().await.clear();
+        *manager.stream_a_pool.write().await = TxPool::default();
         fill_stream_a_pool(&manager, FEE - 1).await;
         manager.add_transaction(tx.clone()).await.unwrap();
         assert_eq!(stream_a_pool_len(&manager).await, MAX_STREAM_A_POOL_SIZE);
@@ -4071,6 +4152,88 @@ mod block_processor_tests {
         assert!(manager.pool_tx_hashes.read().await.contains(&second.hash));
     }
 
+    /// A pool at its memory limit takes a transaction only in place of ones that
+    /// together pay less, and the total follows every change.
+    #[test]
+    fn test_pool_makes_room_by_memory_and_fee() {
+        let tx = |fee, data| {
+            let mut tx = Transaction::new(Address([7u8; 20]), RECEIVER, 1, fee, 0);
+            tx.data = vec![0; data];
+            tx
+        };
+        let total = |pool: &TxPool| pool.iter().map(|p| tx_bytes(&p.tx)).sum::<usize>();
+        let fees = |pool: &TxPool| {
+            let mut fees: Vec<u128> = pool.iter().map(|p| p.tx.fee).collect();
+            fees.sort_unstable();
+            fees
+        };
+        let mut pool = TxPool::default();
+        for fee in [40, 10, 30, 20] {
+            pool.push(PooledTransaction::new(tx(fee, 10_000)));
+        }
+        let limits = PoolLimits {
+            txs: 100,
+            bytes: pool.bytes,
+        };
+        assert!(pool.is_full(limits));
+
+        // It needs the place of three, which pay 60 together.
+        let large = |fee| tx(fee, 30_000);
+        assert!(pool.make_room(&large(60), limits).is_none());
+        assert_eq!(fees(&pool), [10, 20, 30, 40]);
+        let evicted = pool.make_room(&large(61), limits).unwrap();
+        assert_eq!(evicted.len(), 3);
+        pool.push(PooledTransaction::new(large(61)));
+        assert_eq!(fees(&pool), [40, 61]);
+        assert_eq!(pool.bytes, total(&pool));
+        assert!(pool.bytes <= limits.bytes);
+
+        // Past the limit, as after a block's transactions came back, one goes for one.
+        let over = PoolLimits { txs: 100, bytes: 1 };
+        assert_eq!(pool.make_room(&tx(41, 10_000), over).unwrap().len(), 1);
+        assert_eq!(fees(&pool), [61]);
+        assert_eq!(pool.bytes, total(&pool));
+
+        pool.push(PooledTransaction::new(tx(5, 10)));
+        pool.retain(|p| p.tx.fee > 5);
+        assert_eq!(pool.bytes, total(&pool));
+        pool.pop().unwrap();
+        assert_eq!(pool.bytes, 0);
+    }
+
+    /// The node's own pool stops at its memory limit: a transaction that does not pay
+    /// more than the cheapest one is refused, and one that does replaces it.
+    #[tokio::test]
+    async fn test_stream_pool_stops_at_its_memory_limit() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, _) = funded_chain(&[(&sender, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let tx = signed(&sender, 0);
+        let mut filler = tx.clone();
+        filler.hash = Hash([7u8; 32]);
+        {
+            let mut pool = manager.stream_a_pool.write().await;
+            pool.push(PooledTransaction::new(filler.clone()));
+            // As if the rest of the limit were taken.
+            pool.bytes = STREAM_A_POOL_LIMITS.bytes;
+        }
+        manager.stream_a_pool_size.store(1, Ordering::Release);
+
+        assert!(matches!(
+            manager.add_transaction(tx.clone()).await,
+            Err(crate::error::BlockchainError::PoolRejected(_))
+        ));
+        assert_eq!(stream_a_pool_len(&manager).await, 1);
+
+        manager.stream_a_pool.write().await.txs[0].tx.fee = tx.fee - 1;
+        manager.add_transaction(tx.clone()).await.unwrap();
+        assert_eq!(stream_a_pool_len(&manager).await, 1);
+        assert_eq!(
+            stream_a_pool_hashes(&manager).await,
+            HashSet::from([tx.hash])
+        );
+    }
+
     /// The future-nonce queue stops at its memory limit, however many senders share
     /// it: past that a transaction is refused and its hash forgotten. It had a limit
     /// for each sender only, and keys are free.
@@ -4114,11 +4277,8 @@ mod block_processor_tests {
 
         // The running total follows what is queued, down to nothing.
         let mut futures = manager.future_txs.write().await;
-        let one = FutureTxs::tx_bytes(&filler(0));
-        assert_eq!(
-            futures.bytes,
-            (fillers as usize - 1) * one + FutureTxs::tx_bytes(&tx)
-        );
+        let one = tx_bytes(&filler(0));
+        assert_eq!(futures.bytes, (fillers as usize - 1) * one + tx_bytes(&tx));
         futures.insert(PooledTransaction::new(tx.clone()));
         let later = Instant::now() + Duration::from_secs(FUTURE_TX_TTL_SECS + 1);
         assert_eq!(futures.remove_stale(later).len(), fillers as usize);
