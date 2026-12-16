@@ -528,6 +528,9 @@ pub const SYNC_VERSION: u8 = 3;
 pub const MAX_SYNC_RESPONSE_SIZE: u64 = 5 * 1024 * 1024;
 /// Sync timeout in seconds (2 minutes for large block transfers)
 pub const SYNC_TIMEOUT_SECS: u64 = 120;
+/// Blocks one sync session adds before mining pauses for the rest of it. A node this
+/// little behind can mine: its blocks and the peer's merge (GHOSTDAG k is 24).
+const SYNC_PAUSE_BLOCKS: usize = 24;
 /// Maximum blocks per request
 pub const MAX_BLOCKS_PER_REQUEST: u64 = 500;
 
@@ -650,19 +653,7 @@ impl<'a> SyncTransportOps for QuicTransport<'a> {
             )
             .into());
         }
-        // The declared hash must meet the declared difficulty; the hash itself is
-        // recomputed when the block is checked (`Blockchain::check_block`), on the
-        // Stream B pool rather than this async task. A block failing ends the
-        // batch: the rest may build on it.
-        let mut checked = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            if !verify_block_pow(&block) {
-                warn!(block = %block.hash, "Peer sent a block whose hash does not meet its difficulty");
-                break;
-            }
-            checked.push(block);
-        }
-        Ok(checked)
+        Ok(blocks)
     }
 
     fn peer_description(&self) -> String {
@@ -811,7 +802,7 @@ impl SyncClient {
     /// through `add_checked_block`. That covers catching up and a heavier branch
     /// at heights this node already holds; the branch switch itself is
     /// `Blockchain::accept_block`'s. Only QUIC supports it.
-    async fn full_sync_impl(
+    pub(super) async fn full_sync_impl(
         transport: &dyn SyncTransportOps,
         blockchain: Arc<tokio::sync::RwLock<crate::blockchain::Blockchain>>,
         mining_manager: Option<Arc<crate::mining::MiningManager>>,
@@ -863,18 +854,28 @@ impl SyncClient {
             "Peer's tip has more work: syncing"
         );
 
-        // SYNC-001: Pause mining during sync to prevent DAG tip contamination
-        if let Some(ref mm) = mining_manager {
-            mm.pause_for_sync();
+        // SYNC-001: mining pauses once `SYNC_PAUSE_BLOCKS` of the peer's blocks were
+        // added, not on its claim of more work, which costs a peer nothing. The guard
+        // resumes it even on error. A session counts as failed (mining stays held for
+        // the retry) unless it ends normally below; an error, timeout or cancellation
+        // leaves it failed.
+        struct Pause {
+            mining: Option<Arc<crate::mining::MiningManager>>,
+            paused: bool,
+            failed: bool,
         }
-        // Use scopeguard to ensure mining is always resumed, even on error. The
-        // session counts as failed (mining stays held for the retry) unless it ends
-        // normally below; an error, timeout or cancellation leaves it failed.
-        let mut guard = scopeguard::guard((mining_manager, true), |(mm, failed)| {
-            if let Some(mm) = mm {
-                mm.resume_after_sync(failed);
-            }
-        });
+        let mut guard = scopeguard::guard(
+            Pause {
+                mining: mining_manager,
+                paused: false,
+                failed: true,
+            },
+            |pause| {
+                if let (Some(mm), true) = (pause.mining, pause.paused) {
+                    mm.resume_after_sync(pause.failed);
+                }
+            },
+        );
 
         // The locator stays fixed for the session and the offset pages through the
         // peer's order after the fork point. A branch that is still lighter than
@@ -883,6 +884,7 @@ impl SyncClient {
         const MAX_PAGES: u64 = 100_000;
         let mut added = 0usize;
         let mut offset = 0u64;
+        let mut last_added = tokio::time::Instant::now();
         for _ in 0..MAX_PAGES {
             let blocks = transport
                 .download_blocks_after(&locator, offset, MAX_BLOCKS_PER_REQUEST as u32)
@@ -926,7 +928,7 @@ impl SyncClient {
                             error = %error,
                             "Sync stopped: peer sent a block that fails its checks"
                         );
-                        guard.1 = false;
+                        guard.failed = false;
                         crate::metrics::PEER_BLOCK_COUNTERS.refused(
                             crate::metrics::BlockRefusal::from_validation(&error, stream),
                         );
@@ -935,7 +937,16 @@ impl SyncClient {
                     Err(e) => Err(crate::error::BlockchainError::Validation(e.to_string())),
                 };
                 match result {
-                    Ok(true) => added += 1,
+                    Ok(true) => {
+                        added += 1;
+                        last_added = tokio::time::Instant::now();
+                        if added == SYNC_PAUSE_BLOCKS {
+                            if let Some(mm) = guard.mining.clone() {
+                                mm.pause_for_sync();
+                                guard.paused = true;
+                            }
+                        }
+                    }
                     Ok(false) => {}
                     Err(e) => {
                         warn!(
@@ -946,7 +957,7 @@ impl SyncClient {
                         );
                         // Not a failure to retry: a peer sending bad blocks must
                         // not be able to keep this node from mining.
-                        guard.1 = false;
+                        guard.failed = false;
                         return Ok(added);
                     }
                 }
@@ -954,9 +965,13 @@ impl SyncClient {
             if blockchain.read().await.has_block_hash(&peer_tip) {
                 break;
             }
+            if last_added.elapsed() > Duration::from_secs(SYNC_TIMEOUT_SECS) {
+                warn!(peer = %peer_desc, added, "Sync stopped: peer sends only blocks this node has");
+                break;
+            }
         }
 
-        guard.1 = false;
+        guard.failed = false;
         info!(peer = %peer_desc, added, "Sync finished");
         Ok(added)
     }
@@ -975,26 +990,6 @@ impl SyncClient {
         let transport = QuicTransport::new(connection);
         Self::full_sync_impl(&transport, blockchain, mining_manager).await
     }
-}
-
-/// Verify block's Proof of Work
-fn verify_block_pow(block: &crate::blockchain::Block) -> bool {
-    use crate::types::StreamType;
-
-    // Genesis block doesn't need PoW verification
-    if block.header.block_number == 0 {
-        return true;
-    }
-
-    // Stream C has no proof of work, and its blocks are refused on every path.
-    if block.header.stream_type == StreamType::StreamC {
-        return false;
-    }
-
-    // Hash must meet the declared difficulty (expected hashes; 0 never passes). Whether
-    // that difficulty is the consensus value is checked when the block is validated
-    // against its ancestry.
-    crate::pow::meets_difficulty(&block.hash, block.header.difficulty)
 }
 
 #[cfg(test)]
