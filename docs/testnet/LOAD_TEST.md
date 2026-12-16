@@ -5,6 +5,7 @@ Dated results from `irondag-blockchain/src/bin/load_test.rs` against the public 
 ## Setup
 
 - **Network:** the public era-4 testnet (chain ID 11569). Two mining nodes, node A and node B, both run by the maintainer, on small cloud servers, each node container capped at 1 CPU and 2 GiB of memory (4 GiB from run 4 on, 2 CPUs from run 7 on). This is not a global validator set: two nodes under one operator, with low latency between them.
+- **Node B's server was held to 30% of its CPU in every run so far.** Its hosting provider limits a server after hours of high use. The provider's figures, read on 2026-12-16, show this one limited from about 23:00 UTC on 2026-12-12 until the limit was lifted by hand on 2026-12-16. That left about 1.2 of its 4 CPUs for node B and everything else on the server, whatever the container's own cap said. Two stuck processes had pushed the server to about 70% for 11 hours before that. Node A's server was never limited. Runs 1 to 8 therefore understate what two healthy nodes can do, by an amount not measured.
 - **Entry point:** a third node that does not mine, synced to the same chain. Every transfer was sent to it, and it relayed them to A and B (in run 8, to A only).
 - **Transfers:** ML-DSA-87 (the default scheme), 27,000 gas each, about 7.4 KB on the wire, from 4,096 sender accounts funded at the start of the run (8,192 from run 5 on).
 - **Rates:** 25, 50, 100 and 150 transfers a second offered, 60 s each, then up to 180 s for the rest to be mined. Runs 5 to 8 list their own.
@@ -58,7 +59,7 @@ Run 5's settings again. Since run 6, its change to `irondag_sendRawTransaction` 
 - **Block fill:** 545 blocks at 0.30 a second, averaging 120 transactions, 21% of the 564 that fit.
 - **Both nodes mined transfers:** 340 of A's 366 blocks and 170 of B's 182 held transactions. B paused mining for catch-up 29 times, A 4.
 - **Refused:** 74 sends, all failed HTTP requests from the tool to the entry node, which ran on the same computer.
-- **CPU:** sampled every 30 s for the first time. The share of scheduler periods in which a node hit its 2 CPU cap went from 25% before the load to 63% during it on A, and from 35% to 56% on B. B's host also lost about 27% of its CPU time to other machines on the same hardware.
+- **CPU:** sampled every 30 s for the first time. The share of scheduler periods in which a node hit its 2 CPU cap went from 25% before the load to 63% during it on A, and from 35% to 56% on B. B's host also lost about 27% of its CPU time. This was first put down to other machines on the same hardware; it was the provider's CPU limit (see Setup).
 - **Nodes:** no restarts, bans or errors. A trimmed 53 blocks to the size limit, B 23. B dropped 4 gossip streams. Memory was 2.5 GiB on A and 2.8 GiB on B after the run, of the 4 GiB cap.
 - **Funding:** 8.76 IDAG, 13 rounds, 759 s.
 - **First try:** stopped while the tool was still creating its accounts, because the computer it ran on was nearly out of memory. It had sent nothing. The tool needs about 1.6 GB for 8,192 senders.
@@ -152,9 +153,10 @@ The measured peak, 132 a second over 30 s in run 5, is below that ceiling. Runs 
 
 ## Not measured yet
 
+- Any run with node B at full speed. Before a run, check that the provider is not limiting either server.
 - Sustained throughput with both miners' blocks kept full. Runs 5 to 7 could not offer enough, and in run 8 only node A received the transfers. The next run needs nodes that pass on transfers from peers, and better a separate computer for the tool.
 - Why node memory grows with the transfers mined, and whether it levels off.
-- What makes the entry node's sends to a peer stall at times: its own upload, or peers that read slowly. In run 6, 86% of its timed-out writes were to node B, and in run 7 so was every send that gave up on a busy stream. Both nodes hit their CPU cap more often under load in run 7, which fits slow readers but does not prove it.
+- What makes the entry node's sends to a peer stall at times: its own upload, or peers that read slowly. In run 6, 86% of its timed-out writes were to node B, and in run 7 so was every send that gave up on a busy stream. Both nodes hit their CPU cap more often under load in run 7, which fits slow readers but does not prove it. Node B's server was also CPU-limited in both runs (see Setup), the most likely reason its side was slow.
 - Transfers included twice in parallel blocks under load. Run 2 suggested about 12% of block slots, counted from the explorer's per-height view; run 5 counted none from the DAG totals, but with node B's blocks empty there was little chance of it. Run 7 also counted none, with both nodes' blocks carrying transfers, so this looked rarer than run 2 suggested. Run 8 had about 10% repeated space, nearly all of it in node A's own blocks, not traced yet.
 - Behaviour with outside nodes, longer distances or more than two miners.
 
