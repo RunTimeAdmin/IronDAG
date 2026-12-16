@@ -166,20 +166,27 @@ impl CompactBlock {
 pub const MAX_BLOCK_TXS: usize = crate::blockchain::MAX_TRANSACTIONS_PER_BLOCK;
 
 /// Find transactions matching the given short IDs from mempool and recent blocks
-/// Returns a map of short_id -> transaction for all found transactions
+/// Returns a map of short_id -> transaction for the found transactions, up to the
+/// first that would take them past `max_bytes`
 pub fn find_transactions_by_short_ids(
     mempool: &HashMap<Hash, crate::blockchain::Transaction>,
     short_ids: &[[u8; 6]],
     nonce: u64,
+    max_bytes: usize,
 ) -> HashMap<[u8; 6], crate::blockchain::Transaction> {
     // A set makes each lookup O(1); scanning the peer's list for every mempool
     // transaction was O(mempool x request).
     let wanted: HashSet<[u8; 6]> = short_ids.iter().copied().collect();
     let mut result = HashMap::with_capacity(wanted.len());
+    let mut size = 0;
 
     for (hash, tx) in mempool.iter() {
         let short_id = generate_short_id(hash, nonce);
         if wanted.contains(&short_id) {
+            size += bincode::serialized_size(tx).map_or(0, |size| size as usize);
+            if size > max_bytes {
+                break;
+            }
             result.insert(short_id, tx.clone());
             if result.len() == wanted.len() {
                 break;
@@ -1041,12 +1048,16 @@ mod short_id_lookup_tests {
 
         // Two known IDs (one asked twice) and one nobody has.
         let wanted = [id(&txs[1]), id(&txs[3]), id(&txs[1]), [0xab; 6]];
-        let found = find_transactions_by_short_ids(&mempool, &wanted, nonce);
+        let found = find_transactions_by_short_ids(&mempool, &wanted, nonce, usize::MAX);
 
         assert_eq!(found.len(), 2);
         assert_eq!(found[&id(&txs[1])].hash, txs[1].hash);
         assert_eq!(found[&id(&txs[3])].hash, txs[3].hash);
-        assert!(find_transactions_by_short_ids(&mempool, &[], nonce).is_empty());
+        assert!(find_transactions_by_short_ids(&mempool, &[], nonce, usize::MAX).is_empty());
+        // A reply has a size limit, so it holds only what fits
+        let one = bincode::serialized_size(mempool.values().next().unwrap()).unwrap() as usize;
+        let found = find_transactions_by_short_ids(&mempool, &wanted, nonce, 2 * one - 1);
+        assert_eq!(found.len(), 1);
     }
 }
 

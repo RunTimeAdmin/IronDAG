@@ -1688,8 +1688,8 @@ impl Blockchain {
     }
 
     /// Blocks of this node's applied order after the newest `locator` hash on its
-    /// selected chain, skipping `offset` of them and returning at most `max`, oldest
-    /// first (D3b-5). That hash is the newest block both nodes' selected chains
+    /// selected chain, skipping `offset` of them and returning at most `max` that take
+    /// at most `max_bytes` together, oldest first (D3b-5). That hash is the newest block both nodes' selected chains
     /// share, so the asking node holds its whole past: these are the blocks of this
     /// node's order it may lack, in an order it can add them. Empty if no locator
     /// hash is on this chain.
@@ -1698,6 +1698,7 @@ impl Blockchain {
         locator: &[crate::types::Hash],
         offset: usize,
         max: usize,
+        max_bytes: usize,
     ) -> Vec<Block> {
         let wanted: HashSet<&crate::types::Hash> = locator.iter().collect();
         let Some(mut cursor) = self.applied.last() else {
@@ -1719,6 +1720,7 @@ impl Blockchain {
             return Vec::new();
         };
         let blocks_data = self.blocks_read();
+        let mut size = 0;
         // Stops at a block that cannot be read in full: the blocks after it build
         // on it, so the peer could not add them.
         self.applied.as_slice()[fork + 1..]
@@ -1727,7 +1729,9 @@ impl Blockchain {
             .take(max)
             .map_while(|hash| {
                 let &idx = blocks_data.block_by_hash.get(hash)?;
-                self.full_block(&blocks_data, idx)
+                let block = self.full_block(&blocks_data, idx)?;
+                size += block.encoded_size();
+                (size <= max_bytes).then_some(block)
             })
             .collect()
     }

@@ -2826,7 +2826,7 @@ mod tests {
             let locator = client.sync_locator();
             let mut offset = 0;
             loop {
-                let blocks = server.blocks_after(&locator, offset, page);
+                let blocks = server.blocks_after(&locator, offset, page, usize::MAX);
                 if blocks.is_empty() {
                     return;
                 }
@@ -2926,7 +2926,7 @@ mod tests {
             );
             // Nothing more to fetch.
             assert!(server
-                .blocks_after(&client.sync_locator(), 0, 100)
+                .blocks_after(&client.sync_locator(), 0, 100, usize::MAX)
                 .is_empty());
         }
 
@@ -4086,12 +4086,26 @@ mod tests {
                 "get_blocks_tail"
             );
             assert!(
-                same(chain.blocks_after(&[blocks[0].hash], 0, 100), &want[1..]),
+                same(
+                    chain.blocks_after(&[blocks[0].hash], 0, 100, usize::MAX),
+                    &want[1..]
+                ),
                 "blocks_after"
             );
             assert!(
-                same(chain.blocks_after(&[blocks[0].hash], 1, 3), &want[2..5]),
+                same(
+                    chain.blocks_after(&[blocks[0].hash], 1, 3, usize::MAX),
+                    &want[2..5]
+                ),
                 "blocks_after, a page"
+            );
+            let two_blocks = want[1].len() + want[2].len();
+            assert!(
+                same(
+                    chain.blocks_after(&[blocks[0].hash], 0, 100, two_blocks),
+                    &want[1..3]
+                ),
+                "blocks_after, up to a size"
             );
             let mut by_stream = chain.latest_stream_blocks(StreamType::StreamA, 100);
             by_stream.reverse();
@@ -4179,7 +4193,7 @@ mod tests {
             assert!(chain.has_block_hash(&blocks[3].hash));
             assert!(chain.get_block_by_hash(&blocks[3].hash).is_none());
             assert!(chain.get_block_by_number(3).is_none());
-            let served = chain.blocks_after(&[blocks[0].hash], 0, 100);
+            let served = chain.blocks_after(&[blocks[0].hash], 0, 100, usize::MAX);
             assert_eq!(
                 served.iter().map(|b| b.hash).collect::<Vec<_>>(),
                 [blocks[1].hash, blocks[2].hash]

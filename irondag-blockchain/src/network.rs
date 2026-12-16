@@ -1087,6 +1087,14 @@ fn penalize_peer(peer_scores: &mut PeerScores, addr: &SocketAddr, reason: Penalt
 /// Maximum network message size (10MB - DoS protection)
 pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
 
+/// Most bytes of blocks or transactions in one reply. Leaves room for the rest of the
+/// message: a peer drops a frame over `MAX_MESSAGE_SIZE`.
+const MAX_REPLY_BYTES: usize = MAX_MESSAGE_SIZE - 1024;
+
+/// Largest gossip handshake read from a peer. A real one is an address and a few
+/// integers.
+const MAX_HANDSHAKE_SIZE: usize = 4 * 1024;
+
 // Protocol v2: All messages use frame byte prefix
 // v1 peers (without framing) will fail to connect - this is intentional
 // as we're pre-mainnet and can break wire format
@@ -4059,6 +4067,9 @@ async fn process_gossip_handshake(
     if handshake_len < 1 {
         return Err("Handshake too short for frame byte".to_string());
     }
+    if handshake_len > MAX_HANDSHAKE_SIZE {
+        return Err(format!("handshake of {} bytes is too large", handshake_len));
+    }
     let handshake_payload_len = handshake_len - 1;
 
     // Read frame byte and handshake data
@@ -4686,20 +4697,12 @@ async fn handle_sync_stream(
             };
             let max = (max as u64).min(MAX_BLOCKS_PER_REQUEST) as usize;
             let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-            let candidates = blockchain.read().await.blocks_after(&locator, offset, max);
-
-            // Keep the reply under the client's response limit, with some room spare.
-            const BUDGET: u64 = crate::network::sync::MAX_SYNC_RESPONSE_SIZE - 64 * 1024;
-            let mut blocks = Vec::with_capacity(candidates.len());
-            let mut size = 8u64;
-            for block in candidates {
-                let block_size = bincode::serialized_size(&block)?;
-                if size + block_size > BUDGET {
-                    break;
-                }
-                size += block_size;
-                blocks.push(block);
-            }
+            // Keeps the reply under the client's response limit, with some room spare.
+            const BUDGET: usize = crate::network::sync::MAX_SYNC_RESPONSE_SIZE as usize - 64 * 1024;
+            let blocks = blockchain
+                .read()
+                .await
+                .blocks_after(&locator, offset, max, BUDGET);
             info!(
                 "Sending {} blocks after the fork point (offset {}) to {}",
                 blocks.len(),
@@ -4707,7 +4710,7 @@ async fn handle_sync_stream(
                 peer_addr
             );
 
-            let mut payload = Vec::with_capacity(size as usize);
+            let mut payload = Vec::new();
             payload.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
             payload.extend_from_slice(&bincode::serialize(&blocks)?);
             send_stream
@@ -4725,6 +4728,20 @@ async fn handle_sync_stream(
     }
 
     Ok(())
+}
+
+/// The blocks of `hashes` this node holds, in that order, up to the first that would
+/// take them past `max_bytes`. The peer gets the rest through sync.
+fn blocks_for_reply(chain: &Blockchain, hashes: &[Hash], max_bytes: usize) -> Vec<Block> {
+    let mut size = 0;
+    hashes
+        .iter()
+        .filter_map(|hash| chain.get_block_by_hash(hash))
+        .take_while(|block| {
+            size += block.encoded_size();
+            size <= max_bytes
+        })
+        .collect()
 }
 
 /// Process incoming network message with QUIC send stream
@@ -5439,67 +5456,26 @@ async fn process_message(
         // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
         // Headers-first sync removed as dead code — DAG block structure makes
         // header-only validation insufficient.
-        NetworkMessage::RequestBlocksByHash { hashes } => {
-            // Peer block request by hash (sync response)
+        NetworkMessage::RequestBlocksByHash { hashes }
+        | NetworkMessage::RequestMissingParents { hashes } => {
+            // A node asks for one block, or for the missing parents of one.
+            if hashes.len() > crate::blockchain::MAX_PARENT_HASHES {
+                warn!(
+                    "Ignoring request from {} for {} blocks by hash (max {})",
+                    from_addr,
+                    hashes.len(),
+                    crate::blockchain::MAX_PARENT_HASHES
+                );
+                return Ok(());
+            }
+            let blocks = blocks_for_reply(&*blockchain.read().await, &hashes, MAX_REPLY_BYTES);
             debug!(
-                "SYNC: Peer {} requested {} blocks by hash",
-                from_addr,
-                hashes.len()
-            );
-            let blocks = {
-                let bc = blockchain.read().await;
-                let mut blocks = Vec::new();
-                for hash in hashes {
-                    if let Some(block) = bc.get_block_by_hash(&hash) {
-                        blocks.push(block);
-                    }
-                }
-                blocks
-                // Lock released here
-            };
-
-            debug!(
-                "SYNC: Sending {} blocks to {} (found {}/requested)",
+                "SYNC: Sending {} of {} requested blocks to {}",
                 blocks.len(),
-                from_addr,
-                blocks.len()
+                hashes.len(),
+                from_addr
             );
-            let response = NetworkMessage::Blocks { blocks };
-            let authenticated = timestamped(response);
-            let data = bincode::serialize(&authenticated)?;
-
-            write_framed(&mut *send_stream.lock().await, &data)
-                .await
-                .map_err(crate::error::BlockchainError::Network)?;
-        }
-        NetworkMessage::RequestMissingParents { hashes } => {
-            debug!(
-                "Peer {} requested {} missing parent blocks",
-                from_addr,
-                hashes.len()
-            );
-            let (blocks, hashes_len) = {
-                let bc = blockchain.read().await;
-                let mut blocks = Vec::new();
-                for hash in &hashes {
-                    if let Some(block) = bc.get_block_by_hash(hash) {
-                        blocks.push(block);
-                    }
-                }
-                (blocks, hashes.len())
-                // Lock released here
-            };
-            debug!(
-                "Sending {} blocks to {} (found {}/{} requested)",
-                blocks.len(),
-                from_addr,
-                blocks.len(),
-                hashes_len
-            );
-
-            let response = NetworkMessage::Blocks { blocks };
-            let authenticated = timestamped(response);
-            let data = bincode::serialize(&authenticated)?;
+            let data = bincode::serialize(&timestamped(NetworkMessage::Blocks { blocks }))?;
 
             write_framed(&mut *send_stream.lock().await, &data)
                 .await
@@ -6060,7 +6036,7 @@ async fn process_message(
             // Look up transactions from our mempool using the nonce for short ID generation
             let found_txs = if let Some(mining_mgr) = mining_manager {
                 let mempool = mining_mgr.get_mempool_snapshot().await;
-                sync::find_transactions_by_short_ids(&mempool, &short_ids, nonce)
+                sync::find_transactions_by_short_ids(&mempool, &short_ids, nonce, MAX_REPLY_BYTES)
                     .into_values()
                     .collect::<Vec<_>>()
             } else {
@@ -6403,6 +6379,47 @@ mod tests {
             Arc::new(Mutex::new(send)),
         )])));
         (streams, peer, accepted, [dialer, listener])
+    }
+
+    /// A handshake that claims to be longer than any real one is refused on its
+    /// length, before memory is set aside for it or the read waits for the rest.
+    #[tokio::test]
+    async fn test_an_oversized_gossip_handshake_is_refused() {
+        let (streams, peer, accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+        let gossip = streams.lock().await[&peer].clone();
+        let mut frame = (MAX_HANDSHAKE_SIZE as u32 + 1).to_be_bytes().to_vec();
+        frame.push(MSG_FRAME_PLAINTEXT);
+        gossip.lock().await.write_all(&frame).await.unwrap();
+        let (send, recv) = accepted.accept_bi().await.unwrap();
+
+        let refused = process_gossip_handshake(
+            send,
+            recv,
+            accepted.remote_address(),
+            &Default::default(),
+            &Default::default(),
+            peer,
+        )
+        .await
+        .err();
+        assert_eq!(refused.unwrap(), "handshake of 4097 bytes is too large");
+    }
+
+    /// A reply to a request for blocks holds only the blocks that fit, however often
+    /// one is asked for.
+    #[tokio::test]
+    async fn test_a_reply_with_blocks_stops_at_its_size_limit() {
+        use crate::blockchain::BlockHeader;
+        use crate::types::StreamType;
+        let mut chain = Blockchain::new();
+        let header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
+        let block = Block::new(header, vec![]);
+        let (hash, size) = (block.hash, block.encoded_size());
+        chain.add_block_unchecked(block).await.unwrap();
+
+        let unknown = Hash([9; 32]);
+        assert_eq!(blocks_for_reply(&chain, &[unknown, hash], size).len(), 1);
+        assert_eq!(blocks_for_reply(&chain, &[hash; 10], 4 * size - 1).len(), 3);
     }
 
     /// A write that waits too long for its turn on a busy stream is given up on, but
