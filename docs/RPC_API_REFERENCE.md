@@ -100,7 +100,14 @@ Returns block information by block number.
 - `blockNumber`: String ("latest", "earliest", "pending", or hex)
 - `fullTransactions`: Boolean (true = full tx objects, false = tx hashes only)
 
-**Returns**: `Object` - Block data
+**Returns**: `Object` - Block data. Some fields differ from Ethereum:
+
+- `size`: bytes of the whole block, signatures included.
+- `stateRoot`: what the header commits, which is the state its selected parent left, not the state after this block.
+- `totalDifficulty`: the same value as `cumulativeWork`.
+- `receiptsRoot`: zero. Blocks commit no receipts.
+- `transactionsRoot`: Keccak-256 over the transaction hashes, not a Merkle Patricia root and not the commitment the proof of work covers.
+- `gasUsed`: an estimate. A transfer counts 21,000 and a transaction with data counts its whole gas limit.
 
 ```json
 {

@@ -48,7 +48,7 @@ export function BlockDetailPage() {
     ],
     ['Miner', <HashBadge hash={block.miner} type="address" chars={20} />],
     ['Difficulty', difficulty.toLocaleString()],
-    ['Nonce', `0x${hexToDecimal(block.nonce).toString(16)}`],
+    ['Nonce', block.nonce],
     ['Gas Used', `${gasUsed.toLocaleString()} / ${gasLimit.toLocaleString()}`],
     ['Transactions', `${txs.length}`],
   ]
