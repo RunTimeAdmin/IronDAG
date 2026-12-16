@@ -99,6 +99,9 @@ const MAX_GAS_LIMIT: u64 = 30_000_000;
 /// valid transaction fits in an empty block.
 pub const MAX_BLOCK_GAS: u64 = 30_000_000;
 
+/// Longest window `get_tps` reads. Anyone can call it through `irondag_getTps`.
+const MAX_TPS_WINDOW_SECS: u64 = 3600;
+
 /// Lowest base fee per gas a block may declare (1 gwei). Every transaction pays at
 /// least this times its gas limit, so declared gas always costs something.
 pub const MIN_BASE_FEE_PER_GAS: u128 = 1_000_000_000;
@@ -4294,13 +4297,13 @@ impl Blockchain {
     /// Transactions per second over blocks whose header timestamp is at most
     /// `duration_seconds` old (blocks stamped in the future count too): their
     /// transactions over the time between the oldest and newest of them. Reads
-    /// only the blocks in the window.
+    /// only the blocks in the window, which is at most `MAX_TPS_WINDOW_SECS`.
     pub fn get_tps(&self, duration_seconds: u64) -> f64 {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let since = now.saturating_sub(duration_seconds);
+        let since = now.saturating_sub(duration_seconds.min(MAX_TPS_WINDOW_SECS));
         let blocks_data = self.blocks_read();
         let mut window = blocks_data.by_time.range((since, 0)..);
         let Some(&(oldest, first_idx)) = window.next() else {

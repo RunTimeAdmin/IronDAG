@@ -85,6 +85,7 @@ struct TomlConfig {
     rpc_rate_limit: Option<u32>,
     rpc_burst_size: Option<u32>,
     rpc_tx_submit_limit: Option<u32>,
+    rpc_trusted_proxy: Option<std::net::IpAddr>,
 
     // Public IP
     public_ip: Option<String>,
@@ -216,6 +217,7 @@ fn print_help() {
     println!("    --rpc-rate-limit <N>             RPC rate limit: requests per minute per IP (default: 1000)");
     println!("    --rpc-burst-size <N>             RPC burst size: burst allowance for rate limiting (default: 50)");
     println!("    --rpc-tx-submit-limit <N>        Raw transaction submissions per minute per IP (default: 100)");
+    println!("    --rpc-trusted-proxy <IP>         Reverse proxy whose X-Real-IP header names the client (default: none)");
     println!("    --enable-grpc-v2                 Enable experimental gRPC v2 server (some methods unimplemented)");
     println!(
         "    --public-ip <IP>                 Public IP for P2P handshake (skips UDP discovery)"
@@ -505,6 +507,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(limit) = cfg.rpc_tx_submit_limit {
             config.rpc_tx_submit_limit = limit;
             info!("[config] rpc_tx_submit_limit = {}", limit);
+        }
+        if let Some(proxy) = cfg.rpc_trusted_proxy {
+            config.rpc_trusted_proxy = Some(proxy);
+            info!("[config] rpc_trusted_proxy = {}", proxy);
         }
 
         // Public IP config
@@ -970,6 +976,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
+        } else if arg == "--rpc-trusted-proxy" && idx + 1 < args.len() {
+            match args[idx + 1].parse::<std::net::IpAddr>() {
+                Ok(proxy) => {
+                    config.rpc_trusted_proxy = Some(proxy);
+                    info!("RPC trusted proxy: {}", proxy);
+                }
+                Err(_) => {
+                    eprintln!("Invalid --rpc-trusted-proxy value: {}", args[idx + 1]);
+                    std::process::exit(1);
+                }
+            }
+            skip_indices.insert(idx + 1);
+            skip_next = true;
         } else if arg == "--enable-grpc-v2" {
             config.enable_grpc_v2 = true;
             warn!("gRPC v2 server enabled (experimental - some methods are unimplemented)");
@@ -1060,6 +1079,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--rpc-rate-limit",
         "--rpc-burst-size",
         "--rpc-tx-submit-limit",
+        "--rpc-trusted-proxy",
     ];
     let mut skip_flag_value = false;
 
@@ -1525,6 +1545,7 @@ mod tests {
             rpc_rate_limit = 500
             rpc_burst_size = 25
             rpc_tx_submit_limit = 600
+            rpc_trusted_proxy = "127.0.0.1"
             public_ip = "192.168.1.1"
             quic_idle_timeout_secs = 45
         "#;
@@ -1548,6 +1569,7 @@ mod tests {
         assert_eq!(cfg.data_dir, Some("data".to_string()));
         assert_eq!(cfg.quic_idle_timeout_secs, Some(45));
         assert_eq!(cfg.rpc_tx_submit_limit, Some(600));
+        assert_eq!(cfg.rpc_trusted_proxy, Some("127.0.0.1".parse().unwrap()));
     }
 
     // =========================================================================

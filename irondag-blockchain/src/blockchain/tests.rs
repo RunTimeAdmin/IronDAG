@@ -4340,6 +4340,32 @@ mod tests {
         txs as f64 / (max - min) as f64
     }
 
+    /// The TPS window is at most an hour, whatever the caller asks for.
+    #[test]
+    fn tps_window_is_at_most_an_hour() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let chain = Blockchain::new();
+        for (number, age, txs) in [(1, 7200, 500), (2, 100, 100), (3, 50, 100)] {
+            let mut header = BlockHeader::new(
+                vec![],
+                number,
+                StreamType::StreamA,
+                1,
+                crate::blockchain::MIN_BASE_FEE_PER_GAS,
+            );
+            header.timestamp = now - age;
+            let txs = (0..txs)
+                .map(|n| Transaction::new(Address::zero(), Address::zero(), n, 0, number))
+                .collect();
+            chain.blocks_write().push(Block::new(header, txs));
+        }
+        // The two blocks of the last hour: 200 transactions over 50 seconds.
+        assert_eq!(chain.get_tps(u64::MAX), 4.0);
+    }
+
     /// The stream and time indexes answer public RPCs (stream counts, newest blocks
     /// per stream, TPS). They must give what a scan over every block gives, with
     /// blocks added out of number order, repeated numbers and future timestamps.
