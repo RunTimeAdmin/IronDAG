@@ -62,7 +62,7 @@ irondag-blockchain/
 
 ## Status
 
-**Current Phase**: Development. The public testnet is retired and a relaunch is in progress; there is no public RPC endpoint or explorer right now.
+**Current Phase**: Development. The public testnet runs era 4 (chain ID 11569): watch it on the [block explorer](https://explorer.irondag.io), and see the [testnet policy](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/testnet/POLICY.md). Mainnet has not launched.
 
 Security status and open design items are tracked in the [post-quantum threat model](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md) and [SECURITY.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/SECURITY.md).
 
