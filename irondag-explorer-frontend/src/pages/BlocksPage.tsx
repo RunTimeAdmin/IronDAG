@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { getBlockNumber, getBlocksByNumbers } from '@/lib/rpc'
 import { BlockRow } from '@/components/BlockRow'
+import { LoadError } from '@/components/ui/EmptyState'
 import { useShareHead } from '@/lib/queries'
 
 const PAGE_SIZE = 25
@@ -27,6 +28,8 @@ export function BlocksPage() {
     placeholderData: keepPreviousData,
   })
 
+  const failed = (tipQ.isError && tipQ.data == null) || (blocksQ.isError && !blocksQ.data)
+
   const totalPages = Math.ceil((tip + 1) / PAGE_SIZE)
 
   return (
@@ -35,7 +38,7 @@ export function BlocksPage() {
         <div>
           <h1 className="text-2xl font-bold">Blocks</h1>
           <p className="text-brand-muted text-sm mt-1">
-            {tip > 0 ? `${(tip + 1).toLocaleString()} blocks total` : 'Loading…'}
+            {tip > 0 ? `${(tip + 1).toLocaleString()} blocks total` : failed ? 'The node did not answer' : 'Loading…'}
           </p>
         </div>
         <div className="flex gap-2">
@@ -59,7 +62,9 @@ export function BlocksPage() {
         </div>
       </div>
 
-      <div className="card">
+      {failed && <LoadError what="the blocks" onRetry={() => void (tipQ.data == null ? tipQ : blocksQ).refetch()} />}
+
+      {!failed && <div className="card">
         <div className="flex items-center gap-3 px-2 pb-3 mb-1 border-b border-brand-border
                         text-xs text-brand-muted" aria-hidden>
           <span className="w-5">Str</span>
@@ -76,7 +81,7 @@ export function BlocksPage() {
           </div>
         )}
         {blocksQ.data && <ul>{blocksQ.data.map(b => <BlockRow key={b.hash} block={b} />)}</ul>}
-      </div>
+      </div>}
     </div>
   )
 }

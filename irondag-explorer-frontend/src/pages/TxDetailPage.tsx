@@ -2,27 +2,29 @@ import { useParams, Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { getTransactionByHash, getTransactionReceipt } from '@/lib/rpc'
 import { HashBadge } from '@/components/HashBadge'
-import { formatIdag, hexToDecimal } from '@/lib/utils'
+import { LoadError } from '@/components/ui/EmptyState'
+import { formatIdag, hexToDecimal, isHash } from '@/lib/utils'
 
 export function TxDetailPage() {
   const { hash } = useParams<{ hash: string }>()
 
   const txQ = useQuery({
     queryKey: ['tx', hash],
-    queryFn: () => getTransactionByHash(hash!),
+    queryFn: () => (isHash(hash!) ? getTransactionByHash(hash!) : null),
     enabled: !!hash,
   })
 
   const receiptQ = useQuery({
     queryKey: ['receipt', hash],
     queryFn: () => getTransactionReceipt(hash!),
-    enabled: !!hash,
+    enabled: isHash(hash ?? ''),
   })
 
   const tx = txQ.data
   const receipt = receiptQ.data
 
   if (txQ.isPending) return <Loading />
+  if (txQ.isError && !tx) return <LoadError what="this transaction" onRetry={() => void txQ.refetch()} />
   if (!tx) return (
     <div className="card text-center py-16 space-y-3">
       <p className="text-xl text-gray-400">Transaction not found</p>
@@ -35,7 +37,9 @@ export function TxDetailPage() {
   const gas = hexToDecimal(tx.gas)
   const nonce = hexToDecimal(tx.nonce)
   const blockNum = tx.blockNumber ? hexToDecimal(tx.blockNumber) : null
-  const status = receipt ? (receipt.status === '0x1' ? 'Success' : 'Failed') : 'Pending'
+  const status = receipt
+    ? (receipt.status === '0x1' ? 'Success' : 'Failed')
+    : receiptQ.isSuccess ? 'Pending' : receiptQ.isError ? 'Could not load' : 'Loading…'
 
   const rows: [string, React.ReactNode][] = [
     ['Status', <StatusBadge status={status} />],

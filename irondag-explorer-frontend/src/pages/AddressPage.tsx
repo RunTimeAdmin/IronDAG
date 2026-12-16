@@ -3,25 +3,35 @@ import { useQuery } from '@tanstack/react-query'
 import { getBalance, getNonce } from '@/lib/rpc'
 import { HashBadge } from '@/components/HashBadge'
 import { IconCopy } from '@/components/icons'
-import { formatIdag, copyToClipboard } from '@/lib/utils'
+import { formatIdag, isAddress, copyToClipboard } from '@/lib/utils'
 
 export function AddressPage() {
   const { address } = useParams<{ address: string }>()
 
+  const valid = isAddress(address ?? '')
+
   const balanceQ = useQuery({
     queryKey: ['balance', address],
     queryFn: () => getBalance(address!),
-    enabled: !!address,
+    enabled: valid,
     refetchInterval: 15_000,
   })
 
   const nonceQ = useQuery({
     queryKey: ['nonce', address],
     queryFn: () => getNonce(address!),
-    enabled: !!address,
+    enabled: valid,
   })
 
   if (!address) return null
+  if (!valid) return (
+    <div className="card text-center py-16">
+      <p className="text-xl text-gray-400">Not an address</p>
+      <p className="mt-3 text-sm text-brand-muted">An address is 0x and 40 hex characters.</p>
+    </div>
+  )
+
+  const failed = <span className="text-red-300">Could not load: the node did not answer.</span>
 
   const rows: [string, React.ReactNode][] = [
     ['Address', (
@@ -38,11 +48,13 @@ export function AddressPage() {
     )],
     ['Balance', balanceQ.isPending
       ? <span className="animate-pulse bg-brand-border/40 h-5 w-32 rounded inline-block" />
-      : <span className="text-white font-semibold">{formatIdag(balanceQ.data ?? 0n)}</span>
+      : balanceQ.data === undefined ? failed
+      : <span className="text-white font-semibold">{formatIdag(balanceQ.data)}</span>
     ],
     ['Nonce', nonceQ.isPending
       ? <span className="animate-pulse bg-brand-border/40 h-5 w-16 rounded inline-block" />
-      : <span className="text-white">{nonceQ.data ?? '—'}</span>
+      : nonceQ.data === undefined ? failed
+      : <span className="text-white">{nonceQ.data}</span>
     ],
   ]
 

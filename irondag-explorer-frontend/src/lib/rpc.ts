@@ -1,12 +1,7 @@
-import type { RpcBlock, RpcTransaction, DagStats, FaucetResult } from './types'
+import type { RpcBlock, RpcTransaction, DagStats } from './types'
 
-// Resolve RPC endpoint: nginx proxies /rpc on the production host
-const isExplorerHost =
-  typeof window !== 'undefined' &&
-  (window.location.hostname === 'explorer.irondag.io' ||
-    window.location.hostname === 'localhost')
-
-export const RPC_URL = isExplorerHost ? '/rpc' : 'http://localhost:8546'
+// nginx, or Vite's dev server, passes /rpc to the node.
+export const RPC_URL = '/rpc'
 
 let _idSeq = 1
 
@@ -96,6 +91,8 @@ export async function getBlocksByNumbers(numbers: number[], signal?: AbortSignal
     numbers.map(n => ({ method: 'eth_getBlockByNumber', params: [`0x${n.toString(16)}`, false] })),
     signal,
   )
+  const failed = entries.find(e => e.error)
+  if (failed) throw new Error(failed.error?.message ?? 'A block could not be loaded')
   return entries.map(e => value<RpcBlock | null>(e, null)).filter((b): b is RpcBlock => b !== null)
 }
 
@@ -188,11 +185,7 @@ export async function getNonce(address: string): Promise<number> {
 // ── DAG stats ─────────────────────────────────────────────────────────────────
 
 export async function getDagStats(): Promise<DagStats> {
-  try {
-    return await call<DagStats>('irondag_getDagStats', [])
-  } catch {
-    return {}
-  }
+  return call<DagStats>('irondag_getDagStats', [])
 }
 
 /** irondag_getNetworkHealth: what peers have done to the node since it started. */
@@ -251,12 +244,6 @@ export async function getTps(windowSecs = 10): Promise<number> {
   }
 }
 
-// ── Faucet ────────────────────────────────────────────────────────────────────
-
-export async function requestFaucet(address: string): Promise<FaucetResult> {
-  return call<FaucetResult>('irondag_faucet', [address])
-}
-
 // ── Search ────────────────────────────────────────────────────────────────────
 
 export type SearchResult =
@@ -276,6 +263,9 @@ export async function search(query: string): Promise<SearchResult> {
     ])
     if (tx.status === 'fulfilled' && tx.value) return { kind: 'tx', data: tx.value }
     if (block.status === 'fulfilled' && block.value) return { kind: 'block', data: block.value }
+    // "Not found" needs both answers.
+    if (tx.status === 'rejected') throw tx.reason
+    if (block.status === 'rejected') throw block.reason
     return { kind: 'notfound' }
   }
 

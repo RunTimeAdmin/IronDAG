@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { Button } from './Button'
 
 interface Props {
   title: string
@@ -22,6 +23,20 @@ export function EmptyState({ title, body, tone = 'empty', action, className = ''
       <p className="text-sm font-medium text-gray-200">{title}</p>
       {body && <p className="text-xs text-brand-muted max-w-sm">{body}</p>}
       {action && <div className="mt-2">{action}</div>}
+    </div>
+  )
+}
+
+/** For a page whose main request failed. Not the same as "not found", which is an answer. */
+export function LoadError({ what, onRetry }: { what: string; onRetry: () => void }) {
+  return (
+    <div className="card">
+      <EmptyState
+        tone="error"
+        title={`Could not load ${what}`}
+        body="The node did not answer, or refused the request."
+        action={<Button size="sm" onClick={onRetry}>Retry now</Button>}
+      />
     </div>
   )
 }

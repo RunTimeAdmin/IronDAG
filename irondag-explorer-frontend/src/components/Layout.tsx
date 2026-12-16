@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
+import { ErrorBoundary } from './ErrorBoundary'
 import { SearchBar } from './SearchBar'
 import { StatusDot } from './StatusDot'
 import { linkState, useChainHead } from '@/lib/queries'
@@ -114,7 +115,7 @@ export function Layout() {
       </header>
 
       <main id="main" className={`flex-1 w-full mx-auto ${fullBleed ? 'max-w-[1600px] px-3 sm:px-4 py-4' : 'max-w-7xl px-4 py-6 sm:py-8'}`}>
-        <Outlet />
+        <ErrorBoundary key={location.pathname}><Outlet /></ErrorBoundary>
       </main>
 
       <footer className="border-t border-brand-border">

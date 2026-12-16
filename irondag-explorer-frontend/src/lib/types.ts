@@ -60,15 +60,6 @@ export interface DagStats {
   total_transactions?: number
 }
 
-// ── Faucet ───────────────────────────────────────────────────────────────────
-
-export interface FaucetResult {
-  success: boolean
-  tx_hash?: HexString
-  message?: string
-  balance?: HexString
-}
-
 // ── Address info ──────────────────────────────────────────────────────────────
 
 export interface AddressInfo {
