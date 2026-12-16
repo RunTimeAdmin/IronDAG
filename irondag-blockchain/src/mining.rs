@@ -999,14 +999,22 @@ impl MiningManager {
     /// Keep the candidates a block with this base fee can take: those whose fee pays
     /// the base fee for their declared gas, in order, up to the block gas limit (SEC-01).
     /// The rest go back where the stream draws from, to wait for a later block.
-    /// Candidates whose nonce the chain has passed are dropped first.
+    /// Candidates whose nonce the chain has passed are dropped first, and those in a
+    /// block that `parents` merge wait: that block's transactions run before the new
+    /// block's own, so a copy would be skipped and only take block space. They are
+    /// still in the pool for the next block if this one is not added.
     async fn take_for_template(
         &self,
         txs: Vec<Transaction>,
         stream_type: StreamType,
         base_fee: u128,
+        parents: &[Hash],
     ) -> Vec<Transaction> {
         let txs = self.drop_applied(txs, stream_type).await;
+        let merged = self.blockchain.read().await.unapplied_transactions(parents);
+        let (merged, txs): (Vec<_>, Vec<_>) =
+            txs.into_iter().partition(|tx| merged.contains(&tx.hash));
+        self.requeue(&merged, stream_type).await;
         let (fit, rest) = split_for_template(txs, base_fee);
         if !rest.is_empty() {
             debug!(
@@ -2230,7 +2238,7 @@ impl MiningManager {
             // Pre-PoW block size validation - prevent wasted mining on oversized blocks
             // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
             txs = self
-                .take_for_template(txs, StreamType::StreamA, base_fee)
+                .take_for_template(txs, StreamType::StreamA, base_fee, &parent_hashes)
                 .await;
             txs = self
                 .trim_to_block_size(&header_template_clone, txs, StreamType::StreamA, "Stream A")
@@ -2636,7 +2644,7 @@ impl MiningManager {
             // Pre-PoW block size validation - prevent wasted mining on oversized blocks
             // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
             txs = self
-                .take_for_template(txs, StreamType::StreamB, base_fee)
+                .take_for_template(txs, StreamType::StreamB, base_fee, &parent_hashes)
                 .await;
             txs = self
                 .trim_to_block_size(&header_template_clone, txs, StreamType::StreamB, "Stream B")
@@ -3625,7 +3633,12 @@ mod block_processor_tests {
         let drawn = take_stream_a_pool(&manager).await;
         assert_eq!(drawn.len(), 2);
         let kept = manager
-            .take_for_template(drawn, StreamType::StreamA, MIN_BASE_FEE_PER_GAS)
+            .take_for_template(
+                drawn,
+                StreamType::StreamA,
+                MIN_BASE_FEE_PER_GAS,
+                &[block.hash],
+            )
             .await;
 
         assert_eq!(
@@ -3634,6 +3647,71 @@ mod block_processor_tests {
         );
         assert!(stream_a_pool_hashes(&manager).await.is_empty());
         assert!(!manager.in_flight_txs.read().await.contains(&applied.hash));
+    }
+
+    /// A transaction in a side block that the next block merges is left out of it:
+    /// the side block's copy runs first. It stays in the pool, and a block that does
+    /// not merge the side block takes it.
+    #[tokio::test]
+    async fn test_transaction_in_a_merged_block_is_not_mined_again() {
+        let (first, second) = (PqAccount::new_dilithium3(), PqAccount::new_dilithium3());
+        let (blockchain, genesis) = funded_chain(&[(&first, FUNDS), (&second, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let (in_side, new) = (signed(&first, 0), signed(&second, 0));
+
+        // Two blocks on genesis: the one with more work is applied, the other is not.
+        let child = |chain: &Blockchain, difficulty, txs| {
+            let mut header = BlockHeader::new(
+                vec![genesis],
+                1,
+                StreamType::StreamA,
+                difficulty,
+                MIN_BASE_FEE_PER_GAS,
+            );
+            header.cumulative_work = chain
+                .expected_cumulative_work(&[genesis], StreamType::StreamA, difficulty)
+                .expect("parent known");
+            Block::new(header, txs)
+        };
+        let (main, side) = {
+            let mut chain = blockchain.write().await;
+            let main = child(&chain, 10, vec![]);
+            let side = child(&chain, 5, vec![in_side.clone()]);
+            chain.add_block_unchecked(main.clone()).await.unwrap();
+            chain.add_block_unchecked(side.clone()).await.unwrap();
+            assert!(chain.is_block_applied(&main.hash));
+            assert!(!chain.is_block_applied(&side.hash));
+            (main, side)
+        };
+        manager.add_transaction(in_side.clone()).await.unwrap();
+        manager.add_transaction(new.clone()).await.unwrap();
+
+        let hashes = |txs: Vec<Transaction>| txs.iter().map(|tx| tx.hash).collect::<HashSet<_>>();
+        let drawn = take_stream_a_pool(&manager).await;
+        let merging = manager
+            .take_for_template(
+                drawn.clone(),
+                StreamType::StreamA,
+                MIN_BASE_FEE_PER_GAS,
+                &[main.hash, side.hash],
+            )
+            .await;
+        assert_eq!(hashes(merging), HashSet::from([new.hash]));
+        assert_eq!(
+            stream_a_pool_hashes(&manager).await,
+            HashSet::from([in_side.hash])
+        );
+        assert!(!manager.in_flight_txs.read().await.contains(&in_side.hash));
+
+        let not_merging = manager
+            .take_for_template(
+                drawn,
+                StreamType::StreamA,
+                MIN_BASE_FEE_PER_GAS,
+                &[main.hash],
+            )
+            .await;
+        assert_eq!(hashes(not_merging), HashSet::from([in_side.hash, new.hash]));
     }
 
     /// New transactions go only to the pools of streams that mine: A and B take
