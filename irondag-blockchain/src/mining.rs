@@ -1403,6 +1403,17 @@ impl MiningManager {
             )));
         }
 
+        // A place in the pool takes funds: without them, free keys naming any fee could
+        // push paying transactions out of a full pool. This node may not have the block
+        // that funds the sender yet, so it is no fault of a peer that relayed it.
+        let balance = self.blockchain.read().await.get_balance(tx.from);
+        if balance < tx.value.saturating_add(tx.fee) {
+            self.pool_tx_hashes.write().await.remove(&tx_hash);
+            return Err(crate::error::BlockchainError::PoolRejected(
+                "sender cannot pay the value and fee".to_string(),
+            ));
+        }
+
         // QUA-009: Check nonce to determine if tx is ready or should be queued
         let expected_nonce = self.get_sender_nonce(tx.from).await;
         let sender = tx.from;
@@ -3602,16 +3613,21 @@ mod block_processor_tests {
             PqAccount::new_dilithium3(),
             PqAccount::new_dilithium3(),
         );
-        // The pool checks signature and nonce, not balance: the transaction of the
-        // account holding 5 gets in, and cannot pay when the block executes.
         let (blockchain, genesis) =
-            funded_chain(&[(&good_1, FUNDS), (&good_2, FUNDS), (&broke, 5)]).await;
+            funded_chain(&[(&good_1, FUNDS), (&good_2, FUNDS), (&broke, FUNDS)]).await;
         let (tx_1, tx_2, doomed) = (signed(&good_1, 0), signed(&good_2, 0), signed(&broke, 0));
 
         let manager = single_stream_manager(&blockchain);
         for tx in [&tx_1, &doomed, &tx_2] {
             manager.add_transaction(tx.clone()).await.unwrap();
         }
+        // The pool checks the balance when it takes a transaction. This account's is
+        // gone by the time the block executes.
+        blockchain
+            .write()
+            .await
+            .set_balance(broke.address(), 5)
+            .unwrap();
         assert_eq!(take_stream_a_pool(&manager).await.len(), 3);
         let block = submit(
             &manager,
@@ -3897,6 +3913,45 @@ mod block_processor_tests {
         assert_eq!(stream_a_pool_len(&manager).await, MAX_STREAM_A_POOL_SIZE);
         assert!(stream_a_pool_hashes(&manager).await.contains(&tx.hash));
         assert!(manager.pool_tx_hashes.read().await.contains(&tx.hash));
+    }
+
+    /// A sender that cannot pay gets no place in the pool or the future-nonce queue,
+    /// whatever fee it names. It used to, so free keys could push paying transactions
+    /// out of a full pool.
+    #[tokio::test]
+    async fn test_pool_refuses_a_sender_that_cannot_pay() {
+        let sender = PqAccount::new_dilithium3();
+        let cost = 1_000 + FEE;
+        let (blockchain, _) = funded_chain(&[(&sender, cost - 1)]).await;
+        let manager = single_stream_manager(&blockchain);
+        fill_stream_a_pool(&manager, FEE - 1).await;
+        let (ready, queued) = (signed(&sender, 0), signed(&sender, 1));
+
+        for tx in [&ready, &queued] {
+            assert!(matches!(
+                manager.add_transaction(tx.clone()).await,
+                Err(crate::error::BlockchainError::PoolRejected(_))
+            ));
+            assert!(!manager.pool_tx_hashes.read().await.contains(&tx.hash));
+        }
+        // Nothing was evicted for it.
+        assert!(manager
+            .stream_a_pool
+            .read()
+            .await
+            .iter()
+            .all(|pooled| pooled.tx.fee == FEE - 1));
+        assert_eq!(stream_a_pool_len(&manager).await, MAX_STREAM_A_POOL_SIZE);
+
+        // Once the account holds the cost, both are taken.
+        blockchain
+            .write()
+            .await
+            .set_balance(sender.address(), cost)
+            .unwrap();
+        manager.add_transaction(ready.clone()).await.unwrap();
+        manager.add_transaction(queued).await.unwrap();
+        assert!(stream_a_pool_hashes(&manager).await.contains(&ready.hash));
     }
 
     /// With both streams mining and one pool full, transactions go to the other one

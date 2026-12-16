@@ -167,6 +167,7 @@ mod tests {
     struct TestPeer {
         network: NetworkManager,
         mining: Arc<MiningManager>,
+        chain: Arc<RwLock<Blockchain>>,
         addr: SocketAddr,
     }
 
@@ -175,14 +176,24 @@ mod tests {
             crate::quic_transport::init_crypto_provider();
             let chain = Arc::new(RwLock::new(Blockchain::new()));
             let mining = Arc::new(MiningManager::new(chain.clone(), Address([9u8; 20])));
-            let mut network = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap());
+            let mut network = NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap());
             network.set_mining_manager(&mining);
             network.start().await.unwrap();
             let endpoint = network.quic_endpoint.read().await.clone().unwrap();
             Self {
                 network,
                 mining,
+                chain,
                 addr: endpoint.local_addr().unwrap(),
+            }
+        }
+
+        /// Give the senders of `txs` what they need to pay: the pool refuses a
+        /// transaction from an account that cannot.
+        async fn fund(&self, txs: &[Transaction]) {
+            let mut chain = self.chain.write().await;
+            for tx in txs {
+                chain.set_balance(tx.from, tx.value + tx.fee).unwrap();
             }
         }
 
@@ -279,6 +290,9 @@ mod tests {
         let before = a.received().await;
 
         let txs = transfers(20);
+        for node in [&b, &c] {
+            node.fund(&txs).await;
+        }
         for tx in &txs {
             a.network.broadcast_transaction(tx).await.unwrap();
         }
@@ -311,6 +325,9 @@ mod tests {
         }
 
         let txs = transfers(20);
+        for node in &ring {
+            node.fund(&txs).await;
+        }
         for tx in &txs {
             ring[0].network.broadcast_transaction(tx).await.unwrap();
         }
@@ -348,6 +365,9 @@ mod tests {
         // Sent after it on the same streams, so once C has this one, the invalid one
         // would have arrived too.
         let valid = transfers(1);
+        for node in [&b, &c] {
+            node.fund(&valid).await;
+        }
         a.network.broadcast_transaction(&valid[0]).await.unwrap();
         assert!(
             c.wait_for(&valid, Duration::from_secs(20)).await,
@@ -401,6 +421,9 @@ mod tests {
         let _busy = stream.lock().await;
 
         let txs = transfers(5);
+        for node in [&b, &c] {
+            node.fund(&txs).await;
+        }
         for tx in &txs {
             a.network.broadcast_transaction(tx).await.unwrap();
         }
