@@ -836,6 +836,7 @@ async fn evict_lowest_peer(
     peer_count_atomic: &Arc<AtomicUsize>,
     connection_types: &Arc<RwLock<HashMap<SocketAddr, ConnectionType>>>,
     subnet_peer_counts: &Arc<RwLock<HashMap<[u8; 2], usize>>>,
+    quic_connections: &Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
 ) -> Option<SocketAddr> {
     let peers_set = peers.read().await;
     if peers_set.is_empty() {
@@ -860,6 +861,10 @@ async fn evict_lowest_peer(
     drop(scores);
     drop(peers_set);
     let evict_addr = worst.map(|(a, _, _)| a)?;
+    // Closed first: its next message would register the peer again.
+    if let Some(connection) = quic_connections.lock().await.remove(&evict_addr) {
+        connection.close(PEER_DROPPED_CLOSE.into(), b"evicted");
+    }
     let was_present = peers.write().await.remove(&evict_addr);
     // TODO: Peer persistence - pass Database reference to remove from sled storage.
     // This function doesn't have database access, so evicted peers remain in persistence
@@ -1610,6 +1615,7 @@ impl NetworkManager {
             &self.peer_count_atomic,
             &self.connection_types,
             &self.subnet_peer_counts,
+            &self.peer_quic_connections,
         )
         .await
     }
@@ -1854,26 +1860,26 @@ impl NetworkManager {
                             Some((connection, peer_node_id)) => {
                                 let addr = connection.remote_address();
 
-                                // Check global peer limit first (memory budgeting)
-                                {
-                                    let current = peers.read().await.len();
-                                    if current >= MAX_TOTAL_PEERS {
-                                        // Try to evict lowest-reputation peer to make room
-                                        let evicted = evict_lowest_peer(&peers, &gossip_streams, &peer_scores, &peer_count_atomic, &connection_types, &subnet_peer_counts).await;
-                                        if evicted.is_none() {
-                                            warn!("Rejecting connection from {}: global peer limit reached ({} >= {})", addr, current, MAX_TOTAL_PEERS);
-                                            continue;
-                                        }
-                                    }
-                                }
-
-                                // Check if peer is banned before accepting connection
+                                // Check if peer is banned before accepting connection or evicting another peer
                                 {
                                     let scores = peer_scores.read().await;
                                     if is_peer_banned(&scores, &addr) {
                                         warn!("Rejecting connection from banned peer {}", addr);
                                         // Connection will be dropped when it goes out of scope
                                         continue;
+                                    }
+                                }
+
+                                // Check global peer limit (memory budgeting)
+                                {
+                                    let current = peers.read().await.len();
+                                    if current >= MAX_TOTAL_PEERS {
+                                        // Try to evict lowest-reputation peer to make room
+                                        let evicted = evict_lowest_peer(&peers, &gossip_streams, &peer_scores, &peer_count_atomic, &connection_types, &subnet_peer_counts, &quic_connections).await;
+                                        if evicted.is_none() {
+                                            warn!("Rejecting connection from {}: global peer limit reached ({} >= {})", addr, current, MAX_TOTAL_PEERS);
+                                            continue;
+                                        }
                                     }
                                 }
 
@@ -1963,7 +1969,7 @@ impl NetworkManager {
                                 if let Some(max) = max_peers.filter(|_| !replacing) {
                                     let current = peers.read().await.len();
                                     if current >= max as usize {
-                                        evict_lowest_peer(&peers, &gossip_streams, &peer_scores, &peer_count_atomic, &connection_types, &subnet_peer_counts).await;
+                                        evict_lowest_peer(&peers, &gossip_streams, &peer_scores, &peer_count_atomic, &connection_types, &subnet_peer_counts, &quic_connections).await;
                                     }
                                 }
 
@@ -2116,8 +2122,9 @@ impl NetworkManager {
 
                 // Log peer reputation scores periodically with freshness and novelty stats
                 {
-                    let scores = peer_scores.read().await;
+                    // `peers` before `peer_scores`, as in `evict_lowest_peer`.
                     let connected_peers = peers.read().await;
+                    let scores = peer_scores.read().await;
                     for &peer_addr in connected_peers.iter() {
                         if let Some(score) = scores.get(&peer_addr) {
                             let freshness_total =
@@ -3096,8 +3103,8 @@ impl NetworkManager {
     /// Returns peer latency information for metrics.
     /// Returns a Vec of (peer_address, latency_ms) tuples.
     pub async fn get_peer_latencies_for_metrics(&self) -> Vec<(String, f64)> {
-        let scores = self.peer_scores.read().await;
         let peers = self.peers.read().await;
+        let scores = self.peer_scores.read().await;
 
         peers
             .iter()
@@ -3180,8 +3187,8 @@ impl NetworkManager {
 
     /// Returns peer latency information for RPC/debugging.
     pub async fn get_peer_latencies(&self) -> HashMap<SocketAddr, Option<u64>> {
-        let scores = self.peer_scores.read().await;
         let peers = self.peers.read().await;
+        let scores = self.peer_scores.read().await;
 
         peers
             .iter()
@@ -3734,9 +3741,11 @@ async fn handle_peer(
                     }
                 }
 
-                // Nothing from a banned peer is decoded
+                // Nothing from a banned peer is decoded, and it is disconnected
                 if is_peer_banned(&*ctx.peer_scores.read().await, &addr) {
-                    continue;
+                    drop_peer(&ctx, addr, conn_id).await;
+                    warn!("Disconnected banned peer {}", addr);
+                    break;
                 }
 
                 // Process message based on frame byte
@@ -3750,6 +3759,18 @@ async fn handle_peer(
 
                 if let Ok(authenticated) = bincode::deserialize::<TimestampedMessage>(message_bytes)
                 {
+                    // A peer of another era is of no use to this node
+                    if let NetworkMessage::Handshake { capabilities, .. } = &authenticated.message {
+                        if !meets_required_capabilities(*capabilities) {
+                            warn!(
+                                "Peer {} lacks required capabilities (advertised {:#010x}, \
+                                 required {:#010x}); disconnecting it",
+                                addr, capabilities, REQUIRED_CAPABILITIES
+                            );
+                            drop_peer(&ctx, addr, conn_id).await;
+                            break;
+                        }
+                    }
                     // BPR-005: rate limit before processing. A gossiped transaction
                     // takes from its own budget and is dropped, not banned, past it.
                     if !admit_message(
@@ -3992,22 +4013,40 @@ async fn handle_connection_streams(
                             }
                             STREAM_TYPE_SYNC => {
                                 debug!("Received sync stream from {}", peer_addr);
+                                // Counts toward the message limit, like gossip.
+                                let admitted = check_peer_rate_limit(
+                                    &mut *ctx.peer_scores.write().await,
+                                    &peer_addr,
+                                );
+                                if !admitted {
+                                    drop_peer(&ctx, peer_addr, conn_id).await;
+                                    warn!("Disconnected banned peer {}", peer_addr);
+                                    return;
+                                }
                                 // Handle sync request in a spawned task
                                 let blockchain_clone = ctx.blockchain.clone();
                                 let peer_addr_clone = peer_addr;
                                 tokio::spawn(async move {
-                                    if let Err(e) = handle_sync_stream(
-                                        &mut send_stream,
-                                        &mut recv_stream,
-                                        peer_addr_clone,
-                                        blockchain_clone,
+                                    let served = tokio::time::timeout(
+                                        SYNC_SERVE_TIMEOUT,
+                                        handle_sync_stream(
+                                            &mut send_stream,
+                                            &mut recv_stream,
+                                            peer_addr_clone,
+                                            blockchain_clone,
+                                        ),
                                     )
-                                    .await
-                                    {
-                                        warn!(
+                                    .await;
+                                    match served {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(e)) => warn!(
                                             "Sync stream handling failed for {}: {}",
                                             peer_addr_clone, e
-                                        );
+                                        ),
+                                        Err(_) => warn!(
+                                            "Sync request from {} took too long, dropped",
+                                            peer_addr_clone
+                                        ),
                                     }
                                 });
                             }
@@ -4108,29 +4147,30 @@ async fn process_gossip_handshake(
 
                     check_message_time(&auth_msg)
                         .map_err(|e| format!("Handshake refused: {}", e))?;
-                    // Extract advertised address from handshake
-                    if let NetworkMessage::Handshake {
+                    // Anything else first would skip the capability check
+                    let NetworkMessage::Handshake {
                         listen_addr: peer_listen_addr,
                         capabilities: peer_caps,
-                    } = &auth_msg.message
-                    {
-                        // Reject peers that cannot validate IronDAG blocks
-                        if !meets_required_capabilities(*peer_caps) {
-                            return Err(format!(
-                                "Peer {} rejected: insufficient capabilities \
-                                 (advertised {:#010x}, required {:#010x})",
-                                peer_addr, peer_caps, REQUIRED_CAPABILITIES
-                            ));
-                        }
-                        peer_advertised_addrs
-                            .write()
-                            .await
-                            .insert(peer_addr, peer_listen_addr.clone());
-                        debug!(
-                            "Peer {} advertises address: {}, capabilities: {:#010x}",
-                            peer_addr, peer_listen_addr, peer_caps
-                        );
+                    } = auth_msg.message
+                    else {
+                        return Err("the first message is not a handshake".to_string());
+                    };
+                    // Reject peers that cannot validate IronDAG blocks
+                    if !meets_required_capabilities(peer_caps) {
+                        return Err(format!(
+                            "Peer {} rejected: insufficient capabilities \
+                             (advertised {:#010x}, required {:#010x})",
+                            peer_addr, peer_caps, REQUIRED_CAPABILITIES
+                        ));
                     }
+                    debug!(
+                        "Peer {} advertises address: {}, capabilities: {:#010x}",
+                        peer_addr, peer_listen_addr, peer_caps
+                    );
+                    peer_advertised_addrs
+                        .write()
+                        .await
+                        .insert(peer_addr, peer_listen_addr);
                 }
                 Err(e) => return Err(format!("Failed to deserialize handshake: {}", e)),
             }
@@ -4188,6 +4228,9 @@ const SHUTDOWN_CLOSE: u32 = 4;
 /// QUIC close code for a connection that lost its gossip stream
 /// (`close_gossipless_connections`).
 const GOSSIP_LOST_CLOSE: u32 = 6;
+/// QUIC close code for a peer this node dropped: evicted, banned, refused at the
+/// handshake, or after an error on its gossip stream.
+const PEER_DROPPED_CLOSE: u32 = 7;
 
 /// Of two live connections to one peer, whether to keep the new one. Both nodes
 /// must keep the same connection, or each closes the one the other kept and both
@@ -4345,25 +4388,30 @@ async fn penalize_and_disconnect_if_banned(
         scores.get(&addr).is_some_and(|score| score.is_banned())
     };
     if banned {
-        cleanup_peer_state_on_error(
-            &ctx.peers,
-            &ctx.peer_scores,
-            &ctx.peer_count_atomic,
-            &ctx.connection_types,
-            &ctx.subnet_peer_counts,
-            &ctx.quic_connections,
-            &ctx.gossip_streams,
-            &ctx.peer_advertised_addrs,
-            &ctx.peer_request_peers_time,
-            &ctx.peer_exchange_lists,
-            &ctx.cached_fanout_peers,
-            addr,
-            conn_id,
-        )
-        .await;
+        drop_peer(ctx, addr, conn_id).await;
         warn!("Disconnected banned peer {}", addr);
     }
     banned
+}
+
+/// Close a peer's connection and clear its state (`cleanup_peer_state_on_error`).
+async fn drop_peer(ctx: &NetworkContext, addr: SocketAddr, conn_id: usize) {
+    cleanup_peer_state_on_error(
+        &ctx.peers,
+        &ctx.peer_scores,
+        &ctx.peer_count_atomic,
+        &ctx.connection_types,
+        &ctx.subnet_peer_counts,
+        &ctx.quic_connections,
+        &ctx.gossip_streams,
+        &ctx.peer_advertised_addrs,
+        &ctx.peer_request_peers_time,
+        &ctx.peer_exchange_lists,
+        &ctx.cached_fanout_peers,
+        addr,
+        conn_id,
+    )
+    .await;
 }
 
 /// Cleanup peer state on error
@@ -4400,7 +4448,10 @@ async fn cleanup_peer_state_on_error(
             );
             return false;
         }
-        connections.remove(&peer_addr);
+        // Left open, the connection would go on serving a peer no limit counts.
+        if let Some(connection) = connections.remove(&peer_addr) {
+            connection.close(PEER_DROPPED_CLOSE.into(), b"dropped");
+        }
     }
 
     let was_present = peers.write().await.remove(&peer_addr);
@@ -4416,7 +4467,8 @@ async fn cleanup_peer_state_on_error(
     peer_advertised_addrs.write().await.remove(&peer_addr);
     peer_request_peers_time.write().await.remove(&peer_addr);
     peer_exchange_lists.write().await.remove(&peer_addr);
-    if let Some(prefix) = subnet_prefix_16(&peer_addr) {
+    // An evicted peer's place was already given back (`evict_lowest_peer`).
+    if let Some(prefix) = subnet_prefix_16(&peer_addr).filter(|_| was_present) {
         let mut subnet_counts = subnet_peer_counts.write().await;
         if let Some(count) = subnet_counts.get_mut(&prefix) {
             *count = count.saturating_sub(1);
@@ -4617,6 +4669,12 @@ async fn write_frame(
     frame.whole = true;
     Ok(())
 }
+
+/// Longest one sync request may take to serve. The asking node waits half this for
+/// each of the reply's two parts (`SYNC_TIMEOUT_SECS`). Without a limit, a peer that
+/// stops reading would hold the reply in memory for good.
+const SYNC_SERVE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2 * sync::SYNC_TIMEOUT_SECS);
 
 /// Handle a sync protocol stream
 async fn handle_sync_stream(
@@ -4997,18 +5055,6 @@ async fn process_message(
                 "Received handshake from {}, listen address: {}, capabilities: {:#010x}",
                 from_addr, peer_listen_addr, peer_caps
             );
-            // Reject peers that cannot validate IronDAG blocks
-            if !meets_required_capabilities(peer_caps) {
-                warn!(
-                    "Peer {} rejected: insufficient capabilities \
-                     (advertised {:#010x}, required {:#010x}) — closing connection",
-                    from_addr, peer_caps, REQUIRED_CAPABILITIES
-                );
-                return Err(crate::error::BlockchainError::Network(format!(
-                    "Peer {} insufficient capabilities: {:#010x} (need {:#010x})",
-                    from_addr, peer_caps, REQUIRED_CAPABILITIES
-                )));
-            }
             // Keep peer keyed by actual remote address (from_addr) only. Do NOT insert
             // listen_sock_addr into peers or remap the connection: multiple sync nodes
             // often advertise the same address (e.g. 127.0.0.1:8080), which would collapse
@@ -6359,6 +6405,18 @@ mod tests {
         quinn::Connection,
         [quinn::Endpoint; 2],
     ) {
+        let (dialed, accepted, endpoints) = connected_pair().await;
+        let peer = dialed.remote_address();
+        let (send, _recv) = dialed.open_bi().await.unwrap();
+        let streams = Arc::new(Mutex::new(HashMap::from([(
+            peer,
+            Arc::new(Mutex::new(send)),
+        )])));
+        (streams, peer, accepted, endpoints)
+    }
+
+    /// Both ends of one connection, the dialler's first, and their endpoints.
+    async fn connected_pair() -> (quinn::Connection, quinn::Connection, [quinn::Endpoint; 2]) {
         crate::quic_transport::init_crypto_provider();
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let dialer = crate::quic_transport::create_endpoint(any, 30).unwrap();
@@ -6373,12 +6431,97 @@ mod tests {
             .unwrap();
         let accepting = async { listener.accept().await.unwrap().await.unwrap() };
         let (dialed, accepted) = tokio::join!(connecting, accepting);
-        let (send, _recv) = dialed.unwrap().open_bi().await.unwrap();
-        let streams = Arc::new(Mutex::new(HashMap::from([(
+        (dialed.unwrap(), accepted, [dialer, listener])
+    }
+
+    /// A node with one peer, `peer`, connected by `connection`.
+    async fn node_with_peer(
+        peer: SocketAddr,
+        connection: &quinn::Connection,
+    ) -> Arc<NetworkContext> {
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        let ctx = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap())
+            .ctx
+            .clone();
+        ctx.peers.write().await.insert(peer);
+        ctx.peer_count_atomic.store(1, Ordering::Relaxed);
+        ctx.quic_connections
+            .lock()
+            .await
+            .insert(peer, connection.clone());
+        ctx
+    }
+
+    /// An evicted peer is disconnected: left connected, its next message registered
+    /// it again, past the peer limit. Clearing up after the closed connection does not
+    /// free its subnet place a second time.
+    #[tokio::test]
+    async fn test_an_evicted_peer_is_disconnected() {
+        let (_dialed, accepted, _endpoints) = connected_pair().await;
+        let peer: SocketAddr = "10.0.0.7:30481".parse().unwrap();
+        let ctx = node_with_peer(peer, &accepted).await;
+        let subnet = subnet_prefix_16(&peer).expect("counted by subnet");
+        ctx.subnet_peer_counts.write().await.insert(subnet, 2);
+        let evicted = evict_lowest_peer(
+            &ctx.peers,
+            &ctx.gossip_streams,
+            &ctx.peer_scores,
+            &ctx.peer_count_atomic,
+            &ctx.connection_types,
+            &ctx.subnet_peer_counts,
+            &ctx.quic_connections,
+        )
+        .await;
+        assert_eq!(evicted, Some(peer));
+        assert!(accepted.close_reason().is_some());
+
+        drop_peer(&ctx, peer, accepted.stable_id()).await;
+        assert_eq!(ctx.subnet_peer_counts.read().await.get(&subnet), Some(&1));
+    }
+
+    /// A banned peer's sync request is refused and its connection closed.
+    #[tokio::test]
+    async fn test_a_banned_peer_cannot_sync() {
+        let (dialed, accepted, _endpoints) = connected_pair().await;
+        let peer = accepted.remote_address();
+        let ctx = node_with_peer(peer, &accepted).await;
+        ctx.peer_scores
+            .write()
+            .await
+            .ban(&peer, "test".to_string(), Instant::now());
+        tokio::spawn(handle_connection_streams(accepted, peer, ctx.clone()));
+
+        let (mut send, _recv) = dialed.open_bi().await.unwrap();
+        send.write_all(&[STREAM_TYPE_SYNC]).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), dialed.closed())
+            .await
+            .expect("the connection must be closed");
+        assert!(!ctx.peers.read().await.contains(&peer));
+    }
+
+    /// The first message must be a handshake: after any other, the check that the peer
+    /// is of this era never ran.
+    #[tokio::test]
+    async fn test_a_peer_that_skips_the_handshake_is_refused() {
+        let (streams, peer, accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+        let gossip = streams.lock().await[&peer].clone();
+        let ping = bincode::serialize(&timestamped(NetworkMessage::Ping { nonce: 1 })).unwrap();
+        write_framed(&mut *gossip.lock().await, &ping)
+            .await
+            .unwrap();
+        let (send, recv) = accepted.accept_bi().await.unwrap();
+
+        let refused = process_gossip_handshake(
+            send,
+            recv,
+            accepted.remote_address(),
+            &Default::default(),
+            &Default::default(),
             peer,
-            Arc::new(Mutex::new(send)),
-        )])));
-        (streams, peer, accepted, [dialer, listener])
+        )
+        .await
+        .err();
+        assert_eq!(refused.unwrap(), "the first message is not a handshake");
     }
 
     /// A handshake that claims to be longer than any real one is refused on its
@@ -8551,6 +8694,136 @@ mod peer_block_check_tests {
                 .expect("ML-DSA signing"),
         );
         block
+    }
+
+    /// A sync peer that claims the heaviest chain there is and serves `pages`, the
+    /// last one over and over, each after `wait`. Records whether mining was paused
+    /// at each request.
+    struct ClaimingPeer {
+        mining: Arc<crate::mining::MiningManager>,
+        pages: Vec<Vec<Block>>,
+        wait: std::time::Duration,
+        paused: std::sync::Mutex<Vec<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl sync::SyncTransportOps for ClaimingPeer {
+        async fn get_peer_tip(
+            &self,
+        ) -> Result<Option<(Hash, u128)>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(Some((Hash([9; 32]), u128::MAX)))
+        }
+
+        async fn download_blocks_after(
+            &self,
+            _locator: &[Hash],
+            _offset: u64,
+            _max: u32,
+        ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>> {
+            tokio::time::sleep(self.wait).await;
+            let page = {
+                let mut paused = self.paused.lock().unwrap();
+                paused.push(self.mining.is_syncing());
+                paused.len().min(self.pages.len())
+            };
+            match page {
+                0 => Err("hung up".into()),
+                page => Ok(self.pages[page - 1].clone()),
+            }
+        }
+
+        fn peer_description(&self) -> String {
+            "test peer".to_string()
+        }
+
+        fn peer_ip(&self) -> IpAddr {
+            IpAddr::from([127, 0, 0, 1])
+        }
+    }
+
+    /// A chain holding a genesis block, and `count` blocks on it that it lacks.
+    async fn chain_and_next_blocks(count: u64) -> (Blockchain, Vec<Block>) {
+        let stream = StreamType::StreamA;
+        let t0 = unix_now_secs() - 60 * (count + 1);
+        let mut builder = Blockchain::new();
+        let mut header = BlockHeader::new(
+            vec![],
+            0,
+            stream,
+            crate::pow::initial_difficulty(stream),
+            1_000_000_000,
+        );
+        header.timestamp = t0;
+        header.cumulative_work = builder
+            .expected_cumulative_work(&[], stream, header.difficulty)
+            .expect("no parents");
+        let genesis = Block::new(header, vec![]);
+        builder.add_block_unchecked(genesis.clone()).await.unwrap();
+        let mut chain = Blockchain::new();
+        chain.add_block_unchecked(genesis.clone()).await.unwrap();
+        chain.set_ready();
+
+        let mut blocks: Vec<Block> = Vec::new();
+        for n in 1..=count {
+            let parent = blocks.last().map_or(genesis.hash, |b| b.hash);
+            let block = sealed_child(&builder, parent, n, t0 + 60 * n, 0);
+            builder.add_block_for_sync(block.clone()).await.unwrap();
+            blocks.push(block);
+        }
+        (chain, blocks)
+    }
+
+    async fn sync_from(
+        chain: Blockchain,
+        pages: Vec<Vec<Block>>,
+        wait_secs: u64,
+    ) -> (Result<usize, String>, Vec<bool>, bool) {
+        let chain = Arc::new(RwLock::new(chain));
+        let mining = Arc::new(crate::mining::MiningManager::new(
+            chain.clone(),
+            crate::types::Address([9u8; 20]),
+        ));
+        let peer = ClaimingPeer {
+            mining: mining.clone(),
+            pages,
+            wait: std::time::Duration::from_secs(wait_secs),
+            paused: Default::default(),
+        };
+        let result = sync::SyncClient::full_sync_impl(&peer, chain, Some(mining.clone()))
+            .await
+            .map_err(|e| e.to_string());
+        let paused = peer.paused.lock().unwrap().clone();
+        (result, paused, mining.is_syncing())
+    }
+
+    /// A peer cannot stop this node mining by claiming a heavier chain: not by hanging
+    /// up, which held mining for the retry each time, and not by sending a block this
+    /// node has every minute, which kept a session, and the pause, open for good.
+    #[tokio::test]
+    async fn a_claim_of_more_work_does_not_pause_mining() {
+        let (chain, _) = chain_and_next_blocks(0).await;
+        let (result, paused, held) = sync_from(chain, vec![], 0).await;
+        assert_eq!(result, Err("hung up".to_string()));
+        assert_eq!((paused, held), (vec![false], false));
+
+        let (mut chain, blocks) = chain_and_next_blocks(1).await;
+        chain.add_block_for_sync(blocks[0].clone()).await.unwrap();
+        tokio::time::pause();
+        let (result, paused, held) = sync_from(chain, vec![blocks], 60).await;
+        assert_eq!(result, Ok(0));
+        assert!(paused.len() <= 4, "{} requests", paused.len());
+        assert!(!held && !paused.contains(&true));
+    }
+
+    /// Mining does pause for a node that is behind, once the peer's blocks prove it,
+    /// and resumes when the sync ends.
+    #[tokio::test]
+    async fn mining_pauses_for_a_sync_that_adds_blocks() {
+        let (chain, blocks) = chain_and_next_blocks(24).await;
+        let pages = vec![blocks[..23].to_vec(), blocks[23..].to_vec(), vec![]];
+        let (result, paused, held) = sync_from(chain, pages, 0).await;
+        assert_eq!(result, Ok(24));
+        assert_eq!((paused, held), (vec![false, false, true], false));
     }
 
     /// N-2: when a block arrives, the orphans it unblocks are added, a chain of

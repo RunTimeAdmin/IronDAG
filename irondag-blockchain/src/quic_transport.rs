@@ -8,7 +8,8 @@
 //! Copyright (c) 2024-2026 IronDAG Project
 //! Licensed under the Business Source License 1.1
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -153,6 +154,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AUTH_MESSAGE: usize = 12 * 1024;
 /// Inbound connections that may be in the TLS handshake or authentication at once.
 const MAX_PENDING_INBOUND: usize = 64;
+/// Of those, how many may come from one IP address (an IPv6 peer's /64).
+const MAX_PENDING_PER_IP: usize = 8;
 
 /// Streams a peer may have open to this node at once. A connection uses one for
 /// authentication, one for gossip and a few for sync requests.
@@ -512,17 +515,23 @@ fn create_reuse_addr_socket(
 ///
 /// Returns the connections that proved a node identity, with that identity. A peer
 /// that fails or stalls the exchange is closed without reaching the caller, and does
-/// not hold up other connections. At most `MAX_PENDING_INBOUND` connections are in
-/// the handshake at once; others are refused. The receiver ends when the endpoint
-/// closes.
+/// not hold up other connections. At most `MAX_PENDING_INBOUND` connections, and
+/// `MAX_PENDING_PER_IP` from one address, are in the handshake at once; others are
+/// refused. A client first answers a retry packet, so the address is its own. The
+/// receiver ends when the endpoint closes.
 pub fn spawn_acceptor(
     endpoint: Endpoint,
     identity: Arc<PqAccount>,
 ) -> tokio::sync::mpsc::Receiver<(quinn::Connection, NodeId)> {
     let (tx, rx) = tokio::sync::mpsc::channel(MAX_PENDING_INBOUND);
     let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_INBOUND));
+    let by_ip: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>> = Arc::default();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
+            if !incoming.remote_address_validated() {
+                let _ = incoming.retry();
+                continue;
+            }
             let Ok(permit) = pending.clone().try_acquire_owned() else {
                 tracing::warn!(
                     "Refusing connection from {}: too many handshakes in progress",
@@ -531,14 +540,43 @@ pub fn spawn_acceptor(
                 incoming.refuse();
                 continue;
             };
+            let ip = crate::network::peer_ip_key(incoming.remote_address().ip());
+            let from_ip = {
+                let mut by_ip = by_ip.lock().expect("no panic while held");
+                let count = by_ip.entry(ip).or_insert(0);
+                *count += 1;
+                *count
+            };
+            let counted = scopeguard::guard(by_ip.clone(), move |by_ip| {
+                let mut by_ip = by_ip.lock().expect("no panic while held");
+                if let Some(count) = by_ip.get_mut(&ip) {
+                    *count -= 1;
+                    if *count == 0 {
+                        by_ip.remove(&ip);
+                    }
+                }
+            });
+            if from_ip > MAX_PENDING_PER_IP {
+                tracing::warn!(
+                    "Refusing connection from {}: too many handshakes from its address",
+                    incoming.remote_address()
+                );
+                incoming.refuse();
+                continue;
+            }
             let tx = tx.clone();
             let identity = identity.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let connection = match incoming.await {
-                    Ok(connection) => connection,
-                    Err(e) => {
+                let _counted = counted;
+                let connection = match tokio::time::timeout(AUTH_TIMEOUT, incoming).await {
+                    Ok(Ok(connection)) => connection,
+                    Ok(Err(e)) => {
                         tracing::warn!("Failed to accept incoming connection: {}", e);
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("Incoming connection did not finish its handshake");
                         return;
                     }
                 };
@@ -885,6 +923,39 @@ mod tests {
         let (_inbound, seen_by_b) = accepted.recv().await.expect("inbound connection");
         assert_eq!(seen_by_a, node_id(id_b.public_key()));
         assert_eq!(seen_by_b, node_id(id_a.public_key()));
+    }
+
+    /// One address may have `MAX_PENDING_PER_IP` handshakes open, so it cannot take
+    /// every place. Here each dial completes TLS and then never authenticates.
+    #[tokio::test]
+    async fn test_handshakes_from_one_address_are_limited() {
+        let (a, b) = (test_endpoint(), test_endpoint());
+        let _accepted = spawn_acceptor(b.clone(), Arc::new(PqAccount::new_ml_dsa_87()));
+        let dial = || {
+            a.connect_with(
+                get_or_init_client_config(),
+                b.local_addr().unwrap(),
+                "irondag",
+            )
+            .unwrap()
+        };
+        let mut open = Vec::new();
+        for _ in 0..MAX_PENDING_PER_IP {
+            open.push(dial().await.expect("within the limit"));
+        }
+        assert!(dial().await.is_err(), "past the limit");
+
+        // A place is free again once a pending connection goes away.
+        open.pop().unwrap().close(0u32.into(), b"");
+        let mut accepted = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if dial().await.is_ok() {
+                accepted = true;
+                break;
+            }
+        }
+        assert!(accepted);
     }
 
     /// Both ends of one connection derive the same transcript, roles differ, and
