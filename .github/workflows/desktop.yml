@@ -1,0 +1,76 @@
+name: Desktop app
+
+# The wallet's tests check its transactions against the node crate, so node
+# changes run them too.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'irondag-desktop/**'
+      - 'irondag-blockchain/src/**'
+      - 'irondag-blockchain/Cargo.toml'
+      - '.github/workflows/desktop.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'irondag-desktop/**'
+      - 'irondag-blockchain/src/**'
+      - 'irondag-blockchain/Cargo.toml'
+      - '.github/workflows/desktop.yml'
+
+# A newer push to the same pull request cancels its older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  test:
+    name: Desktop build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          version: "25.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: irondag-desktop/src-tauri
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: irondag-desktop/package-lock.json
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev
+
+      - name: Install frontend dependencies
+        working-directory: irondag-desktop
+        run: npm ci
+
+      # Before the tests: compiling the Tauri crate needs the built frontend.
+      - name: Type check and build the frontend
+        working-directory: irondag-desktop
+        run: npm run build
+
+      - name: Wallet tests
+        working-directory: irondag-desktop/src-tauri
+        run: cargo test --locked
