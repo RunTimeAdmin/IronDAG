@@ -92,67 +92,36 @@ impl CompactBlock {
         }
     }
 
-    /// Reconstruct full block from compact block (O(1) short ID lookup)
-    ///
-    /// Requires mempool to match short IDs to full transactions
-    /// Returns (Option<Block>, missing_short_ids) where missing_short_ids contains
-    /// the short IDs that couldn't be matched to mempool transactions. None with no
-    /// missing IDs means the prefilled positions are malformed.
+    /// Rebuild the full block from the pooled transactions its short IDs name
+    /// (`find_transactions_by_short_ids`). None if one is missing or the prefilled
+    /// positions are malformed.
     ///
     /// The block keeps the declared `hash` and is not hashed here: the caller's
     /// check recomputes it.
     pub fn to_block(
         &self,
-        mempool: &HashMap<Hash, crate::blockchain::Transaction>,
-    ) -> (Option<Block>, Vec<[u8; 6]>) {
-        // OPTIMIZATION: Build short ID -> tx_hash map once (O(n) build, O(1) lookup)
-        let short_id_map: HashMap<[u8; 6], &crate::blockchain::Transaction> = mempool
-            .iter()
-            .map(|(hash, tx)| (generate_short_id(hash, self.nonce), tx))
-            .collect();
-
+        mut known: HashMap<[u8; 6], crate::blockchain::Transaction>,
+    ) -> Option<Block> {
         let total = self.prefilled_txs.len() + self.short_ids.len();
         let mut transactions = Vec::with_capacity(total);
-        let mut missing_short_ids = Vec::new();
 
         // Walk the block's positions: a prefilled transaction where its position
-        // says, otherwise the next short ID, matched to the mempool (O(1) lookup).
+        // says, otherwise the one the next short ID names.
         let mut prefilled = self.prefilled_txs.iter().peekable();
         let mut short_ids = self.short_ids.iter();
         for position in 0..total {
             if let Some((_, tx)) = prefilled.next_if(|(p, _)| *p as usize == position) {
                 transactions.push(tx.clone());
-                continue;
-            }
-            let Some(short_id) = short_ids.next() else {
-                // Positions out of order, repeated or past the end.
-                return (None, Vec::new());
-            };
-            if let Some(tx) = short_id_map.get(short_id) {
-                transactions.push((*tx).clone());
             } else {
-                // Short ID not found in mempool - track for GetMissingTransactions
-                missing_short_ids.push(*short_id);
+                // No short ID left: positions out of order, repeated or past the end.
+                transactions.push(known.remove(short_ids.next()?)?);
             }
         }
-        if prefilled.next().is_some() {
-            return (None, Vec::new());
-        }
-
-        // If we have missing transactions, return None with the missing short IDs
-        if !missing_short_ids.is_empty() {
-            return (None, missing_short_ids);
-        }
-
-        // Reconstruct block
-        (
-            Some(Block::with_hash(
-                self.header.clone(),
-                transactions,
-                self.hash,
-            )),
-            Vec::new(),
-        )
+        Some(Block::with_hash(
+            self.header.clone(),
+            transactions,
+            self.hash,
+        ))
     }
 
     /// The block's ID: its declared proof-of-work hash
@@ -161,15 +130,13 @@ impl CompactBlock {
     }
 }
 
-/// Most transactions a valid block holds. Compact blocks and missing-transaction
-/// requests claiming more are refused.
+/// Most transactions a valid block holds. Compact blocks claiming more are refused.
 pub const MAX_BLOCK_TXS: usize = crate::blockchain::MAX_TRANSACTIONS_PER_BLOCK;
 
-/// Find transactions matching the given short IDs from mempool and recent blocks
-/// Returns a map of short_id -> transaction for the found transactions, up to the
-/// first that would take them past `max_bytes`
-pub fn find_transactions_by_short_ids(
-    mempool: &HashMap<Hash, crate::blockchain::Transaction>,
+/// The transactions of `pool` that the short IDs name, by short ID, up to the first
+/// that would take them past `max_bytes`. Only those are copied.
+pub fn find_transactions_by_short_ids<'a>(
+    pool: impl Iterator<Item = &'a crate::blockchain::Transaction>,
     short_ids: &[[u8; 6]],
     nonce: u64,
     max_bytes: usize,
@@ -180,8 +147,8 @@ pub fn find_transactions_by_short_ids(
     let mut result = HashMap::with_capacity(wanted.len());
     let mut size = 0;
 
-    for (hash, tx) in mempool.iter() {
-        let short_id = generate_short_id(hash, nonce);
+    for tx in pool {
+        let short_id = generate_short_id(&tx.hash, nonce);
         if wanted.contains(&short_id) {
             size += bincode::serialized_size(tx).map_or(0, |size| size as usize);
             if size > max_bytes {
@@ -1042,21 +1009,19 @@ mod short_id_lookup_tests {
         let txs: Vec<Transaction> = (0..5u8)
             .map(|i| Transaction::new(Address([i; 20]), Address([0xee; 20]), 1, 1, 0))
             .collect();
-        let mempool: HashMap<Hash, Transaction> =
-            txs.iter().map(|tx| (tx.hash, tx.clone())).collect();
         let id = |tx: &Transaction| generate_short_id(&tx.hash, nonce);
 
         // Two known IDs (one asked twice) and one nobody has.
         let wanted = [id(&txs[1]), id(&txs[3]), id(&txs[1]), [0xab; 6]];
-        let found = find_transactions_by_short_ids(&mempool, &wanted, nonce, usize::MAX);
+        let found = find_transactions_by_short_ids(txs.iter(), &wanted, nonce, usize::MAX);
 
         assert_eq!(found.len(), 2);
         assert_eq!(found[&id(&txs[1])].hash, txs[1].hash);
         assert_eq!(found[&id(&txs[3])].hash, txs[3].hash);
-        assert!(find_transactions_by_short_ids(&mempool, &[], nonce, usize::MAX).is_empty());
-        // A reply has a size limit, so it holds only what fits
-        let one = bincode::serialized_size(mempool.values().next().unwrap()).unwrap() as usize;
-        let found = find_transactions_by_short_ids(&mempool, &wanted, nonce, 2 * one - 1);
+        assert!(find_transactions_by_short_ids(txs.iter(), &[], nonce, usize::MAX).is_empty());
+        // Only what fits in the size limit is copied
+        let one = bincode::serialized_size(&txs[1]).unwrap() as usize;
+        let found = find_transactions_by_short_ids(txs.iter(), &wanted, nonce, 2 * one - 1);
         assert_eq!(found.len(), 1);
     }
 }

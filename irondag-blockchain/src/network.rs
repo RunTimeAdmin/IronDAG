@@ -1222,14 +1222,15 @@ pub enum NetworkMessage {
     RequestPeers,
     /// Peer list response
     Peers { addresses: Vec<String> },
-    /// Request missing transactions for compact block reconstruction
-    /// Sent when reconstruction fails due to missing txs in mempool
+    /// Not sent, and ignored when received: a node that cannot rebuild a compact
+    /// block asks for the full one. Kept, with `MissingTransactions`, because nodes
+    /// up to testnet33 send it.
     GetMissingTransactions {
         block_hash: Hash,
         short_ids: Vec<[u8; 6]>,
         nonce: u64,
     },
-    /// Response with missing transactions for compact block reconstruction
+    /// Not sent, and ignored when received
     MissingTransactions {
         block_hash: Hash,
         transactions: Vec<Transaction>,
@@ -5247,17 +5248,16 @@ async fn process_message(
                 );
             }
 
-            let mut reconstructed = false;
+            let mut rebuilt = false;
             let mut reconstructed_block: Option<Block> = None;
 
             if let Some(mining_mgr) = mining_manager {
-                // Get mempool snapshot
-                let mempool = mining_mgr.get_mempool_snapshot().await;
-
-                // Try to reconstruct block from compact format
-                let (block_opt, missing_short_ids) = compact_block.to_block(&mempool);
-
-                if let Some(block) = block_opt {
+                // Try to reconstruct the block with the pooled transactions it names
+                let known = mining_mgr
+                    .transactions_by_short_id(&compact_block.short_ids, compact_block.nonce)
+                    .await;
+                if let Some(block) = compact_block.to_block(known) {
+                    rebuilt = true;
                     // Checked off the chain lock, as for a full block (H-2).
                     let Some(checked) =
                         check_peer_block(&block, from_addr, block_seen, peer_scores).await
@@ -5294,7 +5294,6 @@ async fn process_message(
                     } else {
                         match bc.add_checked_block(checked).await {
                             Ok(true) => {
-                                reconstructed = true;
                                 reconstructed_block = Some(block.clone());
 
                                 // Update local tip height
@@ -5325,21 +5324,6 @@ async fn process_message(
                             Err(e) => warn!("Failed to add reconstructed block: {}", e),
                         }
                     }
-                } else if !missing_short_ids.is_empty() {
-                    // Missing transactions - request them instead of full block
-                    debug!("[COMPACT_MISS] Missing {} transactions for block #{}, requesting from peer {}",
-                             missing_short_ids.len(), compact_block.header.block_number, from_addr);
-                    let request = NetworkMessage::GetMissingTransactions {
-                        block_hash,
-                        short_ids: missing_short_ids,
-                        nonce: compact_block.nonce,
-                    };
-                    let data = bincode::serialize(&timestamped(request))?;
-                    write_framed(&mut *send_stream.lock().await, &data)
-                        .await
-                        .map_err(crate::error::BlockchainError::Network)?;
-                    // Note: We'll receive MissingTransactions response later
-                    // If timeout occurs, the full block request will be the fallback
                 }
             }
 
@@ -5359,7 +5343,12 @@ async fn process_message(
             }
 
             // If reconstruction failed, request full block
-            if !reconstructed {
+            if !rebuilt {
+                // Nothing received so far is tied to the hash, so it is not seen yet: a
+                // made-up compact block must not hide the real one from another peer.
+                // shortcut: each peer that announces it is asked for the full block,
+                // until requests in flight are tracked (compact relay).
+                block_seen.write().await.remove(&block_hash);
                 debug!(
                     "[COMPACT_MISS] Requesting full block 0x{} from peer {}",
                     hex::encode(&block_hash.0[..8]),
@@ -5568,6 +5557,10 @@ async fn process_message(
                 match result {
                     Ok(Some(true)) => {
                         blocks_added += 1;
+                        let mut seen = block_seen.write().await;
+                        seen.insert(block.hash, Instant::now());
+                        evict_seen_cache(&mut seen, 10_000);
+                        drop(seen);
                         // Track highest block for partition recovery
                         highest_added =
                             Some(highest_added.map_or(block.header.block_number, |h| {
@@ -6009,115 +6002,9 @@ async fn process_message(
                 }
             }
         }
-        NetworkMessage::GetMissingTransactions {
-            block_hash,
-            short_ids,
-            nonce,
-        } => {
-            // A request can only be for transactions of one block.
-            if short_ids.len() > sync::MAX_BLOCK_TXS {
-                warn!(
-                    "Ignoring request from {} for {} missing transactions (max {})",
-                    from_addr,
-                    short_ids.len(),
-                    sync::MAX_BLOCK_TXS
-                );
-                return Ok(());
-            }
-
-            // Peer is requesting missing transactions for compact block reconstruction
-            debug!(
-                "[MISSING_TX] Peer {} requests {} transactions for block 0x{}",
-                from_addr,
-                short_ids.len(),
-                hex::encode(&block_hash.0[..8])
-            );
-
-            // Look up transactions from our mempool using the nonce for short ID generation
-            let found_txs = if let Some(mining_mgr) = mining_manager {
-                let mempool = mining_mgr.get_mempool_snapshot().await;
-                sync::find_transactions_by_short_ids(&mempool, &short_ids, nonce, MAX_REPLY_BYTES)
-                    .into_values()
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-
-            if found_txs.is_empty() {
-                debug!(
-                    "[MISSING_TX] No matching transactions found in mempool for peer {}",
-                    from_addr
-                );
-            } else {
-                debug!(
-                    "[MISSING_TX] Found {}/{} requested transactions, sending to peer {}",
-                    found_txs.len(),
-                    short_ids.len(),
-                    from_addr
-                );
-            }
-
-            // Send the transactions we found (may be empty if we don't have them)
-            let response = NetworkMessage::MissingTransactions {
-                block_hash,
-                transactions: found_txs,
-            };
-            let authenticated = timestamped(response);
-            let data = bincode::serialize(&authenticated)?;
-            write_framed(&mut *send_stream.lock().await, &data)
-                .await
-                .map_err(crate::error::BlockchainError::Network)?;
-        }
-        NetworkMessage::MissingTransactions {
-            block_hash,
-            transactions,
-        } => {
-            // Peer responded with missing transactions for compact block reconstruction
-            debug!(
-                "[MISSING_TX] Received {} transactions for block 0x{} from {}",
-                transactions.len(),
-                hex::encode(&block_hash.0[..8]),
-                from_addr
-            );
-
-            if transactions.is_empty() {
-                // Peer didn't have the transactions - fall back to full block request
-                warn!(
-                    "[MISSING_TX] Peer {} had no matching transactions, requesting full block",
-                    from_addr
-                );
-                let request = NetworkMessage::RequestBlocksByHash {
-                    hashes: vec![block_hash],
-                };
-                let data = bincode::serialize(&timestamped(request))?;
-                write_framed(&mut *send_stream.lock().await, &data)
-                    .await
-                    .map_err(crate::error::BlockchainError::Network)?;
-            } else if let Some(mining_mgr) = mining_manager {
-                // Add received transactions to mempool for reconstruction
-                let mut added_count = 0;
-                for tx in &transactions {
-                    if mining_mgr.add_transaction(tx.clone()).await.is_ok() {
-                        added_count += 1;
-                    }
-                }
-                debug!(
-                    "[MISSING_TX] Added {}/{} transactions to mempool",
-                    added_count,
-                    transactions.len()
-                );
-
-                // Now try to request the compact block again or the full block
-                // Since we don't have the original compact block anymore, request full block as fallback
-                // The transactions are now in mempool for future compact blocks
-                let request = NetworkMessage::RequestBlocksByHash {
-                    hashes: vec![block_hash],
-                };
-                let data = bincode::serialize(&timestamped(request))?;
-                write_framed(&mut *send_stream.lock().await, &data)
-                    .await
-                    .map_err(crate::error::BlockchainError::Network)?;
-            }
+        NetworkMessage::GetMissingTransactions { .. }
+        | NetworkMessage::MissingTransactions { .. } => {
+            debug!("Ignoring a missing-transactions message from {}", from_addr);
         }
     }
 
@@ -6420,6 +6307,53 @@ mod tests {
         let unknown = Hash([9; 32]);
         assert_eq!(blocks_for_reply(&chain, &[unknown, hash], size).len(), 1);
         assert_eq!(blocks_for_reply(&chain, &[hash; 10], 4 * size - 1).len(), 3);
+    }
+
+    /// A compact block that cannot be rebuilt does not hide the real block: anyone can
+    /// send one with a real block's hash and made-up short IDs.
+    #[tokio::test]
+    async fn test_a_compact_block_not_rebuilt_is_not_seen() {
+        use crate::blockchain::BlockHeader;
+        use crate::types::StreamType;
+        let (streams, peer, _accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+        let stream = streams.lock().await[&peer].clone();
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        let ctx = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap())
+            .ctx
+            .clone();
+
+        let header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
+        let block = Block::new(header, vec![]);
+        let mut compact_block = sync::CompactBlock::from_block(&block, &HashSet::new());
+        compact_block.short_ids = vec![[7; 6]];
+        process_message_with_arc(
+            NetworkMessage::NewCompactBlock { compact_block },
+            &ctx.blockchain,
+            &ctx.peers,
+            &stream,
+            peer,
+            &ctx.orphan_pool,
+            None,
+            &ctx.gossip_streams,
+            None,
+            ctx.listen_addr,
+            None,
+            &ctx.tx_seen,
+            &ctx.block_seen,
+            &ctx.peer_scores,
+            &ctx.partition_detected,
+            &ctx.partition_start,
+            &ctx.last_block_received,
+            &ctx.local_tip_height,
+            &ctx.peer_advertised_addrs,
+            &ctx.peer_request_peers_time,
+            &ctx.peer_exchange_lists,
+            &ctx.sync_wanted,
+            &ctx.tx_relay,
+        )
+        .await
+        .unwrap();
+        assert!(!ctx.block_seen.read().await.contains_key(&block.hash));
     }
 
     /// A write that waits too long for its turn on a busy stream is given up on, but
@@ -8700,7 +8634,6 @@ mod peer_block_check_tests {
             let block = mined_block(&miner, stream, n as u64);
             let first = block.transactions[0].clone();
             let mempool_hashes = HashSet::from([first.hash]);
-            let mempool = HashMap::from([(first.hash, first)]);
             let message = NetworkMessage::NewCompactBlock {
                 compact_block: sync::CompactBlock::from_block(&block, &mempool_hashes),
             };
@@ -8713,19 +8646,19 @@ mod peer_block_check_tests {
 
             assert_eq!(compact_block.short_ids.len(), 1);
 
-            // Without the mempool transaction, its short ID is reported missing.
-            let (none, missing) = compact_block.to_block(&Default::default());
-            assert!(none.is_none() && missing == compact_block.short_ids);
+            let known = || HashMap::from([(compact_block.short_ids[0], first.clone())]);
+
+            // Without the mempool transaction, nothing is rebuilt.
+            assert!(compact_block.to_block(HashMap::new()).is_none());
 
             // A prefilled position past the end is malformed: nothing rebuilt.
             let mut bad = compact_block.clone();
             bad.prefilled_txs[0].0 = 5;
-            let (none, missing) = bad.to_block(&mempool);
-            assert!(none.is_none() && missing.is_empty());
+            assert!(bad.to_block(known()).is_none());
 
-            let (rebuilt, missing) = compact_block.to_block(&mempool);
-            assert!(missing.is_empty());
-            let rebuilt = rebuilt.expect("every transaction is known");
+            let rebuilt = compact_block
+                .to_block(known())
+                .expect("every transaction is known");
             assert_eq!(rebuilt.hash, block.hash, "{stream:?} rebuilt hash");
             let order = |b: &Block| b.transactions.iter().map(|tx| tx.hash).collect::<Vec<_>>();
             assert_eq!(order(&rebuilt), order(&block), "{stream:?} order");
