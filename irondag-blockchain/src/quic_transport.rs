@@ -320,9 +320,11 @@ fn generate_self_signed_cert(
     // Create certificate parameters
     let mut params = rcgen::CertificateParams::new(vec!["irondag.local".to_string()])?;
 
-    // Set the certificate to be self-signed and valid for 1 year
-    params.not_before = time::OffsetDateTime::now_utc();
-    params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365);
+    // Peers refuse a certificate outside its dates. It starts a day ago, for a peer whose
+    // clock is behind, and lasts ten years, for a node that runs longer than one.
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(3650);
 
     // Self-sign the certificate
     let cert = params.self_signed(&key_pair)?;

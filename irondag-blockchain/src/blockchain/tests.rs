@@ -1590,6 +1590,14 @@ mod tests {
         let stream_c = Block::new(header(vec![parent], StreamType::StreamC, floor), vec![]);
         assert_eq!(check(&stream_c), BlockValidationError::UnsupportedStream);
 
+        // Genesis's number, with a parent: it would pass without a signature.
+        let mut number_zero = header(vec![parent], StreamType::StreamA, floor);
+        number_zero.block_number = 0;
+        assert!(matches!(
+            check(&Block::new(number_zero, vec![])),
+            BlockValidationError::InvalidBlockNumber { .. }
+        ));
+
         // A properly mined and signed block with another hash version (I-3).
         let mut other_version = header(vec![parent], StreamType::StreamA, floor);
         other_version.hash_version = 2;

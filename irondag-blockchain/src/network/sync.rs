@@ -902,6 +902,15 @@ impl SyncClient {
             offset += blocks.len() as u64;
             // N-7: up to one check per Stream B worker runs at once, and blocks are
             // added in the page's order as their checks finish.
+            // A block this node has, or that the page repeats, is not checked again.
+            let mut page = HashSet::new();
+            let blocks: Vec<Block> = {
+                let bc = blockchain.read().await;
+                blocks
+                    .into_iter()
+                    .filter(|b| page.insert(b.hash) && !bc.has_block_hash(&b.hash))
+                    .collect()
+            };
             let workers = crate::pow::stream_b_pool().size();
             let mut checks = futures::stream::iter(blocks.into_iter().map(|block| async move {
                 let hash = block.hash;
@@ -1416,6 +1425,24 @@ mod sync_penalty_tests {
             BlockValidationError::InsufficientProofOfWork { .. }
                 | BlockValidationError::InvalidBlockHash { .. }
         ));
+    }
+
+    /// A block this node has is skipped without its checks, which it would fail here.
+    #[tokio::test]
+    async fn a_block_this_node_has_is_not_checked_again() {
+        let known = bad_stream_b_block(false);
+        let header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
+        let mut genesis = Block::new(header, vec![]);
+        let mut chain = Blockchain::new();
+        chain.add_block_unchecked(genesis.clone()).await.unwrap();
+        chain.set_ready();
+        // Same hash, other contents.
+        genesis.header = known.header;
+        let chain = Arc::new(RwLock::new(chain));
+        let added = SyncClient::full_sync_impl(&OnePage(vec![genesis]), chain, None)
+            .await
+            .expect("a known block does not stop sync");
+        assert_eq!(added, 0);
     }
 
     /// N-7: checks run side by side, but the first bad block in the page's order

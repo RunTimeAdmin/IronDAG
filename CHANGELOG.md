@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Desktop wallet: node connection.** Plain `http://` is accepted only for this machine, an API key set in Settings is kept in memory and dropped when the endpoint changes, redirects are not followed, and a node on a chain other than 11569 is refused.
 - **Desktop wallet: a send the node does not answer is reported as such,** with the transaction hash. It was shown as a failed connection, and sending again could pay twice.
 - **Desktop wallet: nodes started from the app stop when its window closes.** The clean-up at startup, which looked for the wrong process name, is removed.
+- **Peers: saved addresses and outbound connections.** A node saves only the peers it dialled itself, loads at most 64 of them, and no longer waits for them to answer before it finishes starting. A full node makes room by dropping inbound peers only. Two peers with nearly the same peer list are logged but keep their scores, since in a small network that is normal.
+- **Peers: message reading.** A message that arrives in pieces with pauses between them is read whole. A peer that announces a message over 10 MiB, or stops part way through one for 30 seconds, is disconnected. At most 10 blocks and 20 peer addresses are taken from one message, the most a node sends.
+- **Sync skips blocks the node already has** before checking them, and repeats within a page.
+- **Parallel Stream A mining returns the nonce and hash of the same solution** when two threads find one at once.
+- **Config file: a pruning interval, batch size or RPC limit of 0 is refused at start,** as on the command line.
+- **gRPC v2 receipts use the stored result:** status, gas used and contract address. The address of a new contract was computed wrongly. Cumulative gas is still that of the one transaction.
+- **P2P certificates are valid for ten years, from a day before they are made.** A node running longer than a year, or a peer with a slow clock, could fail the handshake. STUN replies must match the request.
 
 ### Removed
 - **Desktop wallet: time-locked transactions and the test runner.** The node only returned an unsigned time-locked transaction that nothing could send, and the test runner called scripts that do not exist.

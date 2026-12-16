@@ -355,7 +355,9 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
 
         // The chain's transaction index finds it without reading every block.
         if let Some((block, tx, tx_index)) = bc.get_transaction_by_hash(&hash) {
-            // Found the transaction - create receipt
+            // None for a block applied before receipts were stored.
+            let executed = bc.get_tx_receipt(&hash);
+            let gas_used = executed.as_ref().map_or(tx.gas_limit, |r| r.gas_used);
             let receipt = TransactionReceipt {
                 transaction_hash: tx.hash.to_vec(),
                 block_number: block.header.block_number,
@@ -363,22 +365,15 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
                 transaction_index: tx_index as u64,
                 from: tx.from.to_vec(),
                 to: tx.to.to_vec(),
-                gas_used: tx.gas_limit, // Simplified: assume all gas used
-                cumulative_gas_used: tx.gas_limit,
-                contract_address: if tx.to.is_zero() && !tx.data.is_empty() {
-                    // keccak256(RLP([sender, nonce]))[12..]: the Ethereum CREATE address
-                    use alloy_rlp::{BytesMut, Encodable};
-                    use sha3::{Digest, Keccak256};
-                    let mut buf = BytesMut::new();
-                    tx.from.as_ref().encode(&mut buf);
-                    tx.nonce.encode(&mut buf);
-                    let hash = Keccak256::digest(&buf[..]);
-                    hash[12..32].to_vec()
-                } else {
-                    vec![]
-                },
+                gas_used,
+                cumulative_gas_used: gas_used,
+                contract_address: executed
+                    .as_ref()
+                    .and_then(|r| r.contract_address)
+                    .map(|address| address.to_vec())
+                    .unwrap_or_default(),
                 logs: vec![], // TODO: event logs are not yet implemented in gRPC v2 (experimental)
-                success: true, // Assume success if in block
+                success: executed.as_ref().is_none_or(|r| r.success),
                 return_data: vec![],
             };
             return Ok(Response::new(GetTransactionReceiptResponse {
