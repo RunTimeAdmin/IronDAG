@@ -3572,6 +3572,21 @@ impl Blockchain {
         if tx.multisig_signatures.is_some() {
             return Err(multisig_unsupported());
         }
+        // With a post-quantum signature nothing reads the classical fields, and the
+        // hash does not cover them, so whoever passes a transaction on could pad it
+        // with megabytes at no cost. Signing leaves them empty. Not a block rule: that
+        // would be a fork. `PoolRejected`, because a peer on an older version passes
+        // such a copy on in good faith.
+        if tx.pq_signature.is_some()
+            && !(tx.signature.is_empty()
+                && tx.public_key.is_empty()
+                && tx.ecdsa_signature.is_none())
+        {
+            return Err(crate::error::BlockchainError::PoolRejected(
+                "classical signature fields must be empty beside a post-quantum signature"
+                    .to_string(),
+            ));
+        }
         // Height 1: a mempool transaction is never a genesis system transaction.
         Self::verify_tx_stateless(
             tx,

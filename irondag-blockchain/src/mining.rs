@@ -3542,6 +3542,31 @@ mod block_processor_tests {
         panic!("timed out waiting until {}", what);
     }
 
+    /// Bytes in the classical signature fields change neither a transaction's hash nor
+    /// its post-quantum signature, so anyone could pad one it passes on. The pool
+    /// refuses the padded copy and still takes the real one.
+    #[tokio::test]
+    async fn test_pool_refuses_a_padded_copy() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, _) = funded_chain(&[(&sender, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let tx = signed(&sender, 0);
+        let mut padded_signature = tx.clone();
+        padded_signature.signature = vec![1; 1024 * 1024];
+        let mut padded_key = tx.clone();
+        padded_key.public_key = vec![1; 1024 * 1024];
+        for padded in [padded_signature, padded_key] {
+            assert_eq!(padded.calculate_hash(), tx.hash);
+            assert!(padded.verify_signature(1).unwrap());
+            assert!(matches!(
+                manager.add_transaction(padded).await,
+                Err(crate::error::BlockchainError::PoolRejected(_))
+            ));
+        }
+        manager.add_transaction(tx).await.unwrap();
+        assert_eq!(stream_a_pool_len(&manager).await, 1);
+    }
+
     /// D3b-4: a transaction a branch switch undid comes back through the pool's
     /// admission checks, as the node's return task does it.
     #[tokio::test]
