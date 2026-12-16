@@ -1,7 +1,9 @@
 //! `--genesis-hash` (SEC-17): a node refuses to start on any genesis but the
-//! pinned one, whether it builds genesis now or finds one in its data dir.
+//! pinned one, whether it builds genesis now or finds one in its data dir. Nor
+//! does it start on an empty chain when it cannot open its data dir.
 
 use irondag::node::{Node, NodeConfig};
+use irondag::storage::Database;
 use irondag::types::{Address, Hash};
 use tempfile::TempDir;
 
@@ -26,11 +28,21 @@ async fn genesis_of(node: &Node) -> Option<Hash> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_genesis_hash_pin() {
     // No pin: any genesis is accepted.
-    let first_dir = TempDir::new().unwrap();
-    let first = Node::new(config(&first_dir, 52501, None)).await;
-    first.start().await.expect("starts without a pin");
-    let genesis = genesis_of(&first).await.expect("genesis built");
-    let _ = first.shutdown().await;
+    // It runs in a runtime of its own, whose end stops the tasks that keep its
+    // database open, so the restart below can open it.
+    let first_run = tokio::task::spawn_blocking(|| {
+        let dir = TempDir::new().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let genesis = runtime.block_on(async {
+            let node = Node::new(config(&dir, 52501, None)).await;
+            node.start().await.expect("starts without a pin");
+            let genesis = genesis_of(&node).await.expect("genesis built");
+            let _ = node.shutdown().await;
+            genesis
+        });
+        (dir, genesis)
+    });
+    let (first_dir, genesis) = first_run.await.unwrap();
 
     // A new data dir with the right pin starts and builds that genesis.
     let right_dir = TempDir::new().unwrap();
@@ -48,11 +60,29 @@ async fn test_genesis_hash_pin() {
     assert_eq!(genesis_of(&wrong).await, None);
 
     // A restart on a stored chain checks the stored genesis.
-    drop(first);
     let restarted = Node::new(config(&first_dir, 52531, Some(wrong_pin))).await;
     let err = restarted
         .start()
         .await
         .expect_err("refuses a stored chain with another genesis");
     assert!(err.contains("--genesis-hash"), "{}", err);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_unreadable_data_dir_stops_the_node() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = Database::open(dir.path()).unwrap();
+        let newer_format = u32::MAX - 1;
+        db.insert_raw(
+            b"__storage_format__".to_vec(),
+            newer_format.to_le_bytes().to_vec(),
+        )
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    let node = Node::new(config(&dir, 52541, None)).await;
+    let err = node.start().await.expect_err("refuses to start");
+    assert!(err.contains("storage format"), "{}", err);
 }
