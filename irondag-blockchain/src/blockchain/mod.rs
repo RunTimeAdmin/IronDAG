@@ -1989,6 +1989,9 @@ impl Blockchain {
                 .refused(crate::metrics::BlockRefusal::from_chain_error(&e));
             return Err(e);
         }
+        crate::metrics::PEER_TRAFFIC
+            .blocks_received
+            .fetch_add(1, Ordering::Relaxed);
 
         Ok(true)
     }

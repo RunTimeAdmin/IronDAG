@@ -19,7 +19,7 @@ This directory contains Grafana dashboard configurations for monitoring the Iron
 
 3. **Access Prometheus:**
    - Open http://localhost:9090
-   - Verify that `IronDAG-node` target is UP
+   - Verify that `irondag-node` target is UP
 
 ### Option 2: Manual Setup
 
@@ -52,15 +52,15 @@ This directory contains Grafana dashboard configurations for monitoring the Iron
 2. **Import Dashboards:**
    - Go to Dashboards → Import
    - Upload each JSON file from `dashboards/` directory:
-     - `IronDAG-overview.json`
-     - `IronDAG-mining.json`
-     - `IronDAG-network.json`
-     - `IronDAG-transactions.json`
+     - `irondag-overview.json`
+     - `irondag-mining.json`
+     - `irondag-network.json`
+     - `irondag-transactions.json`
 
 ## Available Dashboards
 
 ### 1. IronDAG Blockchain Overview
-**File:** `dashboards/IronDAG-overview.json`
+**File:** `dashboards/irondag-overview.json`
 
 Comprehensive overview dashboard showing:
 - Total blocks mined
@@ -73,7 +73,7 @@ Comprehensive overview dashboard showing:
 - Network message rates
 
 ### 2. IronDAG Mining Metrics
-**File:** `dashboards/IronDAG-mining.json`
+**File:** `dashboards/irondag-mining.json`
 
 BraidCore Mining specific metrics:
 - Blocks mined per stream (A, B, C)
@@ -84,7 +84,7 @@ BraidCore Mining specific metrics:
 - Block mining rate
 
 ### 3. IronDAG Network Metrics
-**File:** `dashboards/IronDAG-network.json`
+**File:** `dashboards/irondag-network.json`
 
 P2P network metrics:
 - Connected peers
@@ -95,7 +95,7 @@ P2P network metrics:
 - Message send/receive ratio
 
 ### 4. IronDAG Transaction Metrics
-**File:** `dashboards/IronDAG-transactions.json`
+**File:** `dashboards/irondag-transactions.json`
 
 Transaction processing metrics:
 - Total transactions processed
@@ -133,8 +133,8 @@ Make sure your Prometheus configuration points to this endpoint.
 3. Add new panel
 4. Use Prometheus queries like:
    ```promql
-   IronDAG_blocks_mined_total
-   rate(IronDAG_transactions_processed_total[5m])
+   irondag_blocks_mined_total
+   rate(irondag_transactions_processed_total[5m])
    ```
 
 ### Modifying Refresh Intervals
@@ -165,7 +165,7 @@ Edit the `time` field in each dashboard JSON:
 
 2. **Verify Prometheus target status:**
    - Go to http://localhost:9090/targets
-   - Check if `IronDAG-node` is UP
+   - Check if `irondag-node` is UP
 
 3. **Check firewall/network:**
    - Ensure port 8546 is accessible
@@ -183,7 +183,7 @@ Edit the `time` field in each dashboard JSON:
 
 3. **Verify metrics are being collected:**
    - Go to Prometheus → Graph
-   - Query: `IronDAG_blocks_mined_total`
+   - Query: `irondag_blocks_mined_total`
    - Should return a value if metrics are working
 
 ### Docker Network Issues
@@ -199,25 +199,25 @@ If using Docker and metrics aren't accessible:
 ## Metrics Reference
 
 ### Block Metrics
-- `IronDAG_blocks_mined_total` - Total blocks mined
-- `IronDAG_blocks_received_total` - Total blocks received from network
-- `IronDAG_block_size_bytes` - Block size histogram
+- `irondag_blocks_mined_total` - Total blocks mined
+- `irondag_blocks_received_total` - Blocks from peers added to the chain
+- `irondag_block_size_bytes` - Size of the blocks this node mined
 
 ### Transaction Metrics
-- `IronDAG_transactions_processed_total` - Total transactions processed
-- `IronDAG_transaction_pool_size` - Current transaction pool size
-- `IronDAG_transactions_per_second` - Current TPS
+- `irondag_transactions_processed_total` - Transactions in the chain
+- `irondag_transaction_pool_size` - Transactions waiting in the pools
+- `irondag_transactions_per_second` - Transactions per second over the last minute
 
 ### Network Metrics
-- `IronDAG_peers_connected` - Number of connected peers
-- `IronDAG_messages_sent_total` - Total messages sent
-- `IronDAG_messages_received_total` - Total messages received
+- `irondag_peers_connected` - Number of connected peers
+- `irondag_messages_sent_total` - Messages sent to peers
+- `irondag_messages_received_total` - Messages received from peers
 
 ### Mining Metrics
-- `IronDAG_blocks_mined_stream_a_total` - Stream A blocks
-- `IronDAG_blocks_mined_stream_b_total` - Stream B blocks
-- `IronDAG_blocks_mined_stream_c_total` - Stream C blocks
-- `IronDAG_mining_rewards_total` - Total mining rewards (in smallest unit)
+- `irondag_blocks_mined_stream_a_total` - Stream A blocks
+- `irondag_blocks_mined_stream_b_total` - Stream B blocks
+- `irondag_blocks_mined_stream_c_total` - Stream C blocks
+- `irondag_mining_rewards_total` - Total mining rewards (in smallest unit)
 
 ## Advanced Usage
 

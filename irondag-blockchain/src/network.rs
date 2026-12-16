@@ -3063,30 +3063,6 @@ impl NetworkManager {
             .count()
     }
 
-    /// Returns the number of currently banned peers (blocking, non-async).
-    pub fn banned_count_blocking(&self) -> usize {
-        match self.peer_scores.try_read() {
-            Ok(scores) => scores.values().filter(|s| s.is_banned()).count(),
-            Err(_) => 0,
-        }
-    }
-
-    /// Returns peer latency information for metrics (blocking, non-async).
-    /// Returns a Vec of (peer_address, latency_ms) tuples.
-    pub fn get_peer_latencies_for_metrics_blocking(&self) -> Vec<(String, f64)> {
-        match (self.peer_scores.try_read(), self.peers.try_read()) {
-            (Ok(scores), Ok(peers)) => peers
-                .iter()
-                .filter_map(|&addr| {
-                    scores
-                        .get(&addr)
-                        .and_then(|s| s.latency_ms.map(|l| (addr.to_string(), l as f64)))
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
     /// Blocks and bytes waiting in the orphan pool for a missing parent.
     pub async fn orphan_pool_size(&self) -> (usize, usize) {
         (
@@ -3760,6 +3736,9 @@ async fn handle_peer(
 
                 if let Ok(authenticated) = bincode::deserialize::<TimestampedMessage>(message_bytes)
                 {
+                    crate::metrics::PEER_TRAFFIC
+                        .messages_received
+                        .fetch_add(1, Ordering::Relaxed);
                     // A peer of another era is of no use to this node
                     if let NetworkMessage::Handshake { capabilities, .. } = &authenticated.message {
                         if !meets_required_capabilities(*capabilities) {
@@ -4668,6 +4647,9 @@ async fn write_frame(
         .await
         .map_err(|e| format!("Failed to write data: {}", e))?;
     frame.whole = true;
+    crate::metrics::PEER_TRAFFIC
+        .messages_sent
+        .fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
