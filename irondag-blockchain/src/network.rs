@@ -8675,11 +8675,10 @@ mod peer_block_check_tests {
         }
     }
 
-    /// A chain holding a genesis block, and `count` blocks on it that it lacks.
-    async fn chain_and_next_blocks(count: u64) -> (Blockchain, Vec<Block>) {
+    /// A chain holding a genesis block old enough for `count` more, and that block.
+    async fn chain_with_genesis(count: u64) -> (Blockchain, Block) {
         let stream = StreamType::StreamA;
-        let t0 = unix_now_secs() - 60 * (count + 1);
-        let mut builder = Blockchain::new();
+        let mut chain = Blockchain::new();
         let mut header = BlockHeader::new(
             vec![],
             0,
@@ -8687,23 +8686,35 @@ mod peer_block_check_tests {
             crate::pow::initial_difficulty(stream),
             1_000_000_000,
         );
-        header.timestamp = t0;
-        header.cumulative_work = builder
+        header.timestamp = unix_now_secs() - 60 * (count + 1);
+        header.cumulative_work = chain
             .expected_cumulative_work(&[], stream, header.difficulty)
             .expect("no parents");
         let genesis = Block::new(header, vec![]);
-        builder.add_block_unchecked(genesis.clone()).await.unwrap();
-        let mut chain = Blockchain::new();
         chain.add_block_unchecked(genesis.clone()).await.unwrap();
         chain.set_ready();
+        (chain, genesis)
+    }
 
+    /// `count` blocks in a row on `genesis`, a minute apart, from a miner of their own.
+    async fn blocks_on(genesis: &Block, count: u64) -> Vec<Block> {
+        let mut builder = Blockchain::new();
+        builder.add_block_unchecked(genesis.clone()).await.unwrap();
         let mut blocks: Vec<Block> = Vec::new();
         for n in 1..=count {
             let parent = blocks.last().map_or(genesis.hash, |b| b.hash);
-            let block = sealed_child(&builder, parent, n, t0 + 60 * n, 0);
+            let timestamp = genesis.header.timestamp + 60 * n;
+            let block = sealed_child(&builder, parent, n, timestamp, 0);
             builder.add_block_for_sync(block.clone()).await.unwrap();
             blocks.push(block);
         }
+        blocks
+    }
+
+    /// A chain holding a genesis block, and `count` blocks on it that it lacks.
+    async fn chain_and_next_blocks(count: u64) -> (Blockchain, Vec<Block>) {
+        let (chain, genesis) = chain_with_genesis(count).await;
+        let blocks = blocks_on(&genesis, count).await;
         (chain, blocks)
     }
 
@@ -8758,6 +8769,36 @@ mod peer_block_check_tests {
         let (result, paused, held) = sync_from(chain, pages, 0).await;
         assert_eq!(result, Ok(24));
         assert_eq!((paused, held), (vec![false, false, true], false));
+    }
+
+    /// Blocks keep mining paused only while they keep coming: after 24 of them, one a
+    /// minute, or a page that takes longer than the pause, does not.
+    #[tokio::test]
+    async fn a_trickle_of_blocks_does_not_keep_mining_paused() {
+        let (chain, blocks) = chain_and_next_blocks(26).await;
+        let pages = vec![
+            blocks[..24].to_vec(),
+            blocks[24..25].to_vec(),
+            blocks[25..].to_vec(),
+        ];
+        tokio::time::pause();
+        let (result, paused, held) = sync_from(chain, pages, 70).await;
+        assert_eq!(result, Ok(26));
+        assert_eq!(paused[..3], [false, true, false]);
+        assert!(!held && !paused[3..].contains(&true));
+    }
+
+    /// Blocks on a branch lighter than this node's do not pause mining, however many.
+    #[tokio::test]
+    async fn a_lighter_branch_does_not_pause_mining() {
+        let (mut chain, genesis) = chain_with_genesis(26).await;
+        for block in blocks_on(&genesis, 26).await {
+            chain.add_block_for_sync(block).await.unwrap();
+        }
+        let pages = vec![blocks_on(&genesis, 24).await, vec![]];
+        let (result, paused, held) = sync_from(chain, pages, 0).await;
+        assert_eq!(result, Ok(24));
+        assert_eq!((paused, held), (vec![false, false], false));
     }
 
     /// N-2: when a block arrives, the orphans it unblocks are added, a chain of

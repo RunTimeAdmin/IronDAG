@@ -199,11 +199,11 @@ mining_backend = "cpu"
 
 ### Mining Pause During IBD (Initial Block Download)
 
-When a node starts and detects that a peer has significantly more blocks, it enters IBD. During this phase:
+A node that syncs at least 24 blocks from a peer, each giving it a heavier chain tip, is in IBD. During this phase:
 
 - All three BraidCore mining streams (A, B, C) are **automatically paused**
 - Blocks are synced from peers without interference from local mining
-- Mining **automatically resumes** when sync completes
+- Mining **automatically resumes** when sync completes, or two minutes after the last 24 such blocks
 - The pause is guaranteed by `scopeguard` — mining always resumes even if sync fails
 
 This prevents DAG tip contamination, where locally-mined blocks create divergent DAG tips that become unresolvable orphans on peer nodes.

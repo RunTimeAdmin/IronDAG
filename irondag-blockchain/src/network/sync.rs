@@ -528,9 +528,12 @@ pub const SYNC_VERSION: u8 = 3;
 pub const MAX_SYNC_RESPONSE_SIZE: u64 = 5 * 1024 * 1024;
 /// Sync timeout in seconds (2 minutes for large block transfers)
 pub const SYNC_TIMEOUT_SECS: u64 = 120;
-/// Blocks one sync session adds before mining pauses for the rest of it. A node this
-/// little behind can mine: its blocks and the peer's merge (GHOSTDAG k is 24).
+/// Blocks a sync session must add to pause mining for `SYNC_PAUSE`, each giving this
+/// node a heavier tip. A node this little behind can mine: its blocks and the peer's
+/// merge (GHOSTDAG k is 24).
 const SYNC_PAUSE_BLOCKS: usize = 24;
+/// How long such a pause lasts, unless the session adds as many blocks again.
+const SYNC_PAUSE: Duration = Duration::from_secs(120);
 /// Maximum blocks per request
 pub const MAX_BLOCKS_PER_REQUEST: u64 = 500;
 
@@ -854,26 +857,21 @@ impl SyncClient {
             "Peer's tip has more work: syncing"
         );
 
-        // SYNC-001: mining pauses once `SYNC_PAUSE_BLOCKS` of the peer's blocks were
-        // added, not on its claim of more work, which costs a peer nothing. The guard
-        // resumes it even on error. A session counts as failed (mining stays held for
-        // the retry) unless it ends normally below; an error, timeout or cancellation
-        // leaves it failed.
-        struct Pause {
-            mining: Option<Arc<crate::mining::MiningManager>>,
-            paused: bool,
-            failed: bool,
-        }
+        // SYNC-001: a peer's claim of more work does not pause mining, only blocks that
+        // give this node a heavier tip do (`MiningPause`). The guard resumes mining even
+        // on error. A session counts as failed (a paused node stays held for the retry)
+        // unless it ends normally below; an error, timeout or cancellation leaves it
+        // failed.
         let mut guard = scopeguard::guard(
-            Pause {
+            MiningPause {
                 mining: mining_manager,
-                paused: false,
+                heavier: 0,
+                until: None,
                 failed: true,
             },
-            |pause| {
-                if let (Some(mm), true) = (pause.mining, pause.paused) {
-                    mm.resume_after_sync(pause.failed);
-                }
+            |mut pause| {
+                let failed = pause.failed;
+                pause.resume(failed);
             },
         );
 
@@ -886,9 +884,18 @@ impl SyncClient {
         let mut offset = 0u64;
         let mut last_added = tokio::time::Instant::now();
         for _ in 0..MAX_PAGES {
-            let blocks = transport
-                .download_blocks_after(&locator, offset, MAX_BLOCKS_PER_REQUEST as u32)
-                .await?;
+            let mut download =
+                transport.download_blocks_after(&locator, offset, MAX_BLOCKS_PER_REQUEST as u32);
+            // A slow download does not outlast the pause.
+            let blocks = loop {
+                let until = guard.until.unwrap_or_else(tokio::time::Instant::now);
+                tokio::select! {
+                    blocks = &mut download => break blocks?,
+                    _ = tokio::time::sleep_until(until), if guard.until.is_some() => {
+                        guard.resume(false);
+                    }
+                }
+            };
             if blocks.is_empty() {
                 break;
             }
@@ -918,7 +925,15 @@ impl SyncClient {
             .buffered(workers);
             while let Some((hash, stream, checked)) = checks.next().await {
                 let result = match checked {
-                    Ok(Ok(checked)) => blockchain.write().await.add_checked_block(checked).await,
+                    Ok(Ok(checked)) => {
+                        let mut bc = blockchain.write().await;
+                        let tip_work = bc.sync_tip().map_or(0, |(_, work)| work);
+                        let result = bc.add_checked_block(checked).await;
+                        if bc.sync_tip().map_or(0, |(_, work)| work) > tip_work {
+                            guard.heavier_tip();
+                        }
+                        result
+                    }
                     Ok(Err(error)) => {
                         // The block fails checks that need no chain state, so the
                         // peer sent it knowing it was bad. The caller penalises it.
@@ -940,12 +955,6 @@ impl SyncClient {
                     Ok(true) => {
                         added += 1;
                         last_added = tokio::time::Instant::now();
-                        if added == SYNC_PAUSE_BLOCKS {
-                            if let Some(mm) = guard.mining.clone() {
-                                mm.pause_for_sync();
-                                guard.paused = true;
-                            }
-                        }
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -960,6 +969,12 @@ impl SyncClient {
                         guard.failed = false;
                         return Ok(added);
                     }
+                }
+                if guard
+                    .until
+                    .is_some_and(|until| until.elapsed() > Duration::ZERO)
+                {
+                    guard.resume(false);
                 }
             }
             if blockchain.read().await.has_block_hash(&peer_tip) {
@@ -989,6 +1004,42 @@ impl SyncClient {
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
         let transport = QuicTransport::new(connection);
         Self::full_sync_impl(&transport, blockchain, mining_manager).await
+    }
+}
+
+/// SYNC-001: one sync session's pause of mining. Each `SYNC_PAUSE_BLOCKS` blocks that
+/// give this node a heavier tip pause it for `SYNC_PAUSE` from then.
+struct MiningPause {
+    mining: Option<Arc<crate::mining::MiningManager>>,
+    /// Blocks counted toward the next pause.
+    heavier: usize,
+    /// When the pause ends; `None` while this session does not pause mining.
+    until: Option<tokio::time::Instant>,
+    failed: bool,
+}
+
+impl MiningPause {
+    fn heavier_tip(&mut self) {
+        self.heavier += 1;
+        if self.heavier < SYNC_PAUSE_BLOCKS {
+            return;
+        }
+        self.heavier = 0;
+        let until = tokio::time::Instant::now() + SYNC_PAUSE;
+        if self.until.replace(until).is_none() {
+            if let Some(mining) = &self.mining {
+                mining.pause_for_sync();
+            }
+        }
+    }
+
+    /// End this session's pause, if there is one.
+    fn resume(&mut self, failed: bool) {
+        if self.until.take().is_some() {
+            if let Some(mining) = &self.mining {
+                mining.resume_after_sync(failed);
+            }
+        }
     }
 }
 
