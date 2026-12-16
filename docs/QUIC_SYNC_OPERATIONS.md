@@ -35,7 +35,7 @@ A node's state is the canonical order of its best tip (design item D3b). Sync fe
 1. **Which peers.** `Node::sync_with_peers` checks every connected peer, inbound and discovered ones included, every 16 s, and a peer as soon as it is dialled or sends a block whose parents this node lacks. One sync per peer runs at a time.
 2. **Tip check (`GetTip`).** The peer replies with its applied tip and that tip's cumulative work. If this node already holds the tip, or the peer claims no more work than this node's tip, nothing is downloaded.
 3. **Locator (`GetBlocksAfter`).** Otherwise the node sends a locator: hashes along its own selected chain, the ten newest, then every 2nd, 4th, 8th... back to genesis. The peer finds the newest locator hash on its own selected chain, the newest block both chains share, and returns its applied order after it, at most 500 blocks per reply (and under 5 MiB). The node pages through with an offset until the peer has nothing more.
-4. **Adding blocks.** Each block goes through `add_block_for_sync`, with full validation. If the peer's branch has more work, the node switches to it by undoing back to the fork and applying the branch, up to 200 blocks deep (`MAX_REORG_UNDO`). Mining is paused while a sync downloads.
+4. **Adding blocks.** Each block goes through `add_block_for_sync`, with full validation. If the peer's branch has more work, the node switches to it by undoing back to the fork and applying the branch, up to 200 blocks deep (`MAX_REORG_UNDO`). Mining pauses while a sync keeps making this node's chain heavier (see below).
 
 Both requests are signed by the serving node (`SignedSyncResponse`) and require protocol version 2. A peer's claimed work is not trusted: an overstated claim costs one request and adds nothing that fails validation.
 
@@ -82,7 +82,7 @@ The serving node answers on incoming QUIC streams in `handle_sync_stream`, which
 
 ## Mining during sync
 
-Mining is paused while a sync downloads and resumed when it ends, so a node does not mine on a tip it is about to leave.
+Mining pauses for two minutes each time a sync has added 24 blocks that each gave the node a heavier tip, and resumes when the sync ends. A node that is far behind so does not mine on a tip it is about to leave, and a peer's claim of more work alone does not stop it.
 
 ## Recovering a node
 
