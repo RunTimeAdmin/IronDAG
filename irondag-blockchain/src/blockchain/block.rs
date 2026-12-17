@@ -383,6 +383,16 @@ impl Transaction {
         Ok(self)
     }
 
+    /// Whether a classical signature field is filled beside a post-quantum signature.
+    /// Nothing reads such a field, the transaction hash does not cover it and it pays
+    /// no gas. Signing leaves them empty (`sign_pq`).
+    pub fn has_unused_signature_fields(&self) -> bool {
+        self.pq_signature.is_some()
+            && !(self.signature.is_empty()
+                && self.public_key.is_empty()
+                && self.ecdsa_signature.is_none())
+    }
+
     /// Verify transaction signature
     ///
     /// # Arguments

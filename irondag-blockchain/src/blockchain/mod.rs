@@ -119,6 +119,10 @@ fn multisig_unsupported() -> crate::error::BlockchainError {
 /// transaction's `signature_surcharge`.
 pub const NATIVE_TRANSFER_GAS: u64 = 21_000;
 
+/// Why a transaction with `has_unused_signature_fields` is refused.
+const UNUSED_SIGNATURE_FIELDS: &str =
+    "classical signature fields must be empty beside a post-quantum signature";
+
 /// Gas a transaction pays for its signature check on top of the 21,000 base, which
 /// already includes one ML-DSA-65 verification (`pqc::SIGNATURE_GAS_IN_BASE`): the
 /// scheme's `PqAccountType::verification_gas` above that. Zero for ML-DSA-65 and for
@@ -3129,6 +3133,7 @@ impl Blockchain {
         let number = block.header.block_number;
         let timestamp = block.header.timestamp;
         let base_fee = block.header.base_fee_per_gas;
+        let fork5 = self.forks.is_fork5(number);
         // SEC-01: bound the block's work before verifying or running anything.
         let declared_gas = block
             .transactions
@@ -3149,6 +3154,10 @@ impl Blockchain {
                 let checked = if tx.multisig_signatures.is_some() {
                     Err(crate::error::BlockchainError::InvalidTransaction(
                         "Multisig transactions are not accepted in blocks".to_string(),
+                    ))
+                } else if fork5 && tx.has_unused_signature_fields() {
+                    Err(crate::error::BlockchainError::InvalidTransaction(
+                        UNUSED_SIGNATURE_FIELDS.to_string(),
                     ))
                 } else if !tx.is_ready_to_execute(number, timestamp) {
                     Err(crate::error::BlockchainError::InvalidTransaction(format!(
@@ -3808,19 +3817,12 @@ impl Blockchain {
         if tx.multisig_signatures.is_some() {
             return Err(multisig_unsupported());
         }
-        // With a post-quantum signature nothing reads the classical fields, and the
-        // hash does not cover them, so whoever passes a transaction on could pad it
-        // with megabytes at no cost. Signing leaves them empty. Not a block rule: that
-        // would be a fork. `PoolRejected`, because a peer on an older version passes
-        // such a copy on in good faith.
-        if tx.pq_signature.is_some()
-            && !(tx.signature.is_empty()
-                && tx.public_key.is_empty()
-                && tx.ecdsa_signature.is_none())
-        {
+        // Whoever passes a transaction on could pad these with megabytes at no cost.
+        // A block rule only from Fork 5 on (TX-13). `PoolRejected`, because a peer on
+        // an older version passes such a copy on in good faith.
+        if tx.has_unused_signature_fields() {
             return Err(crate::error::BlockchainError::PoolRejected(
-                "classical signature fields must be empty beside a post-quantum signature"
-                    .to_string(),
+                UNUSED_SIGNATURE_FIELDS.to_string(),
             ));
         }
         // Height 1: a mempool transaction is never a genesis system transaction.
