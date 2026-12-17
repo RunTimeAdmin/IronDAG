@@ -316,6 +316,8 @@ struct BlocksData {
     /// Per stream (A, B, C), each block as (highest number first, Vec index), so
     /// the public stream RPCs read a count or the newest blocks without a scan.
     by_stream: [BTreeSet<(Reverse<u64>, usize)>; 3],
+    /// For each Vec index, per stream, the `stream_tips_of` the block's parents.
+    stream_tips: Vec<[Option<Box<[usize]>>; 3]>,
     /// Each block as (header timestamp, Vec index), for `get_tps` over a window.
     by_time: BTreeSet<(u64, usize)>,
     /// Each block as (block number, Vec index), for serving a peer the blocks
@@ -344,6 +346,9 @@ impl BlocksData {
     fn push(&mut self, block: Block) {
         let idx = self.blocks.len();
         let number = block.header.block_number;
+        let parents = &block.header.parent_hashes;
+        let tips = std::array::from_fn(|slot| self.stream_tips_of(parents, slot));
+        self.stream_tips.push(tips);
         self.block_hashes.insert(block.hash);
         self.block_by_hash.insert(block.hash, idx);
         self.block_by_number.insert(number, idx);
@@ -354,6 +359,74 @@ impl BlocksData {
         self.full_signature_bytes += block.signature_bytes();
         self.blocks.push(block);
         self.slim_old_blocks(number, idx);
+    }
+
+    /// The order of blocks in a difficulty window (DAA-5): by number, then hash.
+    fn window_key(&self, idx: usize) -> (u64, crate::types::Hash) {
+        let block = &self.blocks[idx];
+        (block.header.block_number, block.hash)
+    }
+
+    /// The blocks of a stream, as Vec indexes, where the search for its newest ones
+    /// in the past of `parents` starts: those no later block of the stream in that
+    /// past builds on, at most `DAA_WINDOW + 1`, genesis left out. A few that a
+    /// later one does build on may be listed too, which costs a step and changes
+    /// nothing. `None` if a block the answer depends on is not held.
+    fn stream_tips_of(&self, parents: &[crate::types::Hash], slot: usize) -> Option<Box<[usize]>> {
+        let mut tips: BTreeSet<usize> = BTreeSet::new();
+        for parent in parents {
+            let &idx = self.block_by_hash.get(parent)?;
+            let header = &self.blocks[idx].header;
+            if header.block_number > 0 && stream_slot(header.stream_type) == slot {
+                tips.insert(idx);
+            } else {
+                tips.extend(self.stream_tips[idx][slot].as_ref()?.iter());
+            }
+        }
+        let behind: HashSet<usize> = tips
+            .iter()
+            .filter_map(|&idx| self.stream_tips[idx][slot].as_ref())
+            .flat_map(|of| of.iter().copied())
+            .collect();
+        tips.retain(|idx| !behind.contains(idx));
+        let mut tips: Vec<usize> = tips.into_iter().collect();
+        // Past this many, the rest and all they build on are too old for a window.
+        tips.sort_unstable_by_key(|&idx| Reverse(self.window_key(idx)));
+        tips.truncate(crate::pow::DAA_WINDOW + 1);
+        Some(tips.into_boxed_slice())
+    }
+
+    /// The `count` newest blocks of `stream` (at most `DAA_WINDOW + 1`) in the past of
+    /// `parents`, as Vec indexes, newest first by number, then hash. Genesis is left
+    /// out. Exact however long the stream had no block, in at most `count` steps.
+    /// `None` if a block the answer depends on is not held.
+    fn newest_of_stream(
+        &self,
+        parents: &[crate::types::Hash],
+        stream: StreamType,
+        count: usize,
+    ) -> Option<Vec<usize>> {
+        let slot = stream_slot(stream);
+        // A block's number is above its parents', so the highest key left is next.
+        let mut frontier: BTreeSet<(u64, crate::types::Hash, usize)> = BTreeSet::new();
+        let add = |frontier: &mut BTreeSet<_>, tips: &[usize]| {
+            frontier.extend(tips.iter().map(|&idx| {
+                let (number, hash) = self.window_key(idx);
+                (number, hash, idx)
+            }))
+        };
+        add(&mut frontier, &self.stream_tips_of(parents, slot)?);
+        let mut newest = Vec::with_capacity(count);
+        while newest.len() < count {
+            let Some((_, _, idx)) = frontier.pop_last() else {
+                break;
+            };
+            newest.push(idx);
+            if newest.len() < count {
+                add(&mut frontier, self.stream_tips[idx][slot].as_ref()?);
+            }
+        }
+        Some(newest)
     }
 
     /// Slim the blocks that the block just pushed (`number`, `idx`) left
@@ -2633,11 +2706,17 @@ impl Blockchain {
     ///
     /// Returns `None` when an ancestor is not available locally (a node that synced from
     /// a checkpoint without full history).
+    ///
+    /// This is the rule below Fork 5; from it on, see `difficulty_fork5`.
     pub fn expected_difficulty(
         &self,
         parent_hashes: &[crate::types::Hash],
         stream_type: crate::types::StreamType,
     ) -> Option<u64> {
+        if self.child_is_fork5(parent_hashes) {
+            return self.difficulty_fork5(parent_hashes, stream_type);
+        }
+
         // Bounds the walk; deterministic because the visit order is.
         const MAX_VISITS: usize = 8 * (crate::pow::DAA_WINDOW + 1);
 
@@ -2659,6 +2738,47 @@ impl Blockchain {
         Some(crate::pow::lwma_next_difficulty(stream_type, &window))
     }
 
+    /// Whether a block with these parents is under Fork 5. False if a parent is not
+    /// held; the rules below the fork then have no answer either.
+    fn child_is_fork5(&self, parent_hashes: &[crate::types::Hash]) -> bool {
+        self.expected_block_number(parent_hashes)
+            .is_some_and(|number| self.forks.is_fork5(number))
+    }
+
+    /// `expected_difficulty` from Fork 5 on (DAA-5): the same average over the stream's
+    /// newest `DAA_WINDOW + 1` blocks in the past, however far back they are, eased
+    /// while the stream has no block (`ease_quiet_stream`).
+    ///
+    /// The parents fix a block's number, so that picks the blocks; the timestamps
+    /// order them for the average. The time without a block runs to the median time
+    /// past, so it depends on the ancestry alone and not on the miner's clock.
+    fn difficulty_fork5(
+        &self,
+        parent_hashes: &[crate::types::Hash],
+        stream_type: StreamType,
+    ) -> Option<u64> {
+        let mut window: Vec<(u64, crate::types::Hash, u64)> = {
+            let data = self.blocks_read();
+            data.newest_of_stream(parent_hashes, stream_type, crate::pow::DAA_WINDOW + 1)?
+                .into_iter()
+                .map(|idx| &data.blocks[idx])
+                .map(|b| (b.header.timestamp, b.hash, b.header.difficulty))
+                .collect()
+        };
+        window.sort_unstable_by_key(|b| (b.0, b.1));
+        let window: Vec<(u64, u64)> = window.into_iter().map(|(ts, _, d)| (ts, d)).collect();
+        let difficulty = crate::pow::lwma_next_difficulty(stream_type, &window);
+        let Some(&(newest, _)) = window.last() else {
+            return Some(difficulty);
+        };
+        let quiet = self.median_time_past(parent_hashes)?.saturating_sub(newest);
+        Some(crate::pow::ease_quiet_stream(
+            stream_type,
+            difficulty,
+            quiet,
+        ))
+    }
+
     /// Base fee per gas a new block of `stream_type` with these parents must declare.
     ///
     /// Consensus rule: EIP-1559 over the newest block of the same stream in the past,
@@ -2667,6 +2787,7 @@ impl Blockchain {
     /// declared less, and never goes below `MIN_BASE_FEE_PER_GAS`, which also applies
     /// when the past holds no block of the stream. Declared gas, not executed gas, so
     /// the rule is known before execution. Returns `None` when an ancestor is missing.
+    /// From Fork 5 on, the newest block is that of the difficulty window (DAA-5).
     pub fn expected_base_fee(
         &self,
         parent_hashes: &[crate::types::Hash],
@@ -2675,13 +2796,19 @@ impl Blockchain {
         const MAX_VISITS: usize = 8 * (crate::pow::DAA_WINDOW + 1);
 
         let mut previous = None;
-        self.walk_past_newest_first(parent_hashes, MAX_VISITS, |b| {
-            if b.stream_type == stream_type && !b.is_genesis {
-                previous = Some(b.hash);
-                return false;
-            }
-            true
-        })?;
+        if self.child_is_fork5(parent_hashes) {
+            let data = self.blocks_read();
+            let newest = data.newest_of_stream(parent_hashes, stream_type, 1)?;
+            previous = newest.first().map(|&idx| data.blocks[idx].hash);
+        } else {
+            self.walk_past_newest_first(parent_hashes, MAX_VISITS, |b| {
+                if b.stream_type == stream_type && !b.is_genesis {
+                    previous = Some(b.hash);
+                    return false;
+                }
+                true
+            })?;
+        }
         let Some(previous) = previous else {
             return Some(MIN_BASE_FEE_PER_GAS);
         };

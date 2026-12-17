@@ -518,6 +518,193 @@ mod tests {
         );
     }
 
+    /// Put a block in memory without any check; its number is its parents' plus one.
+    /// Its hash is a Stream A one in either stream: Argon2d takes too long for
+    /// thousands of blocks.
+    fn push_block(
+        chain: &Blockchain,
+        parents: Vec<crate::types::Hash>,
+        stream: StreamType,
+        difficulty: u64,
+        base_fee: u128,
+        timestamp: u64,
+    ) -> crate::types::Hash {
+        let number = chain.expected_block_number(&parents).unwrap_or(0);
+        let mut header =
+            BlockHeader::new(parents, number, StreamType::StreamA, difficulty, base_fee);
+        header.timestamp = timestamp;
+        let mut block = Block::new(header, vec![]);
+        block.header.stream_type = stream;
+        let hash = block.hash;
+        chain.blocks_write().push(block);
+        hash
+    }
+
+    /// The newest blocks of a stream, found step by step, are those a scan of the
+    /// whole past finds, however the blocks branch and however long a stream is quiet.
+    #[test]
+    fn test_newest_of_stream_matches_a_scan_of_the_past() {
+        use crate::types::Hash;
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        use std::collections::HashSet;
+
+        const WINDOW: usize = crate::pow::DAA_WINDOW + 1;
+        let check = |chain: &Blockchain, parents: &[Hash]| {
+            let data = chain.blocks_read();
+            let mut past: HashSet<Hash> = HashSet::new();
+            let mut stack = parents.to_vec();
+            while let Some(hash) = stack.pop() {
+                if past.insert(hash) {
+                    let block = &data.blocks[data.block_by_hash[&hash]];
+                    stack.extend(&block.header.parent_hashes);
+                }
+            }
+            for stream in [StreamType::StreamA, StreamType::StreamB] {
+                let mut expected: Vec<(u64, Hash)> = past
+                    .iter()
+                    .map(|hash| &data.blocks[data.block_by_hash[hash]])
+                    .filter(|b| b.header.stream_type == stream && b.header.block_number > 0)
+                    .map(|b| (b.header.block_number, b.hash))
+                    .collect();
+                expected.sort_unstable_by(|a, b| b.cmp(a));
+                for count in [1, WINDOW] {
+                    let newest = data.newest_of_stream(parents, stream, count).unwrap();
+                    let got: Vec<(u64, Hash)> = newest
+                        .iter()
+                        .map(|&idx| &data.blocks[idx])
+                        .map(|b| (b.header.block_number, b.hash))
+                        .collect();
+                    assert_eq!(got, expected[..count.min(expected.len())]);
+                }
+            }
+        };
+
+        for seed in 0..4 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let chain = Blockchain::new();
+            let mut hashes = vec![push_block(&chain, vec![], StreamType::StreamA, 1, 0, 1)];
+            for i in 1..900 {
+                // Stretches of both streams, then of one, then of the other.
+                let share_of_a = [0.4, 0.0, 0.4, 1.0, 0.02][i / 180];
+                let stream = if rng.gen_bool(share_of_a) {
+                    StreamType::StreamA
+                } else {
+                    StreamType::StreamB
+                };
+                let mut parents = Vec::new();
+                for _ in 0..rng.gen_range(1..=4) {
+                    let reach = if rng.gen_bool(0.05) { 200 } else { 8 };
+                    let back = rng.gen_range(1..=reach.min(hashes.len()));
+                    let parent = hashes[hashes.len() - back];
+                    if !parents.contains(&parent) {
+                        parents.push(parent);
+                    }
+                }
+                if i % 7 == 0 {
+                    check(&chain, &parents);
+                }
+                // `i` in the timestamp keeps every hash different.
+                hashes.push(push_block(&chain, parents, stream, 1, 0, i as u64));
+            }
+        }
+
+        // More parallel blocks than a window holds, merged by the other stream.
+        let chain = Blockchain::new();
+        let genesis = push_block(&chain, vec![], StreamType::StreamA, 1, 0, 1);
+        let mut level: Vec<Hash> = (0..100)
+            .map(|i| push_block(&chain, vec![genesis], StreamType::StreamA, 1, 0, i))
+            .collect();
+        while level.len() > 1 {
+            level = level
+                .chunks(10)
+                .map(|c| push_block(&chain, c.to_vec(), StreamType::StreamB, 1, 0, 1))
+                .collect();
+        }
+        check(&chain, &level);
+
+        // Every step needs its block: an unknown parent has no answer.
+        let data = chain.blocks_read();
+        let unknown = [Hash([9u8; 32])];
+        assert_eq!(
+            data.newest_of_stream(&unknown, StreamType::StreamA, 1),
+            None
+        );
+    }
+
+    /// DAA-5 and FEE-1: from Fork 5 on, a stream that had no block for a while keeps
+    /// its difficulty, which eases with the time, and its base fee. Below the fork
+    /// both start again from the floor once 488 other blocks have passed.
+    #[test]
+    fn test_fork5_difficulty_of_a_quiet_stream() {
+        use crate::blockchain::MIN_BASE_FEE_PER_GAS;
+        use crate::consensus::forks::ForkSchedule;
+        use StreamType::{StreamA, StreamB};
+        const D: u64 = 1_000_000;
+        const START: u64 = 1_700_000_000;
+
+        // 70 Stream A blocks on target, then `quiet` Stream B blocks over `seconds`.
+        let quiet_chain = |quiet: u64, seconds: u64| {
+            let chain = Blockchain::new();
+            let mut tip = push_block(&chain, vec![], StreamA, 512, MIN_BASE_FEE_PER_GAS, START);
+            let fee = 2 * MIN_BASE_FEE_PER_GAS;
+            for i in 1..=70 {
+                tip = push_block(&chain, vec![tip], StreamA, D, fee, START + 10 * i);
+            }
+            for i in 1..=quiet {
+                let time = START + 700 + i * seconds / quiet;
+                tip = push_block(&chain, vec![tip], StreamB, 32, MIN_BASE_FEE_PER_GAS, time);
+            }
+            (chain, tip, 70 + quiet + 1)
+        };
+        let fork_at = |height| ForkSchedule::for_chain(1, Some(height)).unwrap();
+        let next_a = |chain: &Blockchain, tip| {
+            (
+                chain.expected_difficulty(&[tip], StreamA).unwrap(),
+                chain.expected_base_fee(&[tip], StreamA).unwrap(),
+            )
+        };
+
+        // 600 blocks in 200 seconds: many numbers, little time. The fork's own
+        // height is the first number under the new rule.
+        let (mut chain, tip, number) = quiet_chain(600, 200);
+        assert_eq!(next_a(&chain, tip), (512, MIN_BASE_FEE_PER_GAS));
+        chain.set_forks(fork_at(number + 1));
+        assert_eq!(next_a(&chain, tip), (512, MIN_BASE_FEE_PER_GAS));
+        chain.set_forks(fork_at(number));
+        assert_eq!(next_a(&chain, tip), (D, MIN_BASE_FEE_PER_GAS * 7 / 4));
+        // The busy stream is not eased.
+        let busy = chain.expected_difficulty(&[tip], StreamB).unwrap();
+        assert!(busy > 32, "{busy}");
+
+        // One block a second: the median time past is 5 s behind the tip, so after
+        // 345 s the stream was quiet for 340 s, two halvings past the 300 s.
+        for (seconds, expected) in [(305, D), (325, D / 2), (345, D / 4), (335, D * 3 / 8)] {
+            let (mut chain, tip, _) = quiet_chain(seconds, seconds);
+            chain.set_forks(fork_at(1));
+            assert_eq!(
+                chain.expected_difficulty(&[tip], StreamA),
+                Some(expected),
+                "{seconds} s"
+            );
+        }
+
+        // No block of a stream in the past yet: the floor.
+        let chain = {
+            let mut chain = Blockchain::new();
+            chain.set_forks(fork_at(1));
+            chain
+        };
+        let genesis = push_block(&chain, vec![], StreamA, 512, MIN_BASE_FEE_PER_GAS, START);
+        assert_eq!(next_a(&chain, genesis), (512, MIN_BASE_FEE_PER_GAS));
+
+        // A block stamped 10 s before its parent: the average takes the two in order
+        // of time (5000 over 10 s), the base fee follows the higher number.
+        let fee = MIN_BASE_FEE_PER_GAS;
+        let first = push_block(&chain, vec![genesis], StreamA, 5_000, 8 * fee, START + 100);
+        let second = push_block(&chain, vec![first], StreamA, 7_000, 16 * fee, START + 90);
+        assert_eq!(next_a(&chain, second), (5_000, 14 * fee));
+    }
+
     #[test]
     fn test_unknown_parent_cannot_skip_consensus_rules() {
         let mut blockchain = Blockchain::new();
