@@ -16,6 +16,7 @@ const REASONS: { key: string; label: string }[] = [
   { key: 'size', label: 'Too large' },
   { key: 'commitment', label: 'Wrong header commitment' },
   { key: 'reorg_too_deep', label: 'Reorg too deep' },
+  { key: 'rules_version', label: 'Other consensus rules' },
   { key: 'other', label: 'Other' },
 ]
 

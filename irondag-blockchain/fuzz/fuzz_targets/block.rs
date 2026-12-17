@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(block) = bincode::deserialize::<Block>(data) else {
         return;
     };
-    let _ = Blockchain::precheck_block(&block);
+    let _ = Blockchain::precheck_block(&block, &Default::default());
     let _ = block.calculate_hash();
     for tx in &block.transactions {
         let _ = tx.calculate_hash();

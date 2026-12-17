@@ -305,6 +305,12 @@ impl CanonicalDag {
         self.disqualified.extend(found);
     }
 
+    /// Take `blocks` out of fork choice. The set must hold every block in it that
+    /// descends from one of them.
+    pub fn disqualify_all(&mut self, blocks: &HashSet<Hash>) {
+        self.disqualified.extend(blocks);
+    }
+
     /// Whether fork choice skips the block (`disqualify`).
     pub fn is_disqualified(&self, hash: &Hash) -> bool {
         self.disqualified.contains(hash)

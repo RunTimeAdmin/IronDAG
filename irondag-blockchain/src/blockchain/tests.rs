@@ -443,7 +443,7 @@ mod tests {
         let a1_hash = a1.hash;
         futures::executor::block_on(chain.add_block(a1)).unwrap();
         let a2 = seal(&chain, child(&chain, a1_hash, 2));
-        let checked = Blockchain::check_block(a2).expect("valid block");
+        let checked = Blockchain::check_block(a2, &Default::default()).expect("valid block");
         futures::executor::block_on(chain.add_block_pre_verified(checked)).unwrap();
         assert_eq!(chain.latest_block_number(), 2);
     }
@@ -1553,9 +1553,13 @@ mod tests {
             header(vec![parent], StreamType::StreamA, floor),
             vec![],
         ));
-        assert_eq!(Blockchain::precheck_block(&good), Ok(()));
+        assert_eq!(
+            Blockchain::precheck_block(&good, &Default::default()),
+            Ok(())
+        );
 
-        let check = |block: &Block| Blockchain::precheck_block(block).unwrap_err();
+        let check =
+            |block: &Block| Blockchain::precheck_block(block, &Default::default()).unwrap_err();
 
         let mut bad_hash = good.clone();
         bad_hash.hash.0[31] ^= 1;
@@ -1604,7 +1608,10 @@ mod tests {
         let other_version = mine_and_sign(Block::new(other_version, vec![]));
         assert_eq!(
             check(&other_version),
-            BlockValidationError::UnsupportedHashVersion(2)
+            BlockValidationError::WrongRulesVersion {
+                declared: 2,
+                expected: 1
+            }
         );
 
         let no_parents = Block::new(header(vec![], StreamType::StreamA, floor), vec![]);
@@ -1632,6 +1639,53 @@ mod tests {
             check(&oversized),
             BlockValidationError::BlockSizeExceeded { .. }
         ));
+    }
+
+    /// A block's own number picks the rules version it must declare (VER-3), on the
+    /// peer path and on the local one.
+    #[test]
+    fn test_rules_version_follows_the_block_number() {
+        use crate::blockchain::block::HASH_VERSION_BLAKE3;
+        use crate::consensus::forks::{ForkSchedule, RULES_VERSION_FORK5};
+        let forks = ForkSchedule::for_chain(1, Some(2)).unwrap();
+        let mut chain = Blockchain::new();
+        chain.set_forks(forks);
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        futures::executor::block_on(chain.add_block_unchecked(genesis.clone())).unwrap();
+
+        let mut parent = genesis.hash;
+        for (number, right, wrong) in [
+            (1, HASH_VERSION_BLAKE3, RULES_VERSION_FORK5),
+            (2, RULES_VERSION_FORK5, HASH_VERSION_BLAKE3),
+            (3, RULES_VERSION_FORK5, HASH_VERSION_BLAKE3),
+        ] {
+            let block = |version| {
+                let mut header =
+                    BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, 1_000_000_000);
+                header.hash_version = version;
+                seal(&chain, Block::new(header, vec![]))
+            };
+            let refused = BlockValidationError::WrongRulesVersion {
+                declared: wrong,
+                expected: right,
+            };
+            let (good, bad) = (block(right), block(wrong));
+            let message = refused.to_string();
+            assert_eq!(
+                Blockchain::check_block(bad.clone(), &forks).err(),
+                Some(refused)
+            );
+            let error = futures::executor::block_on(chain.add_block_for_sync(bad)).unwrap_err();
+            assert!(error.to_string().contains(&message), "{error}");
+
+            let checked = Blockchain::check_block(good.clone(), &forks).unwrap();
+            assert!(futures::executor::block_on(chain.add_checked_block(checked)).unwrap());
+            parent = good.hash;
+        }
+        assert_eq!(chain.latest_block_number(), 3);
     }
 
     #[test]
@@ -3017,6 +3071,84 @@ mod tests {
             assert_eq!(chain.get_balance(RECEIVER), 0);
             assert_eq!(chain.get_total_fees_burned(), 0);
             assert!(chain.get_transaction_by_hash(&tx.hash).is_none());
+        }
+
+        /// A node updated after a fork began holds blocks made under the old rules.
+        /// At startup they go, with a block built on them, and so does what they did
+        /// to state; the rest of the chain stays. A crash before the delete is
+        /// repaired by the next start.
+        #[test]
+        fn test_blocks_made_under_old_rules_are_removed_at_startup() {
+            use crate::consensus::forks::{ForkSchedule, RULES_VERSION_FORK5};
+            let under_fork5 = |parent, number, difficulty| {
+                let mut block = block_with_work(vec![parent], number, difficulty, vec![]);
+                block.header.hash_version = RULES_VERSION_FORK5;
+                block.hash = block.calculate_hash();
+                built(block)
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let early = transfer(&ALICE, RECEIVER, 100, 0);
+            let late = transfer(&ALICE, RECEIVER, 50, 1);
+            let b1 = block_with_work(vec![genesis.hash], 1, 10, vec![early]);
+            // Number 2 is the fork: these are the outdated node's own blocks, and one
+            // that follows the new rules but stands on them.
+            let old2 = block_with_work(vec![b1.hash], 2, 10, vec![late.clone()]);
+            let old3 = block_with_work(vec![old2.hash], 3, 10, vec![]);
+            let on_old = under_fork5(old3.hash, 4, 10);
+            // The network's lighter block.
+            let new2 = under_fork5(b1.hash, 2, 5);
+            let all = [&b1, &old2, &old3, &on_old, &new2];
+            let burned = {
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                chain.set_balance(address_of(&ALICE), 10 * FEE).unwrap();
+                block_on(chain.add_block_unchecked(b1.clone())).unwrap();
+                let burned = chain.get_total_fees_burned();
+                for block in &all[1..] {
+                    block_on(chain.add_block_unchecked((*block).clone())).unwrap();
+                }
+                assert_eq!(chain.get_balance(RECEIVER), 150);
+                assert_eq!(chain.get_latest_block().unwrap().hash, on_old.hash);
+                burned
+            };
+
+            let open = || {
+                let db = reopen(dir.path());
+                let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+                chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+                chain.set_allow_classical_signatures(true);
+                chain.exempt_from_state_root_checks(all.map(|b| b.hash));
+                chain.set_forks(ForkSchedule::for_chain(1, Some(2)).unwrap());
+                chain
+            };
+            let check_clean = || {
+                let mut chain = open();
+                assert_eq!(block_on(chain.discard_wrong_rules_blocks()).unwrap(), 0);
+                block_on(chain.resume()).unwrap();
+                assert_eq!(chain.get_block_count(), 3);
+                assert_eq!(chain.applied_blocks(), &[genesis.hash, b1.hash, new2.hash]);
+                assert_eq!(chain.get_balance(RECEIVER), 100);
+                assert_eq!(chain.get_total_fees_burned(), burned);
+                assert!(chain.get_transaction_by_hash(&late.hash).is_none());
+                chain
+            };
+            assert_eq!(block_on(open().discard_wrong_rules_blocks()).unwrap(), 3);
+            let chain = check_clean();
+
+            // A crash after state moved back and before the delete: the blocks are
+            // all still there.
+            let db = chain.database().unwrap();
+            for block in [&old2, &old3, &on_old] {
+                BlockStore::new(&db).put(block).unwrap();
+            }
+            drop((chain, db));
+            assert_eq!(block_on(open().discard_wrong_rules_blocks()).unwrap(), 3);
+
+            // The chain goes on under the new rules.
+            let mut chain = check_clean();
+            let new3 = under_fork5(new2.hash, 3, 5);
+            block_on(chain.add_block_unchecked(new3.clone())).unwrap();
+            assert_eq!(chain.get_latest_block().unwrap().hash, new3.hash);
         }
 
         /// The transaction count and the stored-blocks check read cheap sources and

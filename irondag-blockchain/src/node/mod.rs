@@ -1,6 +1,7 @@
 //! Node implementation
 
 use crate::blockchain::Blockchain;
+use crate::consensus::forks::ForkSchedule;
 use crate::mining::MiningManager;
 use crate::network::NetworkManager;
 use crate::pow;
@@ -28,6 +29,9 @@ pub struct NodeConfig {
     pub data_dir: String,
     /// Chain ID for network identification and EIP-155
     pub chain_id: u64,
+    /// Height of Fork 5, to rehearse it on a private chain (`--fork5-height`).
+    /// Refused on the public chain, whose height is in the code.
+    pub fork5_height: Option<u64>,
     /// Enable mining (set to false for RPC-only mode)
     pub enable_mining: bool,
     /// Single-stream mining mode (only Stream A)
@@ -112,8 +116,9 @@ impl Default for NodeConfig {
             miner_address: Address([1u8; 20]), // Default miner address
             data_dir: "data".to_string(),
             chain_id: DEFAULT_CHAIN_ID, // Changed from 1337 to force MetaMask reset
-            enable_mining: true,        // Enabled by default
-            single_stream: false,       // BraidCore by default; use --single-stream for reduced CPU
+            fork5_height: None,
+            enable_mining: true,  // Enabled by default
+            single_stream: false, // BraidCore by default; use --single-stream for reduced CPU
             bootstrap_peers: vec![],
             advertise_addr: None,
             max_peers: 50,
@@ -212,6 +217,7 @@ impl Node {
 
         // Create blockchain with or without storage
         let ghostdag_k = config.ghostdag_k;
+        let reopen_db = database.clone();
         let mut blockchain = if let Some(db) = database {
             let db_for_blockchain = db.clone();
             let db_for_evm = db.clone();
@@ -246,6 +252,48 @@ impl Node {
 
         // Set chain_id from config
         blockchain.set_chain_id(config.chain_id);
+        let forks = match ForkSchedule::for_chain(config.chain_id, config.fork5_height) {
+            Ok(forks) => forks,
+            Err(e) => {
+                error!("Bad fork height: {}", e);
+                storage_error = Some(e);
+                ForkSchedule::default()
+            }
+        };
+        blockchain.set_forks(forks);
+        if let Some(height) = forks.fork5_height() {
+            info!("Fork 5 rules apply from block {}", height);
+        }
+
+        // Blocks this node stored under other rules, if it was updated after a fork
+        // began. The chain is opened again without them.
+        if storage_error.is_none() {
+            match blockchain.discard_wrong_rules_blocks().await {
+                Ok(0) => {}
+                Ok(count) => {
+                    info!("Removed {} blocks made under other rules", count);
+                    let db = reopen_db.expect("stored blocks were removed, so there is a database");
+                    match Blockchain::with_storage_and_k(db.clone(), ghostdag_k) {
+                        Ok(mut bc) => {
+                            bc.evm_enabled = true;
+                            bc.evm_executor =
+                                Some(crate::evm::EvmTransactionExecutor::with_database(db));
+                            bc.set_chain_id(config.chain_id);
+                            bc.set_forks(forks);
+                            blockchain = bc;
+                        }
+                        Err(e) => {
+                            error!("Failed to load the stored chain: {}", e);
+                            storage_error = Some(e.to_string());
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to remove blocks made under other rules: {}", e);
+                    storage_error = Some(e.to_string());
+                }
+            }
+        }
 
         // With the EVM attached: bring state to the best
         // tip, in case the node stopped between storing a block and applying it.
@@ -312,6 +360,7 @@ impl Node {
         if config.max_peers > 0 {
             network_manager.set_max_peers(config.max_peers);
         }
+        network_manager.set_forks(forks);
         // Set public IP if configured (skips UDP discovery)
         if let Some(public_ip) = config.public_ip {
             network_manager.set_public_ip(public_ip);

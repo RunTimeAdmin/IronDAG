@@ -904,12 +904,13 @@ impl SyncClient {
             // added in the page's order as their checks finish.
             // A block this node has, or that the page repeats, is not checked again.
             let mut page = HashSet::new();
-            let blocks: Vec<Block> = {
+            let (blocks, forks): (Vec<Block>, _) = {
                 let bc = blockchain.read().await;
-                blocks
+                let new = blocks
                     .into_iter()
                     .filter(|b| page.insert(b.hash) && !bc.has_block_hash(&b.hash))
-                    .collect()
+                    .collect();
+                (new, bc.forks())
             };
             let workers = crate::pow::stream_b_pool().size();
             let mut checks = futures::stream::iter(blocks.into_iter().map(|block| async move {
@@ -926,7 +927,7 @@ impl SyncClient {
                 // Checked off the chain lock (H-2); the chain then skips those checks.
                 let checked = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    crate::blockchain::Blockchain::check_block(block)
+                    crate::blockchain::Blockchain::check_block(block, &forks)
                 })
                 .await;
                 (hash, stream, checked)

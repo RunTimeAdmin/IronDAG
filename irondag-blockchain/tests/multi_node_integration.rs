@@ -1629,3 +1629,79 @@ async fn test_bootstrap_peer_refused_at_startup_is_redialled() {
         "the node never redialled its bootstrap peer after it came up"
     );
 }
+
+/// Three nodes of a private chain cross a fork: a miner and a follower that know its
+/// height, and a node that was not updated. The two go on together under the new
+/// rules. The third stays below the fork with no peer, and nobody is banned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_fork_height_crossing_leaves_an_outdated_node_behind() {
+    const FORK: u64 = 4;
+    let dirs = [
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    ];
+    let mut nodes = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let mut config = restart_test_config(56301 + 10 * i as u16, dir.path(), 70 + i as u8);
+        config.chain_id = 7;
+        config.fork5_height = (i < 2).then_some(FORK);
+        if i > 0 {
+            config.bootstrap_peers = vec!["127.0.0.1:56301".to_string()];
+        }
+        let node = Node::new(config).await;
+        node.start().await.expect("node starts");
+        nodes.push(node);
+    }
+    let [miner, follower, outdated] = &nodes[..] else {
+        unreachable!()
+    };
+    timeout(Duration::from_secs(30), async {
+        let network = miner.network_manager();
+        while network.peer_count() < 2 || network.peer_readiness().await != (1, 0) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both peers connect before the fork, and the miner knows one is not ready");
+
+    miner.mining_manager().start_mining_single_stream().await;
+    let crossed = timeout(Duration::from_secs(120), async {
+        while follower.blockchain().read().await.latest_block_number() < FORK + 2
+            || outdated.network_manager().peer_count() > 0
+        {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    miner.mining_manager().stop_mining().await;
+    assert!(crossed.is_ok(), "the follower never crossed the fork");
+
+    let chain = follower.blockchain();
+    let chain = chain.read().await;
+    for number in 1..=FORK + 2 {
+        let block = chain.get_block_by_number(number).unwrap();
+        let version = if number < FORK { 1 } else { 2 };
+        assert_eq!(block.header.hash_version, version, "block {number}");
+    }
+    drop(chain);
+    let behind = outdated.blockchain().read().await.latest_block_number();
+    assert!(behind < FORK, "the outdated node reached block {behind}");
+    for node in &nodes {
+        assert_eq!(node.network_manager().banned_count().await, 0);
+    }
+    for node in &nodes {
+        let _ = node.shutdown().await;
+    }
+}
+
+/// The public chain's fork heights are in the code: a node started with its own
+/// refuses to run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_public_chain_refuses_a_fork_height_setting() {
+    let dir = TempDir::new().unwrap();
+    let mut config = restart_test_config(56341, dir.path(), 73);
+    config.fork5_height = Some(100);
+    let error = Node::new(config).await.start().await.unwrap_err();
+    assert!(error.contains("fork height"), "{error}");
+}
