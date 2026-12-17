@@ -116,6 +116,11 @@ impl KCluster {
         &self.tips
     }
 
+    /// How many blocks in the set name the block as a parent.
+    pub fn child_count(&self, hash: &Hash) -> usize {
+        self.child_count.get(hash).copied().unwrap_or(0)
+    }
+
     /// The blocks of the set, to build it again.
     pub fn into_nodes(self) -> impl Iterator<Item = (Hash, DagNode)> {
         self.nodes.into_iter()
