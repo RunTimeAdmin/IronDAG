@@ -123,6 +123,11 @@ pub const NATIVE_TRANSFER_GAS: u64 = 21_000;
 const UNUSED_SIGNATURE_FIELDS: &str =
     "classical signature fields must be empty beside a post-quantum signature";
 
+/// Why a transaction that declares less than `NATIVE_TRANSFER_GAS` is refused.
+fn gas_below_floor(gas_limit: u64) -> String {
+    format!("gas limit {gas_limit} is below the minimum of {NATIVE_TRANSFER_GAS}")
+}
+
 /// Gas a transaction pays for its signature check on top of the 21,000 base, which
 /// already includes one ML-DSA-65 verification (`pqc::SIGNATURE_GAS_IN_BASE`): the
 /// scheme's `PqAccountType::verification_gas` above that. Zero for ML-DSA-65 and for
@@ -3159,6 +3164,10 @@ impl Blockchain {
                     Err(crate::error::BlockchainError::InvalidTransaction(
                         UNUSED_SIGNATURE_FIELDS.to_string(),
                     ))
+                } else if fork5 && tx.gas_limit < NATIVE_TRANSFER_GAS {
+                    Err(crate::error::BlockchainError::InvalidTransaction(
+                        gas_below_floor(tx.gas_limit),
+                    ))
                 } else if !tx.is_ready_to_execute(number, timestamp) {
                     Err(crate::error::BlockchainError::InvalidTransaction(format!(
                         "Time-locked transaction not ready: execute_at_block={:?}, execute_at_timestamp={:?}, block={}, timestamp={}",
@@ -3823,6 +3832,13 @@ impl Blockchain {
         if tx.has_unused_signature_fields() {
             return Err(crate::error::BlockchainError::PoolRejected(
                 UNUSED_SIGNATURE_FIELDS.to_string(),
+            ));
+        }
+        // Likewise a block rule only from Fork 5 on (TX-14). Zero gas is refused
+        // below, as it always was.
+        if tx.gas_limit > 0 && tx.gas_limit < NATIVE_TRANSFER_GAS {
+            return Err(crate::error::BlockchainError::PoolRejected(
+                gas_below_floor(tx.gas_limit),
             ));
         }
         // Height 1: a mempool transaction is never a genesis system transaction.
