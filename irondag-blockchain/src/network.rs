@@ -8708,6 +8708,44 @@ mod peer_block_check_tests {
         assert!(!scores.is_banned(&oversized));
     }
 
+    /// A sync peer on other rules is disconnected and never banned, like a gossip
+    /// peer (`blocks_made_under_other_rules_do_not_ban_the_sender`).
+    #[tokio::test]
+    async fn sync_blocks_made_under_other_rules_do_not_ban_the_sender() {
+        crate::quic_transport::init_crypto_provider();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = crate::quic_transport::create_endpoint(any, 30).unwrap();
+        let peer = listener.local_addr().unwrap();
+        let dialer = crate::quic_transport::create_endpoint(any, 30).unwrap();
+        let connecting = dialer
+            .connect_with(
+                crate::quic_transport::get_or_init_client_config(),
+                peer,
+                "irondag",
+            )
+            .unwrap();
+        let accepting = async { listener.accept().await.unwrap().await.unwrap() };
+        let (connection, _theirs) = tokio::join!(connecting, accepting);
+        let connection = connection.unwrap();
+
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        let network = NetworkManager::new(chain, any);
+        network
+            .peer_quic_connections
+            .lock()
+            .await
+            .insert(peer, connection.clone());
+        let error = crate::error::BlockValidationError::WrongRulesVersion {
+            declared: 1,
+            expected: 2,
+        };
+        for _ in 0..20 {
+            assert!(!network.penalize_sync_peer(peer, &error).await);
+        }
+        assert!(connection.close_reason().is_some());
+        assert!(!is_peer_banned(&*network.peer_scores.read().await, &peer));
+    }
+
     /// N-6: a copy of a real block with a transaction body changed and its hash
     /// kept carries the real block's hash. It is refused before the chain or the
     /// orphan pool sees it, its hash is forgotten and its sender penalized, so the

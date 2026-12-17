@@ -688,6 +688,20 @@ mod tests {
             );
         }
 
+        // The window is 61 blocks long. With 61 in all, the 50 s between the first two
+        // count: 600 D * 61 / (2 * (18,300 + 40)). One block later they do not.
+        for (blocks, expected) in [(61, 997_818), (62, D)] {
+            let mut chain = Blockchain::new();
+            chain.set_forks(fork_at(1));
+            let fee = MIN_BASE_FEE_PER_GAS;
+            let mut tip = push_block(&chain, vec![], StreamA, 512, fee, START);
+            for i in 1..=blocks {
+                let time = START + 10 * i + if i > 1 { 40 } else { 0 };
+                tip = push_block(&chain, vec![tip], StreamA, D, fee, time);
+            }
+            assert_eq!(next_a(&chain, tip).0, expected, "{blocks} blocks");
+        }
+
         // No block of a stream in the past yet: the floor.
         let chain = {
             let mut chain = Blockchain::new();
@@ -2355,12 +2369,12 @@ mod tests {
         assert_eq!(chain.get_blocks().len(), 1);
     }
 
-    /// A block the miner builds from its template commits the work the node derives
-    /// for it once it is in the DAG. Both streams mine here and merge each other's
-    /// blocks.
-    #[tokio::test]
-    async fn test_mined_blocks_commit_the_work_the_node_computes() {
+    /// A chain on which the miner found a block of each stream after genesis.
+    async fn mined_by_both_streams(
+        forks: crate::consensus::forks::ForkSchedule,
+    ) -> std::sync::Arc<tokio::sync::RwLock<Blockchain>> {
         let mut chain = Blockchain::new();
+        chain.set_forks(forks);
         let genesis = Block::new(
             BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
             vec![],
@@ -2389,7 +2403,15 @@ mod tests {
             waited_ms += 50;
         }
         manager.stop_mining().await;
+        chain
+    }
 
+    /// A block the miner builds from its template commits the work the node derives
+    /// for it once it is in the DAG. Both streams mine here and merge each other's
+    /// blocks.
+    #[tokio::test]
+    async fn test_mined_blocks_commit_the_work_the_node_computes() {
+        let chain = mined_by_both_streams(Default::default()).await;
         let chain = chain.read().await;
         for block in chain.get_blocks() {
             assert_eq!(
@@ -2399,6 +2421,17 @@ mod tests {
                 block.header.block_number,
                 block.header.stream_type
             );
+        }
+    }
+
+    /// From the height of Fork 5 on, the miners of both streams put its version in
+    /// their blocks; with the old one their own node would refuse every block.
+    #[tokio::test]
+    async fn test_both_miners_follow_fork5() {
+        use crate::consensus::forks::{ForkSchedule, RULES_VERSION_FORK5};
+        let chain = mined_by_both_streams(ForkSchedule::for_chain(1, Some(1)).unwrap()).await;
+        for block in &chain.read().await.get_blocks()[1..] {
+            assert_eq!(block.header.hash_version, RULES_VERSION_FORK5);
         }
     }
 
@@ -3336,6 +3369,36 @@ mod tests {
             let new3 = under_fork5(new2.hash, 3, 5);
             block_on(chain.add_block_unchecked(new3.clone())).unwrap();
             assert_eq!(chain.get_latest_block().unwrap().hash, new3.hash);
+        }
+
+        /// A node updated long after a fork goes back further than a branch switch may
+        /// (`MAX_REORG_UNDO`).
+        #[test]
+        fn test_old_rules_blocks_past_the_reorg_limit_are_removed_at_startup() {
+            use crate::blockchain::MAX_REORG_UNDO;
+            use crate::consensus::forks::ForkSchedule;
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut blocks = vec![genesis.clone()];
+            {
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                for number in 1..=MAX_REORG_UNDO as u64 + 2 {
+                    let parent = blocks.last().unwrap().hash;
+                    let block = block_with_work(vec![parent], number, 10, vec![]);
+                    block_on(chain.add_block_unchecked(block.clone())).unwrap();
+                    blocks.push(block);
+                }
+            }
+            let db = reopen(dir.path());
+            let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+            chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+            chain.exempt_from_state_root_checks(blocks.iter().map(|b| b.hash));
+            chain.set_forks(ForkSchedule::for_chain(1, Some(2)).unwrap());
+            assert_eq!(
+                block_on(chain.discard_wrong_rules_blocks()).unwrap(),
+                MAX_REORG_UNDO + 1
+            );
+            assert_eq!(chain.applied_blocks(), &[genesis.hash, blocks[1].hash]);
         }
 
         /// The transaction count and the stored-blocks check read cheap sources and
