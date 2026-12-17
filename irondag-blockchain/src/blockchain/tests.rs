@@ -3540,6 +3540,89 @@ mod tests {
             assert_eq!(chain.get_nonce(alice), 3);
         }
 
+        /// EVM-8 (SPEC.md): from Fork 5 on, GASPRICE is the price the sender pays for a
+        /// signature type with a surcharge too. Below it the whole fee was divided by
+        /// the gas limit without the surcharge, so contracts saw a higher price.
+        #[test]
+        fn test_gasprice_with_a_surcharge_is_the_price_paid_from_fork5() {
+            use crate::consensus::forks::ForkSchedule;
+            // GASPRICE, PUSH1 0, SSTORE, STOP
+            const STORE_GASPRICE: [u8; 5] = [0x3a, 0x60, 0x00, 0x55, 0x00];
+            const PRICE: u128 = 3 * BASE_FEE;
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            chain.set_forks(
+                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(3)).unwrap(),
+            );
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let account = crate::pqc::PqAccount::new_ml_dsa_87();
+
+            let deploy = evm_transaction(
+                &ALICE,
+                Address::zero(),
+                0,
+                0,
+                creation_code(&STORE_GASPRICE),
+            );
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            let contract = Address(
+                chain
+                    .get_tx_receipt(&deploy.hash)
+                    .unwrap()
+                    .contract_address
+                    .unwrap(),
+            );
+
+            let gas_limit = 200_000u64;
+            let fee = PRICE * u128::from(gas_limit);
+            chain.set_balance(account.address(), 10 * fee).unwrap();
+            let mut parent = block1.hash;
+            // (number, priority fee, price paid). Block 2 is below the fork.
+            let cases = [
+                (2, None, PRICE),
+                (3, None, PRICE),
+                (4, Some(7), BASE_FEE + 7),
+            ];
+            for (number, tip, paid) in cases {
+                let mut call = Transaction::with_data(
+                    account.address(),
+                    contract,
+                    0,
+                    fee,
+                    number - 2,
+                    vec![0u8; 4],
+                    gas_limit,
+                );
+                call.max_priority_fee_per_gas = tip;
+                call.max_fee_per_gas = tip.map(|_| PRICE);
+                let call = call
+                    .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                    .sign_pq(&account)
+                    .unwrap();
+                let surcharge = crate::blockchain::signature_surcharge(&call);
+                assert!(surcharge > 0);
+                let block = block_on_top(parent, number, vec![call.clone()]);
+                parent = block.hash;
+                block_on(chain.add_block_unchecked(block)).unwrap();
+
+                let receipt = chain.get_tx_receipt(&call.hash).unwrap();
+                assert!(receipt.success);
+                assert_eq!(receipt.effective_gas_price, paid);
+                let seen = if number == 2 {
+                    fee / u128::from(gas_limit - surcharge)
+                } else {
+                    paid
+                };
+                assert_eq!(seen > paid, number == 2);
+                let mut expected = vec![0u8; 16];
+                expected.extend_from_slice(&seen.to_be_bytes());
+                assert_eq!(slot_0(&chain, contract), Some(expected), "block {number}");
+            }
+        }
+
         /// TX-12 (SPEC.md): a native transfer to the zero address takes the value from
         /// the sender and credits nobody, so it leaves the supply. It is not counted in
         /// the burned fees.

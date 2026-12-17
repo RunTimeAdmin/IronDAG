@@ -3613,15 +3613,26 @@ impl Blockchain {
                 // The EVM runs on what the gas limit leaves after the signature check;
                 // validation made sure that is at least 21,000.
                 let surcharge = signature_surcharge(tx);
+                let price = crate::mining::effective_gas_price(tx, block.header.base_fee_per_gas);
+                let fork5 = self.forks.is_fork5(block.header.block_number);
                 let evm_tx = if surcharge > 0 {
+                    let gas_limit = tx.gas_limit.saturating_sub(surcharge);
+                    // GASPRICE is worked out from the fee and the gas limit. With the
+                    // whole fee over the reduced limit it came out above the price the
+                    // sender pays; from Fork 5 on it is that price (EVM-8).
+                    let fee = if fork5 {
+                        price.saturating_mul(u128::from(gas_limit))
+                    } else {
+                        tx.fee
+                    };
                     std::borrow::Cow::Owned(Transaction {
-                        gas_limit: tx.gas_limit.saturating_sub(surcharge),
+                        gas_limit,
+                        fee,
                         ..tx.clone()
                     })
                 } else {
                     std::borrow::Cow::Borrowed(tx)
                 };
-                let fork5 = self.forks.is_fork5(block.header.block_number);
                 let result = executor
                     .execute_in_block(&evm_tx, &env, &BlockView(&*self), fork5)
                     .map_err(|e| {
@@ -3636,7 +3647,6 @@ impl Blockchain {
                 // The sender pays for the gas used, after refunds, plus the signature
                 // surcharge, whether the call succeeded or failed. The rest of `tx.fee`
                 // is never taken.
-                let price = crate::mining::effective_gas_price(tx, block.header.base_fee_per_gas);
                 let gas_used = result.gas_used.saturating_add(surcharge);
                 let charge = FeeCharge {
                     charged: price.saturating_mul(u128::from(gas_used)),
