@@ -3621,8 +3621,9 @@ impl Blockchain {
                 } else {
                     std::borrow::Cow::Borrowed(tx)
                 };
+                let fork5 = self.forks.is_fork5(block.header.block_number);
                 let result = executor
-                    .execute_in_block(&evm_tx, &env, &BlockView(&*self))
+                    .execute_in_block(&evm_tx, &env, &BlockView(&*self), fork5)
                     .map_err(|e| {
                         debug!("EVM execution error: {}", e);
                         crate::error::BlockchainError::Evm(format!("EVM execution error: {}", e))

@@ -1135,14 +1135,18 @@ impl EvmTransactionExecutor {
     /// All state is read from and written to `block`, never to the database directly.
     /// A revert, or an execution error such as out of gas, returns `Ok` with
     /// `success == false` and writes nothing: the caller charges the fee and records
-    /// a failed receipt. `Err` means a block cannot contain this transaction.
+    /// a failed receipt. `Err` means the block skips this transaction.
+    ///
+    /// `fork5`: the block is under Fork 5 rules (EVM-7). Before them, a call to an
+    /// address without code (a plain account or a precompile) is an `Err`.
     pub fn execute_in_block(
         &self,
         tx: &Transaction,
         env: &BlockEnv,
         block: &dyn BlockState,
+        fork5: bool,
     ) -> Result<ExecutionResult, String> {
-        if tx.to != Address::zero() {
+        if !fork5 && tx.to != Address::zero() {
             let has_code = block
                 .pending_code(tx.to)
                 .or_else(|| self.get_contract_code(tx.to))

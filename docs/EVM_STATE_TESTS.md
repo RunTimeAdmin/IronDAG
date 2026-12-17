@@ -67,6 +67,10 @@ All 239 cases that now fail against Shanghai pass against Cancun's expected resu
 
 The runner still scores Shanghai results, so its pass count against Shanghai is now 18,015 of 18,274 (98.6%).
 
+## Data sent to an address without code (Fork 5)
+
+Below Fork 5 a block skips a transaction with data to an address without code, a precompile included, so the runner skipped those cases. From Fork 5 on they run as on Ethereum (SPEC EVM-7), and the runner now uses Fork 5 rules. That adds 20 cases: the 10 direct calls to a precompile and 10 of the 23 plain transfers. All 20 pass. The other 13 plain transfers carry no data and are still skipped, because they take IronDAG's native transfer path.
+
 ## Remaining failures, not changed
 
 | Cases | Folder | Reason |
