@@ -4,6 +4,8 @@
 //!   fork5_rehearsal --new-node <path> --old-node <path> --dir <new folder>
 //!                   [--height 300] [--after 300]
 //!
+//! Give the node programs by absolute path: each runs in a folder of its own.
+//!
 //! Starts two nodes that know the fork height and two from a release that does not,
 //! all on this machine and on a chain ID of their own. A fifth node runs inside this
 //! program: it mines Stream B and builds blocks by hand, because no mempool passes on
