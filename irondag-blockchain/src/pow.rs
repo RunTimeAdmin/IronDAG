@@ -39,6 +39,13 @@ pub const DAA_WINDOW: usize = 60;
 /// block's timestamp can only move the average a bounded amount.
 pub const DAA_MAX_SOLVETIME_FACTOR: u64 = 6;
 
+/// Fork 5: how long a stream may have no block before its difficulty eases, in
+/// seconds of median time past (`ease_quiet_stream`).
+pub const DAA_QUIET_GRACE: u64 = 300;
+
+/// Fork 5: past `DAA_QUIET_GRACE`, the difficulty halves once per this many seconds.
+pub const DAA_QUIET_HALVING: u64 = 20;
+
 /// Maximum nonce value (2^64 - 1)
 pub const MAX_NONCE: u64 = u64::MAX;
 
@@ -655,6 +662,22 @@ pub fn lwma_next_difficulty(stream_type: StreamType, window: &[(u64, u64)]) -> u
     next.clamp(floor as u128, u64::MAX as u128) as u64
 }
 
+/// Fork 5: the difficulty of a stream that had no block for `quiet` seconds, given
+/// the `difficulty` its window asks for (DAA-5 in SPEC.md).
+///
+/// Up to `DAA_QUIET_GRACE` nothing changes. Past it the difficulty halves once per
+/// `DAA_QUIET_HALVING` seconds, in a straight line between halvings, down to the
+/// stream's initial difficulty. Consensus code, like `lwma_next_difficulty`.
+pub fn ease_quiet_stream(stream_type: StreamType, difficulty: u64, quiet: u64) -> u64 {
+    let over = quiet.saturating_sub(DAA_QUIET_GRACE);
+    // 64 halvings or more leave nothing.
+    let halvings = (over / DAA_QUIET_HALVING).min(64) as u32;
+    let halved = difficulty.checked_shr(halvings).unwrap_or(0);
+    let rest = (over % DAA_QUIET_HALVING) as u128;
+    let part = halved as u128 * rest / (2 * DAA_QUIET_HALVING) as u128;
+    (halved - part as u64).max(initial_difficulty(stream_type))
+}
+
 /// Calculate transactions root using binary Merkle tree
 ///
 /// Uses Keccak256. Interior nodes are prefixed 0x01, an odd node is carried up
@@ -1095,6 +1118,35 @@ mod tests {
     fn test_lwma_saturates_at_u64_max() {
         let w = steady_window(DAA_WINDOW + 1, 0, u64::MAX);
         assert_eq!(lwma_next_difficulty(StreamType::StreamA, &w), u64::MAX);
+    }
+
+    /// Values computed by an independent implementation (the simulation the rule
+    /// was chosen with).
+    #[test]
+    fn test_ease_quiet_stream_known_values() {
+        let a = [
+            (59_000_000, 0, 59_000_000),
+            (59_000_000, 300, 59_000_000),
+            (59_000_000, 301, 57_525_000),
+            (59_000_000, 310, 44_250_000),
+            (59_000_000, 320, 29_500_000),
+            (59_000_000, 347, 12_168_750),
+            (59_000_000, 560, 7_202),
+            (59_000_000, 640, 512),
+            (600, 305, 525),
+            (u64::MAX, 307, 15_218_563_860_810_380_083),
+            (u64::MAX, 1_000, 536_870_911),
+            (u64::MAX, 1_580, 512),
+            (u64::MAX, u64::MAX, 512),
+        ];
+        for (difficulty, quiet, expected) in a {
+            let eased = ease_quiet_stream(StreamType::StreamA, difficulty, quiet);
+            assert_eq!(eased, expected, "{difficulty} after {quiet} s");
+        }
+        for (quiet, expected) in [(310, 169), (333, 76), (400, 32)] {
+            let eased = ease_quiet_stream(StreamType::StreamB, 225, quiet);
+            assert_eq!(eased, expected, "Stream B after {quiet} s");
+        }
     }
 
     #[test]
