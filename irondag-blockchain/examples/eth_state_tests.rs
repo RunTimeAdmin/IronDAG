@@ -18,8 +18,8 @@
 //! Cases this runner cannot express in IronDAG are counted as skipped, by reason:
 //! an expected-invalid transaction (validity is IronDAG's own transaction code, not
 //! the EVM), an access list (IronDAG transactions carry none), a balance or value
-//! above u128 (IronDAG balances are u128), a plain transfer to an address with no
-//! code (IronDAG's native transfer path, not the EVM).
+//! above u128 (IronDAG balances are u128), a transfer without data to an address
+//! with no code (IronDAG's native transfer path, not the EVM).
 
 use irondag::blockchain::Transaction;
 use irondag::evm::{BlockEnv, BlockState, EvmTransactionExecutor};
@@ -303,7 +303,6 @@ enum Outcome {
     SkipAccessList,
     SkipAboveU128,
     SkipNativeTransfer,
-    SkipIronDagRefused,
 }
 
 struct Case<'a> {
@@ -379,8 +378,7 @@ fn run_case(case: &Case) -> Result<Outcome, String> {
         (p, None, None)
     };
     let to_has_code = to.is_some_and(|t| state.pending_code(t).is_some());
-    let to_precompile = to.is_some_and(|t| t.0[..19] == [0u8; 19] && (1..=9).contains(&t.0[19]));
-    if to.is_some() && !to_has_code && !to_precompile {
+    if to.is_some() && !to_has_code && data.is_empty() {
         return Ok(Outcome::SkipNativeTransfer);
     }
 
@@ -418,11 +416,10 @@ fn run_case(case: &Case) -> Result<Outcome, String> {
     );
 
     let executor = EvmTransactionExecutor::new();
-    let result = match executor.execute_in_block(&itx, &block, &state) {
-        Ok(result) => result,
-        Err(e) if e.contains("No contract code") => return Ok(Outcome::SkipIronDagRefused),
-        Err(e) => return Err(format!("execute_in_block: {e}")),
-    };
+    // Under Fork 5 rules: an address without code can be called with data (EVM-7).
+    let result = executor
+        .execute_in_block(&itx, &block, &state, true)
+        .map_err(|e| format!("execute_in_block: {e}"))?;
     if !result.success {
         // A failed transaction writes nothing, but still spends its nonce.
         state.set_nonce(sender, state.nonce(sender) + 1);

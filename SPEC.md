@@ -129,6 +129,7 @@ Code paths are relative to `irondag-blockchain/src/`. "Keccak" is Keccak-256 (th
 - **EVM-4.** A call that reverts or fails is still charged for its gas, and the sender's nonce goes up. Its state changes are dropped. *Code:* `blockchain/mod.rs` `process_transaction`. *Test:* `test_evm_revert_is_a_failed_receipt`.
 - **EVM-5.** The EVM's gas is the transaction's gas limit minus the signature surcharge (TX-11). *Code:* `blockchain/mod.rs` `process_transaction`. *Test:* `test_sqisign_transfer_is_charged_the_surcharge`.
 - **EVM-6.** The EVM runs only for a transaction with data. Value sent to a contract without data is a native transfer and runs no code. *Code:* `blockchain/mod.rs` `process_transaction`. *Test:* `test_value_sent_to_a_contract_without_data_does_not_run_its_code`.
+- **EVM-7.** From Fork 5 on (VER-3), a transaction with data to an address without code runs as on Ethereum: the value moves, and the sender pays 21,000 gas plus the calldata, and for a precompile its gas. Below it the transaction is skipped as in TX-10: it pays nothing, although its declared gas limit counts towards the base fee (FEE-1). *Code:* `evm/mod.rs` `execute_in_block`. *Test:* `test_data_sent_to_a_plain_address_runs_from_fork5`.
 
 ## 15. Peer-to-peer
 
@@ -145,7 +146,7 @@ These rules are not about block validity, but a node that breaks them cannot joi
 
 These are facts about the code as it is. Changing any of them changes consensus. Under the [testnet policy](docs/testnet/POLICY.md) that needs a fork at a height (VER-3).
 
-1. **Fork 5 has no height yet.** VER-3. Its rules so far are `hash_version` (HDR-2), the difficulty (DAA-5), the block the base fee follows (FEE-1), unused signature fields (TX-13) and the minimum gas limit (TX-14). More will be added before a height is set.
+1. **Fork 5 has no height yet.** VER-3. Its rules so far are `hash_version` (HDR-2), the difficulty (DAA-5), the block the base fee follows (FEE-1), unused signature fields (TX-13), the minimum gas limit (TX-14) and data sent to an address without code (EVM-7). More will be added before a height is set.
 2. **No supply cap is enforced.** `MAX_SUPPLY` (10 billion IDAG) in `mining.rs` is not read anywhere. Emission is bounded only by RWD-1, and every blue block at a number earns the full reward, however many share that number.
 3. **Halvings come sooner than the constant's comment says.** `HALVING_INTERVAL` assumes one block number per 10 seconds. Numbers advance with both streams: on the era-4 testnet about one number per 5 seconds, which puts the first halving near 2 years in, not 4.
 4. **The signing hash and the PoW preimage list the fields in different orders**, and the signing hash leaves out `hash_version`. Harmless, since the signed block number fixes `hash_version` (HDR-2), but an implementation must follow each exactly.

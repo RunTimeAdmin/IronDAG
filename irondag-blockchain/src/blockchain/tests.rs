@@ -3484,6 +3484,62 @@ mod tests {
             assert_eq!(slot_0(&chain, contract), Some(word(1)));
         }
 
+        /// EVM-7 (SPEC.md): from Fork 5 on, data sent to an address without code runs
+        /// as on Ethereum. The value moves and the data is charged for. Below it the
+        /// transaction is skipped. A precompile has no code either.
+        #[test]
+        fn test_data_sent_to_a_plain_address_runs_from_fork5() {
+            use crate::consensus::forks::ForkSchedule;
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            chain.set_forks(
+                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2)).unwrap(),
+            );
+            let alice = address_of(&ALICE);
+            let plain = Address([0x77; 20]);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+
+            // Block 1 is below the fork: skipped, so nothing changes.
+            let memo = evm_transaction(&ALICE, plain, 5, 0, vec![1, 0]);
+            let block1 = block_on_top(genesis.hash, 1, vec![memo.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            assert!(chain.get_tx_receipt(&memo.hash).is_none());
+            assert_eq!(chain.get_balance(alice), 10 * FEE);
+            assert_eq!(chain.get_nonce(alice), 0);
+            assert_eq!(chain.get_balance(plain), 0);
+
+            // Block 2 is under Fork 5: 21,000 gas, 16 for the one and 4 for the zero.
+            let block2 = block_on_top(block1.hash, 2, vec![memo.clone()]);
+            block_on(chain.add_block_unchecked(block2.clone())).unwrap();
+            let receipt = chain.get_tx_receipt(&memo.hash).unwrap();
+            assert!(receipt.success);
+            assert_eq!(receipt.gas_used, 21_020);
+            let (charged, _, _) = paid(&chain, &[&memo]);
+            assert_eq!(chain.get_balance(alice), 10 * FEE - 5 - charged);
+            assert_eq!(chain.get_nonce(alice), 1);
+            assert_eq!(chain.get_balance(plain), 5);
+
+            // Too little gas for the data: charged for it all, and the value stays.
+            let short = Transaction::with_data(alice, plain, 5, FEE, 1, vec![1, 0], 21_019)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign(&ALICE);
+            // The identity precompile: 15 gas and 3 for its one word.
+            let mut identity = [0u8; 20];
+            identity[19] = 4;
+            let precompile = evm_transaction(&ALICE, Address(identity), 0, 2, vec![1, 0]);
+            let block3 = block_on_top(block2.hash, 3, vec![short.clone(), precompile.clone()]);
+            block_on(chain.add_block_unchecked(block3)).unwrap();
+            let receipt = chain.get_tx_receipt(&short.hash).unwrap();
+            assert!(!receipt.success);
+            assert_eq!(receipt.gas_used, 21_019);
+            assert_eq!(chain.get_balance(plain), 5);
+            let receipt = chain.get_tx_receipt(&precompile.hash).unwrap();
+            assert!(receipt.success);
+            assert_eq!(receipt.gas_used, 21_020 + 18);
+            assert_eq!(chain.get_nonce(alice), 3);
+        }
+
         /// TX-12 (SPEC.md): a native transfer to the zero address takes the value from
         /// the sender and credits nobody, so it leaves the supply. It is not counted in
         /// the burned fees.
