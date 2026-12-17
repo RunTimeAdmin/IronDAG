@@ -2449,6 +2449,13 @@ impl Blockchain {
         if block.header.parent_hashes.is_empty() {
             return Err(BlockValidationError::NoParents);
         }
+        // Number 0 is genesis, which the checks below let pass unsigned.
+        if block.header.block_number == 0 {
+            return Err(BlockValidationError::InvalidBlockNumber {
+                block_number: 0,
+                expected: 1,
+            });
+        }
         if block.header.parent_hashes.len() > MAX_PARENT_HASHES {
             return Err(BlockValidationError::TooManyParentHashes {
                 count: block.header.parent_hashes.len(),
@@ -3131,20 +3138,6 @@ impl Blockchain {
             )));
         }
 
-        if !tx
-            .verify_signature_for_consensus(current_block, allow_classical)
-            .unwrap_or(false)
-        {
-            return Err(crate::error::BlockchainError::InvalidTransaction(
-                if tx.pq_signature.is_none() && !allow_classical {
-                    "Only post-quantum (ML-DSA, SLH-DSA or SQIsign) signatures are accepted"
-                        .to_string()
-                } else {
-                    "Invalid transaction signature".to_string()
-                },
-            ));
-        }
-
         if tx.fee == 0 && !tx.from.iter().all(|&b| b == 0) {
             return Err(crate::error::BlockchainError::InvalidTransaction(
                 "transaction fee must be greater than zero".to_string(),
@@ -3205,6 +3198,21 @@ impl Blockchain {
         if evm_enabled && !tx.data.is_empty() && tx.gas_limit < 21_000 {
             return Err(crate::error::BlockchainError::Validation(
                 "Gas limit too low for contract interaction".to_string(),
+            ));
+        }
+
+        // Last, because it costs the most.
+        if !tx
+            .verify_signature_for_consensus(current_block, allow_classical)
+            .unwrap_or(false)
+        {
+            return Err(crate::error::BlockchainError::InvalidTransaction(
+                if tx.pq_signature.is_none() && !allow_classical {
+                    "Only post-quantum (ML-DSA, SLH-DSA or SQIsign) signatures are accepted"
+                        .to_string()
+                } else {
+                    "Invalid transaction signature".to_string()
+                },
             ));
         }
 

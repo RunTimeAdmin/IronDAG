@@ -461,6 +461,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("[config] rpc_api_key = <set>");
         }
 
+        // A timer, a batch or a rate limiter of 0 stops the node later, or lets nothing
+        // through. The command line refuses 0 too.
+        for (name, zero) in [
+            ("prune_interval_secs", cfg.prune_interval_secs == Some(0)),
+            ("prune_batch_size", cfg.prune_batch_size == Some(0)),
+            ("rpc_rate_limit", cfg.rpc_rate_limit == Some(0)),
+            ("rpc_burst_size", cfg.rpc_burst_size == Some(0)),
+            ("rpc_tx_submit_limit", cfg.rpc_tx_submit_limit == Some(0)),
+        ] {
+            if zero {
+                eprintln!("[config] {} must be > 0", name);
+                std::process::exit(1);
+            }
+        }
+
         // Pruning config
         if let Some(prune_interval) = cfg.prune_interval_secs {
             config.prune_interval_secs = prune_interval;
@@ -813,6 +828,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             }
+            skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--cors-origin" && idx + 1 < args.len() {
             let origin = args[idx + 1].clone();

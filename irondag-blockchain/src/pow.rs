@@ -548,12 +548,8 @@ pub fn mine_block_parallel(
     batch_size: u64,
     max_batches: Option<u64>,
 ) -> Option<(u64, Hash)> {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
-
-    let found = Arc::new(AtomicBool::new(false));
-    let result_nonce = Arc::new(AtomicU64::new(0));
-    let result_hash = Arc::new(std::sync::Mutex::new([0u8; 32]));
+    // The first thread to find a nonce sets it with its hash, so the two always match.
+    let found = std::sync::OnceLock::new();
     let target = loop_target(header_template.difficulty);
 
     let mut batch_start = start_nonce;
@@ -569,15 +565,13 @@ pub fn mine_block_parallel(
         .unwrap_or(4);
     let num_threads = (available / 4).max(1);
 
-    while !found.load(Ordering::Acquire) && batch_count < max_batch_count {
+    while found.get().is_none() && batch_count < max_batch_count {
         // Divide batch across threads
         let nonces_per_thread = batch_size / num_threads as u64;
 
         std::thread::scope(|s| {
             for thread_id in 0..num_threads {
-                let found = found.clone();
-                let result_nonce = result_nonce.clone();
-                let result_hash = result_hash.clone();
+                let found = &found;
                 let tx_root = *transactions_root;
                 let start = batch_start.wrapping_add(thread_id as u64 * nonces_per_thread);
 
@@ -590,7 +584,7 @@ pub fn mine_block_parallel(
                 s.spawn(move || {
                     for i in 0..nonces_per_thread {
                         let nonce = start.wrapping_add(i);
-                        if found.load(Ordering::Acquire) {
+                        if found.get().is_some() {
                             return; // Another thread found solution
                         }
 
@@ -609,11 +603,7 @@ pub fn mine_block_parallel(
                         };
 
                         if meets_target(&hash, target.as_ref()) {
-                            found.store(true, Ordering::Release);
-                            result_nonce.store(nonce, Ordering::Relaxed);
-                            if let Ok(mut rh) = result_hash.lock() {
-                                *rh = hash.into();
-                            }
+                            let _ = found.set((nonce, hash));
                             return;
                         }
                     }
@@ -630,13 +620,7 @@ pub fn mine_block_parallel(
         std::thread::yield_now();
     }
 
-    if found.load(Ordering::Acquire) {
-        let nonce = result_nonce.load(Ordering::Relaxed);
-        let hash = result_hash.lock().ok().map(|h| *h).unwrap_or([0u8; 32]);
-        Some((nonce, Hash(hash)))
-    } else {
-        None
-    }
+    found.into_inner()
 }
 
 /// Next difficulty for a stream: a linearly weighted moving average (LWMA) of the

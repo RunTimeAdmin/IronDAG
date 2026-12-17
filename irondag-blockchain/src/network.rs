@@ -106,8 +106,6 @@ const JACCARD_SYBIL_THRESHOLD: f64 = 0.9;
 /// with the same nonce from the same peer will be rejected.
 #[allow(dead_code)]
 static MESSAGE_NONCE: AtomicU64 = AtomicU64::new(0);
-/// Reputation penalty per Sybil detection
-const JACCARD_REPUTATION_PENALTY: f64 = 5.0;
 
 /// Sled key prefix for persisting known peers
 const PEER_PREFIX: &[u8] = b"peer:";
@@ -842,9 +840,15 @@ async fn evict_lowest_peer(
     if peers_set.is_empty() {
         return None;
     }
+    let conn_types = connection_types.read().await;
     let scores = peer_scores.read().await;
     let mut worst: Option<(SocketAddr, i64, Instant)> = None;
     for &addr in peers_set.iter() {
+        // This node chose the peers it dialled. If others could push them out, they
+        // could surround it.
+        if conn_types.get(&addr) == Some(&ConnectionType::Outbound) {
+            continue;
+        }
         let score = scores.get(&addr).map(|s| s.eviction_score()).unwrap_or(0);
         let last_seen = scores
             .get(&addr)
@@ -859,6 +863,7 @@ async fn evict_lowest_peer(
         }
     }
     drop(scores);
+    drop(conn_types);
     drop(peers_set);
     let evict_addr = worst.map(|(a, _, _)| a)?;
     // Closed first: its next message would register the peer again.
@@ -1091,6 +1096,19 @@ fn penalize_peer(peer_scores: &mut PeerScores, addr: &SocketAddr, reason: Penalt
 
 /// Maximum network message size (10MB - DoS protection)
 pub const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+
+/// How often a peer's reader, waiting for a message, checks whether the node stopped.
+const IDLE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long the rest of an announced message may take. The sender gives up on its
+/// write sooner (`GOSSIP_WRITE_TIMEOUT`).
+const MESSAGE_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Most addresses in one peer exchange message, sent or read.
+const MAX_PEERS_SHARED: usize = 20;
+
+/// Most saved peers loaded at startup.
+const MAX_SAVED_PEERS: usize = 64;
 
 /// Most bytes of blocks or transactions in one reply. Leaves room for the rest of the
 /// message: a peer drops a frame over `MAX_MESSAGE_SIZE`.
@@ -1517,6 +1535,7 @@ impl NetworkManager {
         let connection_types = Arc::new(RwLock::new(HashMap::new()));
         let peer_exchange_lists = Arc::new(RwLock::new(HashMap::new()));
         let sync_wanted = Arc::new(Mutex::new(HashSet::new()));
+        let cached_fanout_peers = Arc::new(RwLock::new(None));
 
         let ctx = Arc::new(NetworkContext {
             blockchain: blockchain.clone(),
@@ -1542,7 +1561,7 @@ impl NetworkManager {
             connection_types: connection_types.clone(),
             peer_exchange_lists: peer_exchange_lists.clone(),
             quic_connections: peer_quic_connections.clone(),
-            cached_fanout_peers: Arc::new(RwLock::new(None)),
+            cached_fanout_peers: cached_fanout_peers.clone(),
             sync_wanted: sync_wanted.clone(),
             tx_relay: Arc::new(tx_relay::TxRelay::new(peer_gossip_streams.clone())),
         });
@@ -1582,7 +1601,7 @@ impl NetworkManager {
             connection_types,
             peer_exchange_lists,
             quic_idle_timeout_secs: 30, // Default 30 seconds
-            cached_fanout_peers: Arc::new(RwLock::new(None)),
+            cached_fanout_peers,
             sync_wanted,
             public_ip: None,
             ctx,
@@ -1747,7 +1766,8 @@ impl NetworkManager {
 
         // Load persisted peers from sled storage and queue for reconnection
         // FIX: Also register them as known peers to avoid rejection on reconnect
-        let persisted_peers = load_persisted_peers(&self.blockchain).await;
+        let mut persisted_peers = load_persisted_peers(&self.blockchain).await;
+        persisted_peers.truncate(MAX_SAVED_PEERS);
         for (addr, node_id) in &persisted_peers {
             if let Some(node_id) = node_id {
                 self.pin_saved_peer(*addr, *node_id).await;
@@ -1794,12 +1814,16 @@ impl NetworkManager {
                 "Queueing {} persisted peers for reconnection",
                 persisted_peers.len()
             );
-            if let Some(tx) = &self.peer_connect_tx {
-                for peer_addr in persisted_peers {
-                    if let Err(e) = tx.send(peer_addr).await {
-                        warn!("Failed to queue persisted peer {}: {}", peer_addr, e);
+            // Not awaited: the queue empties one dial at a time, and the node must not
+            // wait for peers that no longer answer.
+            if let Some(tx) = self.peer_connect_tx.clone() {
+                tokio::spawn(async move {
+                    for peer_addr in persisted_peers {
+                        if let Err(e) = tx.send(peer_addr).await {
+                            warn!("Failed to queue persisted peer {}: {}", peer_addr, e);
+                        }
                     }
-                }
+                });
             }
         }
 
@@ -1842,6 +1866,7 @@ impl NetworkManager {
         let connection_types = self.connection_types.clone();
         // Jaccard Sybil detection
         let peer_exchange_lists = self.peer_exchange_lists.clone();
+        let cached_fanout_peers = self.cached_fanout_peers.clone();
         let sync_wanted = self.sync_wanted.clone();
         let tx_relay = self.ctx.tx_relay.clone();
         // Shutdown signal for graceful shutdown
@@ -1982,8 +2007,9 @@ impl NetworkManager {
                                     peer_count_atomic.fetch_add(1, Ordering::Relaxed);
                                 }
                                 peer_scores.write().await.insert(addr, PeerScore::default());
-                                // Persist peer for reconnection on restart
-                                persist_peer(&blockchain, &addr, &peer_node_id).await;
+                                // Not saved: only peers this node dialled are redialled after
+                                // a restart. This one dials again itself, and its address may
+                                // be a NAT port that will not answer.
 
                                 // Log peer diversity after accepting new peer
                                 {
@@ -2025,7 +2051,7 @@ impl NetworkManager {
                                     connection_types: connection_types.clone(),
                                     peer_exchange_lists: peer_exchange_lists.clone(),
                                     quic_connections: quic_connections.clone(),
-                                    cached_fanout_peers: Arc::new(RwLock::new(None)),
+                                    cached_fanout_peers: cached_fanout_peers.clone(),
                                     sync_wanted: sync_wanted.clone(),
                                     tx_relay: tx_relay.clone(),
                                 });
@@ -3519,34 +3545,30 @@ async fn handle_peer(
     // The send_stream is already stored in gossip_streams by the caller
     // Connection stored - logging disabled to reduce console noise
 
-    // Read timeout with exponential backoff to reduce CPU spinning when idle
-    let mut backoff_ms = 100u64;
-    const MAX_BACKOFF_MS: u64 = 5000;
-
-    // Wrap recv_stream in a mutex for interior mutability
-    let recv_stream = Arc::new(Mutex::new(recv_stream));
+    let mut recv_stream = recv_stream;
 
     // Debug: Track first message for diagnostic purposes
     let mut first_message = true;
 
-    // Counter for consecutive oversized messages (resilient framing)
-    let mut oversized_count = 0u8;
-    const MAX_OVERSIZED_CONSECUTIVE: u8 = 5;
-
     while *ctx.is_running.read().await {
         release_large_buffer(&mut buffer);
-        let timeout = std::time::Duration::from_millis(backoff_ms);
+        // One read for the whole wait: a read dropped part way through the length loses
+        // the bytes it took, and every later frame is read from the wrong place.
         let len_result = {
-            let mut stream = recv_stream.lock().await;
-            tokio::time::timeout(timeout, stream.read_u32()).await
+            let read = recv_stream.read_u32();
+            tokio::pin!(read);
+            loop {
+                match tokio::time::timeout(IDLE_CHECK_INTERVAL, &mut read).await {
+                    Ok(result) => break Some(result),
+                    Err(_) if *ctx.is_running.read().await => {}
+                    Err(_) => break None,
+                }
+            }
         };
 
         let len = match len_result {
-            Ok(Ok(len)) => {
-                backoff_ms = 100; // Reset on successful read
-                len as usize
-            }
-            Ok(Err(_)) => {
+            Some(Ok(len)) => len as usize,
+            Some(Err(_)) => {
                 cleanup_peer_state_on_error(
                     &ctx.peers,
                     &ctx.peer_scores,
@@ -3565,88 +3587,34 @@ async fn handle_peer(
                 .await;
                 break;
             }
-            Err(_) => {
-                backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
-                continue;
-            }
+            None => break,
         };
 
-        // Check message size (DoS protection)
+        // No honest node sends a longer frame, and there is no way to find the next one
+        // without reading this one, so the peer is dropped (DoS protection).
         if len > MAX_MESSAGE_SIZE {
-            oversized_count += 1;
             warn!(
-                "Message from {} exceeds maximum size: {} bytes (consecutive: {})",
-                addr, len, oversized_count
+                "Message from {} exceeds maximum size: {} bytes, dropping connection",
+                addr, len
             );
-
-            // Only drop connection after multiple consecutive oversized messages
-            if oversized_count >= MAX_OVERSIZED_CONSECUTIVE {
-                warn!(
-                    "Too many consecutive oversized messages from {} — dropping connection",
-                    addr
-                );
-                cleanup_peer_state_on_error(
-                    &ctx.peers,
-                    &ctx.peer_scores,
-                    &ctx.peer_count_atomic,
-                    &ctx.connection_types,
-                    &ctx.subnet_peer_counts,
-                    &ctx.quic_connections,
-                    &ctx.gossip_streams,
-                    &ctx.peer_advertised_addrs,
-                    &ctx.peer_request_peers_time,
-                    &ctx.peer_exchange_lists,
-                    &ctx.cached_fanout_peers,
-                    addr,
-                    conn_id,
-                )
-                .await;
-                break;
-            }
-
-            // Try to drain the bad message and continue reading
-            let drain_result = {
-                let mut stream = recv_stream.lock().await;
-                // Read and discard up to len bytes (with a reasonable limit to prevent abuse)
-                let drain_len = len.min(MAX_MESSAGE_SIZE);
-                let mut drain_buf = vec![0u8; drain_len];
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    stream.read_exact(&mut drain_buf),
-                )
-                .await
-            };
-
-            if let Err(_) | Ok(Err(_)) = drain_result {
-                warn!(
-                    "Failed to drain oversized message from {} — closing stream",
-                    addr
-                );
-                cleanup_peer_state_on_error(
-                    &ctx.peers,
-                    &ctx.peer_scores,
-                    &ctx.peer_count_atomic,
-                    &ctx.connection_types,
-                    &ctx.subnet_peer_counts,
-                    &ctx.quic_connections,
-                    &ctx.gossip_streams,
-                    &ctx.peer_advertised_addrs,
-                    &ctx.peer_request_peers_time,
-                    &ctx.peer_exchange_lists,
-                    &ctx.cached_fanout_peers,
-                    addr,
-                    conn_id,
-                )
-                .await;
-                break;
-            }
-
-            // Continue to next message instead of breaking
-            continue;
+            cleanup_peer_state_on_error(
+                &ctx.peers,
+                &ctx.peer_scores,
+                &ctx.peer_count_atomic,
+                &ctx.connection_types,
+                &ctx.subnet_peer_counts,
+                &ctx.quic_connections,
+                &ctx.gossip_streams,
+                &ctx.peer_advertised_addrs,
+                &ctx.peer_request_peers_time,
+                &ctx.peer_exchange_lists,
+                &ctx.cached_fanout_peers,
+                addr,
+                conn_id,
+            )
+            .await;
+            break;
         }
-
-        // Reset oversized counter on valid message size
-        oversized_count = 0;
 
         // Protocol v2: Read frame byte + payload
         // total_len includes the frame byte, so payload_len = total_len - 1
@@ -3661,36 +3629,30 @@ async fn handle_peer(
             buffer.resize(payload_len, 0);
         }
 
-        // Acquire lock again only for reading the message data
-        let (frame_byte, read_result) = {
-            let mut stream = recv_stream.lock().await;
-            match stream.read_u8().await {
-                Ok(frame) => {
-                    // Debug: Log first message frame byte for diagnostic purposes
-                    if first_message {
-                        info!(
-                            "[FRAME DEBUG] First message from {}: len={}, frame_byte=0x{:02x}",
-                            addr, len, frame
-                        );
-                        first_message = false;
-                    }
-                    let result = stream.read_exact(&mut buffer[..payload_len]).await;
-                    (frame, result)
-                }
-                Err(_e) => {
-                    // Return an error result that matches the type
-                    (
-                        0,
-                        Err::<(), quinn::ReadExactError>(quinn::ReadExactError::FinishedEarly(0)),
-                    )
-                }
-            }
-            // Lock is released here when stream goes out of scope
+        // The peer announced the frame, so the rest of it must follow: a peer that stops
+        // part way would keep the buffer.
+        let body = async {
+            let frame = recv_stream.read_u8().await.map_err(|e| e.to_string())?;
+            recv_stream
+                .read_exact(&mut buffer[..payload_len])
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(frame)
         };
+        let read_result = tokio::time::timeout(MESSAGE_BODY_TIMEOUT, body)
+            .await
+            .unwrap_or_else(|_| Err("the rest of a message did not arrive in time".to_string()));
 
         // Read message data
         match read_result {
-            Ok(_) => {
+            Ok(frame_byte) => {
+                if first_message {
+                    info!(
+                        "[FRAME DEBUG] First message from {}: len={}, frame_byte=0x{:02x}",
+                        addr, len, frame_byte
+                    );
+                    first_message = false;
+                }
                 // VULN-007: Only rate-limit known peers. A peer with a registered QUIC
                 // connection proved its ML-DSA identity on connect (D5-2).
                 let is_known = ctx.peers.read().await.contains(&addr);
@@ -5504,6 +5466,16 @@ async fn process_message(
                 blocks.len(),
                 from_addr
             );
+            // A reply holds at most the blocks one request can name.
+            if blocks.len() > crate::blockchain::MAX_PARENT_HASHES {
+                warn!(
+                    "Ignoring {} blocks in one message from {} (max {})",
+                    blocks.len(),
+                    from_addr,
+                    crate::blockchain::MAX_PARENT_HASHES
+                );
+                return Ok(());
+            }
 
             // Partition detection: Check peer divergence (peer ahead of us)
             if let Some(highest_block) = blocks.iter().max_by_key(|b| b.header.block_number) {
@@ -5520,7 +5492,7 @@ async fn process_message(
 
             // CRITICAL FIX: Don't hold write lock for entire sync operation
             // Sort blocks first WITHOUT holding any lock
-            let mut sorted_blocks = blocks.clone();
+            let mut sorted_blocks = blocks;
             sorted_blocks.sort_by_key(|b| b.header.block_number);
 
             let mut blocks_added = 0;
@@ -5550,6 +5522,9 @@ async fn process_message(
                     check_peer_block(&block, from_addr, block_seen, peer_scores).await
                 else {
                     blocks_failed += 1;
+                    if is_peer_banned(&*peer_scores.read().await, &from_addr) {
+                        break;
+                    }
                     continue;
                 };
                 let mut orphan = None;
@@ -5791,7 +5766,6 @@ async fn process_message(
                 // Select peers to maximize subnet diversity:
                 // Take one peer from each subnet first, then cycle through subnets
                 let mut peer_list: Vec<String> = Vec::new();
-                let max_peers_to_share = 20;
 
                 // Separate IPv6/localhost (None subnet) from IPv4 subnets
                 let special_peers = peers_by_subnet.remove(&None).unwrap_or_default();
@@ -5801,7 +5775,7 @@ async fn process_message(
 
                 // Add IPv6/localhost peers first (they're exempt from subnet limits)
                 for peer in special_peers {
-                    if peer_list.len() >= max_peers_to_share {
+                    if peer_list.len() >= MAX_PEERS_SHARED {
                         break;
                     }
                     peer_list.push(peer);
@@ -5809,10 +5783,10 @@ async fn process_message(
 
                 // Round-robin through subnets to maximize diversity
                 let mut round = 0;
-                while peer_list.len() < max_peers_to_share {
+                while peer_list.len() < MAX_PEERS_SHARED {
                     let mut added_in_round = 0;
                     for (_, peers_in_subnet) in &mut subnet_entries {
-                        if peer_list.len() >= max_peers_to_share {
+                        if peer_list.len() >= MAX_PEERS_SHARED {
                             break;
                         }
                         if round < peers_in_subnet.len() {
@@ -5859,6 +5833,7 @@ async fn process_message(
             // Parse and filter addresses
             let mut received_peers: Vec<SocketAddr> = addresses
                 .iter()
+                .take(MAX_PEERS_SHARED)
                 .filter_map(|s| s.parse::<SocketAddr>().ok())
                 .filter(|&a| a != listen_addr) // Filter listen_addr
                 .filter(|a| a.to_string() != self_advertise) // Filter self-advertise address
@@ -5928,18 +5903,8 @@ async fn process_message(
                         warn!("Strong Sybil signal: peers {} and {} have {:.0}% peer list overlap (cross-subnet)",
                               from_addr, other_addr, similarity * 100.0);
 
-                        // Reduce reputation of both peers
-                        let mut scores = peer_scores.write().await;
-                        if let Some(score) = scores.get_mut(&from_addr) {
-                            score.failure_count = score
-                                .failure_count
-                                .saturating_add(JACCARD_REPUTATION_PENALTY as u32);
-                        }
-                        if let Some(score) = scores.get_mut(other_addr) {
-                            score.failure_count = score
-                                .failure_count
-                                .saturating_add(JACCARD_REPUTATION_PENALTY as u32);
-                        }
+                        // Logged only. In a small network honest peers know the same
+                        // addresses, and a peer can copy another's list to frame it.
                     } else if similarity > JACCARD_WARNING_THRESHOLD {
                         warn!("Sybil warning: peers {} and {} have {:.0}% peer list overlap (cross-subnet)",
                               from_addr, other_addr, similarity * 100.0);
@@ -6346,6 +6311,170 @@ mod tests {
 
         drop_peer(&ctx, peer, accepted.stable_id()).await;
         assert_eq!(ctx.subnet_peer_counts.read().await.get(&subnet), Some(&1));
+    }
+
+    /// Inbound connections cannot push out a peer this node dialled, whatever its score.
+    #[tokio::test]
+    async fn test_a_dialled_peer_is_not_evicted() {
+        let (_dialed, accepted, _endpoints) = connected_pair().await;
+        let dialled: SocketAddr = "10.0.0.7:30481".parse().unwrap();
+        let inbound: SocketAddr = "10.0.0.8:30481".parse().unwrap();
+        let ctx = node_with_peer(dialled, &accepted).await;
+        ctx.peers.write().await.insert(inbound);
+        ctx.connection_types.write().await.extend([
+            (dialled, ConnectionType::Outbound),
+            (inbound, ConnectionType::Inbound),
+        ]);
+        let bad = PeerScore {
+            failure_count: 100,
+            ..Default::default()
+        };
+        ctx.peer_scores.write().await.insert(dialled, bad);
+        for evicted in [Some(inbound), None] {
+            let got = evict_lowest_peer(
+                &ctx.peers,
+                &ctx.gossip_streams,
+                &ctx.peer_scores,
+                &ctx.peer_count_atomic,
+                &ctx.connection_types,
+                &ctx.subnet_peer_counts,
+                &ctx.quic_connections,
+            )
+            .await;
+            assert_eq!(got, evicted);
+        }
+    }
+
+    /// A node reading `peer`'s gossip stream, and the peer's ends of that stream.
+    async fn node_reading_a_peer(
+        peer: SocketAddr,
+    ) -> (
+        Arc<NetworkContext>,
+        quinn::SendStream,
+        quinn::RecvStream,
+        [quinn::Endpoint; 2],
+    ) {
+        let (dialed, accepted, endpoints) = connected_pair().await;
+        let ctx = node_with_peer(peer, &accepted).await;
+        *ctx.is_running.write().await = true;
+        let (mut send, recv) = dialed.open_bi().await.unwrap();
+        send.write_all(&[STREAM_TYPE_GOSSIP]).await.unwrap();
+        let (node_send, mut node_recv) = accepted.accept_bi().await.unwrap();
+        assert_eq!(node_recv.read_u8().await.unwrap(), STREAM_TYPE_GOSSIP);
+        tokio::spawn(handle_peer(
+            Arc::new(Mutex::new(node_send)),
+            node_recv,
+            peer,
+            ctx.clone(),
+            accepted.stable_id(),
+        ));
+        (ctx, send, recv, endpoints)
+    }
+
+    /// A message whose length arrives in two parts, with a pause between them longer
+    /// than the reader's idle check, is still read from its start.
+    #[tokio::test]
+    async fn test_a_pause_inside_a_length_does_not_lose_the_frame() {
+        let peer: SocketAddr = "10.0.0.7:30481".parse().unwrap();
+        let (_ctx, mut send, mut recv, _endpoints) = node_reading_a_peer(peer).await;
+        let ping = bincode::serialize(&timestamped(NetworkMessage::Ping { nonce: 7 })).unwrap();
+        let length = (ping.len() as u32 + 1).to_be_bytes();
+
+        send.write_all(&length[..2]).await.unwrap();
+        tokio::time::sleep(IDLE_CHECK_INTERVAL * 3 / 2).await;
+        send.write_all(&length[2..]).await.unwrap();
+        send.write_all(&[MSG_FRAME_PLAINTEXT]).await.unwrap();
+        send.write_all(&ping).await.unwrap();
+
+        let reply_length =
+            tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_u32()).await;
+        assert!(reply_length.expect("the ping is answered").is_ok());
+    }
+
+    /// A frame longer than any message drops the peer at once.
+    #[tokio::test]
+    async fn test_an_oversized_message_drops_the_peer() {
+        let peer: SocketAddr = "10.0.0.7:30481".parse().unwrap();
+        let (ctx, mut send, _recv, _endpoints) = node_reading_a_peer(peer).await;
+        send.write_all(&(MAX_MESSAGE_SIZE as u32 + 1).to_be_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while ctx.peers.read().await.contains(&peer) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the peer is dropped");
+    }
+
+    /// No more addresses are read from a peer list than a node sends in one. Two peers
+    /// with the same list keep their scores: either may have copied the other's.
+    #[tokio::test]
+    async fn test_a_long_or_copied_peer_list() {
+        let peer: SocketAddr = "10.0.0.7:30481".parse().unwrap();
+        let (ctx, mut send, _recv, _endpoints) = node_reading_a_peer(peer).await;
+        let addresses: Vec<String> = (0..200).map(|i| format!("8.8.{}.1:30481", i)).collect();
+        let listed: HashSet<SocketAddr> = addresses[..MAX_PEERS_SHARED]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let honest: SocketAddr = "10.9.0.7:30481".parse().unwrap();
+        for addr in [peer, honest] {
+            let mut scores = ctx.peer_scores.write().await;
+            scores.insert(addr, PeerScore::default());
+        }
+        ctx.peer_exchange_lists
+            .write()
+            .await
+            .insert(honest, listed.clone());
+
+        let list = timestamped(NetworkMessage::Peers { addresses });
+        write_framed(&mut send, &bincode::serialize(&list).unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !ctx.peer_exchange_lists.read().await.contains_key(&peer) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the list is read");
+        assert_eq!(ctx.peer_exchange_lists.read().await[&peer], listed);
+        for addr in [peer, honest] {
+            assert_eq!(
+                ctx.peer_scores
+                    .read()
+                    .await
+                    .get(&addr)
+                    .unwrap()
+                    .failure_count,
+                0
+            );
+        }
+    }
+
+    /// Starting does not wait for saved peers to be dialled, and loads a bounded number.
+    #[tokio::test]
+    async fn test_start_does_not_wait_for_saved_peers() {
+        crate::quic_transport::init_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+        let chain = Arc::new(RwLock::new(Blockchain::with_storage(db).unwrap()));
+        let id = crate::types::Hash([7; 32]);
+        for port in 1..=MAX_SAVED_PEERS as u16 + 10 {
+            persist_peer(&chain, &SocketAddr::from(([203, 0, 113, 9], port)), &id).await;
+        }
+        let mut network = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap());
+        // A dialler that never finishes its first dial.
+        let (tx, _rx) = mpsc::channel(1);
+        network.set_peer_connect_tx(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(10), network.start())
+            .await
+            .expect("start returns")
+            .unwrap();
+        assert_eq!(network.get_peers().await.len(), MAX_SAVED_PEERS);
+        network.stop().await;
     }
 
     /// A banned peer's sync request is refused and its connection closed.

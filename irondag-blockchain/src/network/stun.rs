@@ -45,6 +45,10 @@ pub async fn discover_public_addr(listen_port: u16) -> Option<String> {
     if msg_type != STUN_BINDING_RESPONSE {
         return None;
     }
+    // The reply repeats the request's magic and transaction ID.
+    if buf[4..20] != req[4..20] {
+        return None;
+    }
     let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
     if 20 + len > n {
         return None;
