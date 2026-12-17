@@ -4935,6 +4935,73 @@ mod tests {
         ));
     }
 
+    /// TX-13: from Fork 5 on, a block whose transaction fills a classical signature
+    /// field beside its post-quantum signature is invalid. Below it the block is
+    /// valid; the mempool refuses the transaction at any height.
+    #[test]
+    fn test_unused_signature_fields_are_refused_from_fork5() {
+        use crate::consensus::forks::ForkSchedule;
+        let forks = ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2)).unwrap();
+        let mut chain = Blockchain::new();
+        chain.set_forks(forks);
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let mut parent = genesis.hash;
+        futures::executor::block_on(chain.add_block_unchecked(genesis)).unwrap();
+
+        let account = crate::pqc::PqAccount::new_dilithium3();
+        chain
+            .set_balance(account.address(), 10 * (MIN_FEE + 1))
+            .unwrap();
+        let fills: [fn(&mut Transaction); 3] = [
+            |tx| tx.signature = vec![0],
+            |tx| tx.public_key = vec![0],
+            |tx| {
+                tx.ecdsa_signature = Some(crate::blockchain::EcdsaSignature {
+                    r: [0u8; 32],
+                    s: [0u8; 32],
+                    v: 0,
+                })
+            },
+        ];
+        const REFUSAL: &str = "classical signature fields must be empty";
+
+        for (number, under_fork5) in [(1, false), (2, true), (3, true)] {
+            let clean = sqisign_transfer(&account, [2u8; 20], 1, 21_000, number - 1);
+            let block = |chain: &Blockchain, tx: Transaction| {
+                let mut header =
+                    BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, 1_000_000_000);
+                header.hash_version = forks.rules_version(number);
+                seal(chain, Block::new(header, vec![tx]))
+            };
+            let mut padded = fills.iter().map(|fill| {
+                let mut tx = clean.clone();
+                fill(&mut tx);
+                tx
+            });
+            let next = if under_fork5 {
+                for tx in padded {
+                    let pool = chain.precheck_transaction(&tx).unwrap_err();
+                    assert!(pool.to_string().contains(REFUSAL), "{pool}");
+                    let block = block(&chain, tx);
+                    let error =
+                        futures::executor::block_on(chain.add_block_for_sync(block)).unwrap_err();
+                    assert!(error.to_string().contains(REFUSAL), "{error}");
+                }
+                clean
+            } else {
+                padded.next().unwrap()
+            };
+            let block = block(&chain, next);
+            parent = block.hash;
+            assert!(futures::executor::block_on(chain.add_block_for_sync(block)).unwrap());
+        }
+        assert_eq!(chain.latest_block_number(), 3);
+        assert_eq!(chain.get_balance([2u8; 20]), 3);
+    }
+
     /// Each witness field moves the witness hash, and moving bytes between two
     /// variable fields does too.
     #[test]
