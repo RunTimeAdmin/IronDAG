@@ -79,13 +79,15 @@ impl Proc {
             .map_err(|e| format!("{}: {}", self.name, e))?;
         let errors = log.try_clone().map_err(|e| e.to_string())?;
         let port = self.p2p();
-        let child = Command::new(program)
+        // The node takes only a relative --data-dir.
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let mut child = Command::new(program)
+            .current_dir(&self.dir)
             .args(["--port", &port.to_string()])
             .args(["--rpc-port", &(port + 1000).to_string()])
             .args(["--http-api-port", &(port + 2000).to_string()])
             .args(["--chain-id", &CHAIN_ID.to_string()])
-            .arg("--data-dir")
-            .arg(&self.dir)
+            .args(["--data-dir", "data"])
             .args(["--single-stream", "--stream-b-workers", "1"])
             .args(["--rpc-no-auth", "--rpc-rate-limit", "100000"])
             .args(["--rpc-burst-size", "1000"])
@@ -95,6 +97,13 @@ impl Proc {
             .stderr(errors)
             .spawn()
             .map_err(|e| format!("{}: {}: {}", self.name, program, e))?;
+        std::thread::sleep(Duration::from_secs(3));
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "{} stopped at once, see its log: {status}",
+                self.name
+            ));
+        }
         self.child = Some(child);
         Ok(())
     }
