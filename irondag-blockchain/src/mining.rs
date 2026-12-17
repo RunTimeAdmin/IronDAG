@@ -607,20 +607,30 @@ fn split_for_template(
     })
 }
 
+/// Transactions a stream has drawn for a block, with the time each was submitted.
+type InFlight = HashMap<Hash, Instant>;
+
 /// Give the transactions of a block that was not added back to where the stream
 /// loops draw from: the pool of the stream that drew them. No stream loop reads the legacy tx_pool, so transactions
 /// put there are never mined.
+///
+/// Each keeps its submission time, so one that no block takes still expires. Its
+/// in-flight mark goes first: the other stream drops a pooled transaction that has one.
 async fn return_to_pool<'a>(
     txs: impl Iterator<Item = &'a Transaction>,
     stream_type: StreamType,
     stream_pools: &StreamPools,
     pool_tx_hashes: &RwLock<HashSet<Hash>>,
+    in_flight_txs: &RwLock<InFlight>,
 ) {
     for tx in txs {
+        let submitted_at = in_flight_txs.write().await.remove(&tx.hash);
         pool_tx_hashes.write().await.insert(tx.hash);
-        stream_pools
-            .push(stream_type, PooledTransaction::new(tx.clone()))
-            .await;
+        let pooled = PooledTransaction {
+            tx: tx.clone(),
+            submitted_at: submitted_at.unwrap_or_else(Instant::now),
+        };
+        stream_pools.push(stream_type, pooled).await;
     }
 }
 
@@ -836,7 +846,7 @@ pub struct MiningManager {
     syncing: Arc<SyncPause>,
     /// SEC-015: Transactions currently being assembled into blocks across all streams.
     /// Prevents the same transaction from being included in multiple stream blocks.
-    in_flight_txs: Arc<RwLock<HashSet<Hash>>>, // tx hashes currently in block assembly
+    in_flight_txs: Arc<RwLock<InFlight>>, // Transactions currently in block assembly
     /// QUA-003: Set of transaction hashes currently in any pool. Prevents duplicate insertion.
     pool_tx_hashes: Arc<RwLock<HashSet<Hash>>>,
     /// QUA-009: Future-nonce transactions waiting to become executable.
@@ -867,8 +877,6 @@ impl MiningManager {
 
         // Start block processor task
         let blockchain_processor = blockchain.clone();
-        let fairness_analyzer_processor =
-            Arc::new(tokio::sync::RwLock::new(fairness::FairnessAnalyzer::new()));
         let metrics = Arc::new(std::sync::OnceLock::new());
         let metrics_processor = metrics.clone();
         let tx_pool = Arc::new(RwLock::new(Vec::<PooledTransaction>::new()));
@@ -885,7 +893,7 @@ impl MiningManager {
         let tx_distribution_counter = Arc::new(AtomicU64::new(0));
 
         // SEC-015: Initialize in-flight transaction set for inter-stream deduplication
-        let in_flight_txs = Arc::new(RwLock::new(HashSet::<Hash>::new()));
+        let in_flight_txs = Arc::new(RwLock::new(InFlight::new()));
 
         // QUA-003: Initialize pool membership set for pool-level deduplication
         let pool_tx_hashes = Arc::new(RwLock::new(HashSet::<Hash>::new()));
@@ -920,7 +928,6 @@ impl MiningManager {
             process_blocks(
                 block_receiver,
                 blockchain_processor,
-                fairness_analyzer_processor,
                 metrics_processor,
                 network_processor,
                 parent_coordinator_processor,
@@ -1203,17 +1210,26 @@ impl MiningManager {
             b: (self.stream_b_pool.clone(), self.stream_b_pool_size.clone()),
             c: (self.stream_c_pool.clone(), self.stream_c_pool_size.clone()),
         };
-        return_to_pool(txs.iter(), stream_type, &pools, &self.pool_tx_hashes).await;
-        let mut in_flight = self.in_flight_txs.write().await;
-        for tx in txs {
-            in_flight.remove(&tx.hash);
-        }
+        return_to_pool(
+            txs.iter(),
+            stream_type,
+            &pools,
+            &self.pool_tx_hashes,
+            &self.in_flight_txs,
+        )
+        .await;
     }
 
     /// ARC-008: Evict expired transactions from all pools based on TTL
     /// Called periodically at the start of block assembly
     async fn evict_expired_transactions(&self) {
         let now = Instant::now();
+
+        // A mark goes when its block is done with. Any left behind ends here, well after
+        // the block: one block alone may hold 10,000 marks, so a count says nothing.
+        self.in_flight_txs.write().await.retain(|_, submitted_at| {
+            now.duration_since(*submitted_at).as_secs() < 2 * TX_TTL_SECS
+        });
 
         // Evict from Stream A pool
         {
@@ -1379,9 +1395,10 @@ impl MiningManager {
     /// QUA-009: Add transaction directly to pool (internal helper)
     /// This bypasses nonce checking and is used for promoting future txs
     /// ARC-008: Implements fee-based eviction (lowest-fee-first when the pool is at a limit)
-    /// Returns false, with the pools unchanged, if the pool is full and holds nothing
-    /// cheaper. A transaction that goes in has its hash in `pool_tx_hashes`.
-    async fn add_to_pool_inner(&self, pooled_tx: PooledTransaction) -> bool {
+    /// Returns why, with the pools unchanged, if the pool is full and holds nothing
+    /// cheaper, or holds one with the same sender and nonce that this one does not
+    /// outbid. A transaction that goes in has its hash in `pool_tx_hashes`.
+    async fn add_to_pool_inner(&self, pooled_tx: PooledTransaction) -> Result<(), &'static str> {
         // Route to a stream that is mining: Stream A in single-stream mode, else the
         // mining streams take turns, or the one with room if the other is full.
         // Stream C is never mined (peers reject its blocks), so nothing goes to its
@@ -1414,35 +1431,57 @@ impl MiningManager {
             }
             _ => true,
         };
+        // Both pools, A first, so that two transactions with one nonce cannot pass the
+        // check below side by side.
+        let mut pool_a = self.stream_a_pool.write().await;
+        let mut pool_b = self.stream_b_pool.write().await;
+
+        // Only one transaction per sender and nonce can apply, so a second one has to
+        // replace the first. The higher fee keeps repeats from costing nothing.
+        // shortcut: reads both pools for each add; index them by sender and nonce if
+        // admission gets slow.
+        let (hash, sender, nonce) = (pooled_tx.tx.hash, pooled_tx.tx.from, pooled_tx.tx.nonce);
+        let same_nonce = |p: &PooledTransaction| p.tx.from == sender && p.tx.nonce == nonce;
+        let mut waiting = pool_a.iter().chain(pool_b.iter()).filter(|p| same_nonce(p));
+        if waiting.any(|p| pooled_tx.tx.fee <= p.tx.fee.saturating_add(p.tx.fee / 10)) {
+            return Err(
+                "a transaction with this nonce is waiting; replacing it takes a fee more than 10% higher",
+            );
+        }
+
         let (pool, pool_size, limits) = if to_stream_a {
-            (
-                &self.stream_a_pool,
-                &self.stream_a_pool_size,
-                STREAM_A_POOL_LIMITS,
-            )
+            (&mut *pool_a, &self.stream_a_pool_size, STREAM_A_POOL_LIMITS)
         } else {
-            (
-                &self.stream_b_pool,
-                &self.stream_b_pool_size,
-                STREAM_B_POOL_LIMITS,
-            )
+            (&mut *pool_b, &self.stream_b_pool_size, STREAM_B_POOL_LIMITS)
         };
 
         // ARC-008: At a limit of the pool, a new transaction needs cheaper ones to
         // replace. Checked under the pool's lock, so adds at once cannot pass it.
-        let (hash, nonce) = (pooled_tx.tx.hash, pooled_tx.tx.nonce);
-        let mut pool = pool.write().await;
         let Some(evicted) = pool.make_room(&pooled_tx.tx, limits) else {
-            return false;
+            return Err("pool full and the fee is not above the lowest in it");
         };
         pool_size.fetch_sub(evicted.len(), Ordering::Release);
         {
             let mut hashes = self.pool_tx_hashes.write().await;
+            for (pool, size) in [
+                (&mut *pool_a, &self.stream_a_pool_size),
+                (&mut *pool_b, &self.stream_b_pool_size),
+            ] {
+                pool.retain(|p| {
+                    let replaced = same_nonce(p);
+                    if replaced {
+                        hashes.remove(&p.tx.hash);
+                        size.fetch_sub(1, Ordering::Release);
+                    }
+                    !replaced
+                });
+            }
             for tx in &evicted {
                 hashes.remove(&tx.hash); // it may be sent again
             }
             hashes.insert(hash);
         }
+        let mut pool = if to_stream_a { pool_a } else { pool_b };
         pool.push(pooled_tx);
         pool_size.fetch_add(1, Ordering::Release);
 
@@ -1451,7 +1490,7 @@ impl MiningManager {
             hex::encode(&hash.0[..8]),
             nonce
         );
-        true
+        Ok(())
     }
 
     /// QUA-009: Promote future-nonce transactions that are now executable
@@ -1465,9 +1504,9 @@ impl MiningManager {
         let mut promoted = 0;
 
         while let Some(pooled_tx) = futures.queue(&sender).and_then(|q| q.get(&next_nonce)) {
-            // With the pool full it waits in the queue; the next template tries
-            // again (`promote_ready_future_txs`).
-            if !self.add_to_pool_inner(pooled_tx.clone()).await {
+            // Refused, as with the pool full, it waits in the queue; the next template
+            // tries again (`promote_ready_future_txs`).
+            if self.add_to_pool_inner(pooled_tx.clone()).await.is_err() {
                 break;
             }
             futures.remove(&sender, next_nonce);
@@ -1574,10 +1613,10 @@ impl MiningManager {
 
         if tx.nonce == expected_nonce {
             // Ready to execute - add to pool and promote any unblocked future txs
-            if !self.add_to_pool_inner(PooledTransaction::new(tx)).await {
+            if let Err(reason) = self.add_to_pool_inner(PooledTransaction::new(tx)).await {
                 self.pool_tx_hashes.write().await.remove(&tx_hash);
                 return Err(crate::error::BlockchainError::PoolRejected(
-                    "pool full and the fee is not above the lowest in it".to_string(),
+                    reason.to_string(),
                 ));
             }
             // Check if any future txs are now unblocked
@@ -2083,12 +2122,7 @@ impl MiningManager {
                         // SEC-015: Check if transaction is already being assembled by another stream
                         {
                             let mut in_flight = self.in_flight_txs.write().await;
-                            // Periodic cleanup: if set grows too large, clear it to prevent memory leak
-                            if in_flight.len() > 10_000 {
-                                warn!("In-flight transaction set exceeded 10000, clearing to prevent memory leak");
-                                in_flight.clear();
-                            }
-                            if !in_flight.insert(tx_hash) {
+                            if in_flight.insert(tx_hash, pooled.submitted_at).is_some() {
                                 // Transaction already being assembled by another stream — skip it
                                 debug!("Stream A: Skipping transaction {} — already in-flight in another stream", hex::encode(&tx_hash.0[..8]));
                                 self.stream_a_pool_size.fetch_sub(1, Ordering::Release);
@@ -2197,6 +2231,7 @@ impl MiningManager {
                 .mergeable_parents(&parent_hashes);
             if parent_hashes.is_empty() {
                 // No parents available yet (GhostDAG not ready or chain empty)
+                self.requeue(&txs, StreamType::StreamA).await;
                 sleep(Duration::from_millis(200)).await;
                 continue;
             }
@@ -2235,21 +2270,7 @@ impl MiningManager {
                     && expected_work.is_some()
                     && expected_state_root.is_some();
                 if !valid {
-                    // Task #25: Return transactions to Stream A's pool before retrying
-                    {
-                        let mut pool = self.stream_a_pool.write().await;
-                        for tx in &txs {
-                            pool.push(PooledTransaction::new(tx.clone()));
-                            self.stream_a_pool_size.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    // Task #25: Clear in-flight transactions on parent validation failure
-                    {
-                        let mut in_flight = self.in_flight_txs.write().await;
-                        for tx in &txs {
-                            in_flight.remove(&tx.hash);
-                        }
-                    }
+                    self.requeue(&txs, StreamType::StreamA).await;
                     sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -2377,43 +2398,13 @@ impl MiningManager {
                         "Stream A: no solution for block #{} in this round; rebuilding the template",
                         block_number
                     );
-                    // Task 50: Return transactions to Stream A's pool (ERR-005: wrap with timestamp)
-                    // QUA-004: Use write lock to return transactions
-                    {
-                        let mut pool = self.stream_a_pool.write().await;
-                        for tx in &txs {
-                            pool.push(PooledTransaction::new(tx.clone()));
-                            self.stream_a_pool_size.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    // SEC-015: Clear in-flight transactions on mining failure
-                    {
-                        let mut in_flight = self.in_flight_txs.write().await;
-                        for tx in &txs {
-                            in_flight.remove(&tx.hash);
-                        }
-                    }
+                    self.requeue(&txs, StreamType::StreamA).await;
                     // Minimal pause; the outer loop builds a fresh template
                     sleep(Duration::from_millis(10)).await;
                 }
                 Err(e) => {
                     error!("Stream A: Mining error: {:?}", e);
-                    // Task 50: Return transactions to Stream A's pool (ERR-005: wrap with timestamp)
-                    // QUA-004: Use write lock to return transactions
-                    {
-                        let mut pool = self.stream_a_pool.write().await;
-                        for tx in &txs {
-                            pool.push(PooledTransaction::new(tx.clone()));
-                            self.stream_a_pool_size.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    // SEC-015: Clear in-flight transactions on mining error
-                    {
-                        let mut in_flight = self.in_flight_txs.write().await;
-                        for tx in &txs {
-                            in_flight.remove(&tx.hash);
-                        }
-                    }
+                    self.requeue(&txs, StreamType::StreamA).await;
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -2503,12 +2494,7 @@ impl MiningManager {
                         // SEC-015: Check if transaction is already being assembled by another stream
                         {
                             let mut in_flight = self.in_flight_txs.write().await;
-                            // Periodic cleanup: if set grows too large, clear it to prevent memory leak
-                            if in_flight.len() > 10_000 {
-                                warn!("In-flight transaction set exceeded 10000, clearing to prevent memory leak");
-                                in_flight.clear();
-                            }
-                            if !in_flight.insert(tx_hash) {
+                            if in_flight.insert(tx_hash, pooled.submitted_at).is_some() {
                                 // Transaction already being assembled by another stream — skip it
                                 debug!("Stream B: Skipping transaction {} — already in-flight in another stream", hex::encode(&tx_hash.0[..8]));
                                 self.stream_b_pool_size.fetch_sub(1, Ordering::Release);
@@ -2615,6 +2601,7 @@ impl MiningManager {
                 .mergeable_parents(&parent_hashes);
             if parent_hashes.is_empty() {
                 // No parents available yet (GhostDAG not ready or chain empty)
+                self.requeue(&txs, StreamType::StreamB).await;
                 sleep(Duration::from_millis(200)).await;
                 continue;
             }
@@ -2653,21 +2640,7 @@ impl MiningManager {
                     && expected_work.is_some()
                     && expected_state_root.is_some();
                 if !valid {
-                    // Task #25: Return transactions to Stream B's pool before retrying
-                    {
-                        let mut pool = self.stream_b_pool.write().await;
-                        for tx in &txs {
-                            pool.push(PooledTransaction::new(tx.clone()));
-                            self.stream_b_pool_size.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    // Task #25: Clear in-flight transactions on parent validation failure
-                    {
-                        let mut in_flight = self.in_flight_txs.write().await;
-                        for tx in &txs {
-                            in_flight.remove(&tx.hash);
-                        }
-                    }
+                    self.requeue(&txs, StreamType::StreamB).await;
                     sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -2774,43 +2747,13 @@ impl MiningManager {
                         "Stream B: no solution in this batch for block #{} (difficulty {})",
                         block_number, difficulty
                     );
-                    // Task 50: Return transactions to Stream B's pool (ERR-005: wrap with timestamp)
-                    // QUA-004: Use write lock to return transactions
-                    {
-                        let mut pool = self.stream_b_pool.write().await;
-                        for tx in &txs {
-                            pool.push(PooledTransaction::new(tx.clone()));
-                            self.stream_b_pool_size.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    // SEC-015: Clear in-flight transactions on mining failure
-                    {
-                        let mut in_flight = self.in_flight_txs.write().await;
-                        for tx in &txs {
-                            in_flight.remove(&tx.hash);
-                        }
-                    }
+                    self.requeue(&txs, StreamType::StreamB).await;
                     // Minimal pause; the outer loop builds a fresh template + fresh timestamp
                     sleep(Duration::from_millis(10)).await;
                 }
                 Err(e) => {
                     error!("Stream B: Mining error: {:?}", e);
-                    // Task 50: Return transactions to Stream B's pool (ERR-005: wrap with timestamp)
-                    // QUA-004: Use write lock to return transactions
-                    {
-                        let mut pool = self.stream_b_pool.write().await;
-                        for tx in &txs {
-                            pool.push(PooledTransaction::new(tx.clone()));
-                            self.stream_b_pool_size.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    // SEC-015: Clear in-flight transactions on mining error
-                    {
-                        let mut in_flight = self.in_flight_txs.write().await;
-                        for tx in &txs {
-                            in_flight.remove(&tx.hash);
-                        }
-                    }
+                    self.requeue(&txs, StreamType::StreamB).await;
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -2822,14 +2765,13 @@ impl MiningManager {
 async fn process_blocks(
     mut receiver: mpsc::UnboundedReceiver<BlockSubmission>,
     blockchain: Arc<RwLock<Blockchain>>,
-    fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>,
     metrics: Arc<std::sync::OnceLock<crate::metrics::MetricsHandle>>,
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>,
     _parent_coordinator: Arc<ParentHashCoordinator>,
-    in_flight_txs: Arc<RwLock<HashSet<Hash>>>, // SEC-015: In-flight transactions to clear on commit
+    in_flight_txs: Arc<RwLock<InFlight>>, // SEC-015: In-flight transactions to clear on commit
     pool_tx_hashes: Arc<RwLock<HashSet<Hash>>>, // QUA-003: Pool membership set to clear on commit
-    future_txs: Arc<RwLock<FutureTxs>>,        // QUA-009: Future-nonce queue
-    stream_pools: StreamPools,                 // Where returned and promoted transactions go
+    future_txs: Arc<RwLock<FutureTxs>>,   // QUA-009: Future-nonce queue
+    stream_pools: StreamPools,            // Where returned and promoted transactions go
 ) {
     // Transactions of a block that is not added, and future-nonce transactions that
     // become executable, go back to the stream pools (return_to_pool), never to the legacy tx_pool, which no stream loop reads.
@@ -2860,12 +2802,9 @@ async fn process_blocks(
                 stream_type,
                 &stream_pools,
                 &pool_tx_hashes,
+                &in_flight_txs,
             )
             .await;
-            let mut in_flight = in_flight_txs.write().await;
-            for tx in &block.transactions {
-                in_flight.remove(&tx.hash);
-            }
             continue;
         }
 
@@ -2913,86 +2852,51 @@ async fn process_blocks(
                     stream_type,
                     &stream_pools,
                     &pool_tx_hashes,
+                    &in_flight_txs,
                 )
                 .await;
-                {
-                    let mut in_flight = in_flight_txs.write().await;
-                    for tx in &block.transactions {
-                        in_flight.remove(&tx.hash);
-                    }
-                }
                 continue;
             }
         };
 
         // Add block to blockchain - CRITICAL: minimize lock hold time
-        let block_added = {
+        let add_result = {
             let mut blockchain = blockchain.write().await;
-            let add_result = blockchain.add_block_pre_verified(checked).await;
-
-            if add_result.is_ok() {
-                true
-            } else {
-                if let Err(e) = add_result {
-                    error!(
-                        "MiningManager: Block validation failed for Stream {:?} block #{}: {}",
-                        stream_type, block_number, e
-                    );
-                    // D3a: the block left no state behind, so its other transactions
-                    // are still valid. The one that made it invalid (on its own, not
-                    // against the state: those are skipped since D3b-1) would do the
-                    // same to every later block, so it is dropped, not retried.
-                    let failed_tx = match &e {
-                        crate::error::BlockchainError::TransactionFailed { tx_hash, .. } => {
-                            Some(*tx_hash)
-                        }
-                        _ => None,
-                    };
-                    if let Some(tx_hash) = failed_tx {
-                        warn!(
-                            "MiningManager: Dropping transaction {} from the pool: it made block #{} invalid",
-                            tx_hash, block_number
-                        );
-                    }
-                    // The rest go back to where the stream loops draw from.
-                    return_to_pool(
-                        block
-                            .transactions
-                            .iter()
-                            .filter(|tx| Some(tx.hash) != failed_tx),
-                        stream_type,
-                        &stream_pools,
-                        &pool_tx_hashes,
-                    )
-                    .await;
-                    // SEC-015: Clear in-flight transactions on block validation failure
-                    let mut in_flight = in_flight_txs.write().await;
-                    for tx in &block.transactions {
-                        in_flight.remove(&tx.hash);
-                    }
-                }
-                false
-            }
+            blockchain.add_block_pre_verified(checked).await
         };
-
-        if !block_added {
+        if let Err(e) = add_result {
+            error!(
+                "MiningManager: Block validation failed for Stream {:?} block #{}: {}",
+                stream_type, block_number, e
+            );
+            // D3a: the block left no state behind, so its other transactions
+            // are still valid. The one that made it invalid (on its own, not
+            // against the state: those are skipped since D3b-1) would do the
+            // same to every later block, so it is dropped, not retried.
+            let failed_tx = match &e {
+                crate::error::BlockchainError::TransactionFailed { tx_hash, .. } => Some(*tx_hash),
+                _ => None,
+            };
+            if let Some(tx_hash) = failed_tx {
+                warn!(
+                    "MiningManager: Dropping transaction {} from the pool: it made block #{} invalid",
+                    tx_hash, block_number
+                );
+                in_flight_txs.write().await.remove(&tx_hash);
+            }
+            // The rest go back to where the stream loops draw from.
+            return_to_pool(
+                block
+                    .transactions
+                    .iter()
+                    .filter(|tx| Some(tx.hash) != failed_tx),
+                stream_type,
+                &stream_pools,
+                &pool_tx_hashes,
+                &in_flight_txs,
+            )
+            .await;
             continue;
-        }
-
-        // SEC-015: Clear in-flight transactions after successful block commit
-        if !block.transactions.is_empty() {
-            let mut in_flight = in_flight_txs.write().await;
-            for tx in &block.transactions {
-                in_flight.remove(&tx.hash);
-            }
-        }
-
-        // QUA-003: Clear pool membership set after successful block commit
-        if !block.transactions.is_empty() {
-            let mut pool_hashes = pool_tx_hashes.write().await;
-            for tx in &block.transactions {
-                pool_hashes.remove(&tx.hash);
-            }
         }
 
         // D3b-3: this block's transactions go back to the pool if it is on a losing
@@ -3006,8 +2910,18 @@ async fn process_blocks(
                 stream_type,
                 &stream_pools,
                 &pool_tx_hashes,
+                &in_flight_txs,
             )
             .await;
+        }
+
+        // SEC-015 + QUA-003: an applied block's transactions are no longer in flight
+        // or in a pool.
+        if block_applied && !block.transactions.is_empty() {
+            for tx in &block.transactions {
+                in_flight_txs.write().await.remove(&tx.hash);
+                pool_tx_hashes.write().await.remove(&tx.hash);
+            }
         }
 
         // QUA-009: Promote future-nonce transactions that are now executable
@@ -3095,12 +3009,6 @@ async fn process_blocks(
                 }
             }
         }
-
-        // Analyze fairness (outside blockchain lock)
-        let _fairness_metrics = {
-            let analyzer = fairness_analyzer.read().await;
-            analyzer.analyze_block(&block)
-        };
 
         // Record metrics
         if let Some(metrics) = metrics.get() {
@@ -3414,7 +3322,7 @@ mod block_processor_tests {
                 .in_flight_txs
                 .write()
                 .await
-                .insert(pooled_tx.tx.hash);
+                .insert(pooled_tx.tx.hash, pooled_tx.submitted_at);
             txs.push(pooled_tx.tx);
         }
         txs
@@ -3531,7 +3439,7 @@ mod block_processor_tests {
             .in_flight_txs
             .write()
             .await
-            .extend(txs.iter().map(|tx| tx.hash));
+            .extend(txs.iter().map(|tx| (tx.hash, Instant::now())));
         let header = BlockHeader::new(vec![genesis], 1, StreamType::StreamA, 4, 1_000_000_000);
 
         let kept = manager
@@ -3544,8 +3452,8 @@ mod block_processor_tests {
         let cut: HashSet<Hash> = txs[kept.len()..].iter().map(|tx| tx.hash).collect();
         assert_eq!(stream_a_pool_hashes(&manager).await, cut);
         let in_flight = manager.in_flight_txs.read().await;
-        assert!(cut.iter().all(|h| !in_flight.contains(h)));
-        assert!(kept.iter().all(|tx| in_flight.contains(&tx.hash)));
+        assert!(cut.iter().all(|h| !in_flight.contains_key(h)));
+        assert!(kept.iter().all(|tx| in_flight.contains_key(&tx.hash)));
     }
 
     /// A block trimmed to the size limit still fits once the miner adds its ML-DSA-87
@@ -3760,7 +3668,11 @@ mod block_processor_tests {
             vec![next.hash]
         );
         assert!(stream_a_pool_hashes(&manager).await.is_empty());
-        assert!(!manager.in_flight_txs.read().await.contains(&applied.hash));
+        assert!(!manager
+            .in_flight_txs
+            .read()
+            .await
+            .contains_key(&applied.hash));
     }
 
     /// A transaction in a side block that the next block merges is left out of it:
@@ -3815,7 +3727,11 @@ mod block_processor_tests {
             stream_a_pool_hashes(&manager).await,
             HashSet::from([in_side.hash])
         );
-        assert!(!manager.in_flight_txs.read().await.contains(&in_side.hash));
+        assert!(!manager
+            .in_flight_txs
+            .read()
+            .await
+            .contains_key(&in_side.hash));
 
         let not_merging = manager
             .take_for_template(
@@ -3907,6 +3823,32 @@ mod block_processor_tests {
         assert!(manager.future_txs.read().await.queues.is_empty());
         assert!(manager.in_flight_txs.read().await.is_empty());
         assert!(!manager.pool_tx_hashes.read().await.contains(&doomed.hash));
+    }
+
+    /// A transaction that goes back to the pool keeps its submission time, so one that
+    /// no block takes (here: it cannot pay the base fee) still expires.
+    #[tokio::test]
+    async fn test_returned_transaction_keeps_its_submission_time() {
+        let account = PqAccount::new_dilithium3();
+        let (blockchain, genesis) = funded_chain(&[(&account, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let tx = signed(&account, 0);
+        manager.add_transaction(tx.clone()).await.unwrap();
+        let submitted_at = manager.stream_a_pool.read().await.txs[0].submitted_at;
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let drawn = take_stream_a_pool(&manager).await;
+        assert!(manager.in_flight_txs.read().await.contains_key(&tx.hash));
+        let taken = manager
+            .take_for_template(drawn, StreamType::StreamA, u128::MAX, &[genesis])
+            .await;
+
+        assert!(taken.is_empty());
+        let pool = manager.stream_a_pool.read().await;
+        assert_eq!(pool.txs.len(), 1);
+        assert_eq!(pool.txs[0].submitted_at, submitted_at);
+        assert!(manager.in_flight_txs.read().await.is_empty());
+        assert!(manager.pool_tx_hashes.read().await.contains(&tx.hash));
     }
 
     /// D3a: a transaction that makes a block invalid on its own (here: time-locked
@@ -4169,6 +4111,75 @@ mod block_processor_tests {
         assert!(manager.pool_tx_hashes.read().await.contains(&tx.hash));
     }
 
+    /// The pool holds one transaction per sender and nonce: only one can apply. A
+    /// second replaces it for a clearly higher fee, whichever stream's pool it is in.
+    #[tokio::test]
+    async fn test_pool_holds_one_transaction_per_nonce() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, _) = funded_chain(&[(&sender, 100 * FEE)]).await;
+        let manager = MiningManager::new(blockchain, Address([9u8; 20]));
+        // Both streams mine, so adds take turns between the two pools.
+        manager.mining_streams.store(0b11, Ordering::Release);
+        let with_fee = |fee: u128| {
+            Transaction::new(sender.address(), RECEIVER, 1_000, fee, 0)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign_pq(&sender)
+                .unwrap()
+        };
+        let pooled = || async {
+            let a = manager.stream_a_pool.read().await;
+            let b = manager.stream_b_pool.read().await;
+            assert_eq!(manager.stream_a_pool_size.load(Ordering::Acquire), a.len());
+            assert_eq!(manager.stream_b_pool_size.load(Ordering::Acquire), b.len());
+            a.iter()
+                .chain(b.iter())
+                .map(|p| p.tx.hash)
+                .collect::<Vec<_>>()
+        };
+
+        let first = with_fee(2 * FEE);
+        manager.add_transaction(first.clone()).await.unwrap();
+        for fee in [FEE, 2 * FEE + 1, 2 * FEE + FEE / 5] {
+            let second = with_fee(fee);
+            assert!(matches!(
+                manager.add_transaction(second.clone()).await,
+                Err(crate::error::BlockchainError::PoolRejected(_))
+            ));
+            assert!(!manager.pool_tx_hashes.read().await.contains(&second.hash));
+            assert_eq!(pooled().await, [first.hash]);
+        }
+
+        let better = with_fee(3 * FEE);
+        manager.add_transaction(better.clone()).await.unwrap();
+        assert_eq!(pooled().await, [better.hash]);
+        assert!(!manager.pool_tx_hashes.read().await.contains(&first.hash));
+    }
+
+    /// The marks of a full block are kept: 10,000 and more are not a leak. Only a mark
+    /// left long after its transaction expired goes.
+    #[tokio::test]
+    async fn test_in_flight_marks_outlast_a_full_block() {
+        let (blockchain, _) = funded_chain(&[]).await;
+        let manager = single_stream_manager(&blockchain);
+        let now = Instant::now();
+        let marks = STREAM_A_MAX_TXS + STREAM_B_MAX_TXS;
+        for i in 0..marks as u64 {
+            let mut hash = Hash([0; 32]);
+            hash.0[..8].copy_from_slice(&i.to_le_bytes());
+            manager.in_flight_txs.write().await.insert(hash, now);
+        }
+        manager.evict_expired_transactions().await;
+        assert_eq!(manager.in_flight_txs.read().await.len(), marks);
+
+        // A clock that started recently cannot name a time that long ago.
+        if let Some(old) = now.checked_sub(Duration::from_secs(2 * TX_TTL_SECS)) {
+            let stale = Hash([0xff; 32]);
+            manager.in_flight_txs.write().await.insert(stale, old);
+            manager.evict_expired_transactions().await;
+            assert_eq!(manager.in_flight_txs.read().await.len(), marks);
+        }
+    }
+
     /// A sender that cannot pay gets no place in the pool or the future-nonce queue,
     /// whatever fee it names. It used to, so free keys could push paying transactions
     /// out of a full pool.
@@ -4322,6 +4333,7 @@ mod block_processor_tests {
         let tx = signed(&sender, 0);
         let mut filler = tx.clone();
         filler.hash = Hash([7u8; 32]);
+        filler.from = Address([7u8; 20]);
         {
             let mut pool = manager.stream_a_pool.write().await;
             pool.push(PooledTransaction::new(filler.clone()));

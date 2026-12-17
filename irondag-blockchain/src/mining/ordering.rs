@@ -96,6 +96,7 @@ pub fn order_transactions(
     policy: OrderingPolicy,
     context: &mut OrderingContext,
 ) -> Vec<Transaction> {
+    context.update_time();
     match policy {
         OrderingPolicy::Fifo => {
             // Already in arrival order (FIFO)
@@ -169,18 +170,16 @@ pub fn order_transactions(
             // EIP-1559: Sort by: age (primary) + priority fee boost (secondary)
             // Older transactions get priority, but high priority fees can boost position
             txs.sort_by(|a, b| {
-                let age_a = context.get_age(&a.hash);
-                let age_b = context.get_age(&b.hash);
+                // Ages in steps of 5 seconds: within a step the fee decides. (A plain
+                // "within 5 seconds of each other" is not a consistent sort order.)
+                let age_a = context.get_age(&a.hash) / 5;
+                let age_b = context.get_age(&b.hash) / 5;
 
                 // Use max_priority_fee_per_gas if available, otherwise fall back to fee
                 let fee_a = a.max_priority_fee_per_gas.unwrap_or(a.fee);
                 let fee_b = b.max_priority_fee_per_gas.unwrap_or(b.fee);
 
-                match age_b.cmp(&age_a) {
-                    // If ages are similar (within 5 seconds), use priority fee as tiebreaker
-                    std::cmp::Ordering::Equal if age_a.abs_diff(age_b) <= 5 => fee_b.cmp(&fee_a),
-                    other => other,
-                }
+                age_b.cmp(&age_a).then(fee_b.cmp(&fee_a))
             });
             txs
         }
@@ -237,6 +236,25 @@ mod tests {
         assert_eq!(ordered[0].hash, t1.hash);
         assert_eq!(ordered[1].hash, t2.hash);
         assert_eq!(ordered[2].hash, t3.hash);
+    }
+
+    /// Ages are read at the current time, not at the context's creation: the older
+    /// transaction goes first, and within the same 5 seconds the higher fee does.
+    #[test]
+    fn test_time_weighted_ordering() {
+        let mut context = OrderingContext::new();
+        // As in a node that has been up for a while.
+        let now = context.current_time;
+        context.current_time = now - 1_000;
+        let (old, low, high) = (create_tx(50, 1), create_tx(100, 2), create_tx(200, 3));
+        context.record_arrival(old.hash, now - 600);
+        context.record_arrival(low.hash, now + 1_000);
+        context.record_arrival(high.hash, now + 1_000);
+
+        let txs = vec![low.clone(), high.clone(), old.clone()];
+        let ordered = order_transactions(txs, OrderingPolicy::TimeWeighted, &mut context);
+        let hashes: Vec<_> = ordered.iter().map(|tx| tx.hash).collect();
+        assert_eq!(hashes, [old.hash, high.hash, low.hash]);
     }
 
     #[test]
