@@ -4023,7 +4023,8 @@ mod tests {
                 assert!(dag.is_disqualified(&s3.hash));
                 assert!(!dag.is_disqualified(&s1.hash));
                 assert_eq!(dag.best_tip(), Some(a2.hash));
-                assert_eq!(dag.ranked_tips(4), vec![a2.hash]);
+                // s1 is good, so a miner can still merge it.
+                assert_eq!(dag.ranked_tips(4), vec![a2.hash, s1.hash]);
             });
             // State went back to a2 in the same call, not with the next block.
             assert!(!chain.needs_resync);
@@ -4034,6 +4035,33 @@ mod tests {
                 chain.expected_state_root(&[a2.hash]),
                 Some(digest_after(&chain, &a2))
             );
+        }
+
+        /// H-2: a block with a wrong state root on top of the best block does not hide
+        /// that block from the miner, also when there is a lighter side tip. The miner
+        /// can build on it, and merges the side tip.
+        #[test]
+        fn test_wrong_state_root_beside_a_side_tip_leaves_the_miner_a_parent() {
+            let genesis = genesis_block();
+            let mut chain = test_chain(None, &genesis);
+            let root = digest_after(&chain, &genesis);
+            let a1 = block_with_root(vec![genesis.hash], 1, root, COINBASE);
+            add_checked(&mut chain, a1.clone()).unwrap();
+            let a2 = block_with_root(vec![a1.hash], 2, digest_after(&chain, &a1), COINBASE);
+            add_checked(&mut chain, a2.clone()).unwrap();
+            let side = block_with_root(vec![genesis.hash], 1, root, RECEIVER);
+            add_checked(&mut chain, side.clone()).unwrap();
+            let wrong = block_with_root(vec![a2.hash], 3, Hash([7u8; 32]), RECEIVER);
+            add_checked(&mut chain, wrong.clone()).unwrap();
+
+            let parents = chain.mergeable_parents(&chain.ranked_tips(4));
+            assert_eq!(parents, vec![a2.hash, side.hash]);
+            let root = chain.expected_state_root(&parents);
+            assert_eq!(root, Some(digest_after(&chain, &a2)));
+            let next = block_with_root(parents, 3, root.unwrap(), COINBASE);
+            add_checked(&mut chain, next.clone()).unwrap();
+            assert_eq!(chain.applied.last(), Some(next.hash));
+            assert_eq!(chain.ranked_tips(4), vec![next.hash]);
         }
 
         /// H-2: a block with a wrong state root may arrive on the applied chain or on a

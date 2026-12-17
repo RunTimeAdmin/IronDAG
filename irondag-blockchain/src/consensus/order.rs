@@ -411,18 +411,26 @@ impl CanonicalDag {
 
     /// Up to `max` tips, best first by fork choice. Reads the tip set kept on insert,
     /// so it costs the number of tips, not the number of blocks.
-    /// Disqualified tips (H-2) are left out; if that leaves none, the best block
-    /// that is not disqualified stands in.
+    /// Disqualified blocks (H-2) that no good block has merged count as absent: the
+    /// good blocks under them are tips, so the best tip always comes first.
     pub fn ranked_tips(&self, max: usize) -> Vec<Hash> {
-        let mut tips: Vec<Hash> = self
-            .cluster
-            .tips()
-            .iter()
-            .copied()
-            .filter(|h| !self.disqualified.contains(h))
-            .collect();
-        if tips.is_empty() && max > 0 {
-            return self.best_tip().into_iter().collect();
+        let mut tips = Vec::new();
+        let mut open: Vec<Hash> = self.cluster.tips().iter().copied().collect();
+        let mut children_left: HashMap<Hash, usize> = HashMap::new();
+        while let Some(hash) = open.pop() {
+            if !self.disqualified.contains(&hash) {
+                tips.push(hash);
+                continue;
+            }
+            for parent in self.in_set_parents(&hash) {
+                let left = children_left
+                    .entry(*parent)
+                    .or_insert_with(|| self.cluster.child_count(parent));
+                *left -= 1;
+                if *left == 0 {
+                    open.push(*parent);
+                }
+            }
         }
         tips.sort_by_key(|h| Reverse(self.key(h)));
         tips.truncate(max);
@@ -1375,6 +1383,45 @@ mod tests {
             }
         }
         assert!(CanonicalDag::default().ranked_tips(4).is_empty());
+    }
+
+    #[test]
+    fn ranked_tips_leave_out_only_what_is_disqualified() {
+        // The blocks that are not disqualified and not in the past of another such
+        // block, best first by fork choice.
+        fn scan(dag: &CanonicalDag, blocks: &[Block]) -> Vec<Hash> {
+            let good: Vec<Hash> = blocks
+                .iter()
+                .map(|b| b.hash)
+                .filter(|h| !dag.is_disqualified(h))
+                .collect();
+            let past: HashSet<Hash> = good
+                .iter()
+                .flat_map(|g| dag.order(g).into_iter().filter(move |h| h != g))
+                .collect();
+            let mut tips: Vec<Hash> = good.into_iter().filter(|h| !past.contains(h)).collect();
+            tips.sort_by_key(|h| Reverse(dag.key(h)));
+            tips
+        }
+        let mut exposed = 0;
+        for seed in 0..40 {
+            let blocks = random_dag(seed, 60);
+            let mut dag = dag_of(&blocks);
+            let mut rng = StdRng::seed_from_u64(seed + 9_000);
+            for _ in 0..4 {
+                let bad = blocks[rng.gen_range(1..blocks.len())].hash;
+                dag.disqualify(&bad);
+                let tips = dag.ranked_tips(usize::MAX);
+                assert_eq!(tips, scan(&dag, &blocks), "seed {seed}");
+                assert_eq!(tips.first().copied(), dag.best_tip(), "seed {seed}");
+                assert_eq!(dag.ranked_tips(1), tips[..1], "seed {seed}");
+                exposed += tips
+                    .iter()
+                    .filter(|h| !dag.cluster.tips().contains(h))
+                    .count();
+            }
+        }
+        assert!(exposed > 0);
     }
 
     #[test]
