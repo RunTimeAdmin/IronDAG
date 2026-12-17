@@ -12,6 +12,7 @@ pub mod sync;
 mod tx_relay;
 
 use crate::blockchain::{Block, Blockchain, CheckedBlock, Transaction};
+use crate::consensus::forks::ForkSchedule;
 use crate::quic_transport::{STREAM_TYPE_GOSSIP, STREAM_TYPE_SYNC};
 use crate::types::Hash;
 use std::collections::HashSet;
@@ -63,6 +64,13 @@ pub const CAP_NETWORK_ERA_3: u32 = 1 << 8;
 /// Network era 4: chain ID 11569, Fork 4 EVM rules, EIP-6780 SELFDESTRUCT and the
 /// state digest in every header. Replaces era 3's bit, which is no longer sent.
 pub const CAP_NETWORK_ERA_4: u32 = 1 << 9;
+/// The node knows the height of Fork 5 and follows its rules from there
+/// (`consensus::forks`). Sent only by a node with the height set, and required of
+/// peers once the chain has reached it.
+pub const CAP_FORK5: u32 = 1 << 10;
+
+/// Every bit defined above. A peer that sends another runs newer software.
+const KNOWN_CAPABILITIES: u32 = (CAP_FORK5 << 1) - 1;
 
 /// Bitmask of capabilities this node advertises. Update when new features ship.
 pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
@@ -81,6 +89,51 @@ pub const REQUIRED_CAPABILITIES: u32 = CAP_BLAKE3_POW | CAP_ARGON2D_POW | CAP_NE
 /// Returns true if `peer_caps` satisfies `REQUIRED_CAPABILITIES`.
 pub fn meets_required_capabilities(peer_caps: u32) -> bool {
     peer_caps & REQUIRED_CAPABILITIES == REQUIRED_CAPABILITIES
+}
+
+/// The capabilities a node with this fork schedule advertises.
+fn local_capabilities(forks: &ForkSchedule) -> u32 {
+    if forks.fork5_height().is_some() {
+        LOCAL_CAPABILITIES | CAP_FORK5
+    } else {
+        LOCAL_CAPABILITIES
+    }
+}
+
+/// Check a peer's handshake and keep its capabilities. A peer of another era is
+/// refused, and so is one that does not know a fork this node's chain has reached:
+/// neither can follow the chain.
+async fn admit_handshake(
+    ctx: &NetworkContext,
+    addr: SocketAddr,
+    capabilities: u32,
+) -> Result<(), String> {
+    if !meets_required_capabilities(capabilities) {
+        return Err(format!(
+            "insufficient capabilities (advertised {:#010x}, required {:#010x})",
+            capabilities, REQUIRED_CAPABILITIES
+        ));
+    }
+    if ctx.forks.fork5_height().is_some() && capabilities & CAP_FORK5 == 0 {
+        let tip = ctx.blockchain.read().await.latest_block_number();
+        if ctx.forks.is_fork5(tip) {
+            return Err("it runs outdated software without the rules of Fork 5".to_string());
+        }
+    }
+    // Only a warning: any peer can claim any bit.
+    if capabilities & !KNOWN_CAPABILITIES != 0 {
+        warn!(
+            "Peer {} runs newer rules than this node knows. Check for a node update",
+            addr
+        );
+    }
+    ctx.peer_scores
+        .write()
+        .await
+        .entry(addr)
+        .or_default()
+        .capabilities = Some(capabilities);
+    Ok(())
 }
 
 /// Ratio of peer slots reserved for outbound connections (eclipse attack prevention)
@@ -373,6 +426,11 @@ pub struct PeerScore {
     // Gossiped transactions this peer may still send, refilled at TX_GOSSIP_PER_SEC
     pub tx_gossip_budget: f64,
     pub tx_gossip_budget_at: Instant,
+    /// CAP_* bits of the peer's handshake, once it arrived
+    pub capabilities: Option<u32>,
+    /// The peer sent a block made under other rules than its number requires, so
+    /// one of the two nodes is outdated. The connection is closed, without a ban.
+    pub wrong_rules: bool,
 }
 
 impl Default for PeerScore {
@@ -408,6 +466,8 @@ impl Default for PeerScore {
             last_clock_drift_check: None,
             tx_gossip_budget: TX_GOSSIP_MAX,
             tx_gossip_budget_at: Instant::now(),
+            capabilities: None,
+            wrong_rules: false,
         }
     }
 }
@@ -1000,6 +1060,16 @@ fn block_penalty(error: &crate::error::BlockValidationError) -> PenaltyReason {
     }
 }
 
+/// Whether a block was refused because its sender runs other consensus rules. An
+/// outdated node sends such blocks in good faith, so the sender is disconnected and
+/// not banned: a ban is by IP address and would outlast its update.
+fn is_wrong_rules(error: &crate::error::BlockValidationError) -> bool {
+    matches!(
+        error,
+        crate::error::BlockValidationError::WrongRulesVersion { .. }
+    )
+}
+
 /// Check if a peer is currently banned (for use before accepting connections)
 fn is_peer_banned(peer_scores: &PeerScores, addr: &SocketAddr) -> bool {
     peer_scores.is_banned(addr)
@@ -1326,6 +1396,8 @@ pub struct NetworkContext {
     pub sync_wanted: Arc<Mutex<HashSet<SocketAddr>>>,
     /// Sends transactions received from a peer on to the others
     tx_relay: Arc<tx_relay::TxRelay>,
+    /// Which rules apply to a block, by its number
+    pub forks: ForkSchedule,
 }
 
 /// Network manager for P2P communication.
@@ -1564,6 +1636,7 @@ impl NetworkManager {
             cached_fanout_peers: cached_fanout_peers.clone(),
             sync_wanted: sync_wanted.clone(),
             tx_relay: Arc::new(tx_relay::TxRelay::new(peer_gossip_streams.clone())),
+            forks: ForkSchedule::default(),
         });
 
         Self {
@@ -1619,6 +1692,31 @@ impl NetworkManager {
     pub fn set_max_peers(&mut self, max: u32) {
         Arc::make_mut(&mut self.ctx).max_peers = Some(max);
         self.max_peers = Some(max);
+    }
+
+    /// Sets the fork schedule, which must be the chain's. Call before `start`, like
+    /// `set_max_peers`.
+    pub fn set_forks(&mut self, forks: ForkSchedule) {
+        Arc::make_mut(&mut self.ctx).forks = forks;
+    }
+
+    /// The fork schedule.
+    pub fn forks(&self) -> ForkSchedule {
+        self.ctx.forks
+    }
+
+    /// How many connected peers do not know a fork this node has a height for, and
+    /// how many run newer rules than this node knows.
+    pub async fn peer_readiness(&self) -> (usize, usize) {
+        let expected = local_capabilities(&self.ctx.forks) & CAP_FORK5;
+        let scores = self.peer_scores.read().await;
+        let capabilities = || scores.values().filter_map(|s| s.capabilities);
+        (
+            capabilities().filter(|c| c & expected != expected).count(),
+            capabilities()
+                .filter(|c| c & !KNOWN_CAPABILITIES != 0)
+                .count(),
+        )
     }
 
     /// Sets the public IP for P2P handshake (skips UDP discovery).
@@ -1702,11 +1800,18 @@ impl NetworkManager {
     /// Penalise a sync peer that sent a block failing `Blockchain::check_block`,
     /// as gossip does (`check_peer_block`, N-7). A bad proof of work bans it at
     /// once; a banned peer's connection is closed. Returns whether it is banned.
+    /// A peer on other rules is disconnected only (`is_wrong_rules`).
     pub async fn penalize_sync_peer(
         &self,
         peer_addr: SocketAddr,
         error: &crate::error::BlockValidationError,
     ) -> bool {
+        if is_wrong_rules(error) {
+            if let Some(connection) = self.get_peer_connection(peer_addr).await {
+                connection.close(PEER_DROPPED_CLOSE.into(), b"other consensus rules");
+            }
+            return false;
+        }
         let banned = {
             let mut scores = self.peer_scores.write().await;
             penalize_peer(&mut scores, &peer_addr, block_penalty(error));
@@ -1869,6 +1974,7 @@ impl NetworkManager {
         let cached_fanout_peers = self.cached_fanout_peers.clone();
         let sync_wanted = self.sync_wanted.clone();
         let tx_relay = self.ctx.tx_relay.clone();
+        let forks = self.ctx.forks;
         // Shutdown signal for graceful shutdown
         let mut shutdown_rx = self.shutdown_rx.clone();
 
@@ -2054,6 +2160,7 @@ impl NetworkManager {
                                     cached_fanout_peers: cached_fanout_peers.clone(),
                                     sync_wanted: sync_wanted.clone(),
                                     tx_relay: tx_relay.clone(),
+                                    forks,
                                 });
 
                                 let connection_clone = connection.clone();
@@ -2706,7 +2813,7 @@ impl NetworkManager {
         };
         let handshake = NetworkMessage::Handshake {
             listen_addr: advertise_addr,
-            capabilities: LOCAL_CAPABILITIES,
+            capabilities: local_capabilities(&self.ctx.forks),
         };
 
         let authenticated = timestamped(handshake);
@@ -3701,14 +3808,9 @@ async fn handle_peer(
                     crate::metrics::PEER_TRAFFIC
                         .messages_received
                         .fetch_add(1, Ordering::Relaxed);
-                    // A peer of another era is of no use to this node
                     if let NetworkMessage::Handshake { capabilities, .. } = &authenticated.message {
-                        if !meets_required_capabilities(*capabilities) {
-                            warn!(
-                                "Peer {} lacks required capabilities (advertised {:#010x}, \
-                                 required {:#010x}); disconnecting it",
-                                addr, capabilities, REQUIRED_CAPABILITIES
-                            );
+                        if let Err(reason) = admit_handshake(&ctx, addr, *capabilities).await {
+                            warn!("Disconnecting peer {}: {}", addr, reason);
                             drop_peer(&ctx, addr, conn_id).await;
                             break;
                         }
@@ -3812,14 +3914,25 @@ async fn handle_peer(
                         &ctx.peer_exchange_lists,
                         &ctx.sync_wanted,
                         &ctx.tx_relay,
+                        &ctx.forks,
                     )
                     .await
                     {
                         warn!("Error processing message from {}: {}", addr, e);
                     } else {
+                        let mut wrong_rules = false;
                         if let Some(s) = ctx.peer_scores.write().await.get_mut(&addr) {
                             s.last_seen = Instant::now();
                             s.success_count = s.success_count.saturating_add(1);
+                            wrong_rules = s.wrong_rules;
+                        }
+                        if wrong_rules {
+                            warn!(
+                                "Disconnecting peer {}: it follows other consensus rules",
+                                addr
+                            );
+                            drop_peer(&ctx, addr, conn_id).await;
+                            break;
                         }
                     }
                 } else {
@@ -3907,9 +4020,7 @@ async fn handle_connection_streams(
                                     send_stream,
                                     recv_stream,
                                     peer_addr,
-                                    &ctx.gossip_streams,
-                                    &ctx.peer_advertised_addrs,
-                                    ctx.listen_addr,
+                                    &ctx,
                                 )
                                 .await
                                 {
@@ -4019,14 +4130,11 @@ async fn handle_connection_streams(
 }
 
 /// Process gossip handshake for an incoming stream
-#[allow(clippy::too_many_arguments)]
 async fn process_gossip_handshake(
     send_stream: quinn::SendStream,
     recv_stream: quinn::RecvStream,
     peer_addr: SocketAddr,
-    gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
-    peer_advertised_addrs: &Arc<RwLock<HashMap<SocketAddr, String>>>,
-    listen_addr: SocketAddr,
+    ctx: &NetworkContext,
 ) -> Result<(GossipStream, quinn::RecvStream), String> {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4098,18 +4206,14 @@ async fn process_gossip_handshake(
                         return Err("the first message is not a handshake".to_string());
                     };
                     // Reject peers that cannot validate IronDAG blocks
-                    if !meets_required_capabilities(peer_caps) {
-                        return Err(format!(
-                            "Peer {} rejected: insufficient capabilities \
-                             (advertised {:#010x}, required {:#010x})",
-                            peer_addr, peer_caps, REQUIRED_CAPABILITIES
-                        ));
-                    }
+                    admit_handshake(ctx, peer_addr, peer_caps)
+                        .await
+                        .map_err(|reason| format!("Peer {} rejected: {}", peer_addr, reason))?;
                     debug!(
                         "Peer {} advertises address: {}, capabilities: {:#010x}",
                         peer_addr, peer_listen_addr, peer_caps
                     );
-                    peer_advertised_addrs
+                    ctx.peer_advertised_addrs
                         .write()
                         .await
                         .insert(peer_addr, peer_listen_addr);
@@ -4123,8 +4227,8 @@ async fn process_gossip_handshake(
 
     // Send our handshake response
     let handshake = NetworkMessage::Handshake {
-        listen_addr: listen_addr.to_string(),
-        capabilities: LOCAL_CAPABILITIES,
+        listen_addr: ctx.listen_addr.to_string(),
+        capabilities: local_capabilities(&ctx.forks),
     };
 
     let auth_msg = timestamped(handshake);
@@ -4152,7 +4256,7 @@ async fn process_gossip_handshake(
     let gossip_stream: GossipStream = Arc::new(Mutex::new(send_stream));
 
     // Store the gossip stream
-    gossip_streams
+    ctx.gossip_streams
         .lock()
         .await
         .insert(peer_addr, gossip_stream.clone());
@@ -4777,6 +4881,7 @@ async fn process_message_with_arc(
     // Peers to sync from soon (D3b-5)
     sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
     tx_relay: &Arc<tx_relay::TxRelay>,
+    forks: &ForkSchedule,
 ) -> crate::error::BlockchainResult<()> {
     process_message(
         message,
@@ -4802,6 +4907,7 @@ async fn process_message_with_arc(
         peer_exchange_lists,
         sync_wanted,
         tx_relay,
+        forks,
     )
     .await
 }
@@ -4897,10 +5003,12 @@ async fn resolve_orphans(
 /// the peer's verification budget, then needs a free Stream B pool permit, so all
 /// peers together queue at most one hash per pool worker. Returns None if the
 /// block is refused: over budget or no permit free (dropped without penalty), or
-/// invalid (penalized; a bad proof of work bans). Either way its declared hash is forgotten, so the genuine block with that
+/// invalid (penalized; a bad proof of work bans, and a block made under other rules
+/// marks the peer `wrong_rules` instead). Either way its declared hash is forgotten, so the genuine block with that
 /// hash is still accepted later (L-4).
 async fn check_peer_block(
     block: &Block,
+    forks: &ForkSchedule,
     from_addr: SocketAddr,
     block_seen: &RwLock<HashMap<Hash, Instant>>,
     peer_scores: &RwLock<PeerScores>,
@@ -4934,9 +5042,10 @@ async fn check_peer_block(
         }
     }
     let candidate = block.clone();
+    let forks = *forks;
     let checked = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        Blockchain::check_block(candidate)
+        Blockchain::check_block(candidate, &forks)
     })
     .await
     .unwrap_or(Err(crate::error::BlockValidationError::UnsupportedStream));
@@ -4951,11 +5060,12 @@ async fn check_peer_block(
                 crate::metrics::BlockRefusal::from_validation(&e, block.header.stream_type),
             );
             block_seen.write().await.remove(&block.hash);
-            penalize_peer(
-                &mut *peer_scores.write().await,
-                &from_addr,
-                block_penalty(&e),
-            );
+            let mut scores = peer_scores.write().await;
+            if is_wrong_rules(&e) {
+                scores.entry(from_addr).or_default().wrong_rules = true;
+            } else {
+                penalize_peer(&mut scores, &from_addr, block_penalty(&e));
+            }
             None
         }
     }
@@ -4990,6 +5100,7 @@ async fn process_message(
     // Peers to sync from soon (D3b-5)
     sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
     tx_relay: &Arc<tx_relay::TxRelay>,
+    forks: &ForkSchedule,
 ) -> crate::error::BlockchainResult<()> {
     match message {
         NetworkMessage::Handshake {
@@ -5070,7 +5181,8 @@ async fn process_message(
             };
 
             // Checked off the chain lock (H-2): an invalid block never takes it.
-            let Some(checked) = check_peer_block(&block, from_addr, block_seen, peer_scores).await
+            let Some(checked) =
+                check_peer_block(&block, forks, from_addr, block_seen, peer_scores).await
             else {
                 return Ok(());
             };
@@ -5250,7 +5362,7 @@ async fn process_message(
                     rebuilt = true;
                     // Checked off the chain lock, as for a full block (H-2).
                     let Some(checked) =
-                        check_peer_block(&block, from_addr, block_seen, peer_scores).await
+                        check_peer_block(&block, forks, from_addr, block_seen, peer_scores).await
                     else {
                         return Ok(());
                     };
@@ -5519,7 +5631,7 @@ async fn process_message(
                     continue;
                 }
                 let Some(checked) =
-                    check_peer_block(&block, from_addr, block_seen, peer_scores).await
+                    check_peer_block(&block, forks, from_addr, block_seen, peer_scores).await
                 else {
                     blocks_failed += 1;
                     if is_peer_banned(&*peer_scores.read().await, &from_addr) {
@@ -6497,6 +6609,75 @@ mod tests {
         assert!(!ctx.peers.read().await.contains(&peer));
     }
 
+    /// The network state of a node with an empty chain.
+    fn test_context() -> Arc<NetworkContext> {
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap())
+            .ctx
+            .clone()
+    }
+
+    /// A peer without the Fork 5 bit is welcome until this node's chain reaches the
+    /// fork, then refused. Only a node with a height for the fork sends the bit.
+    #[tokio::test]
+    async fn test_peers_need_the_fork_bit_once_the_chain_reaches_it() {
+        assert_eq!(
+            local_capabilities(&ForkSchedule::default()),
+            LOCAL_CAPABILITIES
+        );
+        assert_eq!(LOCAL_CAPABILITIES & CAP_FORK5, 0);
+        let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
+        assert_eq!(local_capabilities(&forks), LOCAL_CAPABILITIES | CAP_FORK5);
+
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        let mut node = NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap());
+        node.set_forks(forks);
+        let peer = |n| SocketAddr::from(([10, 0, 0, n], 9000));
+        let newer = LOCAL_CAPABILITIES | CAP_FORK5 | 1 << 20;
+        for (n, caps) in [
+            (1, LOCAL_CAPABILITIES),
+            (2, local_capabilities(&forks)),
+            (3, newer),
+        ] {
+            admit_handshake(&node.ctx, peer(n), caps).await.unwrap();
+        }
+        // Peer 1 does not know the fork, peer 3 runs rules this node doesn't know.
+        assert_eq!(node.peer_readiness().await, (1, 1));
+        node.set_forks(ForkSchedule::default());
+        assert_eq!(node.peer_readiness().await, (0, 1));
+        node.set_forks(forks);
+
+        let header = crate::blockchain::BlockHeader::new(
+            vec![],
+            0,
+            crate::types::StreamType::StreamA,
+            4,
+            1_000_000_000,
+        );
+        let genesis = Block::new(header.clone(), vec![]);
+        let mut first = header;
+        first.parent_hashes = vec![genesis.hash];
+        first.block_number = 1;
+        // Each block counts its own difficulty and its parent's.
+        first.cumulative_work = 8;
+        for block in [genesis, Block::new(first, vec![])] {
+            chain
+                .write()
+                .await
+                .add_block_unchecked(block)
+                .await
+                .unwrap();
+        }
+        assert!(admit_handshake(&node.ctx, peer(1), LOCAL_CAPABILITIES)
+            .await
+            .is_err());
+        assert!(
+            admit_handshake(&node.ctx, peer(2), local_capabilities(&forks))
+                .await
+                .is_ok()
+        );
+    }
+
     /// The first message must be a handshake: after any other, the check that the peer
     /// is of this era never ran.
     #[tokio::test]
@@ -6509,16 +6690,10 @@ mod tests {
             .unwrap();
         let (send, recv) = accepted.accept_bi().await.unwrap();
 
-        let refused = process_gossip_handshake(
-            send,
-            recv,
-            accepted.remote_address(),
-            &Default::default(),
-            &Default::default(),
-            peer,
-        )
-        .await
-        .err();
+        let refused =
+            process_gossip_handshake(send, recv, accepted.remote_address(), &test_context())
+                .await
+                .err();
         assert_eq!(refused.unwrap(), "the first message is not a handshake");
     }
 
@@ -6533,16 +6708,10 @@ mod tests {
         gossip.lock().await.write_all(&frame).await.unwrap();
         let (send, recv) = accepted.accept_bi().await.unwrap();
 
-        let refused = process_gossip_handshake(
-            send,
-            recv,
-            accepted.remote_address(),
-            &Default::default(),
-            &Default::default(),
-            peer,
-        )
-        .await
-        .err();
+        let refused =
+            process_gossip_handshake(send, recv, accepted.remote_address(), &test_context())
+                .await
+                .err();
         assert_eq!(refused.unwrap(), "handshake of 4097 bytes is too large");
     }
 
@@ -6604,6 +6773,7 @@ mod tests {
             &ctx.peer_exchange_lists,
             &ctx.sync_wanted,
             &ctx.tx_relay,
+            &ctx.forks,
         )
         .await
         .unwrap();
@@ -8472,6 +8642,31 @@ mod peer_block_check_tests {
         block
     }
 
+    /// A peer on other rules sends invalid blocks in good faith: it is marked for
+    /// disconnection and never banned, however many it sends.
+    #[tokio::test]
+    async fn blocks_made_under_other_rules_do_not_ban_the_sender() {
+        let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
+        let block_seen = RwLock::new(HashMap::new());
+        let peer_scores = RwLock::new(PeerScores::default());
+        let from = SocketAddr::from(([10, 0, 0, 1], 9000));
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
+        for n in 1..=20 {
+            let block = mined_block(&miner, StreamType::StreamA, n);
+            block_seen.write().await.insert(block.hash, Instant::now());
+            assert!(
+                check_peer_block(&block, &forks, from, &block_seen, &peer_scores)
+                    .await
+                    .is_none()
+            );
+            assert!(!block_seen.read().await.contains_key(&block.hash));
+        }
+        let scores = peer_scores.read().await;
+        assert!(scores[&from].wrong_rules);
+        assert_eq!(scores[&from].invalid_blocks, 0);
+        assert!(!is_peer_banned(&scores, &from));
+    }
+
     /// H-1 roadmap check: 1,000 blocks that are oversized, carry no proof of work or
     /// declare a hash they do not have are all refused before the chain or the
     /// orphan pool sees them. Each one's hash is forgotten and the sender is banned.
@@ -8484,7 +8679,9 @@ mod peer_block_check_tests {
         for n in 0..1000u64 {
             let block = bad_block(n, StreamType::StreamA, n % 3);
             block_seen.write().await.insert(block.hash, Instant::now());
-            let checked = check_peer_block(&block, from, &block_seen, &peer_scores).await;
+            let checked =
+                check_peer_block(&block, &Default::default(), from, &block_seen, &peer_scores)
+                    .await;
             assert!(checked.is_none(), "block {n} passed");
             assert!(!block_seen.read().await.contains_key(&block.hash));
         }
@@ -8523,7 +8720,7 @@ mod peer_block_check_tests {
         mangled.transactions[0].fee += 1;
         assert_eq!(mangled.hash, mangled.calculate_hash());
         assert!(matches!(
-            Blockchain::check_block(mangled.clone()),
+            Blockchain::check_block(mangled.clone(), &Default::default()),
             Err(crate::error::BlockValidationError::InvalidTransactionHash { index: 0, .. })
         ));
 
@@ -8535,15 +8732,27 @@ mod peer_block_check_tests {
             .write()
             .await
             .insert(mangled.hash, Instant::now());
-        assert!(check_peer_block(&mangled, liar, &block_seen, &peer_scores)
-            .await
-            .is_none());
+        assert!(check_peer_block(
+            &mangled,
+            &Default::default(),
+            liar,
+            &block_seen,
+            &peer_scores
+        )
+        .await
+        .is_none());
         assert!(!block_seen.read().await.contains_key(&real.hash));
         assert_eq!(peer_scores.read().await[&liar].invalid_blocks, 1);
 
-        let checked = check_peer_block(&real, honest, &block_seen, &peer_scores)
-            .await
-            .expect("the real copy passes");
+        let checked = check_peer_block(
+            &real,
+            &Default::default(),
+            honest,
+            &block_seen,
+            &peer_scores,
+        )
+        .await
+        .expect("the real copy passes");
         let pool = sync::OrphanPool::new(1000);
         pool.add_orphan(checked, honest).await;
         assert!(pool.is_orphan(&real.hash).await);
@@ -8559,9 +8768,11 @@ mod peer_block_check_tests {
 
         for n in 0..100u64 {
             let block = bad_block(n, StreamType::StreamB, 1);
-            assert!(check_peer_block(&block, from, &block_seen, &peer_scores)
-                .await
-                .is_none());
+            assert!(
+                check_peer_block(&block, &Default::default(), from, &block_seen, &peer_scores)
+                    .await
+                    .is_none()
+            );
         }
         let mut scores = peer_scores.write().await;
         assert!(scores.by_ip[&from.ip()].budget_at(Instant::now()) < 1.0);
@@ -8622,7 +8833,14 @@ mod peer_block_check_tests {
             peers.spawn(async move {
                 for block in blocks {
                     block_seen.write().await.insert(block.hash, Instant::now());
-                    let checked = check_peer_block(&block, from, &block_seen, &peer_scores).await;
+                    let checked = check_peer_block(
+                        &block,
+                        &Default::default(),
+                        from,
+                        &block_seen,
+                        &peer_scores,
+                    )
+                    .await;
                     assert!(checked.is_none(), "a forged block passed");
                 }
             });
@@ -8660,7 +8878,8 @@ mod peer_block_check_tests {
         for _ in 0..60 {
             drop(pool.permit().await);
             let dropped = pool.stats().dropped;
-            let checked = check_peer_block(block, from, block_seen, peer_scores).await;
+            let checked =
+                check_peer_block(block, &Default::default(), from, block_seen, peer_scores).await;
             if checked.is_some() || pool.stats().dropped == dropped {
                 return checked;
             }
@@ -8960,7 +9179,8 @@ mod peer_block_check_tests {
         // Orphans arrive children first; x1 never arrives.
         for (block, from) in [(&x2, honest), (&b3, honest), (&b2, honest), (&bad, liar)] {
             block_seen.write().await.insert(block.hash, Instant::now());
-            let checked = Blockchain::check_block(block.clone()).expect("valid alone");
+            let checked =
+                Blockchain::check_block(block.clone(), &Default::default()).expect("valid alone");
             store_orphan(&pool, &block_seen, checked, from, 0).await;
         }
         assert_eq!(pool.orphan_count().await, 4);
@@ -8972,7 +9192,7 @@ mod peer_block_check_tests {
         );
         assert_eq!(pool.orphan_count().await, 4);
 
-        let checked = Blockchain::check_block(b1.clone()).unwrap();
+        let checked = Blockchain::check_block(b1.clone(), &Default::default()).unwrap();
         assert!(blockchain
             .write()
             .await

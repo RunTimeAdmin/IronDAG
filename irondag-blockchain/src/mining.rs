@@ -2301,6 +2301,12 @@ impl MiningManager {
             );
             header_template.cumulative_work = cumulative_work;
             header_template.state_root = state_root;
+            header_template.hash_version = self
+                .blockchain
+                .read()
+                .await
+                .forks()
+                .rules_version(block_number);
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             if let Some(ref keypair) = self.dilithium_keypair {
                 // Committed before the work, so no relayer can re-sign with another key.
@@ -2671,6 +2677,12 @@ impl MiningManager {
             );
             header_template.cumulative_work = cumulative_work;
             header_template.state_root = state_root;
+            header_template.hash_version = self
+                .blockchain
+                .read()
+                .await
+                .forks()
+                .rules_version(block_number);
             header_template.coinbase = self.miner_address; // D2: every node pays the reward here
             if let Some(ref keypair) = self.dilithium_keypair {
                 // Committed before the work, so no relayer can re-sign with another key.
@@ -2788,10 +2800,13 @@ async fn process_blocks(
         // A block's number is its highest parent's plus one (consensus rule). The loop
         // took it from the same parents, so a mismatch means a bug; peers would refuse
         // the block, so it is not added.
-        let expected_number = blockchain
-            .read()
-            .await
-            .expected_block_number(&block.header.parent_hashes);
+        let (expected_number, forks) = {
+            let chain = blockchain.read().await;
+            (
+                chain.expected_block_number(&block.header.parent_hashes),
+                chain.forks(),
+            )
+        };
         if block_number > 0 && expected_number != Some(block_number) {
             warn!(
                 "MiningManager: block number {} does not follow its parents (expected {:?})",
@@ -2835,7 +2850,7 @@ async fn process_blocks(
         };
         let checked = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Blockchain::check_block(verify_block).map_err(|e| e.to_string())
+            Blockchain::check_block(verify_block, &forks).map_err(|e| e.to_string())
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));

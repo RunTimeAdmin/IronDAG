@@ -165,8 +165,8 @@ pub enum BlockValidationError {
     #[error("Blocks for this stream are not accepted from peers")]
     UnsupportedStream,
 
-    #[error("Block declares hash version {0}, consensus requires HASH_VERSION_BLAKE3")]
-    UnsupportedHashVersion(u8),
+    #[error("Block declares rules version {declared}, this node requires {expected} at its number: one of the two nodes runs outdated software")]
+    WrongRulesVersion { declared: u8, expected: u8 },
 
     #[error("Missing or invalid miner post-quantum signature: {0}")]
     InvalidMinerSignature(String),

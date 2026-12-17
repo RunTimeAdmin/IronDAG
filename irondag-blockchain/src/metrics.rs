@@ -32,11 +32,14 @@ pub enum BlockRefusal {
     Commitment,
     /// Following the block would undo more than the reorg limit.
     ReorgTooDeep,
+    /// Made under other rules than its number requires: one of the two nodes is
+    /// outdated.
+    RulesVersion,
     Other,
 }
 
 impl BlockRefusal {
-    pub const ALL: [BlockRefusal; 10] = [
+    pub const ALL: [BlockRefusal; 11] = [
         BlockRefusal::PowStreamA,
         BlockRefusal::PowStreamB,
         BlockRefusal::StreamBUnchecked,
@@ -46,6 +49,7 @@ impl BlockRefusal {
         BlockRefusal::Size,
         BlockRefusal::Commitment,
         BlockRefusal::ReorgTooDeep,
+        BlockRefusal::RulesVersion,
         BlockRefusal::Other,
     ];
 
@@ -60,6 +64,7 @@ impl BlockRefusal {
             BlockRefusal::Size => "size",
             BlockRefusal::Commitment => "commitment",
             BlockRefusal::ReorgTooDeep => "reorg_too_deep",
+            BlockRefusal::RulesVersion => "rules_version",
             BlockRefusal::Other => "other",
         }
     }
@@ -83,6 +88,7 @@ impl BlockRefusal {
             // The declared hash isn't the block's Blake3 or Argon2d hash.
             E::InvalidBlockHash { .. } => Self::pow(stream),
             E::InvalidMinerSignature(_) => BlockRefusal::Signature,
+            E::WrongRulesVersion { .. } => BlockRefusal::RulesVersion,
             E::NoParents | E::TooManyParentHashes { .. } | E::UnknownParent(_) => {
                 BlockRefusal::Parents
             }

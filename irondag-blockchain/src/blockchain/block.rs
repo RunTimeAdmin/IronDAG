@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256}; // Needed for incremental hashing
 use tracing::{debug, error};
 
-/// Identifies which hash algorithm family produced a block's PoW hash.
-/// Included in the committed header bytes so future nodes can verify old blocks
-/// without guessing. Peers refuse any other value: a new algorithm is a planned
-/// fork in code, never a per-node switch.
+/// The `hash_version` of every block before Fork 5. Included in the committed header
+/// bytes, so each block says which rules it was made under. Nodes refuse any value
+/// but the one the block's number requires (`consensus::forks`): a change is a
+/// planned fork in code, never a per-node switch.
 pub const HASH_VERSION_BLAKE3: u8 = 0x01; // Blake3 (Stream A/C) + Argon2d (Stream B)
 
 /// Domain tag that starts every transaction hash input, so it cannot collide with a
@@ -45,8 +45,8 @@ pub struct BlockHeader {
     /// signed header.
     #[serde(default)]
     pub state_root: Hash,
-    /// Hash algorithm version — committed into the PoW hash so verifiers know
-    /// which algorithm to use. Must be HASH_VERSION_BLAKE3 (0x01).
+    /// Rules version, committed into the PoW hash. Must be the one the block's
+    /// number requires (`consensus::forks::ForkSchedule::rules_version`).
     #[serde(default = "default_hash_version")]
     pub hash_version: u8,
     /// Keccak-256 of the miner's ML-DSA-87 public key (`miner_key_hash_for`). Committed

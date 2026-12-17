@@ -301,12 +301,14 @@ Returns GhostDAG statistics.
 #### irondag_getNetworkHealth
 Returns what peers have done to this node since it started, for the [adversarial testnet program](testnet/ADVERSARIAL.md): blocks refused by reason, orphans, reorgs and peers. Public, and it contains no peer addresses. Every total starts at zero when the node starts, at `node_started_at` (Unix seconds).
 
-Refusal reasons: `pow_stream_a`, `pow_stream_b` (wrong proof of work or difficulty), `stream_b_unchecked` (a Stream B block dropped before checking: the sender's verification budget was spent or the Stream B pool was full), `signature`, `parents`, `timestamp`, `size`, `commitment` (transaction root, cumulative work or state root), `reorg_too_deep` and `other`.
+Refusal reasons: `pow_stream_a`, `pow_stream_b` (wrong proof of work or difficulty), `stream_b_unchecked` (a Stream B block dropped before checking: the sender's verification budget was spent or the Stream B pool was full), `signature`, `parents`, `timestamp`, `size`, `commitment` (transaction root, cumulative work or state root), `reorg_too_deep`, `rules_version` (made under other consensus rules than its block number requires: one of the two nodes is outdated) and `other`.
+
+`forks` lists each consensus change with a set height: `name`, `height`, `active` and `blocks_remaining`. It is empty while none is planned. `peers_not_ready` counts connected peers that do not know a planned fork, and `peers_on_newer_rules` those that know a newer one than this node, which then needs an update.
 
 ```json
 {
   "node_started_at": 1797060300,
-  "blocks_refused": { "pow_stream_a": 0, "pow_stream_b": 3, "stream_b_unchecked": 0, "signature": 1, "parents": 0, "timestamp": 0, "size": 0, "commitment": 0, "reorg_too_deep": 0, "other": 0 },
+  "blocks_refused": { "pow_stream_a": 0, "pow_stream_b": 3, "stream_b_unchecked": 0, "signature": 1, "parents": 0, "timestamp": 0, "size": 0, "commitment": 0, "reorg_too_deep": 0, "rules_version": 0, "other": 0 },
   "orphans_stored": 12,
   "orphans_evicted": 0,
   "orphan_pool_blocks": 2,
@@ -315,7 +317,10 @@ Refusal reasons: `pow_stream_a`, `pow_stream_b` (wrong proof of work or difficul
   "reorg_blocks_undone": 9,
   "reorg_depth_max": 3,
   "peers_connected": 2,
-  "peers_banned": 1
+  "peers_banned": 1,
+  "forks": [],
+  "peers_not_ready": 0,
+  "peers_on_newer_rules": 0
 }
 ```
 

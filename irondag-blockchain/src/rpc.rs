@@ -2178,6 +2178,25 @@ impl RpcServer {
                 }
                 None => (0, 0, 0, 0),
             };
+        let (forks, (peers_not_ready, peers_on_newer_rules)) = match self.network_manager {
+            Some(ref nm) => (nm.forks(), nm.peer_readiness().await),
+            None => Default::default(),
+        };
+        let height = self
+            .blockchain_cached_block_number
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let forks: Vec<Value> = forks
+            .fork5_height()
+            .map(|fork| {
+                serde_json::json!({
+                    "name": "fork5",
+                    "height": fork,
+                    "active": height >= fork,
+                    "blocks_remaining": fork.saturating_sub(height),
+                })
+            })
+            .into_iter()
+            .collect();
         Ok(serde_json::json!({
             "node_started_at": crate::metrics::node_started_at(),
             "blocks_refused": counters.blocks_refused,
@@ -2190,6 +2209,9 @@ impl RpcServer {
             "reorg_depth_max": counters.reorg_depth_max,
             "peers_connected": peers_connected,
             "peers_banned": peers_banned,
+            "forks": forks,
+            "peers_not_ready": peers_not_ready,
+            "peers_on_newer_rules": peers_on_newer_rules,
         }))
     }
 
@@ -5660,6 +5682,36 @@ mod tests {
     // =========================================================================
     // Method classification tests
     // =========================================================================
+
+    /// The health method says when a fork starts and which peers are not ready.
+    #[tokio::test]
+    async fn test_network_health_shows_the_fork_schedule() {
+        use crate::consensus::forks::ForkSchedule;
+        let chain = create_test_blockchain();
+        for forks in [
+            ForkSchedule::default(),
+            ForkSchedule::for_chain(1, Some(500)).unwrap(),
+        ] {
+            let mut network =
+                crate::network::NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap());
+            network.set_forks(forks);
+            let mut server = RpcServer::without_auth(chain.clone());
+            server.set_network_manager(Arc::new(network));
+            let health = server.irondag_get_network_health().await.unwrap();
+            let expected = match forks.fork5_height() {
+                None => serde_json::json!([]),
+                Some(height) => serde_json::json!([{
+                    "name": "fork5",
+                    "height": height,
+                    "active": false,
+                    "blocks_remaining": height,
+                }]),
+            };
+            assert_eq!(health["forks"], expected);
+            assert_eq!(health["peers_not_ready"], 0);
+            assert_eq!(health["peers_on_newer_rules"], 0);
+        }
+    }
 
     #[test]
     fn test_is_public_method() {

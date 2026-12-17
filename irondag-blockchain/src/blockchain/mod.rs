@@ -288,6 +288,9 @@ pub struct Blockchain {
     /// Chain ID for EIP-155 replay protection
     chain_id: u64,
 
+    /// Which rules apply to a block, by its number.
+    forks: crate::consensus::forks::ForkSchedule,
+
     /// Total fees burned (50% of transaction fees are burned per TOKENOMICS.md)
     /// This tracks the cumulative amount of IDAG removed from circulation via fee burning.
     total_fees_burned: Arc<tokio::sync::RwLock<u128>>,
@@ -579,6 +582,7 @@ impl Blockchain {
             evm_executor: None,
             allow_classical_signatures: false,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
+            forks: Default::default(),
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
         };
@@ -653,6 +657,7 @@ impl Blockchain {
             evm_executor: None,
             allow_classical_signatures: false,
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
+            forks: Default::default(),
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
             blockchain_ready: Arc::new(AtomicBool::new(false)),
         };
@@ -1186,6 +1191,52 @@ impl Blockchain {
             .await?;
         self.needs_resync = false;
         Ok(())
+    }
+
+    /// Delete stored blocks made under other rules than their number requires, with
+    /// every block built on them, and return how many. A node that was not updated
+    /// before a fork mined or followed such blocks. If any were deleted, open the
+    /// chain again from its database: this one still holds them in memory.
+    ///
+    /// State moves off them first, so a crash part way is repaired by the next start.
+    /// Their transactions are dropped with them. Call once, like `resume`, which it
+    /// runs if it deletes anything.
+    pub async fn discard_wrong_rules_blocks(&mut self) -> crate::error::BlockchainResult<usize> {
+        let Some(db) = self.database.clone() else {
+            return Ok(0);
+        };
+        let wrong = {
+            let data = self.blocks_read();
+            let mut wrong: HashSet<crate::types::Hash> = HashSet::new();
+            // In order of number, so a block comes after its parents.
+            for &(_, index) in &data.by_number {
+                let block = &data.blocks[index];
+                if self.forks.check_rules_version(&block.header).is_err()
+                    || block.header.parent_hashes.iter().any(|p| wrong.contains(p))
+                {
+                    wrong.insert(block.hash);
+                }
+            }
+            wrong
+        };
+        if wrong.is_empty() {
+            return Ok(0);
+        }
+        warn!(
+            "{} stored blocks were made under other consensus rules; going back to the last block before them",
+            wrong.len()
+        );
+        self.with_dag_mut(|dag| dag.disqualify_all(&wrong));
+        self.needs_resync = true;
+        self.resume().await?;
+
+        let mut batch = db.begin_batch();
+        for hash in &wrong {
+            batch.remove_raw(make_key(crate::storage::key_prefix::BLOCK, &hash.0));
+        }
+        db.commit_batch(batch)?;
+        db.flush()?;
+        Ok(wrong.len())
     }
 
     /// `follow_transition`, and when a block on the way declares a wrong state root
@@ -2444,7 +2495,10 @@ impl Blockchain {
     /// meeting the declared difficulty, the miner's signature, each transaction's
     /// hash recomputed from its body, and the block hash recomputed. Cheapest first. Recomputing a Stream B (Argon2d) hash takes about 30 ms on one core of a testnet node, so
     /// callers run this on a blocking thread, not while holding the chain.
-    pub fn precheck_block(block: &Block) -> Result<(), BlockValidationError> {
+    pub fn precheck_block(
+        block: &Block,
+        forks: &crate::consensus::forks::ForkSchedule,
+    ) -> Result<(), BlockValidationError> {
         // Peers never send genesis: each node builds its own, and sync starts after it.
         if block.header.parent_hashes.is_empty() {
             return Err(BlockValidationError::NoParents);
@@ -2465,12 +2519,9 @@ impl Blockchain {
         if block.header.stream_type == StreamType::StreamC {
             return Err(BlockValidationError::UnsupportedStream);
         }
-        // One hash algorithm family. Changing it is a planned fork in code (I-3).
-        if block.header.hash_version != crate::blockchain::block::HASH_VERSION_BLAKE3 {
-            return Err(BlockValidationError::UnsupportedHashVersion(
-                block.header.hash_version,
-            ));
-        }
+        // Made under the rules its number requires. The number is the block's own
+        // claim until its parents are known (`validate_block_number`).
+        forks.check_rules_version(&block.header)?;
         Self::validate_block_limits(block)?;
         // The consensus difficulty is never below the floor, whatever the ancestry.
         let floor = crate::pow::initial_difficulty(block.header.stream_type);
@@ -2492,8 +2543,11 @@ impl Blockchain {
     }
 
     /// `precheck_block`, keeping the block as a `CheckedBlock` if it passes.
-    pub fn check_block(block: Block) -> Result<CheckedBlock, BlockValidationError> {
-        Self::precheck_block(&block)?;
+    pub fn check_block(
+        block: Block,
+        forks: &crate::consensus::forks::ForkSchedule,
+    ) -> Result<CheckedBlock, BlockValidationError> {
+        Self::precheck_block(&block, forks)?;
         Ok(CheckedBlock(block))
     }
 
@@ -2512,8 +2566,9 @@ impl Blockchain {
         block: &Block,
         prechecked: bool,
     ) -> Result<(), BlockValidationError> {
-        // 1. Validate block limits (size, tx count)
+        // 1. Validate rules version and block limits (size, tx count)
         if !prechecked {
+            self.forks.check_rules_version(&block.header)?;
             Self::validate_block_limits(block)?;
         }
 
@@ -3662,6 +3717,16 @@ impl Blockchain {
     /// Set the chain ID for EIP-155 replay protection
     pub fn set_chain_id(&mut self, chain_id: u64) {
         self.chain_id = chain_id;
+    }
+
+    /// Which rules apply to a block, by its number.
+    pub fn forks(&self) -> crate::consensus::forks::ForkSchedule {
+        self.forks
+    }
+
+    /// Set the fork schedule. Call before any block arrives.
+    pub fn set_forks(&mut self, forks: crate::consensus::forks::ForkSchedule) {
+        self.forks = forks;
     }
 
     /// Flush the database to disk (for graceful shutdown)
