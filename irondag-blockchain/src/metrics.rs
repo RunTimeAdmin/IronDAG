@@ -27,8 +27,8 @@ pub enum BlockRefusal {
     Parents,
     Timestamp,
     Size,
-    /// A header commitment that doesn't match: transaction root, block hash,
-    /// cumulative work or state root.
+    /// A header commitment that doesn't match: transaction root, block hash or
+    /// cumulative work.
     Commitment,
     /// Following the block would undo more than the reorg limit.
     ReorgTooDeep,
@@ -105,9 +105,7 @@ impl BlockRefusal {
     pub fn from_chain_error(error: &crate::error::BlockchainError) -> Self {
         use crate::error::BlockchainError as E;
         match error {
-            E::UnexpectedCumulativeWork { .. } | E::UnexpectedStateRoot { .. } => {
-                BlockRefusal::Commitment
-            }
+            E::UnexpectedCumulativeWork { .. } => BlockRefusal::Commitment,
             E::ReorgRefused(_) => BlockRefusal::ReorgTooDeep,
             _ => BlockRefusal::Other,
         }
