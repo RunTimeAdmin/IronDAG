@@ -5002,6 +5002,67 @@ mod tests {
         assert_eq!(chain.get_balance([2u8; 20]), 3);
     }
 
+    /// TX-14: from Fork 5 on, a block whose transaction declares less than 21,000 gas
+    /// is invalid. Below it the block is valid; the mempool refuses the transaction
+    /// at any height, without blaming the peer that sent it.
+    #[test]
+    fn test_gas_limit_below_a_transfer_is_refused_from_fork5() {
+        use crate::consensus::forks::ForkSchedule;
+        let forks = ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2)).unwrap();
+        let mut chain = Blockchain::new();
+        chain.set_forks(forks);
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let mut parent = genesis.hash;
+        futures::executor::block_on(chain.add_block_unchecked(genesis)).unwrap();
+
+        let account = crate::pqc::PqAccount::new_dilithium3();
+        chain
+            .set_balance(account.address(), 10 * (MIN_FEE + 1))
+            .unwrap();
+        const REFUSAL: &str = "is below the minimum of 21000";
+
+        // (number, gas limit, valid in a block)
+        let cases = [
+            (1, 1, true),
+            (2, 1, false),
+            (2, 20_999, false),
+            (2, 21_000, true),
+            (3, 20_999, false),
+        ];
+        for (number, gas_limit, valid) in cases {
+            let tx = sqisign_transfer(&account, [2u8; 20], 1, gas_limit, number - 1);
+            let pool = chain.precheck_transaction(&tx);
+            if gas_limit < 21_000 {
+                assert!(
+                    matches!(&pool, Err(crate::error::BlockchainError::PoolRejected(reason))
+                        if reason.contains(REFUSAL)),
+                    "{pool:?}"
+                );
+            } else {
+                assert!(pool.is_ok(), "{pool:?}");
+            }
+
+            let mut header =
+                BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, 1_000_000_000);
+            header.hash_version = forks.rules_version(number);
+            let block = seal(&chain, Block::new(header, vec![tx]));
+            let hash = block.hash;
+            let added = futures::executor::block_on(chain.add_block_for_sync(block));
+            if valid {
+                assert!(added.unwrap(), "{number}, {gas_limit}");
+                parent = hash;
+            } else {
+                let error = added.unwrap_err().to_string();
+                assert!(error.contains(REFUSAL), "{error}");
+            }
+        }
+        assert_eq!(chain.latest_block_number(), 2);
+        assert_eq!(chain.get_balance([2u8; 20]), 2);
+    }
+
     /// Each witness field moves the witness hash, and moving bytes between two
     /// variable fields does too.
     #[test]
