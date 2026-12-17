@@ -1179,20 +1179,28 @@ impl Blockchain {
         })?;
         // H-2: the header commits its selected parent's state digest. Checked here
         // when that parent is on the applied tip's selected chain; otherwise when
-        // state reaches the block (`follow_transition`).
-        if let Some(expected) = self.state_root_on_arrival(&block) {
-            if block.header.state_root != expected {
-                return Err(crate::error::BlockchainError::UnexpectedStateRoot {
-                    declared: block.header.state_root,
-                    expected,
-                });
-            }
-        }
+        // state reaches the block (`follow_transition`). Either way a block with a wrong
+        // root is stored and never followed, so nodes hold the same blocks whatever
+        // order they arrived in.
+        let wrong_root = self
+            .state_root_on_arrival(&block)
+            .filter(|expected| *expected != block.header.state_root);
         self.check_block_transactions(&block)?;
+        if let Some(expected) = wrong_root {
+            warn!(
+                block = %hash,
+                declared = %block.header.state_root,
+                expected = %expected,
+                "Block declares a wrong state root: storing it without following it"
+            );
+        }
 
         let (needs_resync, applied) = (self.needs_resync, &self.applied);
         let transition = self.with_dag_mut(|dag| {
             dag.insert(hash, node);
+            if wrong_root.is_some() {
+                dag.disqualify(&hash);
+            }
             if needs_resync {
                 return Ok(dag.resync(applied));
             }

@@ -3944,9 +3944,8 @@ mod tests {
         }
 
         /// H-2: a block whose selected parent is the applied tip must declare that
-        /// parent's state digest. A wrong one is refused before the block is stored;
-        /// the right one, which the miner reads from `expected_state_root`, is
-        /// accepted.
+        /// parent's state digest. One with a wrong digest is stored but never followed;
+        /// the right one, which the miner reads from `expected_state_root`, is applied.
         #[test]
         fn test_state_root_checked_on_arrival() {
             let genesis = genesis_block();
@@ -3960,22 +3959,17 @@ mod tests {
             assert_eq!(chain.expected_state_root(&[a1.hash]), Some(expected));
 
             let wrong = block_with_root(vec![a1.hash], 2, Hash([7u8; 32]), COINBASE);
-            match add_checked(&mut chain, wrong.clone()) {
-                Err(crate::error::BlockchainError::UnexpectedStateRoot {
-                    declared,
-                    expected: e,
-                }) => {
-                    assert_eq!(declared, Hash([7u8; 32]));
-                    assert_eq!(e, expected);
-                }
-                other => panic!("expected UnexpectedStateRoot, got {:?}", other),
-            }
-            assert!(chain.get_block_by_hash(&wrong.hash).is_none());
-            assert_eq!(chain.get_block_count(), 2);
+            add_checked(&mut chain, wrong.clone()).unwrap();
+            assert!(chain.get_block_by_hash(&wrong.hash).is_some());
+            assert!(chain.get_block_undo(&wrong.hash).is_none());
+            assert_eq!(chain.applied.last(), Some(a1.hash));
+            assert_eq!(chain.ranked_tips(4), vec![a1.hash]);
+            assert_eq!(chain.expected_state_root(&[a1.hash]), Some(expected));
 
             let right = block_with_root(vec![a1.hash], 2, expected, COINBASE);
             add_checked(&mut chain, right.clone()).unwrap();
             assert!(chain.get_block_undo(&right.hash).is_some());
+            assert_eq!(chain.applied.last(), Some(right.hash));
         }
 
         /// H-2: the digest depends on the order state is built in, not on the order
@@ -4040,6 +4034,42 @@ mod tests {
                 chain.expected_state_root(&[a2.hash]),
                 Some(digest_after(&chain, &a2))
             );
+        }
+
+        /// H-2: a block with a wrong state root may arrive on the applied chain or on a
+        /// side branch, depending on the order. Both chains end in the same state, also
+        /// when a later block merges it.
+        #[test]
+        fn test_wrong_state_root_is_handled_alike_in_any_arrival_order() {
+            let genesis = genesis_block();
+            let mut early = test_chain(None, &genesis);
+            let root = digest_after(&early, &genesis);
+            let a1 = block_with_root(vec![genesis.hash], 1, root, COINBASE);
+            add_checked(&mut early, a1.clone()).unwrap();
+            let a2 = block_with_root(vec![a1.hash], 2, digest_after(&early, &a1), COINBASE);
+            add_checked(&mut early, a2.clone()).unwrap();
+            let a3 = block_with_root(vec![a2.hash], 3, digest_after(&early, &a2), COINBASE);
+            add_checked(&mut early, a3.clone()).unwrap();
+
+            // The side branch is lighter, so this chain stores s2 and can merge it.
+            let s1 = block_with_root(vec![genesis.hash], 1, root, RECEIVER);
+            add_checked(&mut early, s1.clone()).unwrap();
+            let s2 = block_with_root(vec![s1.hash], 2, Hash([9u8; 32]), RECEIVER);
+            add_checked(&mut early, s2.clone()).unwrap();
+            let parents = vec![a3.hash, s2.hash];
+            let merge = block_with_root(parents, 4, digest_after(&early, &a3), COINBASE);
+            add_checked(&mut early, merge.clone()).unwrap();
+            assert_eq!(early.applied.last(), Some(merge.hash));
+
+            // This chain has s1 as its tip when s2 arrives.
+            let mut late = test_chain(None, &genesis);
+            add_checked(&mut late, s1).unwrap();
+            let _ = add_checked(&mut late, s2);
+            for block in [a1, a2, a3, merge.clone()] {
+                add_checked(&mut late, block).unwrap();
+            }
+            assert_eq!(late.applied, early.applied);
+            assert_eq!(digest_after(&late, &merge), digest_after(&early, &merge));
         }
 
         /// Which blocks are disqualified is not stored. A restart meets every branch

@@ -301,7 +301,7 @@ Returns GhostDAG statistics.
 #### irondag_getNetworkHealth
 Returns what peers have done to this node since it started, for the [adversarial testnet program](testnet/ADVERSARIAL.md): blocks refused by reason, orphans, reorgs and peers. Public, and it contains no peer addresses. Every total starts at zero when the node starts, at `node_started_at` (Unix seconds).
 
-Refusal reasons: `pow_stream_a`, `pow_stream_b` (wrong proof of work or difficulty), `stream_b_unchecked` (a Stream B block dropped before checking: the sender's verification budget was spent or the Stream B pool was full), `signature`, `parents`, `timestamp`, `size`, `commitment` (transaction root, cumulative work or state root), `reorg_too_deep`, `rules_version` (made under other consensus rules than its block number requires: one of the two nodes is outdated) and `other`.
+Refusal reasons: `pow_stream_a`, `pow_stream_b` (wrong proof of work or difficulty), `stream_b_unchecked` (a Stream B block dropped before checking: the sender's verification budget was spent or the Stream B pool was full), `signature`, `parents`, `timestamp`, `size`, `commitment` (transaction root or cumulative work), `reorg_too_deep`, `rules_version` (made under other consensus rules than its block number requires: one of the two nodes is outdated) and `other`.
 
 `forks` lists each consensus change with a set height: `name`, `height`, `active` and `blocks_remaining`. It is empty while none is planned. `peers_not_ready` counts connected peers that do not know a planned fork, and `peers_on_newer_rules` those that know a newer one than this node, which then needs an update.
 
