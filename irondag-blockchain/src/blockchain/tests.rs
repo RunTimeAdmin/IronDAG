@@ -5414,4 +5414,115 @@ mod tests {
             assert_eq!(t.calculate_hash(), tx.hash);
         }
     }
+
+    /// A database-backed chain with an EVM, and the database.
+    fn chain_with_database() -> (
+        Blockchain,
+        std::sync::Arc<crate::storage::Database>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            std::sync::Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+        let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+        chain.evm_enabled = true;
+        chain.evm_executor = Some(crate::evm::EvmTransactionExecutor::with_database(
+            db.clone(),
+        ));
+        (chain, db, dir)
+    }
+
+    fn filler(n: usize) -> Address {
+        let mut bytes = [0xee; 20];
+        bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        Address(bytes)
+    }
+
+    /// With a database the account cache is a copy, so when it is full a new
+    /// account empties it, and a reader that misses gets the account from the
+    /// database. An account already cached does not empty it.
+    #[test]
+    fn a_full_account_cache_starts_over() {
+        let (mut chain, _db, _dir) = chain_with_database();
+        let kept = Address([0x42; 20]);
+        chain.set_balance(kept, 5).unwrap();
+        chain.set_nonce(kept, 2).unwrap();
+        let state = crate::blockchain::AccountState {
+            balance: 0,
+            nonce: 0,
+        };
+        for n in 0..crate::blockchain::MAX_CACHED_ACCOUNTS - 1 {
+            chain.cache_insert(filler(n), state);
+        }
+        assert_eq!(chain.accounts.len(), crate::blockchain::MAX_CACHED_ACCOUNTS);
+
+        chain.cache_insert(
+            kept,
+            crate::blockchain::AccountState {
+                balance: 5,
+                nonce: 2,
+            },
+        );
+        assert_eq!(chain.accounts.len(), crate::blockchain::MAX_CACHED_ACCOUNTS);
+        chain.cache_insert(filler(crate::blockchain::MAX_CACHED_ACCOUNTS), state);
+        assert_eq!(chain.accounts.len(), 1);
+
+        let read = chain.committed_account(kept);
+        assert_eq!((read.balance, read.nonce), (5, 2));
+        assert_eq!(chain.get_balance(kept), 5);
+    }
+
+    /// Without a database the cache holds the state itself and is never emptied.
+    #[test]
+    fn without_a_database_the_account_cache_is_kept() {
+        let chain = Blockchain::new();
+        let state = crate::blockchain::AccountState {
+            balance: 1,
+            nonce: 0,
+        };
+        for n in 0..=crate::blockchain::MAX_CACHED_ACCOUNTS {
+            chain.cache_insert(filler(n), state);
+        }
+        assert_eq!(
+            chain.accounts.len(),
+            crate::blockchain::MAX_CACHED_ACCOUNTS + 1
+        );
+        assert_eq!(chain.get_balance(filler(0)), 1);
+    }
+
+    /// Setting one field of an account the cache no longer holds keeps the other
+    /// from the database. It used to be cached as 0 and served to RPC readers.
+    #[test]
+    fn setting_a_nonce_keeps_a_balance_the_cache_lost() {
+        let (mut chain, _db, _dir) = chain_with_database();
+        let account = Address([0x43; 20]);
+        chain.set_balance(account, 7).unwrap();
+        chain.accounts.clear();
+        chain.set_nonce(account, 3).unwrap();
+        let cached = *chain.accounts.get(&account).unwrap();
+        assert_eq!((cached.balance, cached.nonce), (7, 3));
+
+        chain.accounts.clear();
+        chain.set_balance(account, 9).unwrap();
+        let cached = *chain.accounts.get(&account).unwrap();
+        assert_eq!((cached.balance, cached.nonce), (9, 3));
+    }
+
+    /// With a database the EVM reads accounts from it, so committed accounts are
+    /// not copied into the EVM's memory as well. Without one they are.
+    #[test]
+    fn committed_accounts_reach_evm_memory_only_without_a_database() {
+        let account = Address([0x44; 20]);
+        let (mut chain, _db, _dir) = chain_with_database();
+        chain.cache_account(account, Some(8), Some(1));
+        let executor = chain.evm_executor().unwrap();
+        assert_eq!(executor.state().get_balance(account), 0);
+        assert_eq!(executor.get_account_balance(account), 0);
+
+        let mut chain = Blockchain::with_evm(true);
+        chain.cache_account(account, Some(8), Some(1));
+        let executor = chain.evm_executor().unwrap();
+        assert_eq!(executor.state().get_balance(account), 8);
+        assert_eq!(executor.state().get_nonce(account), 1);
+    }
 }
