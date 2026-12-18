@@ -2557,13 +2557,19 @@ impl RpcServer {
             .and_then(|a| a.get(0))
             .and_then(|v| v.as_object());
 
+        // Every estimate includes the default scheme's signature surcharge.
+        let surcharge = crate::blockchain::estimate_signature_surcharge();
+        let call_data = call_obj.and_then(call_data_param);
+
         // Simple ETH transfer: no EVM needed
-        let has_data = call_obj
-            .and_then(|o| o.get("data").and_then(|v| v.as_str()))
+        let has_data = call_data
             .map(|s| s != "0x" && !s.is_empty())
             .unwrap_or(false);
         if !has_data {
-            return Ok(Value::String("0x5208".to_string())); // 21_000 in hex
+            return Ok(Value::String(format!(
+                "0x{:x}",
+                crate::blockchain::NATIVE_TRANSFER_GAS + surcharge
+            )));
         }
 
         // Contract call or deployment: simulate via EVM read-only execution
@@ -2592,10 +2598,7 @@ impl RpcServer {
                 .map(parse_hex_u128)
                 .transpose()?
                 .unwrap_or(0);
-            let data_str = call_obj
-                .get("data")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0x");
+            let data_str = call_data.unwrap_or("0x");
             let data = if data_str.starts_with("0x") {
                 hex::decode(&data_str[2..]).unwrap_or_default()
             } else {
@@ -2638,7 +2641,8 @@ impl RpcServer {
                     let estimate = result
                         .gas_used
                         .saturating_add(result.gas_used / 10)
-                        .max(21_000);
+                        .max(21_000)
+                        .saturating_add(surcharge);
                     return Ok(Value::String(format!("0x{:x}", estimate)));
                 }
                 Err(_) => {} // Fall through to heuristic
@@ -2647,8 +2651,7 @@ impl RpcServer {
         drop(blockchain);
 
         // Heuristic fallback (EVM unavailable or simulation failed)
-        let data_len = call_obj
-            .and_then(|o| o.get("data").and_then(|v| v.as_str()))
+        let data_len = call_data
             .map(|s| {
                 if s.starts_with("0x") {
                     (s.len() - 2) / 2
@@ -2659,7 +2662,8 @@ impl RpcServer {
             .unwrap_or(0);
         let gas_estimate = 50_000u64
             .saturating_add((data_len as u64).saturating_mul(68))
-            .min(2_000_000);
+            .min(2_000_000)
+            .saturating_add(surcharge);
 
         Ok(Value::String(format!("0x{:x}", gas_estimate)))
     }
@@ -5146,6 +5150,14 @@ fn parse_hex_number(s: &str) -> Result<u64, JsonRpcError> {
     })
 }
 
+/// A call object's data: `input`, else `data` (Ethereum accepts both and prefers
+/// `input`).
+fn call_data_param(call: &serde_json::Map<String, Value>) -> Option<&str> {
+    call.get("input")
+        .or_else(|| call.get("data"))
+        .and_then(|v| v.as_str())
+}
+
 /// Parse block number parameter with support for standard block tags
 /// Supports: "latest", "pending", "earliest", or hex-encoded block number
 #[allow(dead_code)]
@@ -6478,6 +6490,31 @@ mod tests {
         assert_eq!(json["stateRoot"], format!("0x{}", "07".repeat(32)));
         assert_eq!(json["size"], format!("0x{size:x}"));
         assert_eq!(json["gasLimit"], "0x1c9c380");
+    }
+
+    /// Estimates include ML-DSA-87's signature surcharge, and read `input` as well
+    /// as `data`.
+    #[tokio::test]
+    async fn gas_estimates_include_the_signature_surcharge() {
+        let surcharge = crate::blockchain::estimate_signature_surcharge();
+        assert_eq!(surcharge, 6_000);
+        let server = RpcServer::without_auth(create_test_blockchain());
+        let to = "0x4444444444444444444444444444444444444444";
+        let estimate = |call_obj: Value| {
+            let server = &server;
+            async move {
+                let response = call(server, "eth_estimateGas", json!([call_obj])).await;
+                let hex = response.result.unwrap();
+                u64::from_str_radix(hex.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+            }
+        };
+        assert_eq!(estimate(json!({ "to": to })).await, 21_000 + surcharge);
+        let with_input = estimate(json!({ "to": to, "input": "0x01020304" })).await;
+        assert!(with_input > 21_000 + surcharge);
+        assert_eq!(
+            estimate(json!({ "to": to, "data": "0x01020304" })).await,
+            with_input
+        );
     }
 
     // =========================================================================
