@@ -1285,7 +1285,7 @@ impl RpcServer {
             "net_version" => Ok(Value::String(self.chain_id.to_string())), // Network version (chain ID as string)
             "eth_chainId" => Ok(Value::String(format!("0x{:x}", self.chain_id))), // Chain ID in hex
             "eth_gasPrice" => self.eth_gas_price().await,
-            "eth_syncing" => Ok(Value::Bool(false)),
+            "eth_syncing" => Ok(self.eth_syncing()),
             "eth_feeHistory" => self.eth_fee_history(request.params).await,
             "eth_maxPriorityFeePerGas" => self.eth_max_priority_fee_per_gas().await,
             "irondag_getDagStats" => self.irondag_get_dag_stats().await,
@@ -1475,6 +1475,21 @@ impl RpcServer {
         // This is the CRITICAL FIX for RPC lock contention during aggressive mining
         let block_number = self.blockchain_cached_block_number.load(Ordering::Acquire);
         Ok(Value::String(format!("0x{:x}", block_number)))
+    }
+
+    /// eth_syncing: `false`, or while this node is catching up from a peer (a sync
+    /// session has added enough blocks to pause mining) the block number it started
+    /// from, its current one and the highest it has downloaded.
+    fn eth_syncing(&self) -> Value {
+        let current = self.blockchain_cached_block_number.load(Ordering::Acquire);
+        match self.mining_manager.as_ref().and_then(|m| m.sync_progress()) {
+            Some((start, highest)) => json!({
+                "startingBlock": format!("0x{:x}", start),
+                "currentBlock": format!("0x{:x}", current),
+                "highestBlock": format!("0x{:x}", highest.max(current)),
+            }),
+            None => Value::Bool(false),
+        }
     }
 
     /// eth_getBlockByNumber - Get block by number
@@ -5978,6 +5993,33 @@ mod tests {
         // When no auth is configured, verification should pass
         assert!(server.verify_api_key(&request, None));
         assert!(server.verify_api_key(&request, Some("any_key")));
+    }
+
+    /// eth_syncing is false until a sync pauses mining to catch up, then gives the
+    /// starting, current and highest downloaded block numbers, and false again after.
+    #[tokio::test]
+    async fn eth_syncing_reports_a_catch_up_in_progress() {
+        let manager = Arc::new(crate::mining::mining_start_tests::idle_manager());
+        let mut server = RpcServer::without_auth(create_test_blockchain());
+        server.set_mining_manager(manager.clone());
+        assert_eq!(server.eth_syncing(), Value::Bool(false));
+
+        manager.pause_for_sync(0);
+        manager.sync_saw_block(0x5a);
+        let current = server
+            .blockchain_cached_block_number
+            .load(Ordering::Acquire);
+        assert_eq!(
+            server.eth_syncing(),
+            json!({
+                "startingBlock": "0x0",
+                "currentBlock": format!("0x{:x}", current),
+                "highestBlock": "0x5a",
+            })
+        );
+
+        manager.resume_after_sync(false);
+        assert_eq!(server.eth_syncing(), Value::Bool(false));
     }
 
     /// irondag_startMining on a node that is already mining keeps its one set of

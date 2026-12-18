@@ -832,13 +832,17 @@ impl SyncClient {
         let Some((peer_tip, peer_work)) = transport.get_peer_tip().await? else {
             return Ok(0);
         };
-        let (our_work, locator) = {
+        let (our_work, locator, start_block) = {
             let bc = blockchain.read().await;
             if bc.has_block_hash(&peer_tip) {
                 debug!(peer = %peer_desc, "Already hold the peer's tip");
                 return Ok(0);
             }
-            (bc.sync_tip().map_or(0, |(_, work)| work), bc.sync_locator())
+            (
+                bc.sync_tip().map_or(0, |(_, work)| work),
+                bc.sync_locator(),
+                bc.latest_block_number(),
+            )
         };
         if peer_work <= our_work {
             debug!(
@@ -868,6 +872,8 @@ impl SyncClient {
                 heavier: 0,
                 until: None,
                 failed: true,
+                start_block,
+                page_highest: 0,
             },
             |mut pause| {
                 let failed = pause.failed;
@@ -900,6 +906,13 @@ impl SyncClient {
                 break;
             }
             offset += blocks.len() as u64;
+            guard.saw_page(
+                blocks
+                    .iter()
+                    .map(|b| b.header.block_number)
+                    .max()
+                    .unwrap_or(0),
+            );
             // N-7: up to one check per Stream B worker runs at once, and blocks are
             // added in the page's order as their checks finish.
             // A block this node has, or that the page repeats, is not checked again.
@@ -1026,6 +1039,10 @@ struct MiningPause {
     /// When the pause ends; `None` while this session does not pause mining.
     until: Option<tokio::time::Instant>,
     failed: bool,
+    /// For `eth_syncing`: this node's block number when the session began, and the
+    /// highest block number in the pages downloaded so far.
+    start_block: u64,
+    page_highest: u64,
 }
 
 impl MiningPause {
@@ -1038,7 +1055,18 @@ impl MiningPause {
         let until = tokio::time::Instant::now() + SYNC_PAUSE;
         if self.until.replace(until).is_none() {
             if let Some(mining) = &self.mining {
-                mining.pause_for_sync();
+                mining.pause_for_sync(self.start_block);
+                mining.sync_saw_block(self.page_highest);
+            }
+        }
+    }
+
+    /// A page of blocks numbered up to `highest` arrived.
+    fn saw_page(&mut self, highest: u64) {
+        self.page_highest = self.page_highest.max(highest);
+        if self.until.is_some() {
+            if let Some(mining) = &self.mining {
+                mining.sync_saw_block(highest);
             }
         }
     }

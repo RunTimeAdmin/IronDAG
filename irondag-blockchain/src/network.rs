@@ -9006,6 +9006,8 @@ mod peer_block_check_tests {
         pages: Vec<Vec<Block>>,
         wait: std::time::Duration,
         paused: std::sync::Mutex<Vec<bool>>,
+        /// `eth_syncing`'s numbers at each request.
+        progress: std::sync::Mutex<Vec<Option<(u64, u64)>>>,
     }
 
     #[async_trait::async_trait]
@@ -9026,6 +9028,10 @@ mod peer_block_check_tests {
             let page = {
                 let mut paused = self.paused.lock().unwrap();
                 paused.push(self.mining.is_syncing());
+                self.progress
+                    .lock()
+                    .unwrap()
+                    .push(self.mining.sync_progress());
                 paused.len().min(self.pages.len())
             };
             match page {
@@ -9086,11 +9092,19 @@ mod peer_block_check_tests {
         (chain, blocks)
     }
 
-    async fn sync_from(
+    /// Sync from a peer serving `pages`: the result, whether mining was paused at
+    /// each request, whether it is still held after, and `eth_syncing`'s numbers at
+    /// each request.
+    async fn sync_from_recorded(
         chain: Blockchain,
         pages: Vec<Vec<Block>>,
         wait_secs: u64,
-    ) -> (Result<usize, String>, Vec<bool>, bool) {
+    ) -> (
+        Result<usize, String>,
+        Vec<bool>,
+        bool,
+        Vec<Option<(u64, u64)>>,
+    ) {
         let chain = Arc::new(RwLock::new(chain));
         let mining = Arc::new(crate::mining::MiningManager::new(
             chain.clone(),
@@ -9101,12 +9115,23 @@ mod peer_block_check_tests {
             pages,
             wait: std::time::Duration::from_secs(wait_secs),
             paused: Default::default(),
+            progress: Default::default(),
         };
         let result = sync::SyncClient::full_sync_impl(&peer, chain, Some(mining.clone()))
             .await
             .map_err(|e| e.to_string());
         let paused = peer.paused.lock().unwrap().clone();
-        (result, paused, mining.is_syncing())
+        let progress = peer.progress.lock().unwrap().clone();
+        (result, paused, mining.is_syncing(), progress)
+    }
+
+    async fn sync_from(
+        chain: Blockchain,
+        pages: Vec<Vec<Block>>,
+        wait_secs: u64,
+    ) -> (Result<usize, String>, Vec<bool>, bool) {
+        let (result, paused, held, _) = sync_from_recorded(chain, pages, wait_secs).await;
+        (result, paused, held)
     }
 
     /// A peer cannot stop this node mining by claiming a heavier chain: not by hanging
@@ -9133,10 +9158,16 @@ mod peer_block_check_tests {
     #[tokio::test]
     async fn mining_pauses_for_a_sync_that_adds_blocks() {
         let (chain, blocks) = chain_and_next_blocks(24).await;
+        let start = chain.latest_block_number();
         let pages = vec![blocks[..23].to_vec(), blocks[23..].to_vec(), vec![]];
-        let (result, paused, held) = sync_from(chain, pages, 0).await;
+        let (result, paused, held, progress) = sync_from_recorded(chain, pages, 0).await;
         assert_eq!(result, Ok(24));
         assert_eq!((paused, held), (vec![false, false, true], false));
+        // While paused, eth_syncing reports the height the session started from and
+        // the highest block downloaded; before and after, nothing.
+        let highest = blocks.iter().map(|b| b.header.block_number).max().unwrap();
+        assert!(highest > start);
+        assert_eq!(progress, vec![None, None, Some((start, highest))]);
     }
 
     /// Blocks keep mining paused only while they keep coming: after 24 of them, one a
