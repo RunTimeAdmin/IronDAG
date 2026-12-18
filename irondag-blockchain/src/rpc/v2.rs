@@ -582,8 +582,33 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
 }
 
 /// Start gRPC v2 server (binary optimized)
+/// A v2 call goes through only with the node's API key in `x-api-key` (or
+/// `api-key`), as the v1 gRPC server reads it, when the node has a key. v2 has no
+/// public methods: sending transactions and simulating calls need the key on
+/// JSON-RPC, and every v2 method answers from the same chain.
+// tonic's interceptor signature returns a bare `Status`.
+#[allow(clippy::result_large_err)]
+fn require_api_key(
+    auth: &crate::rpc::RpcServer,
+    request: Request<()>,
+) -> Result<Request<()>, Status> {
+    let key = request
+        .metadata()
+        .get("x-api-key")
+        .or_else(|| request.metadata().get("api-key"))
+        .and_then(|v| v.to_str().ok());
+    if auth.api_key_matches(key) {
+        Ok(request)
+    } else {
+        Err(Status::unauthenticated(
+            "Invalid or missing API key: send it in the x-api-key metadata",
+        ))
+    }
+}
+
 pub async fn start_grpc_v2_server(
     port: u16,
+    auth: Arc<crate::rpc::RpcServer>,
     blockchain: Arc<RwLock<Blockchain>>,
     mining_manager: Option<Arc<crate::mining::MiningManager>>,
     network_manager: Option<Arc<crate::network::NetworkManager>>,
@@ -602,8 +627,14 @@ pub async fn start_grpc_v2_server(
     info!("   Binary optimized: 3.3x faster than v1");
     info!("   Supports: HTTP/2, Binary Protobuf, Batch Operations");
 
+    // tonic's interceptor signature returns a bare `Status`.
+    #[allow(clippy::result_large_err)]
+    let interceptor = move |request| require_api_key(&auth, request);
     tonic::transport::Server::builder()
-        .add_service(BlockchainServiceV2Server::new(service))
+        .add_service(BlockchainServiceV2Server::with_interceptor(
+            service,
+            interceptor,
+        ))
         .serve(addr)
         .await?;
 
@@ -614,6 +645,30 @@ pub async fn start_grpc_v2_server(
 mod tests {
     use super::*;
     use crate::storage::Database;
+
+    /// With a node key, a v2 call needs it in the metadata; without one, any call
+    /// goes through.
+    #[test]
+    fn calls_need_the_node_key_when_it_has_one() {
+        let chain = || Arc::new(RwLock::new(Blockchain::new()));
+        let keyed = crate::rpc::RpcServer::with_auth(chain(), "secret-key".to_string());
+        let with = |name: &str, key: &str| {
+            let mut request = Request::new(());
+            request.metadata_mut().insert(
+                tonic::metadata::MetadataKey::from_bytes(name.as_bytes()).unwrap(),
+                key.parse().unwrap(),
+            );
+            request
+        };
+        assert!(require_api_key(&keyed, with("x-api-key", "secret-key")).is_ok());
+        assert!(require_api_key(&keyed, with("api-key", "secret-key")).is_ok());
+        let refused = require_api_key(&keyed, with("x-api-key", "wrong")).unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+        assert!(require_api_key(&keyed, Request::new(())).is_err());
+
+        let open = crate::rpc::RpcServer::without_auth(chain());
+        assert!(require_api_key(&open, Request::new(())).is_ok());
+    }
 
     /// A v2 `call` is a simulation: it must not move funds, bump nonces or write
     /// contract storage, whatever `from` and `value` the caller names.

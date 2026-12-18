@@ -835,6 +835,11 @@ impl RpcServer {
     /// Verify API key from request. Only accepts key via X-API-Key header (not in params).
     /// Compares hash(provided_key) to stored hash using constant-time comparison.
     fn verify_api_key(&self, _request: &JsonRpcRequest, api_key_header: Option<&str>) -> bool {
+        self.api_key_matches(api_key_header)
+    }
+
+    /// Whether `key` is this server's API key, or the server has none.
+    pub(crate) fn api_key_matches(&self, api_key_header: Option<&str>) -> bool {
         let stored_hash = match &self.api_key_hash {
             Some(h) => h,
             None => return true,
