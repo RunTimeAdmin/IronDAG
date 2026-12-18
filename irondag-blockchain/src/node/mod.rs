@@ -1073,20 +1073,23 @@ impl Node {
     /// from every connected peer, inbound and discovered ones included, it closes
     /// connections that lost their gossip stream, and it redials dialled peers
     /// whose connection dropped. A sync only downloads when
-    /// the peer's tip claims more work (`SyncClient::full_sync_quic`), and one sync
-    /// per peer runs at a time.
+    /// the peer's tip claims more work (`SyncClient::full_sync_quic`). One round
+    /// runs at a time, its peers one after another (`start_sync_round`); peers asked
+    /// for meanwhile wait for the next round.
     fn sync_with_peers(&self) {
         let blockchain = self.blockchain.clone();
         let mining_manager = self.mining_manager.clone();
         let network_manager = self.network_manager.clone();
         let dialled = self.active_catchup_peers.clone();
-        let syncing: Arc<RwLock<HashSet<SocketAddr>>> = Arc::new(RwLock::new(HashSet::new()));
+        let syncing = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let redialling: Arc<RwLock<HashSet<SocketAddr>>> = Arc::new(RwLock::new(HashSet::new()));
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
             let mut round: u64 = 0;
             // Connected peers seen without a gossip stream on the last check.
             let mut gossip_missing: HashSet<SocketAddr> = HashSet::new();
+            // Peers to sync with once the running round ends.
+            let mut pending: Vec<SocketAddr> = Vec::new();
             loop {
                 interval.tick().await;
                 round += 1;
@@ -1115,19 +1118,21 @@ impl Node {
                     }
                 }
                 for addr in peers {
-                    if !syncing.write().await.insert(addr) {
-                        continue;
+                    if !pending.contains(&addr) {
+                        pending.push(addr);
                     }
-                    let (blockchain, mining_manager, network_manager, syncing) = (
-                        blockchain.clone(),
-                        mining_manager.clone(),
-                        network_manager.clone(),
-                        syncing.clone(),
-                    );
-                    tokio::spawn(async move {
-                        sync_with_peer(addr, &blockchain, &mining_manager, &network_manager).await;
-                        syncing.write().await.remove(&addr);
-                    });
+                }
+                let (chain, mining, network) = (
+                    blockchain.clone(),
+                    mining_manager.clone(),
+                    network_manager.clone(),
+                );
+                let started = start_sync_round(&syncing, pending.clone(), move |addr| {
+                    let (chain, mining, network) = (chain.clone(), mining.clone(), network.clone());
+                    async move { sync_with_peer(addr, &chain, &mining, &network).await }
+                });
+                if started {
+                    pending.clear();
                 }
             }
         });
@@ -1235,6 +1240,37 @@ async fn dial_peer(
 
 /// One locator sync with a connected peer (D3b-5). A peer whose QUIC connection
 /// is not known yet is skipped; the next round tries again.
+/// Start a sync round with `peers`, one after another, unless a round is running
+/// (`running`). Returns whether it started. Sessions with two peers at once used to
+/// download the same pages and check the same blocks, Argon2d included. A peer
+/// with nothing new ends its session at once, and so does every peer after one
+/// that brought this node up to date, since this node then holds their tips.
+/// shortcut: a peer that answers each page just inside the 120 s timeout holds up
+/// the round; hand the round to the next peer on slow progress if that shows up.
+fn start_sync_round<F, Fut>(
+    running: &Arc<std::sync::atomic::AtomicBool>,
+    peers: Vec<SocketAddr>,
+    sync: F,
+) -> bool
+where
+    F: Fn(SocketAddr) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    use std::sync::atomic::Ordering;
+    if peers.is_empty() || running.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let running = running.clone();
+    tokio::spawn(async move {
+        // Ends the round even if a session panics.
+        let _round = scopeguard::guard((), |_| running.store(false, Ordering::Release));
+        for addr in peers {
+            sync(addr).await;
+        }
+    });
+    true
+}
+
 async fn sync_with_peer(
     addr: SocketAddr,
     blockchain: &Arc<RwLock<Blockchain>>,
@@ -2750,6 +2786,75 @@ Host: localhost
                 "{headers:?}: {reply}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_round_tests {
+    use super::start_sync_round;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    fn peer(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// One round at a time, its peers one after another: a second round cannot
+    /// start while the first runs, so two peers' sessions never download at once.
+    #[tokio::test]
+    async fn sync_rounds_run_one_at_a_time() {
+        let running = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let release = Arc::new(Notify::new());
+        let sync = {
+            let (log, release) = (log.clone(), release.clone());
+            move |addr: SocketAddr| {
+                let (log, release) = (log.clone(), release.clone());
+                async move {
+                    log.lock().unwrap().push(("start", addr.port()));
+                    release.notified().await;
+                    log.lock().unwrap().push(("end", addr.port()));
+                }
+            }
+        };
+        assert!(!start_sync_round(&running, vec![], sync.clone()));
+        assert!(start_sync_round(
+            &running,
+            vec![peer(1), peer(2)],
+            sync.clone()
+        ));
+        tokio::task::yield_now().await;
+        assert!(!start_sync_round(&running, vec![peer(3)], sync.clone()));
+        assert_eq!(*log.lock().unwrap(), [("start", 1)]);
+
+        release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            [("start", 1), ("end", 1), ("start", 2), ("end", 2)]
+        );
+        assert!(!running.load(Ordering::Acquire));
+        assert!(start_sync_round(&running, vec![peer(3)], sync));
+    }
+
+    /// A session that panics still ends the round, so syncing does not stop for good.
+    #[tokio::test]
+    async fn a_panicking_session_ends_the_round() {
+        let running = Arc::new(AtomicBool::new(false));
+        assert!(start_sync_round(&running, vec![peer(1)], |_| async {
+            panic!("session failed")
+        }));
+        for _ in 0..50 {
+            if !running.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the round never ended");
     }
 }
 
