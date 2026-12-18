@@ -828,6 +828,7 @@ impl Node {
             let mm_v2 = Some(self.mining_manager.clone());
             let nm_v2 = Some(self.network_manager.clone());
             let chain_id_v2 = self.config.chain_id;
+            let auth_v2 = self.rpc_server.clone();
             warn!(
                 "Starting experimental gRPC v2 server on port {}",
                 grpc_v2_port
@@ -835,6 +836,7 @@ impl Node {
             tokio::spawn(async move {
                 if let Err(e) = crate::rpc::v2::start_grpc_v2_server(
                     grpc_v2_port,
+                    auth_v2,
                     blockchain_v2,
                     mm_v2,
                     nm_v2,

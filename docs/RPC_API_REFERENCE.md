@@ -706,6 +706,8 @@ In addition to JSON-RPC, IronDAG supports gRPC for high-performance binary commu
 - 3.3x faster than v1
 - Direct binary types (no hex encoding)
 - Native uint64 fields
+- Off unless the node runs with `--enable-grpc-v2`; listens on 127.0.0.1 only
+- When the node has an API key, every v2 call needs it in the `x-api-key` metadata (v2 has no public methods)
 
 ### gRPC Methods
 
