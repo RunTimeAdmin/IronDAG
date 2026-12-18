@@ -29,6 +29,9 @@ const DB_VERSION_KEY: &[u8] = b"__db_version__";
 const NETWORK_ERA_KEY: &[u8] = b"__network_era__";
 /// Key of the encoding of the values in the data directory (R-4)
 const STORAGE_FORMAT_KEY: &[u8] = b"__storage_format__";
+/// The chain ID the node ran with when it first used this database
+/// (`Database::check_chain_id`).
+const CHAIN_ID_KEY: &[u8] = b"__chain_id__";
 /// Encoding of stored values. Format 1 wrote `Hash` and `Address` as `0x` hex
 /// strings even in bincode; format 2 (#140) writes the raw 32 or 20 bytes; format 3
 /// (H-2) adds the state digest to each block's undo record. None can be read as
@@ -460,6 +463,7 @@ fn holds_no_chain_data(db: &sled::Db) -> crate::error::BlockchainResult<bool> {
             MIGRATION_IN_PROGRESS_KEY,
             NETWORK_ERA_KEY,
             STORAGE_FORMAT_KEY,
+            CHAIN_ID_KEY,
         ]
         .contains(&key.as_ref());
         if !marker {
@@ -671,6 +675,36 @@ pub struct Database {
 }
 
 impl Database {
+    /// Stamp the database with `chain_id`, or refuse it if it is stamped with
+    /// another: its blocks and state belong to that chain. A database written
+    /// before the stamp existed takes `chain_id` now. Returns whether it stamped.
+    pub fn check_chain_id(&self, chain_id: u64) -> Result<bool, String> {
+        let read = |e: sled::Error| format!("Cannot read the chain ID stamp: {}", e);
+        match self.db.get(CHAIN_ID_KEY).map_err(read)? {
+            Some(bytes) => {
+                let found = <[u8; 8]>::try_from(bytes.as_ref())
+                    .map(u64::from_le_bytes)
+                    .map_err(|_| "The chain ID stamp is not 8 bytes".to_string())?;
+                if found != chain_id {
+                    return Err(format!(
+                        "This data directory holds chain {}, but the node is set to run chain \
+                         {}: use the data directory of chain {} or change --chain-id",
+                        found, chain_id, chain_id
+                    ));
+                }
+                Ok(false)
+            }
+            None => {
+                let write = |e: sled::Error| format!("Cannot write the chain ID stamp: {}", e);
+                self.db
+                    .insert(CHAIN_ID_KEY, &chain_id.to_le_bytes())
+                    .map_err(write)?;
+                self.db.flush().map_err(write)?;
+                Ok(true)
+            }
+        }
+    }
+
     /// Open database at the given path with default configuration.
     /// Creates and holds an exclusive lock on `path/db.lock`;
     /// if another process holds the lock, returns an error to prevent corruption.
@@ -2441,6 +2475,24 @@ mod tests {
     use crate::types::Hash;
     use tempfile::TempDir;
 
+    /// The first chain ID a database is used with sticks: the same one passes, a
+    /// different one is refused, also after reopening, and the stamp leaves the
+    /// database counted as empty until blocks are written.
+    #[test]
+    fn a_database_keeps_its_chain_id() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("chain.db");
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert!(db.check_chain_id(11569).unwrap());
+            assert!(!db.check_chain_id(11569).unwrap());
+            assert!(holds_no_chain_data(&db.db).unwrap());
+        }
+        let db = Database::open(&db_path).unwrap();
+        let err = db.check_chain_id(11570).unwrap_err();
+        assert!(err.contains("holds chain 11569"), "{}", err);
+        assert!(!db.check_chain_id(11569).unwrap());
+    }
     #[test]
     fn test_open_waits_for_a_lock_released_shortly_after() {
         let dir = TempDir::new().unwrap();
