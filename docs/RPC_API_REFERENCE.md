@@ -141,7 +141,7 @@ Returns transaction information by hash.
 ### eth_sendRawTransaction
 Accepts an RLP-encoded Ethereum transaction signed with ECDSA.
 
-**Not usable on IronDAG.** Since network era 4 the chain accepts only post-quantum signatures, so mempool admission rejects these transactions. Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction).
+**Not usable on IronDAG.** Since network era 4 the chain accepts only post-quantum signatures, so the node refuses these transactions at once with error `-32004` (invalid transaction). Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction).
 
 **Parameters**:
 - `signedTransaction`: String (RLP-encoded signed transaction hex)
