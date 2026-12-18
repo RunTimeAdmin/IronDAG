@@ -123,12 +123,20 @@ jobs:
       - name: Integration tests
         run: cargo test --tests
 
-      - name: Install cargo-audit
-        working-directory: .
-        run: cargo install cargo-audit --locked
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny@0.22.3
 
-      - name: Security audit
-        run: cargo audit
+      # Known security holes, licences, banned crates and sources for every Rust
+      # crate in the repository, with the settings in deny.toml.
+      - name: Dependency checks (cargo-deny)
+        working-directory: .
+        run: |
+          for manifest in irondag-blockchain/Cargo.toml irondag-desktop/src-tauri/Cargo.toml \
+                          irondag-blockchain/fuzz/Cargo.toml tools/argon2d-gpu-bench/Cargo.toml; do
+            echo "== $manifest"
+            cargo deny --config deny.toml --manifest-path "$manifest" check
+          done
 
   # ── Nightly: slow/ignored tests ───────────────────────────────────────────
   nightly:
