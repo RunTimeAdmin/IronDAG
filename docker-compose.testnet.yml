@@ -7,7 +7,8 @@ name: irondag-testnet
 #
 # Or put both variables in a .env file next to this one (never commit it).
 # Node RPC: 127.0.0.1:8546, :8547, :8548. Grafana: http://127.0.0.1:3001.
-# Prometheus scrapes each node's /metrics over the testnet network.
+# Prometheus scrapes each node's /metrics over the testnet network, sending
+# IRONDAG_API_KEY (as a Compose secret) since /metrics needs the key.
 # Peers are given as IP:PORT (host names are not resolved), so each node has a
 # fixed address.
 
@@ -81,6 +82,8 @@ services:
     volumes:
       - ./grafana/prometheus/prometheus.testnet.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
+    secrets:
+      - irondag_api_key
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
@@ -113,6 +116,10 @@ volumes:
   bootstrap3-data:
   prometheus-data:
   grafana-data:
+
+secrets:
+  irondag_api_key:
+    environment: IRONDAG_API_KEY
 
 networks:
   testnet:
