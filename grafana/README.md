@@ -122,7 +122,7 @@ The IronDAG node exposes metrics at:
 http://localhost:8546/metrics
 ```
 
-Make sure your Prometheus configuration points to this endpoint.
+Make sure your Prometheus configuration points to this endpoint. A node with an API key (every node started with `IRONDAG_API_KEY` or `--rpc-api-key`) answers `/metrics` only with that key, as an `X-API-Key` header or as `Authorization: Bearer <key>`. The bundled Prometheus configs send it from the `irondag_api_key` Compose secret, which reads `IRONDAG_API_KEY`.
 
 ## Customization
 
@@ -160,7 +160,7 @@ Edit the `time` field in each dashboard JSON:
 
 1. **Check if metrics endpoint is accessible:**
    ```bash
-   curl http://localhost:8546/metrics
+   curl -H "X-API-Key: $IRONDAG_API_KEY" http://localhost:8546/metrics
    ```
 
 2. **Verify Prometheus target status:**

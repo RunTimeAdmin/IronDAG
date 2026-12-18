@@ -1983,6 +1983,26 @@ async fn start_rpc_server(
 
             // Check for /metrics endpoint
             if header_str.starts_with("GET /metrics") {
+                // The numbers show peers, the pool and bans, and collecting them takes
+                // locks, so a node with an API key answers only a caller that sends
+                // it: as X-API-Key, or as `Authorization: Bearer`, the way Prometheus
+                // sends a credential.
+                let bearer = header_str.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    let value = value.trim();
+                    let scheme = value.get(..7)?;
+                    (name.eq_ignore_ascii_case("authorization")
+                        && scheme.eq_ignore_ascii_case("bearer "))
+                    .then(|| value[7..].trim().to_string())
+                });
+                if !rpc_server_clone.api_key_matches(api_key.as_deref().or(bearer.as_deref())) {
+                    send_reply(
+                        &mut stream,
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                    return;
+                }
                 // Collect everything before locking the metrics
                 let peer_count = network_manager_clone
                     .as_ref()
@@ -2677,6 +2697,51 @@ Host: localhost
         let reply = exchange(port, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
         assert!(reply.starts_with("HTTP/1.1 200"), "{}", reply);
         assert!(reply.contains("irondag_total_fees_burned 7"), "{}", reply);
+    }
+
+    /// A node with an API key answers `/metrics` only with the key, sent as
+    /// X-API-Key or as a Prometheus bearer credential.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metrics_needs_the_key_when_the_node_has_one() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+        let mut rpc_server = RpcServer::without_auth(blockchain.clone());
+        rpc_server.set_api_key("metrics-test-key".to_string());
+        let data_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        tokio::spawn(start_rpc_server(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            Arc::new(rpc_server),
+            Some(crate::metrics::create_metrics().unwrap()),
+            Arc::new(RwLock::new(true)),
+            None,
+            None,
+            vec![],
+            None,
+            None,
+            Some(blockchain),
+            data_dir,
+            None,
+        ));
+        for (headers, status) in [
+            ("", "401"),
+            ("X-API-Key: wrong\r\n", "401"),
+            ("Authorization: Bearer wrong\r\n", "401"),
+            ("Authorization: Basic metrics-test-key\r\n", "401"),
+            ("x-api-key: metrics-test-key\r\n", "200"),
+            ("authorization: bearer metrics-test-key\r\n", "200"),
+        ] {
+            let request = format!("GET /metrics HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n");
+            let reply = exchange(port, request.as_bytes()).await;
+            assert!(
+                reply.starts_with(&format!("HTTP/1.1 {status}")),
+                "{headers:?}: {reply}"
+            );
+        }
     }
 }
 

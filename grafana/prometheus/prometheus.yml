@@ -14,3 +14,7 @@ scrape_configs:
     metrics_path: '/metrics'
     scrape_interval: 10s
     scrape_timeout: 5s
+    # The node answers /metrics only with its API key (IRONDAG_API_KEY); the
+    # compose file hands it to Prometheus as a secret, sent as a bearer token.
+    authorization:
+      credentials_file: /run/secrets/irondag_api_key
