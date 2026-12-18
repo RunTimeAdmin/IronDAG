@@ -94,7 +94,7 @@ Returns the nonce for an address.
 ```
 
 ### eth_getBlockByNumber
-Returns block information by block number.
+Returns block information by block number. Several blocks can share a number in the DAG; this returns the first of them in the order the node applied blocks, or, if none of them is applied, the one with the lowest hash. Nodes holding the same blocks return the same one.
 
 **Parameters**:
 - `blockNumber`: String ("latest", "pending", "safe", "finalized", or hex). "earliest" is not supported; use "0x0".
