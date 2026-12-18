@@ -1768,6 +1768,19 @@ impl MiningManager {
         found
     }
 
+    /// Which of `hashes` the pool holds, by its membership set (`pool_tx_hashes`):
+    /// every transaction the pool admitted and has not dropped, queued future-nonce
+    /// ones and ones in a block template not yet applied included. Compact block
+    /// relay asks this for a block's transactions, one lookup each, instead of
+    /// copying every pooled hash under the pool locks for each block.
+    pub async fn pooled_among(
+        &self,
+        hashes: impl IntoIterator<Item = crate::types::Hash>,
+    ) -> std::collections::HashSet<crate::types::Hash> {
+        let pooled = self.pool_tx_hashes.read().await;
+        hashes.into_iter().filter(|h| pooled.contains(h)).collect()
+    }
+
     /// Get mempool transaction hashes as a HashSet (for compact block creation)
     ///
     /// Returns hashes from all pools (legacy + per-stream) for CompactBlock::from_block()
@@ -3880,6 +3893,26 @@ mod block_processor_tests {
         assert!(manager.future_txs.read().await.queues.is_empty());
         assert!(manager.in_flight_txs.read().await.is_empty());
         assert!(!manager.pool_tx_hashes.read().await.contains(&doomed.hash));
+    }
+
+    /// Relay asks the pool which of a block's transactions it holds: a pooled one
+    /// is named, one the pool never took is not, and a queued future-nonce one is.
+    #[tokio::test]
+    async fn pooled_among_names_only_what_the_pool_holds() {
+        let account = PqAccount::new_dilithium3();
+        let (blockchain, _) = funded_chain(&[(&account, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let pooled = signed(&account, 0);
+        let queued = signed(&account, 2);
+        let unknown = signed(&account, 1);
+        manager.add_transaction(pooled.clone()).await.unwrap();
+        manager.add_transaction(queued.clone()).await.unwrap();
+
+        let found = manager
+            .pooled_among([pooled.hash, queued.hash, unknown.hash])
+            .await;
+        assert_eq!(found, HashSet::from([pooled.hash, queued.hash]));
+        assert!(manager.pooled_among([]).await.is_empty());
     }
 
     /// A transaction that goes back to the pool keeps its submission time, so one that
