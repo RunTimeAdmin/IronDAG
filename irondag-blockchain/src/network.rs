@@ -1495,26 +1495,36 @@ pub struct NetworkManager {
 /// 32-byte FIPS 204 seed, or generates and saves one. A seed saved before era 4
 /// held an ML-DSA-65 key; read as ML-DSA-87 it gives the node a new ID. Peers know the node by
 /// `quic_transport::node_id` of its public key, so a file that exists but cannot be
-/// read is an error, never silently replaced.
+/// read is an error, never silently replaced. A new key is written to a temporary
+/// file, synced and renamed into place, so a crash leaves no key or a whole one.
 pub fn load_or_generate_node_identity(data_dir: &str) -> Result<crate::pqc::PqAccount, String> {
     use std::path::Path;
+    use zeroize::Zeroizing;
 
     let key_path = Path::new(data_dir).join("node_pq_key");
-    match std::fs::read(&key_path) {
+    match std::fs::read(&key_path).map(Zeroizing::new) {
         Ok(bytes) => {
-            let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                format!(
-                    "{:?} holds {} bytes, expected a 32-byte ML-DSA-87 seed",
-                    key_path,
-                    bytes.len()
-                )
-            })?;
+            let seed: Zeroizing<[u8; 32]> =
+                Zeroizing::new(bytes.as_slice().try_into().map_err(|_| {
+                    format!(
+                        "{:?} holds {} bytes, expected a 32-byte ML-DSA-87 seed",
+                        key_path,
+                        bytes.len()
+                    )
+                })?);
             let identity = crate::pqc::PqAccount::from_ml_dsa_87_seed(&seed);
             info!("Loaded node identity key from {:?}", key_path);
             Ok(identity)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let identity = crate::pqc::PqAccount::new_ml_dsa_87();
+            let tmp_path = Path::new(data_dir).join("node_pq_key.tmp");
+            // Left by a crash before the rename: it never named the node.
+            match std::fs::remove_file(&tmp_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Cannot remove {:?}: {}", tmp_path, e)),
+            }
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -1523,10 +1533,19 @@ pub fn load_or_generate_node_identity(data_dir: &str) -> Result<crate::pqc::PqAc
                 options.mode(0o600);
             }
             let mut file = options
-                .open(&key_path)
-                .map_err(|e| format!("Cannot create {:?}: {}", key_path, e))?;
+                .open(&tmp_path)
+                .map_err(|e| format!("Cannot create {:?}: {}", tmp_path, e))?;
             std::io::Write::write_all(&mut file, identity.secret_key())
-                .map_err(|e| format!("Cannot write {:?}: {}", key_path, e))?;
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("Cannot write {:?}: {}", tmp_path, e))?;
+            drop(file);
+            std::fs::rename(&tmp_path, &key_path)
+                .map_err(|e| format!("Cannot rename {:?} to {:?}: {}", tmp_path, key_path, e))?;
+            // The rename is in the directory: sync it too, where that is possible.
+            #[cfg(unix)]
+            if let Ok(dir) = std::fs::File::open(data_dir) {
+                let _ = dir.sync_all();
+            }
             info!(
                 "Generated and saved new node identity key to {:?}",
                 key_path
@@ -7090,9 +7109,25 @@ mod tests {
             32
         );
 
+        assert!(!dir.path().join("node_pq_key.tmp").exists());
+
         std::fs::write(dir.path().join("node_pq_key"), [1u8; 31]).unwrap();
         let err = load_or_generate_node_identity(data_dir).err().unwrap();
         assert!(err.contains("expected a 32-byte ML-DSA-87 seed"), "{}", err);
+    }
+
+    /// A temporary key file a crash left before its rename is replaced, and the key
+    /// that is saved is the one the node uses.
+    #[test]
+    fn test_a_leftover_temporary_key_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("node_pq_key.tmp"), [9u8; 5]).unwrap();
+
+        let identity = load_or_generate_node_identity(data_dir).unwrap();
+        assert!(!dir.path().join("node_pq_key.tmp").exists());
+        let reloaded = load_or_generate_node_identity(data_dir).unwrap();
+        assert_eq!(identity.public_key(), reloaded.public_key());
     }
 
     // Tests for ban_duration_for_offense
