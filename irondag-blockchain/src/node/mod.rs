@@ -1960,10 +1960,7 @@ async fn start_rpc_server(
                 };
                 let ready_status = serde_json::json!({
                     "ready": is_ready,
-                    "timestamp": std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs()
+                    "timestamp": now_ms() / 1000
                 });
                 let response_json = serde_json::to_string(&ready_status).unwrap();
                 let cors_part = cors_allow_origin
