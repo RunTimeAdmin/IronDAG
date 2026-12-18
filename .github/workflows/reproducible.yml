@@ -41,6 +41,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Compare rust-toolchain.toml, the Dockerfile and the workflows
         run: |
           channel=$(sed -nE 's/^channel = "([^"]+)"/\1/p' rust-toolchain.toml)
@@ -68,6 +70,8 @@ jobs:
         os: [ubuntu-24.04, ubuntu-22.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build irondagd in the pinned builder, with no cache
         run: |
