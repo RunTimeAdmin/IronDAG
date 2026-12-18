@@ -6,6 +6,7 @@
 - **CORS**: Configurable via `--cors-origin` flag or `cors_origins` in TOML config
 - **Authentication**: API key required by default; disable with `--rpc-no-auth` (dev only)
 - **Rate limiting**: 1000 requests/minute per IP default (configurable via `--rpc-rate-limit`)
+- **Batches**: up to 100 calls in one request, each counted against the rate limit. Four run at a time, and a reply that would pass 10 MiB stops at that point with a `Response too large` error
 - **Burst size**: 50 requests default (configurable via `--rpc-burst-size`)
 
 ### Authentication
