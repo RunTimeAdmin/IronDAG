@@ -156,6 +156,7 @@ D3b-4, node consistency (first part done):
 
 D3b-4, second part (done):
 - Transactions a branch switch undid go back to the pool from a task every node runs (`Node::return_reorged_transactions`), through the pool's admission checks, whatever caused the switch. Before, only a mining node returned them, after its next block.
+- The pool's admission checks run cheapest first: fee floor, already held, sender balance and old nonce, then the signature (`MiningManager::add_transaction`). A relayed transaction refused for its balance or nonce brings its peer no penalty, since that peer may hold a newer block, so it costs this node a lookup and not a post-quantum signature check.
 - `irondag_restoreSnapshot` is refused: it wrote a snapshot's balances and nonces into the live chain and added the snapshot's blocks on top, which gives state no other node has and breaks undoing those blocks. Nothing else writes the main chain's state outside a block, apart from genesis allocations and a debug-build-only test mode that says it bypasses consensus.
 
 Still open:
