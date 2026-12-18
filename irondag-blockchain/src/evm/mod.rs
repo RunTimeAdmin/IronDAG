@@ -1102,16 +1102,20 @@ impl EvmTransactionExecutor {
     }
 
     /// Executes a read-only contract call (eth_call style) without committing state,
-    /// as if in a block with environment `env`.
+    /// as if in a block with environment `env`. `fork5`: that block is under Fork 5
+    /// rules, where a call to an address without code runs as in a block
+    /// (`execute_in_block`): a plain account returns nothing, a precompile its
+    /// output. Before them such a call is an `Err`, as the block would skip it.
     pub fn execute_readonly(
         &self,
         tx: &Transaction,
         env: &BlockEnv,
+        fork5: bool,
     ) -> Result<ExecutionResult, String> {
-        if tx.data.is_empty() {
+        if tx.data.is_empty() && !fork5 {
             return Err("Not an EVM call".to_string());
         }
-        if tx.to != Address::zero() {
+        if !fork5 && tx.to != Address::zero() {
             let code = self.get_contract_code(tx.to).unwrap_or_else(|| {
                 debug!(
                     "No contract code found for {}, defaulting to empty",
@@ -1429,6 +1433,45 @@ mod tests {
     /// BLOCKHASH(n) is the selected-chain block numbered n, for the 256 numbers
     /// below the executing block's; zero for a number with no block on the chain,
     /// the block's own number or later, and anything older than the window.
+    /// eth_call follows the next block's rules: before Fork 5 a call to an address
+    /// without code is refused, as the block would skip it; under Fork 5 a plain
+    /// account returns nothing and a precompile its output.
+    #[test]
+    fn test_readonly_call_without_code_follows_fork5() {
+        let executor = EvmTransactionExecutor::new();
+        let env = BlockEnv::at(1, 0);
+        let call = |to: Address, data: Vec<u8>| {
+            Transaction::with_data(Address([1; 20]), to, 0, 0, 0, data, 100_000)
+        };
+        let plain = Address([0x77; 20]);
+        let mut identity = [0u8; 20];
+        identity[19] = 4;
+        let identity = Address(identity);
+
+        assert!(executor
+            .execute_readonly(&call(plain, vec![1, 0]), &env, false)
+            .is_err());
+        assert!(executor
+            .execute_readonly(&call(plain, vec![]), &env, false)
+            .is_err());
+        assert!(executor
+            .execute_readonly(&call(identity, vec![9]), &env, false)
+            .is_err());
+
+        for data in [vec![1, 0], vec![]] {
+            let result = executor
+                .execute_readonly(&call(plain, data), &env, true)
+                .unwrap();
+            assert!(result.success);
+            assert!(result.output.is_empty());
+        }
+        let result = executor
+            .execute_readonly(&call(identity, vec![9, 8]), &env, true)
+            .unwrap();
+        assert!(result.success);
+        assert_eq!(result.output, vec![9, 8]);
+    }
+
     #[test]
     fn test_blockhash_window_and_gaps() {
         let hashes: Vec<(u64, [u8; 32])> = [5u64, 2, 1, 0]

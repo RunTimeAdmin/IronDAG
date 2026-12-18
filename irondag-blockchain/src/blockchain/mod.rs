@@ -3881,6 +3881,13 @@ impl Blockchain {
     }
 
     /// Which rules apply to a block, by its number.
+    /// Whether the next block, and so a call simulated on top of the latest one
+    /// (eth_call, gas estimates), is under Fork 5 rules.
+    pub fn next_block_is_fork5(&self) -> bool {
+        self.forks
+            .is_fork5(self.latest_block_number().saturating_add(1))
+    }
+
     pub fn forks(&self) -> crate::consensus::forks::ForkSchedule {
         self.forks
     }

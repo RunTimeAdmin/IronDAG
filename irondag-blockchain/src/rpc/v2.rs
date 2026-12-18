@@ -483,6 +483,7 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
                 &tx,
                 &bc.latest_evm_block_env()
                     .unwrap_or_else(|| crate::evm::BlockEnv::at(block_number, timestamp)),
+                bc.next_block_is_fork5(),
             ) {
                 Ok(result) => Ok(Response::new(CallResponse {
                     result: result.output,
