@@ -666,6 +666,17 @@ impl Node {
                     None => {}
                 }
             }
+
+            // A data directory keeps the chain ID it was first run with. The genesis
+            // hash commits to it, but is checked only when --genesis-hash is set.
+            if let Some(database) = blockchain.database() {
+                if database.check_chain_id(self.config.chain_id)? {
+                    info!(
+                        "Stamped the data directory with chain ID {}",
+                        self.config.chain_id
+                    );
+                }
+            }
         }
 
         // Pin configured peers (`id@IP:PORT`, D5-4) before the network loads its
