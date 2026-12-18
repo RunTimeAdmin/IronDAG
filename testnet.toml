@@ -19,7 +19,7 @@ bootstrap_peers = [
 # advertise = "203.0.113.20:8080"
 
 # Mining (on by default; set disable_mining = true for a sync-only node)
-miner_address = "0x0101010101010101010101010101010101010101"  # replace with your address
+miner_address = "0x0101010101010101010101010101010101010101"  # replace with your address: the node will not mine to this placeholder
 single_stream = false
 
 # Chain
