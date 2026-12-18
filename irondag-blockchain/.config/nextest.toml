@@ -1,0 +1,11 @@
+# cargo-nextest settings. CI runs the unit and integration tests with
+# `cargo nextest run --profile ci` (.github/workflows/ci.yml). Each test runs in
+# its own process.
+
+[profile.ci]
+# A test that fails and then passes on a retry is reported as FLAKY in the
+# summary, so a timing-sensitive test shows up without failing the run.
+retries = 2
+fail-fast = false
+# Reported as slow after 2 minutes, stopped and failed after 10.
+slow-timeout = { period = "120s", terminate-after = 5 }

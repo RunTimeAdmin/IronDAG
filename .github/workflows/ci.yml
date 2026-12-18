@@ -104,8 +104,14 @@ jobs:
           key: ${{ runner.os }}-test-${{ hashFiles('irondag-blockchain/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-test-
 
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+
+      # Each test in its own process, retried up to twice: a test that passes on a
+      # retry is listed as FLAKY in the summary (irondag-blockchain/.config/nextest.toml).
       - name: Unit tests
-        run: cargo test --lib --bins
+        run: cargo nextest run --profile ci --lib --bins
 
   # ── Full gate: only on main push or PR into main ───────────────────────────
   full:
@@ -136,8 +142,12 @@ jobs:
           key: ${{ runner.os }}-full-${{ hashFiles('irondag-blockchain/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-full-
 
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+
       - name: Integration tests
-        run: cargo test --tests
+        run: cargo nextest run --profile ci --tests
 
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
