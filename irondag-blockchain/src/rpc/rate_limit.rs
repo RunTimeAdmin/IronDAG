@@ -67,12 +67,21 @@ impl RateLimiter {
     }
 }
 
+/// Most buckets one limiter keeps. An entry is well under 100 bytes, so a full
+/// table is a few MB.
+const MAX_BUCKETS: usize = 100_000;
+
+/// When the table is full, a sweep may run this soon after the last one.
+const FULL_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Per-IP rate limiter: each client IP has its own token bucket.
 /// Use when client IP is available (e.g. from HTTP/gRPC) to limit abuse per source.
 pub struct PerIpRateLimiter {
     max_tokens: u32,
     refill_rate: f64,
     buckets: DashMap<IpAddr, (u32, Instant)>,
+    /// Most buckets kept at once; see `try_acquire`.
+    max_buckets: usize,
     /// Buckets idle for longer than this are dropped during a sweep.
     idle_ttl: Duration,
     /// Minimum time between sweeps.
@@ -87,6 +96,7 @@ impl PerIpRateLimiter {
             max_tokens,
             refill_rate: tokens_per_second,
             buckets: DashMap::new(),
+            max_buckets: MAX_BUCKETS,
             idle_ttl: Duration::from_secs(600),
             sweep_interval: Duration::from_secs(60),
             last_sweep: std::sync::Mutex::new(Instant::now()),
@@ -97,13 +107,14 @@ impl PerIpRateLimiter {
     ///
     /// A full bucket behaves exactly like a missing bucket: the next request
     /// inserts a full one. Dropping it therefore does not change admission
-    /// behavior. This bounds memory use under many-source-IP traffic.
-    fn maybe_sweep(&self, now: Instant) {
+    /// behavior. This bounds memory use under many-source-IP traffic. Runs only
+    /// if the last sweep was at least `interval` ago.
+    fn maybe_sweep(&self, now: Instant, interval: Duration) {
         let mut last = match self.last_sweep.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if now.duration_since(*last) < self.sweep_interval {
+        if now.duration_since(*last) < interval {
             return;
         }
         *last = now;
@@ -126,13 +137,23 @@ impl PerIpRateLimiter {
     /// host is usually handed a whole /64 and can send from any address in it. The
     /// bucket is found or made and charged under one map lock, so two first
     /// requests at once cannot both start from a full bucket.
+    ///
+    /// The table holds at most `max_buckets` sources. When it is full, a new source
+    /// triggers an early sweep, and is refused if that frees nothing. Sources
+    /// already in the table are unaffected. Concurrent new sources can each pass
+    /// the check before inserting, so the table can briefly exceed the cap by the
+    /// number of requests in flight.
     pub async fn try_acquire(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        self.maybe_sweep(now);
-        let mut entry = self
-            .buckets
-            .entry(crate::network::peer_ip_key(ip))
-            .or_insert((self.max_tokens, now));
+        self.maybe_sweep(now, self.sweep_interval);
+        let key = crate::network::peer_ip_key(ip);
+        if !self.buckets.contains_key(&key) && self.buckets.len() >= self.max_buckets {
+            self.maybe_sweep(now, FULL_SWEEP_INTERVAL);
+            if self.buckets.len() >= self.max_buckets {
+                return false;
+            }
+        }
+        let mut entry = self.buckets.entry(key).or_insert((self.max_tokens, now));
         let (tokens, last_refill) = &mut *entry;
         let elapsed = now.saturating_duration_since(*last_refill);
         let tokens_to_add = (elapsed.as_secs_f64() * self.refill_rate) as u32;
@@ -168,7 +189,7 @@ mod tests {
         limiter
             .buckets
             .insert(often, (0, now + Duration::from_secs(30)));
-        limiter.maybe_sweep(now + Duration::from_secs(61));
+        limiter.maybe_sweep(now + Duration::from_secs(61), limiter.sweep_interval);
         assert!(!limiter.buckets.contains_key(&once));
         assert!(limiter.buckets.contains_key(&often));
     }
@@ -205,6 +226,27 @@ mod tests {
             allowed += task.await.unwrap() as usize;
         }
         assert_eq!(allowed, 5);
+    }
+
+    /// A full table refuses a new source but still serves the ones it holds, and
+    /// takes new sources again once a sweep frees room.
+    #[tokio::test]
+    async fn a_full_table_refuses_only_new_sources() {
+        let mut limiter = PerIpRateLimiter::new(5, 0.0);
+        limiter.max_buckets = 2;
+        let ip = |n: u8| IpAddr::from([198, 51, 100, n]);
+        assert!(limiter.try_acquire(ip(1)).await);
+        assert!(limiter.try_acquire(ip(2)).await);
+        assert!(!limiter.try_acquire(ip(3)).await);
+        assert!(limiter.try_acquire(ip(1)).await);
+        assert_eq!(limiter.buckets.len(), 2);
+
+        // Once the held buckets have gone idle past the TTL, the early sweep
+        // drops them and the new source gets in.
+        limiter.idle_ttl = Duration::ZERO;
+        *limiter.last_sweep.lock().unwrap() = Instant::now() - FULL_SWEEP_INTERVAL;
+        assert!(limiter.try_acquire(ip(3)).await);
+        assert!(limiter.buckets.contains_key(&ip(3)));
     }
 
     /// A limiter with no burst refuses everything instead of panicking.
