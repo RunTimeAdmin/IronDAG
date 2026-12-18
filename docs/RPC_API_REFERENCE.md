@@ -188,6 +188,8 @@ Executes a read-only contract call.
 
 The call runs on top of the latest block, under the rules the next block will use. Before Fork 5, a call to an address without contract code (a plain account or a precompile), or a call with no data, is an error, since a block would skip that transaction. Under Fork 5 it runs as on Ethereum: a plain account returns `0x`, a precompile its output.
 
+The call runs outside the chain lock, so a long one doesn't hold up blocks. A node runs calls on half its CPUs at most (gas estimates and gRPC v2 calls included), and the rest wait their turn. If a block's state is written while a call runs, the call may have read some of the old state and some of the new, so it runs again. When that happens three times in a row the node answers `-32000` ("The chain state changed while the call ran, please retry"). A gas estimate then falls back to its guess from the data size.
+
 ### eth_estimateGas
 Estimates gas for a transaction.
 

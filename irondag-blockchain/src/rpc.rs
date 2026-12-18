@@ -2559,82 +2559,74 @@ impl RpcServer {
         }
 
         // Contract call or deployment: simulate via EVM read-only execution
-        let blockchain = self.acquire_blockchain_read().await?;
-        if let Some(executor) = blockchain.evm_executor() {
-            let call_obj = call_obj.ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid params: expected call object".to_string(),
-                data: None,
-            })?;
-            let from = call_obj
-                .get("from")
-                .and_then(|v| v.as_str())
-                .map(parse_address)
-                .transpose()?
-                .unwrap_or(Address::zero());
-            let to = call_obj
-                .get("to")
-                .and_then(|v| v.as_str())
-                .map(parse_address)
-                .transpose()?
-                .unwrap_or(Address::zero());
-            let value = call_obj
-                .get("value")
-                .and_then(|v| v.as_str())
-                .map(parse_hex_u128)
-                .transpose()?
-                .unwrap_or(0);
-            let data_str = call_data.unwrap_or("0x");
-            let data = if data_str.starts_with("0x") {
-                hex::decode(&data_str[2..]).unwrap_or_default()
-            } else {
-                hex::decode(data_str).unwrap_or_default()
-            };
-            let gas_limit = call_obj
-                .get("gas")
-                .or_else(|| call_obj.get("gasLimit"))
-                .and_then(|v| v.as_str())
-                .map(parse_hex_u128)
-                .transpose()?
-                .and_then(|v| u64::try_from(v).ok())
-                .unwrap_or(10_000_000)
-                .min(crate::blockchain::MAX_BLOCK_GAS);
+        let call_obj = call_obj.ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "Invalid params: expected call object".to_string(),
+            data: None,
+        })?;
+        let from = call_obj
+            .get("from")
+            .and_then(|v| v.as_str())
+            .map(parse_address)
+            .transpose()?
+            .unwrap_or(Address::zero());
+        let to = call_obj
+            .get("to")
+            .and_then(|v| v.as_str())
+            .map(parse_address)
+            .transpose()?
+            .unwrap_or(Address::zero());
+        let value = call_obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .map(parse_hex_u128)
+            .transpose()?
+            .unwrap_or(0);
+        let data_str = call_data.unwrap_or("0x");
+        let data = if data_str.starts_with("0x") {
+            hex::decode(&data_str[2..]).unwrap_or_default()
+        } else {
+            hex::decode(data_str).unwrap_or_default()
+        };
+        let gas_limit = call_obj
+            .get("gas")
+            .or_else(|| call_obj.get("gasLimit"))
+            .and_then(|v| v.as_str())
+            .map(parse_hex_u128)
+            .transpose()?
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(10_000_000)
+            .min(crate::blockchain::MAX_BLOCK_GAS);
 
-            let block_num = blockchain.latest_block_number();
-            let block_timestamp = blockchain
-                .get_latest_block()
-                .map(|b| b.header.timestamp)
-                .unwrap_or_else(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                });
-            let nonce = executor.get_account_nonce(from);
-            let temp_tx = crate::blockchain::Transaction::with_data(
-                from, to, value, 0, nonce, data, gas_limit,
-            );
-
-            match executor.execute_readonly(
-                &temp_tx,
-                &blockchain
-                    .latest_evm_block_env()
-                    .unwrap_or_else(|| crate::evm::BlockEnv::at(block_num, block_timestamp)),
-                blockchain.next_block_is_fork5(),
-            ) {
-                Ok(result) => {
-                    // Add 10% safety buffer on top of actual gas used
-                    let estimate = result
-                        .gas_used
-                        .saturating_add(result.gas_used / 10)
-                        .max(21_000)
-                        .saturating_add(surcharge);
-                    return Ok(Value::String(format!("0x{:x}", estimate)));
-                }
-                Err(_) => {} // Fall through to heuristic
+        let simulated = simulate_off_lock(
+            &self.blockchain,
+            Duration::from_millis(RPC_LOCK_TIMEOUT_MS),
+            |executor| {
+                let nonce = executor.get_account_nonce(from);
+                Transaction::with_data(from, to, value, 0, nonce, data.clone(), gas_limit)
+            },
+        )
+        .await;
+        match simulated {
+            Ok(Ok(result)) => {
+                // Add 10% safety buffer on top of actual gas used
+                let estimate = result
+                    .gas_used
+                    .saturating_add(result.gas_used / 10)
+                    .max(21_000)
+                    .saturating_add(surcharge);
+                return Ok(Value::String(format!("0x{:x}", estimate)));
             }
+            Err(SimulateError::Busy) => {
+                return Err(JsonRpcError {
+                    code: -32000,
+                    message: "Node busy (mining in progress), please retry".to_string(),
+                    data: None,
+                })
+            }
+            // No EVM, a refused call, or a state that kept moving: the heuristic.
+            _ => {}
         }
-        drop(blockchain);
 
         // Heuristic fallback (EVM unavailable or simulation failed)
         let data_len = call_data
@@ -2706,87 +2698,62 @@ impl RpcServer {
             })?
         };
 
-        // Execute contract call via EVM
-        let blockchain = self.acquire_blockchain_read().await?;
-        if !blockchain.evm_enabled {
-            return Err(JsonRpcError {
+        let from = call_obj
+            .get("from")
+            .and_then(|v| v.as_str())
+            .map(|s| parse_address(s))
+            .transpose()?
+            .unwrap_or(Address::zero());
+
+        let value_str = call_obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0x0");
+        let value = parse_hex_u128(value_str)?;
+
+        let gas_limit = call_obj
+            .get("gas")
+            .or_else(|| call_obj.get("gasLimit"))
+            .and_then(|v| v.as_str())
+            .map(parse_hex_u128)
+            .transpose()?
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(1_000_000)
+            .min(crate::blockchain::MAX_BLOCK_GAS);
+
+        // The EVM is the source of truth for contract calls: no selector matching.
+        let call = simulate_off_lock(
+            &self.blockchain,
+            Duration::from_millis(RPC_LOCK_TIMEOUT_MS),
+            |executor| {
+                let nonce = executor.get_account_nonce(from);
+                // No fee for a call.
+                Transaction::with_data(from, to, value, 0, nonce, data.clone(), gas_limit)
+            },
+        )
+        .await;
+        match call {
+            Ok(Ok(result)) => Ok(Value::String(format!("0x{}", hex::encode(result.output)))),
+            Ok(Err(e)) => Err(JsonRpcError {
+                code: -32000,
+                message: format!("Contract call failed: {}", e),
+                data: None,
+            }),
+            Err(SimulateError::Busy) => Err(JsonRpcError {
+                code: -32000,
+                message: "Node busy (mining in progress), please retry".to_string(),
+                data: None,
+            }),
+            Err(SimulateError::NoEvm) => Err(JsonRpcError {
                 code: -32603,
                 message: "EVM is not enabled".to_string(),
                 data: None,
-            });
-        }
-
-        if let Some(executor) = blockchain.evm_executor() {
-            let from = call_obj
-                .get("from")
-                .and_then(|v| v.as_str())
-                .map(|s| parse_address(s))
-                .transpose()?
-                .unwrap_or(Address::zero());
-
-            let value_str = call_obj
-                .get("value")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0x0");
-            let value = parse_hex_u128(value_str)?;
-
-            let block_num = blockchain.latest_block_number();
-            let block_timestamp = if let Some(latest_block) = blockchain.get_latest_block() {
-                latest_block.header.timestamp
-            } else {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0)
-            };
-
-            let gas_limit = call_obj
-                .get("gas")
-                .or_else(|| call_obj.get("gasLimit"))
-                .and_then(|v| v.as_str())
-                .map(parse_hex_u128)
-                .transpose()?
-                .and_then(|v| u64::try_from(v).ok())
-                .unwrap_or(1_000_000)
-                .min(crate::blockchain::MAX_BLOCK_GAS);
-
-            let nonce = executor.get_account_nonce(from);
-
-            // Create a temporary transaction for the call
-            let temp_tx = crate::blockchain::Transaction::with_data(
-                from, to, value, 0, // No fee for call
-                nonce, data, gas_limit,
-            );
-
-            // Execute via EVM - the EVM is the source of truth for contract calls
-            // No hardcoded selector matching - rely entirely on EVM execution
-
-            match executor.execute_readonly(
-                &temp_tx,
-                &blockchain
-                    .latest_evm_block_env()
-                    .unwrap_or_else(|| crate::evm::BlockEnv::at(block_num, block_timestamp)),
-                blockchain.next_block_is_fork5(),
-            ) {
-                Ok(result) => {
-                    // Return the EVM output directly - the EVM is authoritative
-                    Ok(Value::String(format!("0x{}", hex::encode(result.output))))
-                }
-                Err(e) => {
-                    // Return the actual EVM error instead of silently returning wrong data
-                    Err(JsonRpcError {
-                        code: -32000,
-                        message: format!("Contract call failed: {}", e),
-                        data: None,
-                    })
-                }
-            }
-        } else {
-            Err(JsonRpcError {
-                code: -32603,
-                message: "EVM executor not available".to_string(),
+            }),
+            Err(SimulateError::StateMoved) => Err(JsonRpcError {
+                code: -32000,
+                message: "The chain state changed while the call ran, please retry".to_string(),
                 data: None,
-            })
+            }),
         }
     }
 
@@ -5155,6 +5122,79 @@ fn parse_hex_number(s: &str) -> Result<u64, JsonRpcError> {
     })
 }
 
+/// How many EVM calls (eth_call, gas estimates, gRPC v2 calls) run at once; the
+/// rest wait for a slot.
+/// shortcut: half the CPUs, fixed; make it a node setting if operators need to tune it.
+fn evm_call_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        tokio::sync::Semaphore::new((cpus / 2).max(1))
+    })
+}
+
+/// Why a simulated call has no result.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SimulateError {
+    /// The chain lock was not free in time.
+    Busy,
+    /// The EVM is not enabled on this node.
+    NoEvm,
+    /// State writes landed during every run, so each may have read two states.
+    StateMoved,
+}
+
+/// Run a read-only EVM call on the latest state, under the next block's rules,
+/// without holding the chain lock while it executes. A short read lock takes a
+/// clone of the executor, the block environment and the transaction `build`
+/// makes; the call then runs on a blocking thread. A block waiting to be applied
+/// is not held up by it, and no async worker is tied up for the run.
+///
+/// Reads then go to the live database, so a block applied meanwhile could show
+/// the call part of the old state and part of the new. The database's state write
+/// count catches that: if it moved, the call runs again, three runs at most.
+pub(crate) async fn simulate_off_lock(
+    chain: &RwLock<Blockchain>,
+    lock_timeout: Duration,
+    build: impl Fn(&crate::evm::EvmTransactionExecutor) -> Transaction,
+) -> Result<Result<crate::evm::ExecutionResult, String>, SimulateError> {
+    for _ in 0..3 {
+        let (executor, env, fork5, tx, before) = {
+            let bc = tokio::time::timeout(lock_timeout, chain.read())
+                .await
+                .map_err(|_| SimulateError::Busy)?;
+            let executor = match bc.evm_executor() {
+                Some(executor) if bc.evm_enabled => executor.clone(),
+                _ => return Err(SimulateError::NoEvm),
+            };
+            let env = bc.latest_evm_block_env().unwrap_or_else(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                crate::evm::BlockEnv::at(bc.latest_block_number(), now)
+            });
+            let tx = build(&executor);
+            let before = executor.state_writes();
+            (executor, env, bc.next_block_is_fork5(), tx, before)
+        };
+        let _slot = evm_call_slots()
+            .acquire()
+            .await
+            .expect("the EVM call semaphore is never closed");
+        let run = tokio::task::spawn_blocking(move || {
+            let result = executor.execute_readonly(&tx, &env, fork5);
+            (result, executor.state_writes())
+        })
+        .await;
+        match run {
+            Ok((result, after)) if after == before => return Ok(result),
+            Ok(_) => continue,
+            Err(e) => return Ok(Err(format!("EVM call stopped: {e}"))),
+        }
+    }
+    Err(SimulateError::StateMoved)
+}
+
 /// A call object's data: `input`, else `data` (Ethereum accepts both and prefers
 /// `input`).
 fn call_data_param(call: &serde_json::Map<String, Value>) -> Option<&str> {
@@ -5375,6 +5415,83 @@ mod tests {
         assert_eq!(server.client_ip(proxy, None), proxy);
         let direct = ip("198.51.100.4");
         assert_eq!(server.client_ip(direct, Some("203.0.113.9")), direct);
+    }
+
+    /// `eth_call` runs outside the chain lock: while a long call runs, a block can
+    /// take the write lock at once instead of waiting for the call to end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_call_leaves_the_chain_lock_free() {
+        let mut chain = Blockchain::new();
+        let executor = crate::evm::EvmTransactionExecutor::new();
+        let contract = Address([7u8; 20]);
+        // JUMPDEST, PUSH1 0, JUMP: loops until its 10M gas runs out.
+        executor
+            .state()
+            .store_contract(contract, hex::decode("5b600056").unwrap());
+        chain.evm_enabled = true;
+        chain.evm_executor = Some(executor);
+        let chain = Arc::new(RwLock::new(chain));
+        let server = Arc::new(RpcServer::without_auth(chain.clone()));
+        let call = json!([{
+            "to": format!("0x{}", hex::encode(contract)),
+            "data": "0x00",
+            "gas": "0x989680"
+        }]);
+        let running = tokio::spawn(async move { server.eth_call(Some(call)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let writer = tokio::time::timeout(Duration::from_millis(200), chain.write()).await;
+        assert!(writer.is_ok(), "a block waited for the call");
+        drop(writer);
+        assert!(!running.is_finished(), "the call ended too soon to test");
+        // Out of gas: the call fails, as it did before.
+        assert!(running.await.unwrap().is_err());
+    }
+
+    /// A call that runs while a block writes state must not mix the two states. The
+    /// contract reads slot 0, loops, then reads slot 1. Both slots go from 0 to 1
+    /// during the loop, so a single run would return (0, 1). The write count
+    /// changed under it, so the call runs again and returns (1, 1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_that_overlaps_a_state_write_runs_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+        let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+        let executor = crate::evm::EvmTransactionExecutor::with_database(db.clone());
+        let contract = Address([9u8; 20]);
+        // SLOAD 0; 400,000 turns of a countdown loop; SLOAD 1; return both words.
+        let code = "600054\
+                    62061a80\
+                    5b600190038060075750\
+                    600154\
+                    602052600052\
+                    60406000f3";
+        executor
+            .state()
+            .store_contract(contract, hex::decode(code).unwrap());
+        chain.evm_enabled = true;
+        chain.evm_executor = Some(executor);
+        let server = Arc::new(RpcServer::without_auth(Arc::new(RwLock::new(chain))));
+        let call = json!([{
+            "to": format!("0x{}", hex::encode(contract)),
+            "data": "0x00",
+            "gas": "0x1c9c380"
+        }]);
+        let running = tokio::spawn(async move { server.eth_call(Some(call)).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let store = crate::storage::StateStore::new(&db);
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        store
+            .put_contract_storage(&contract, &[0u8; 32], &one)
+            .unwrap();
+        store.put_contract_storage(&contract, &one, &one).unwrap();
+        assert!(!running.is_finished(), "the call ended before the write");
+
+        let output = running.await.unwrap().unwrap();
+        let output = hex::decode(output.as_str().unwrap().trim_start_matches("0x")).unwrap();
+        assert_eq!((output[31], output[63]), (1, 1), "{output:?}");
     }
 
     /// `eth_call` runs with at most a block's gas, whatever the request asks for.

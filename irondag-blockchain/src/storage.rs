@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
@@ -672,6 +673,10 @@ fn open_sled(config: &sled::Config, wait: std::time::Duration) -> sled::Result<D
 pub struct Database {
     db: Db,
     _lock: Arc<File>,
+    /// Counts state writes, raised before each one: block state batches and the
+    /// `StateStore` puts. A reader running outside the chain lock compares it before
+    /// and after; a change means a write may have landed under it.
+    state_writes: Arc<AtomicU64>,
 }
 
 impl Database {
@@ -804,6 +809,7 @@ impl Database {
         Ok(Self {
             db,
             _lock: Arc::new(lock_file),
+            state_writes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -846,8 +852,20 @@ impl Database {
         Batch::new()
     }
 
+    /// How many state writes have started (see `state_writes`).
+    pub fn state_writes(&self) -> u64 {
+        self.state_writes.load(Ordering::SeqCst)
+    }
+
+    /// Raise the state write count. Called before the write, so a reader that
+    /// checks after its reads sees any write that could have overlapped them.
+    fn note_state_write(&self) {
+        self.state_writes.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Commit a batch atomically
     pub fn commit_batch(&self, batch: Batch) -> crate::error::BlockchainResult<()> {
+        self.note_state_write();
         self.db.apply_batch(batch.batch).map_err(|e| {
             crate::error::BlockchainError::Storage(format!("Batch commit failed: {}", e))
         })?;
@@ -1269,6 +1287,7 @@ impl<'a> StateStore<'a> {
     ) -> crate::error::BlockchainResult<()> {
         let key = self.key_builder.borrow_mut().balance_key(address).to_vec();
         let value = balance.to_le_bytes();
+        self.db.note_state_write();
         self.db.db.insert(key, &value[..]).map_err(|e| {
             crate::error::BlockchainError::Storage(format!("Database error: {}", e))
         })?;
@@ -1319,6 +1338,7 @@ impl<'a> StateStore<'a> {
     pub fn put_nonce(&self, address: &crate::types::Address, nonce: u64) -> Result<(), String> {
         let key = self.key_builder.borrow_mut().nonce_key(address).to_vec();
         let value = nonce.to_le_bytes();
+        self.db.note_state_write();
         self.db
             .db
             .insert(key, &value[..])
@@ -1372,6 +1392,7 @@ impl<'a> StateStore<'a> {
     ) -> crate::error::BlockchainResult<()> {
         let key = self.key_builder.borrow_mut().contract_key(address).to_vec();
         let value = compress_if_beneficial(&code);
+        self.db.note_state_write();
         self.db.db.insert(key, value).map_err(|e| {
             crate::error::BlockchainError::Storage(format!("Database error: {}", e))
         })?;
@@ -1426,6 +1447,7 @@ impl<'a> StateStore<'a> {
             hex::encode(&storage_key[..4.min(storage_key.len())]),
             value.len()
         );
+        self.db.note_state_write();
         self.db.db.insert(key, value.to_vec()).map_err(|e| {
             crate::error::BlockchainError::Storage(format!("Database error: {}", e))
         })?;

@@ -826,7 +826,10 @@ impl<'config, B: Backend> evm::executor::stack::StackState<'config>
 
 /// EVM transaction executor
 ///
-/// Production-grade EVM execution engine using SputnikVM.
+/// Production-grade EVM execution engine using SputnikVM. A clone shares the
+/// database and the in-memory state, so a read-only call can run on a clone
+/// outside the chain lock.
+#[derive(Clone)]
 pub struct EvmTransactionExecutor {
     state: EvmState,
     database: Option<Arc<crate::storage::Database>>,
@@ -1319,6 +1322,12 @@ impl EvmTransactionExecutor {
         }
 
         self.state.get_balance(address)
+    }
+
+    /// The database's state write count (`Database::state_writes`), 0 without a
+    /// database.
+    pub fn state_writes(&self) -> u64 {
+        self.database.as_ref().map_or(0, |db| db.state_writes())
     }
 
     /// Returns a reference to the in-memory EVM state.

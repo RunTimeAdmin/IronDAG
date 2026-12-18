@@ -147,26 +147,20 @@ impl BlockchainServiceV2Impl {
         ))
     }
 
-    /// Simulate `tx` on top of the latest block, under the next block's rules.
-    /// Nothing it does is committed: the caller names `from` and `value` without a
-    /// signature. `Ok(Err)` is a call the EVM refused.
-    // Errors are tonic `Status`es, returned as they are by the handlers.
-    #[allow(clippy::result_large_err)]
-    fn simulate(
-        bc: &Blockchain,
+    /// Simulate `tx` on top of the latest block, under the next block's rules,
+    /// outside the chain lock (`rpc::simulate_off_lock`). Nothing it does is
+    /// committed: the caller names `from` and `value` without a signature.
+    /// `Ok(Err)` is a call the EVM refused.
+    async fn simulate(
+        &self,
         tx: &BlockchainTx,
-    ) -> Result<Result<crate::evm::ExecutionResult, String>, Status> {
-        let executor = bc
-            .evm_executor()
-            .ok_or_else(|| Status::failed_precondition("EVM not enabled"))?;
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
-        let env = bc
-            .latest_evm_block_env()
-            .unwrap_or_else(|| crate::evm::BlockEnv::at(bc.latest_block_number(), timestamp));
-        Ok(executor.execute_readonly(tx, &env, bc.next_block_is_fork5()))
+    ) -> Result<Result<crate::evm::ExecutionResult, String>, crate::rpc::SimulateError> {
+        crate::rpc::simulate_off_lock(
+            &self.blockchain,
+            std::time::Duration::from_millis(LOCK_TIMEOUT_MS),
+            |_| tx.clone(),
+        )
+        .await
     }
 
     /// Convert blockchain Block to proto Block
@@ -502,16 +496,26 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
             .call
             .ok_or_else(|| Status::invalid_argument("Missing call data"))?;
         let tx = Self::call_transaction(&call)?;
-        let bc = self.acquire_read().await?;
-        Ok(Response::new(match Self::simulate(&bc, &tx)? {
-            Ok(result) => CallResponse {
+        Ok(Response::new(match self.simulate(&tx).await {
+            Ok(Ok(result)) => CallResponse {
                 result: result.output,
                 success: result.success,
             },
-            Err(e) => CallResponse {
+            Ok(Err(e)) => CallResponse {
                 result: e.into_bytes(),
                 success: false,
             },
+            Err(crate::rpc::SimulateError::NoEvm) => {
+                return Err(Status::failed_precondition("EVM not enabled"))
+            }
+            Err(crate::rpc::SimulateError::Busy) => {
+                return Err(Status::unavailable("Node busy (mining), retry later"))
+            }
+            Err(crate::rpc::SimulateError::StateMoved) => {
+                return Err(Status::unavailable(
+                    "The chain state changed while the call ran, retry",
+                ))
+            }
         }))
     }
 
@@ -540,13 +544,15 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
             }));
         }
         let tx = Self::call_transaction(&call)?;
-        let bc = self.acquire_read().await?;
-        let gas_estimate = match Self::simulate(&bc, &tx) {
+        let gas_estimate = match self.simulate(&tx).await {
             Ok(Ok(result)) => result
                 .gas_used
                 .saturating_add(result.gas_used / 10)
                 .max(21_000),
-            // No EVM on this node, or a call the EVM refused.
+            Err(crate::rpc::SimulateError::Busy) => {
+                return Err(Status::unavailable("Node busy (mining), retry later"))
+            }
+            // No EVM on this node, a call the EVM refused, or a state that kept moving.
             _ => guess,
         };
         Ok(Response::new(EstimateGasResponse {
