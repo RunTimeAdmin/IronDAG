@@ -165,7 +165,7 @@ D3b-5a, locator sync (done):
 - `blocks_after` walks the peer's selected chain back from its tip to the fork point on every page, which costs time proportional to that distance: a new node syncing a long chain makes the first pages slow.
 
 D3b-5b, sync from every peer (done):
-- One sync task (`Node::sync_with_peers`) replaces the per-peer catch-up loops, which ran only for saved and bootstrap peers. Every 2 s it syncs from the peers asked for, and every 16 s from every connected peer, inbound and discovered ones included; one sync per peer runs at a time, and a sync downloads only when the peer's tip claims more work. It still redials dialled peers whose connection dropped.
+- One sync task (`Node::sync_with_peers`) replaces the per-peer catch-up loops, which ran only for saved and bootstrap peers. Every 2 s it syncs from the peers asked for, and every 16 s from every connected peer, inbound and discovered ones included; one round runs at a time, its peers one after another, and a sync downloads only when the peer's tip claims more work. It still redials dialled peers whose connection dropped.
 - A gossiped block (full or compact) whose parents this node lacks asks for a sync with its sender, besides the existing request for its direct parents, so the whole branch arrives instead of one level.
 - A valid block refused only because the branch switch would be too deep returns its own error (`BlockchainError::ReorgRefused`), and the gossip handler does not penalise the sender for it. Three such blocks used to ban an honest peer on the other side of a deep fork.
 
