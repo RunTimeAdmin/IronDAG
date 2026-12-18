@@ -242,7 +242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     // Create node with default config
-    let miner_address: Address = Address([1u8; 20]);
+    let miner_address: Address = PLACEHOLDER_MINER;
     let mut config = NodeConfig {
         miner_address,
         ..Default::default()
@@ -270,6 +270,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut generate_test_txs = false; // Disabled by default for production; use --test-txs to enable
     let mut skip_next = false;
     let mut http_api_port_set = false;
+    let mut config_sets_placeholder_miner = false;
     let mut quic_idle_timeout_secs: u64 = 30; // Default 30 seconds
     let mut skip_indices: HashSet<usize> = HashSet::new(); // Track consumed flag value indices
 
@@ -387,6 +388,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut addr = [0u8; 20];
                     addr.copy_from_slice(&bytes);
                     config.miner_address = Address(addr);
+                    config_sets_placeholder_miner = config.miner_address == PLACEHOLDER_MINER;
                     info!("[config] miner_address = 0x{}", hex::encode(addr));
                 }
             }
@@ -1066,6 +1068,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Apply QUIC idle timeout from CLI to config
     config.quic_idle_timeout_secs = quic_idle_timeout_secs;
 
+    if mines_to_config_placeholder(config_sets_placeholder_miner, &config) {
+        eprintln!(
+            "The config file sets miner_address to the placeholder 0x{}, which no one \
+             controls. Replace it with your wallet's post-quantum address, pass \
+             --miner-address, or set disable_mining = true.",
+            hex::encode(PLACEHOLDER_MINER)
+        );
+        std::process::exit(1);
+    }
+
     // === NODE STARTUP ===
     let node = Arc::new(Node::new(config.clone()).await);
 
@@ -1349,11 +1361,44 @@ fn show_dashboard(
 // We cannot runtime-test #[cfg] attributes, but the build configuration ensures
 // the code is physically absent in release builds.
 
+/// The default miner address, which no one holds a key for. testnet.toml ships it
+/// with "replace with your address".
+const PLACEHOLDER_MINER: Address = Address([1u8; 20]);
+
+/// Whether the node must stop: a config file set the miner address to the
+/// placeholder, mining is on, and no --miner-address replaced it. A node started
+/// with no config and no address keeps mining to it with a warning
+/// (`Node::start`), as the local scripts and docker-compose.testnet.yml do.
+fn mines_to_config_placeholder(config_sets_placeholder: bool, config: &NodeConfig) -> bool {
+    config_sets_placeholder && config.enable_mining && config.miner_address == PLACEHOLDER_MINER
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    /// A config file's placeholder address stops a mining node, unless
+    /// --miner-address replaced it or mining is off. The default address alone
+    /// does not.
+    #[test]
+    fn a_config_placeholder_miner_address_stops_a_mining_node() {
+        let mut config = NodeConfig {
+            miner_address: PLACEHOLDER_MINER,
+            ..Default::default()
+        };
+        config.enable_mining = true;
+        assert!(mines_to_config_placeholder(true, &config));
+        assert!(!mines_to_config_placeholder(false, &config));
+
+        config.miner_address = Address([7u8; 20]);
+        assert!(!mines_to_config_placeholder(true, &config));
+
+        config.miner_address = PLACEHOLDER_MINER;
+        config.enable_mining = false;
+        assert!(!mines_to_config_placeholder(true, &config));
+    }
 
     // =========================================================================
     // TEST-01: Argument/config validation tests
