@@ -3314,12 +3314,11 @@ impl RpcServer {
             })?;
 
         // Deserialize the transaction
-        let tx: crate::blockchain::Transaction =
-            serde_json::from_value(tx_value.clone()).map_err(|e| JsonRpcError {
-                code: -32602,
-                message: format!("Invalid transaction format: {}", e),
-                data: None,
-            })?;
+        let tx = transaction_from_json(tx_value).map_err(|e| JsonRpcError {
+            code: -32602,
+            message: format!("Invalid transaction format: {}", e),
+            data: None,
+        })?;
 
         // Verify signature
         if !tx.verify_signature(1).unwrap_or(false) {
@@ -5122,6 +5121,36 @@ fn parse_hex_number(s: &str) -> Result<u64, JsonRpcError> {
     })
 }
 
+/// The transaction object `irondag_sendRawTransaction` takes. `value` and `fee`
+/// may be JSON numbers, which hold at most `u64::MAX` wei (18.4 IDAG), or strings,
+/// "0x" hex or decimal, for any u128. The desktop wallet sends a string only for
+/// an amount a number cannot hold.
+pub fn transaction_from_json(json: &Value) -> Result<Transaction, String> {
+    let mut json = json.clone();
+    let mut amounts: [Option<u128>; 2] = [None, None];
+    if let Some(object) = json.as_object_mut() {
+        for (amount, key) in amounts.iter_mut().zip(["value", "fee"]) {
+            let Some(Value::String(text)) = object.get(key) else {
+                continue;
+            };
+            let parsed = match text.strip_prefix("0x") {
+                Some(hex) => u128::from_str_radix(hex, 16).ok(),
+                None => text.parse().ok(),
+            };
+            *amount = Some(parsed.ok_or_else(|| format!("invalid {key} '{text}'"))?);
+            object.insert(key.to_string(), Value::from(0u64));
+        }
+    }
+    let mut tx: Transaction = serde_json::from_value(json).map_err(|e| e.to_string())?;
+    if let Some(value) = amounts[0] {
+        tx.value = value;
+    }
+    if let Some(fee) = amounts[1] {
+        tx.fee = fee;
+    }
+    Ok(tx)
+}
+
 /// How many EVM calls (eth_call, gas estimates, gRPC v2 calls) run at once; the
 /// rest wait for a slot.
 /// shortcut: half the CPUs, fixed; make it a node setting if operators need to tune it.
@@ -6818,6 +6847,39 @@ mod tests {
         .await;
         assert!(sent.error.is_none(), "{:?}", sent.error);
         assert!(network.has_seen_transaction(&tx.hash).await);
+    }
+
+    /// A transaction's amounts may come as strings, for values a JSON number cannot
+    /// hold. Numbers still work, and a malformed string is refused.
+    #[test]
+    fn raw_transaction_amounts_may_be_strings() {
+        let big = u128::from(u64::MAX) * 3;
+        let mut tx = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), big, 21, 0);
+        tx.hash = tx.calculate_hash();
+        // A JSON number cannot hold `big`, so build the object with 0 and put the
+        // amount in as the string a wallet sends.
+        let mut object = serde_json::to_value(Transaction {
+            value: 0,
+            ..tx.clone()
+        })
+        .unwrap();
+        object["value"] = json!(format!("0x{big:x}"));
+        object["fee"] = json!("21");
+        let parsed = transaction_from_json(&object).unwrap();
+        assert_eq!((parsed.value, parsed.fee), (big, 21));
+        assert_eq!(parsed.calculate_hash(), tx.hash);
+
+        let small = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), 5, 21, 0);
+        let parsed = transaction_from_json(&serde_json::to_value(&small).unwrap()).unwrap();
+        assert_eq!((parsed.value, parsed.fee), (5, 21));
+
+        for bad in ["0x", "0xzz", "-1", "1.5", ""] {
+            object["value"] = json!(bad);
+            assert!(
+                transaction_from_json(&object).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
     }
 
     #[test]
