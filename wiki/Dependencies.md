@@ -108,7 +108,6 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
-| `ocl` | 0.19 (optional, feature `gpu`) | 0.19.7 | OpenCL for a GPU backend that is not implemented yet |
 
 ### Observability
 
@@ -148,7 +147,6 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
-| `tokio-test` | 0.4 | 0.4.6 | Async test utilities |
 | `criterion` | 0.5 | 0.5.1 | Benchmarks (`benches/storage_bench`) |
 | `proptest` | 1.4 | 1.12.0 | Property tests |
 | `tempfile` | 3 | 3.27.0 | Temporary directories in tests |
@@ -205,10 +203,10 @@ irondag-blockchain (crate name: irondag)
 
 ```toml
 [features]
-gpu = ["ocl"]
+test-support = []
 ```
 
-- `gpu` (off): pulls in `ocl`; the GPU mining backend still falls back to CPU
+- `test-support` (off): test-only entry points (`Blockchain::add_block_unchecked`, `set_allow_classical_signatures`); never in a node build. There is no GPU mining feature: mining runs on the CPU.
 
 ---
 

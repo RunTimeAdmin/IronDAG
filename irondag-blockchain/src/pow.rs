@@ -834,11 +834,7 @@ impl GpuBackend {
     }
 
     fn detect_gpu() -> bool {
-        // TODO: When `gpu` feature is enabled, use ocl to detect OpenCL devices
-        // #[cfg(feature = "gpu")]
-        // {
-        //     ocl::Platform::list().map(|p| !p.is_empty()).unwrap_or(false)
-        // }
+        // TODO: no GPU backend exists yet, so there is nothing to detect.
         // QUA-010: Log warning that GPU detection is not implemented
         warn!("GPU mining detection not implemented — always returns CPU fallback");
         // For now, always return false (no GPU support yet)
