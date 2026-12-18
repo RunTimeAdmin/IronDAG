@@ -3051,7 +3051,9 @@ impl NetworkManager {
             // Get mempool hashes for compact block creation
             let mempool_hashes =
                 if let Some(mining_mgr) = self.mining_manager.as_ref().and_then(Weak::upgrade) {
-                    mining_mgr.get_mempool_hashes().await
+                    mining_mgr
+                        .pooled_among(block.transactions.iter().map(|tx| tx.hash))
+                        .await
                 } else {
                     // No mining manager - fall back to full block
                     return self.broadcast_full_block(block, &selected_peers).await;
@@ -3530,7 +3532,9 @@ impl NetworkManager {
         // Get mempool hashes for compact block creation
         let mempool_hashes =
             if let Some(mining_mgr) = self.mining_manager.as_ref().and_then(Weak::upgrade) {
-                mining_mgr.get_mempool_hashes().await
+                mining_mgr
+                    .pooled_among(block.transactions.iter().map(|tx| tx.hash))
+                    .await
             } else {
                 // No mining manager - fall back to full block
                 return self.broadcast_block(block, is_own_block).await;
@@ -6195,7 +6199,9 @@ async fn relay_block_to_peers(
     // Create the relay message - use compact block if mining_manager is available
     let message = if let Some(mining_mgr) = mining_manager {
         // Get mempool hashes for compact block creation
-        let mempool_hashes = mining_mgr.get_mempool_hashes().await;
+        let mempool_hashes = mining_mgr
+            .pooled_among(block.transactions.iter().map(|tx| tx.hash))
+            .await;
         let compact_block = sync::CompactBlock::from_block(block, &mempool_hashes);
         NetworkMessage::NewCompactBlock { compact_block }
     } else {
