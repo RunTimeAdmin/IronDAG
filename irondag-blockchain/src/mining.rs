@@ -742,12 +742,36 @@ pub const STARTUP_SYNC_HOLD: Duration = Duration::from_secs(10);
 pub struct SyncPause {
     sessions: AtomicUsize,
     hold_until_ms: AtomicU64,
+    /// For `eth_syncing`: this node's block number when the first open session
+    /// began, and the highest block number the open sessions have downloaded.
+    start_block: AtomicU64,
+    highest_block: AtomicU64,
 }
 
 impl SyncPause {
-    /// A sync session starts.
-    pub fn begin(&self) {
-        self.sessions.fetch_add(1, Ordering::AcqRel);
+    /// A sync session starts; this node was at block number `start` when it
+    /// began downloading.
+    pub fn begin(&self, start: u64) {
+        if self.sessions.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.start_block.store(start, Ordering::Release);
+            self.highest_block.store(start, Ordering::Release);
+        }
+    }
+
+    /// An open session downloaded a block numbered `number`.
+    pub fn saw_block(&self, number: u64) {
+        self.highest_block.fetch_max(number, Ordering::AcqRel);
+    }
+
+    /// While a session is open: the block number this node had when catching up
+    /// began, and the highest block number downloaded since.
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        (self.sessions.load(Ordering::Acquire) > 0).then(|| {
+            (
+                self.start_block.load(Ordering::Acquire),
+                self.highest_block.load(Ordering::Acquire),
+            )
+        })
     }
 
     /// A sync session ends. A failed one holds mining for `SYNC_RETRY_HOLD`.
@@ -1996,8 +2020,8 @@ impl MiningManager {
     /// This prevents locally-mined blocks from creating DAG tips that
     /// diverge from the peer's chain, which would cause all synced blocks
     /// to become orphans.
-    pub fn pause_for_sync(&self) {
-        self.syncing.begin();
+    pub fn pause_for_sync(&self, current: u64) {
+        self.syncing.begin(current);
         info!("Mining paused during initial block download");
     }
 
@@ -2021,6 +2045,17 @@ impl MiningManager {
     pub fn hold_mining_for(&self, duration: Duration) {
         self.syncing
             .hold_until(unix_now_ms() + duration.as_millis() as u64);
+    }
+
+    /// A sync session paused for sync downloaded a block numbered `number`.
+    pub fn sync_saw_block(&self, number: u64) {
+        self.syncing.saw_block(number);
+    }
+
+    /// While this node is catching up (a sync session has paused mining): the
+    /// block number it started from and the highest it has downloaded.
+    pub fn sync_progress(&self) -> Option<(u64, u64)> {
+        self.syncing.progress()
     }
 
     /// SYNC-001: Whether mining is paused for sync
@@ -4475,31 +4510,55 @@ mod sync_pause_tests {
     fn overlapping_sessions_keep_mining_paused_until_the_last_ends() {
         let pause = SyncPause::default();
         assert!(!pause.is_paused(1_000));
-        pause.begin();
-        pause.begin();
+        pause.begin(0);
+        pause.begin(0);
         pause.end(false, 1_000);
         assert!(pause.is_paused(1_000));
         pause.end(false, 1_000);
         assert!(!pause.is_paused(1_000));
         // An extra end does not underflow into a permanent pause.
         pause.end(false, 1_000);
-        pause.begin();
+        pause.begin(0);
         assert!(pause.is_paused(1_000));
         pause.end(false, 1_000);
         assert!(!pause.is_paused(1_000));
+    }
+
+    /// While a session is open, progress gives the block number the first session
+    /// began at and the highest downloaded; with none open there is none.
+    #[test]
+    fn progress_spans_the_open_sessions() {
+        let pause = SyncPause::default();
+        assert_eq!(pause.progress(), None);
+        pause.begin(100);
+        pause.saw_block(400);
+        pause.saw_block(250);
+        // A second session does not move the starting point.
+        pause.begin(300);
+        assert_eq!(pause.progress(), Some((100, 400)));
+        pause.end(false, 1_000);
+        assert_eq!(pause.progress(), Some((100, 400)));
+        pause.end(false, 1_000);
+        assert_eq!(pause.progress(), None);
+        // A held pause is not a sync in progress.
+        pause.hold_until(50_000);
+        assert_eq!(pause.progress(), None);
+        // The next catch-up starts afresh.
+        pause.begin(500);
+        assert_eq!(pause.progress(), Some((500, 500)));
     }
 
     /// A failed session holds mining until the retry; a finished one does not.
     #[test]
     fn a_failed_session_holds_mining_for_the_retry() {
         let pause = SyncPause::default();
-        pause.begin();
+        pause.begin(0);
         pause.end(true, 1_000);
         assert!(pause.is_paused(1_000));
         assert!(pause.is_paused(1_000 + RETRY_MS - 1));
         assert!(!pause.is_paused(1_000 + RETRY_MS));
 
-        pause.begin();
+        pause.begin(0);
         pause.end(false, 1_000 + RETRY_MS);
         assert!(!pause.is_paused(1_000 + RETRY_MS));
     }

@@ -210,7 +210,10 @@ Returns sync status.
 
 **Parameters**: None
 
-**Returns**: `Boolean` - Always false (node syncs in background)
+**Returns**: `false` when the node is not catching up. While it is catching up from a peer (a sync has added more than 24 blocks and mining is paused for it), an object:
+- `startingBlock`: the block number the node had when catching up began
+- `currentBlock`: its block number now (the same as `eth_blockNumber`)
+- `highestBlock`: the highest block number downloaded so far. Blocks arrive in pages, so this rises as the sync goes and is not the peer's final height.
 
 ### eth_getCode
 Returns contract bytecode at an address.
