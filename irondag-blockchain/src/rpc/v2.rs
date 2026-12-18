@@ -110,6 +110,9 @@ impl BlockchainServiceV2Impl {
     /// A big-endian amount of up to 32 bytes, as `u128_to_bytes` writes it; empty is
     /// zero. `None` if it does not fit in a `u128`.
     fn bytes_to_u128(bytes: &[u8]) -> Option<u128> {
+        if bytes.len() > 32 {
+            return None;
+        }
         let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
         let significant = &bytes[start..];
         if significant.len() > 16 {
@@ -1052,6 +1055,10 @@ mod tests {
         let mut too_big = vec![0u8; 32];
         too_big[15] = 1;
         assert_eq!(BlockchainServiceV2Impl::bytes_to_u128(&too_big), None);
+        // Zero padding past 32 bytes is not the documented form either.
+        let mut too_long = vec![0u8; 33];
+        too_long[32] = 1;
+        assert_eq!(BlockchainServiceV2Impl::bytes_to_u128(&too_long), None);
     }
 
     /// A transfer is 21,000; a deployment, or a call this node cannot simulate,
