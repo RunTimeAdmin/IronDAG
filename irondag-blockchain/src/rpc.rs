@@ -63,6 +63,9 @@ const RPC_READ_TIMEOUT_SECS: u64 = 15;
 const RPC_MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024;
 /// Maximum batch request size (100 requests)
 const RPC_MAX_BATCH_SIZE: usize = 100;
+/// Calls of one batch that run at once. The rest wait, so one request cannot put
+/// a hundred heavy calls on the chain lock together.
+const RPC_BATCH_CONCURRENCY: usize = 4;
 
 /// Reply for the removed key-handling methods. The node never holds account secrets.
 const CLIENT_SIDE_KEYS_MESSAGE: &str = "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction";
@@ -474,6 +477,38 @@ pub struct JsonRpcError {
 }
 
 /// RPC server
+/// Why a batch reply was not sent.
+#[derive(Debug, PartialEq)]
+enum BatchTooLarge {
+    /// The reply passed the limit; the bytes written when it did.
+    Size(usize),
+    Serialize(String),
+}
+
+/// Serialize a batch reply (a JSON array, as `serde_json::to_vec` writes it) as its
+/// responses arrive, and stop at the first one that takes it past `max` bytes: the
+/// calls not yet run are dropped, not run and then thrown away.
+async fn serialize_batch(
+    responses: impl futures::Stream<Item = JsonRpcResponse>,
+    max: usize,
+) -> Result<Vec<u8>, BatchTooLarge> {
+    use futures::StreamExt;
+    let mut responses = std::pin::pin!(responses);
+    let mut bytes = vec![b'['];
+    while let Some(response) = responses.next().await {
+        if bytes.len() > 1 {
+            bytes.push(b',');
+        }
+        serde_json::to_writer(&mut bytes, &response)
+            .map_err(|e| BatchTooLarge::Serialize(e.to_string()))?;
+        if bytes.len() + 1 > max {
+            return Err(BatchTooLarge::Size(bytes.len() + 1));
+        }
+    }
+    bytes.push(b']');
+    Ok(bytes)
+}
+
 pub struct RpcServer {
     blockchain: Arc<RwLock<Blockchain>>,
     network_manager: Option<Arc<crate::network::NetworkManager>>,
@@ -870,14 +905,26 @@ impl RpcServer {
         // Check batch size limit first
         self.check_batch_limit(&requests)?;
 
-        // Process all requests in parallel using join_all
-        let futures: Vec<_> = requests
-            .into_iter()
-            .map(|request| self.handle_request_with_timeout(request, api_key_header, client_ip))
-            .collect();
+        use futures::StreamExt;
+        Ok(self
+            .batch_responses(requests, api_key_header, client_ip)
+            .collect()
+            .await)
+    }
 
-        let responses = futures::future::join_all(futures).await;
-        Ok(responses)
+    /// The batch's responses in request order, `RPC_BATCH_CONCURRENCY` calls at a time.
+    fn batch_responses<'a>(
+        &'a self,
+        requests: Vec<JsonRpcRequest>,
+        api_key_header: Option<&'a str>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> impl futures::Stream<Item = JsonRpcResponse> + 'a {
+        use futures::StreamExt;
+        futures::stream::iter(requests)
+            .map(move |request| {
+                self.handle_request_with_timeout(request, api_key_header, client_ip)
+            })
+            .buffered(RPC_BATCH_CONCURRENCY)
     }
 
     /// Handle a batch and serialize the reply, enforcing the batch size limit and
@@ -900,35 +947,30 @@ impl RpcServer {
             })
         };
 
-        let responses = match self
-            .handle_batch_requests(requests, api_key_header, client_ip)
-            .await
-        {
-            Ok(responses) => responses,
-            Err(error) => return error_bytes(error),
-        };
-
-        match serde_json::to_vec(&responses) {
-            Ok(bytes) if bytes.len() <= RPC_MAX_RESPONSE_SIZE => bytes,
-            Ok(bytes) => {
+        if let Err(error) = self.check_batch_limit(&requests) {
+            return error_bytes(error);
+        }
+        let responses = self.batch_responses(requests, api_key_header, client_ip);
+        match serialize_batch(responses, RPC_MAX_RESPONSE_SIZE).await {
+            Ok(bytes) => bytes,
+            Err(BatchTooLarge::Size(size)) => {
                 warn!(
-                    "RPC batch response exceeds limit: {} bytes (max {})",
-                    bytes.len(),
-                    RPC_MAX_RESPONSE_SIZE
+                    "RPC batch response exceeds limit: over {} bytes (max {})",
+                    size, RPC_MAX_RESPONSE_SIZE
                 );
                 error_bytes(JsonRpcError {
                     code: -32000,
                     message: "Response too large".to_string(),
                     data: Some(json!({
-                        "size_bytes": bytes.len(),
+                        "size_bytes": size,
                         "max_size_bytes": RPC_MAX_RESPONSE_SIZE
                     })),
                 })
             }
-            Err(e) => error_bytes(JsonRpcError {
+            Err(BatchTooLarge::Serialize(e)) => error_bytes(JsonRpcError {
                 code: RPC_INTERNAL_ERROR,
                 message: "Failed to serialize response".to_string(),
-                data: Some(json!({ "error": e.to_string() })),
+                data: Some(json!({ "error": e })),
             }),
         }
     }
@@ -5995,6 +6037,41 @@ mod tests {
         // When no auth is configured, verification should pass
         assert!(server.verify_api_key(&request, None));
         assert!(server.verify_api_key(&request, Some("any_key")));
+    }
+
+    fn numbered_response(i: u64) -> JsonRpcResponse {
+        JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            result: Some(json!("x".repeat(100))),
+            error: None,
+            id: Some(json!(i)),
+        }
+    }
+
+    /// A batch reply is written as serde_json writes the array, and the first
+    /// response past the limit ends it: the rest are never produced.
+    #[tokio::test]
+    async fn batch_reply_stops_at_the_size_limit() {
+        use futures::StreamExt;
+        let all: Vec<JsonRpcResponse> = (0..10).map(numbered_response).collect();
+        let whole = serde_json::to_vec(&all).unwrap();
+        let stream = futures::stream::iter(all);
+        assert_eq!(
+            serialize_batch(stream, whole.len()).await,
+            Ok(whole.clone())
+        );
+        let empty = futures::stream::iter(Vec::<JsonRpcResponse>::new());
+        assert_eq!(serialize_batch(empty, 10).await, Ok(b"[]".to_vec()));
+
+        let produced = std::sync::atomic::AtomicUsize::new(0);
+        let counted = futures::stream::iter(0..10).map(|i| {
+            produced.fetch_add(1, Ordering::Relaxed);
+            numbered_response(i)
+        });
+        let one = serde_json::to_vec(&numbered_response(0)).unwrap().len();
+        let result = serialize_batch(counted, 3 * one).await;
+        assert!(matches!(result, Err(BatchTooLarge::Size(size)) if size > 3 * one));
+        assert_eq!(produced.load(Ordering::Relaxed), 3);
     }
 
     /// eth_syncing is false until a sync pauses mining to catch up, then gives the
