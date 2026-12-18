@@ -18,9 +18,28 @@
 
 ---
 
-IronDAG is a Layer 1 blockchain written in Rust that accepts only post-quantum transaction signatures. It orders its BlockDAG with GHOSTDAG's k-cluster rule (k = 24 from era 4; late parallel blocks are red, keep their transactions and mint nothing), mines it with BraidCore, two proof-of-work streams side by side, and runs a Shanghai-rules EVM with precompiles 0x01 to 0x09.
+IronDAG is a BlockDAG Layer 1 where transactions, block headers, peer identities and the P2P key exchange are all post-quantum. Consensus refuses ECDSA and Ed25519 signatures, and the QUIC link between nodes offers ML-KEM-1024 as its only key exchange, with no classical fallback.
 
 > **Testnet only.** There is no mainnet and no $IDAG to buy, and testnet coins have no value. This is alpha software and has not had an external security audit.
+
+Kaspa orders its BlockDAG with the same GHOSTDAG rule but signs with Schnorr and ECDSA over secp256k1, which a large quantum computer breaks. IronDAG pays for the switch in bytes. An ML-DSA-87 transfer is about 7.4 KB, and 7.2 KB of that is the signature and public key. A 4 MiB block holds about 560 of them, so the chain tops out near 170 transfers a second. On the two-node testnet the best 30 seconds so far mined 132 a second, and the longest run held about 63 ([load tests](docs/testnet/LOAD_TEST.md)).
+
+An Ethereum wallet's transaction gets refused before the node decodes it:
+
+```jsonc
+// request: any raw ECDSA transaction, as MetaMask sends it
+{"jsonrpc": "2.0", "method": "eth_sendRawTransaction", "params": ["0xf86c"], "id": 1}
+
+// reply
+{"jsonrpc": "2.0", "error": {"code": -32004, "message": "IronDAG accepts only post-quantum signatures: sign with an IronDAG wallet and send the transaction with irondag_sendRawTransaction"}, "id": 1}
+```
+
+Under that sit GHOSTDAG k-cluster ordering (k = 24), BraidCore mining with a Blake3 stream and a memory-hard Argon2d stream, and a Shanghai-rules EVM through SputnikVM. MetaMask can read state but cannot send. Contracts that call `ecrecover` still trust ECDSA and get no quantum protection, as the [threat model](docs/POST_QUANTUM_THREAT_MODEL.md) says. The [adversarial testnet program](docs/testnet/ADVERSARIAL.md) invites outside nodes to attack the chain, with public credit for findings.
+
+```bash
+git clone https://github.com/RunTimeAdmin/IronDAG.git
+cd IronDAG/irondag-blockchain && cargo run --release --bin irondagd   # needs protoc, see Quick start
+```
 
 ## At a glance
 
@@ -43,7 +62,7 @@ The testnet has run since 6 December 2026 as two always-on nodes. Watch it on th
 - Since 12 December 2026 it runs era 4 (chain ID 11569, genesis `0x71279f33…3069`): GHOSTDAG k-cluster colouring with k = 24, ML-DSA-87 block headers and node identities, ML-KEM-1024 and AES-256-GCM on P2P, Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. The nodes run image `testnet40`, built from main 1ef1853.
 - **No more planned resets.** Before era 4 the testnet restarted from genesis at each consensus fork. From the era-4 genesis it doesn't: consensus changes ship as forks activated at a block height, and any reset gets a public post-mortem. See the [testnet policy](docs/testnet/POLICY.md) and the [incidents](docs/testnet/incidents/README.md).
 - **Attack it.** The [adversarial testnet program](docs/testnet/ADVERSARIAL.md) invites outside nodes and attacks (orphan floods, bad Stream B blocks, reorg attempts and more), with public credit for participants and findings. Status, counters and peer addresses are on the [status page](https://explorer.irondag.io/status).
-- **Load tested.** On 13 December 2026 the two nodes took ML-DSA-87 transfers at up to 105 a second over 30 s, with every accepted transfer mined. The ceiling from the block limits is about 170 a second. Method, results and limits are in [LOAD_TEST.md](docs/testnet/LOAD_TEST.md).
+- **Load tested.** On 14 December 2026 (run 5) the two nodes mined ML-DSA-87 transfers at up to 132 a second over 30 s, with every accepted transfer mined. The ceiling from the block limits is about 170 a second. Method, results and limits are in [LOAD_TEST.md](docs/testnet/LOAD_TEST.md).
 - There is no faucet. The node refuses faucet requests; you get testnet coins by mining.
 - The explorer's RPC is read-only: it answers public read methods and refuses everything that needs an API key.
 
