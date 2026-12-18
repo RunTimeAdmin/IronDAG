@@ -252,8 +252,14 @@ pub(crate) fn peer_ip_key(ip: IpAddr) -> IpAddr {
 /// are themselves private: a node behind NAT advertises an address (such as its
 /// Docker address) that peers across the internet cannot reach, and dialling it
 /// only times out. Local networks, all on private addresses, keep peer exchange.
+/// An address no node can be dialled at (unspecified, broadcast, multicast, port 0)
+/// never: a dial to 0.0.0.0 reaches this host itself on Linux.
 fn peer_exchange_allows(addr: &SocketAddr, via: &SocketAddr) -> bool {
-    is_public_ip(addr.ip()) || !is_public_ip(via.ip())
+    let dialable = addr.port() != 0
+        && !addr.ip().is_unspecified()
+        && !addr.ip().is_multicast()
+        && !matches!(addr.ip(), IpAddr::V4(v4) if v4.is_broadcast());
+    dialable && (is_public_ip(addr.ip()) || !is_public_ip(via.ip()))
 }
 
 /// Log peer diversity statistics
@@ -7617,6 +7623,25 @@ mod tests {
             &a("127.0.0.1:8081"),
             &a("127.0.0.1:8080")
         ));
+        // Addresses no node listens on go nowhere, not even between private peers.
+        for undialable in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "255.255.255.255:8080",
+            "224.0.0.1:8080",
+            "[ff02::1]:8080",
+            "172.17.0.4:0",
+            "9.8.7.6:0",
+        ] {
+            assert!(
+                !peer_exchange_allows(&a(undialable), &docker),
+                "{undialable}"
+            );
+            assert!(
+                !peer_exchange_allows(&a(undialable), &public_peer),
+                "{undialable}"
+            );
+        }
         // Public addresses go everywhere.
         assert!(peer_exchange_allows(&a("9.8.7.6:30480"), &public_peer));
         assert!(peer_exchange_allows(&a("9.8.7.6:30480"), &docker));
