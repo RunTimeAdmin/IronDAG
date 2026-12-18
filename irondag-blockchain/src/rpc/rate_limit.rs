@@ -122,25 +122,30 @@ impl PerIpRateLimiter {
     }
 
     /// Try to acquire a token for this IP. Returns true if allowed, false if rate limited.
+    /// An IPv6 address shares its bucket with the rest of its /64 (`peer_ip_key`): a
+    /// host is usually handed a whole /64 and can send from any address in it. The
+    /// bucket is found or made and charged under one map lock, so two first
+    /// requests at once cannot both start from a full bucket.
     pub async fn try_acquire(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         self.maybe_sweep(now);
-        if let Some(mut entry) = self.buckets.get_mut(&ip) {
-            let (tokens, last_refill) = &mut *entry;
-            let elapsed = now.duration_since(*last_refill);
-            let tokens_to_add = (elapsed.as_secs_f64() * self.refill_rate) as u32;
-            if tokens_to_add > 0 {
-                *tokens = tokens.saturating_add(tokens_to_add).min(self.max_tokens);
-                *last_refill = now;
-            }
-            if *tokens > 0 {
-                *tokens -= 1;
-                return true;
-            }
-            return false;
+        let mut entry = self
+            .buckets
+            .entry(crate::network::peer_ip_key(ip))
+            .or_insert((self.max_tokens, now));
+        let (tokens, last_refill) = &mut *entry;
+        let elapsed = now.saturating_duration_since(*last_refill);
+        let tokens_to_add = (elapsed.as_secs_f64() * self.refill_rate) as u32;
+        if tokens_to_add > 0 {
+            *tokens = tokens.saturating_add(tokens_to_add).min(self.max_tokens);
+            *last_refill = now;
         }
-        self.buckets.insert(ip, (self.max_tokens - 1, now));
-        true
+        if *tokens > 0 {
+            *tokens -= 1;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -166,6 +171,47 @@ mod tests {
         limiter.maybe_sweep(now + Duration::from_secs(61));
         assert!(!limiter.buckets.contains_key(&once));
         assert!(limiter.buckets.contains_key(&often));
+    }
+
+    /// Addresses in one IPv6 /64 share a bucket; another /64 has its own, and an
+    /// IPv4-mapped address shares the IPv4 address's.
+    #[tokio::test]
+    async fn an_ipv6_slash_64_shares_one_bucket() {
+        let limiter = PerIpRateLimiter::new(2, 0.0);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(limiter.try_acquire(ip("2001:db8:1:2::1")).await);
+        assert!(limiter.try_acquire(ip("2001:db8:1:2:ffff::9")).await);
+        assert!(!limiter.try_acquire(ip("2001:db8:1:2::abcd")).await);
+        assert!(limiter.try_acquire(ip("2001:db8:1:3::1")).await);
+
+        assert!(limiter.try_acquire(ip("198.51.100.7")).await);
+        assert!(limiter.try_acquire(ip("::ffff:198.51.100.7")).await);
+        assert!(!limiter.try_acquire(ip("198.51.100.7")).await);
+    }
+
+    /// Many first requests from one address at once get exactly the burst.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_requests_share_one_bucket() {
+        let limiter = Arc::new(PerIpRateLimiter::new(5, 0.0));
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50));
+        let tasks: Vec<_> = (0..64)
+            .map(|_| {
+                let limiter = limiter.clone();
+                tokio::spawn(async move { limiter.try_acquire(ip).await })
+            })
+            .collect();
+        let mut allowed = 0;
+        for task in tasks {
+            allowed += task.await.unwrap() as usize;
+        }
+        assert_eq!(allowed, 5);
+    }
+
+    /// A limiter with no burst refuses everything instead of panicking.
+    #[tokio::test]
+    async fn a_zero_burst_refuses() {
+        let limiter = PerIpRateLimiter::new(0, 1.0);
+        assert!(!limiter.try_acquire(IpAddr::V4(Ipv4Addr::LOCALHOST)).await);
     }
 
     // =========================================================================
