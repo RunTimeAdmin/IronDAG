@@ -1,0 +1,72 @@
+name: Mutants
+
+# cargo-mutants changes the code one small step at a time and checks that a test
+# fails each time (settings: irondag-blockchain/.cargo/mutants.toml). Each change
+# is a build and a test run, so this is started by hand on a few files at a time.
+# The list of changes no test noticed is in the "missed" lines of mutants.out.
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: 'Files to change: a glob under irondag-blockchain, such as src/consensus/forks.rs or src/consensus/**'
+        required: true
+        default: 'src/consensus/forks.rs'
+      since:
+        description: 'Only lines changed since this branch or commit, such as origin/main. Empty: the whole files.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+defaults:
+  run:
+    working-directory: irondag-blockchain
+
+jobs:
+  mutants:
+    name: Mutants
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          version: "25.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-mutants@27.1.0
+
+      - name: Run cargo-mutants
+        env:
+          FILES: ${{ inputs.files }}
+          SINCE: ${{ inputs.since }}
+        run: |
+          args=(--file "$FILES" --jobs 2 --output ../mutants-run)
+          if [ -n "$SINCE" ]; then
+            git diff --relative "$SINCE" -- . > ../changes.diff
+            args+=(--in-diff ../changes.diff)
+          fi
+          # Exit 2 (changes no test noticed) and 3 (changes that made the tests
+          # hang) are results, not a failure of the run.
+          cargo mutants "${args[@]}" || { code=$?; [ "$code" -eq 2 ] || [ "$code" -eq 3 ]; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-out
+          path: mutants-run/mutants.out
