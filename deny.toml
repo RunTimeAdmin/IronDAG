@@ -22,8 +22,6 @@ ignore = [
     # bincode 1: development stopped for good, no known hole. It encodes stored
     # data and network messages, so replacing it is its own change.
     "RUSTSEC-2025-0141",
-    # chrono: marked unmaintained, no known hole and no safe upgrade yet.
-    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

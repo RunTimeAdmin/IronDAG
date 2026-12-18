@@ -9272,7 +9272,11 @@ mod peer_block_check_tests {
     /// forgotten as seen, and its sender is penalized.
     #[tokio::test]
     async fn orphans_resolve_in_chains_and_the_rest_wait() {
-        let t0 = chrono::Utc::now().timestamp() as u64 - 10_000;
+        let t0 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 10_000;
         let stream = StreamType::StreamA;
         let mut builder = Blockchain::new();
         let mut header = BlockHeader::new(

@@ -197,9 +197,18 @@ fn main() {
         }
         println!("  merged blocks needing k above p99 ({p99}), by 10 minutes (UTC): blocks, max k, max depth");
         for (start, (n, k, depth)) in &bursts {
-            let at = chrono::DateTime::from_timestamp(*start as i64, 0).map_or_else(
-                || start.to_string(),
-                |d| d.format("%Y-%m-%d %H:%M").to_string(),
+            let at = time::OffsetDateTime::from_unix_timestamp(*start as i64).map_or_else(
+                |_| start.to_string(),
+                |d| {
+                    format!(
+                        "{:04}-{:02}-{:02} {:02}:{:02}",
+                        d.year(),
+                        u8::from(d.month()),
+                        d.day(),
+                        d.hour(),
+                        d.minute()
+                    )
+                },
             );
             println!("  {at}: {n:>5}  k {k:>3}  depth {depth:>3}");
         }
