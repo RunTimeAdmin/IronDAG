@@ -40,6 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -52,16 +53,8 @@ jobs:
         with:
           version: "25.x"
 
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            irondag-blockchain/target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('irondag-blockchain/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-
+      # No build cache: a published binary is built from clean, so nothing another
+      # run left in a cache can end up in it.
 
       - name: Build release
         working-directory: irondag-blockchain
@@ -80,6 +73,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The Dockerfile's pinned builder stage, as in the reproducible-build
       # workflow: anyone can rebuild this binary and get the same hash
