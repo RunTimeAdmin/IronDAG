@@ -107,6 +107,65 @@ impl BlockchainServiceV2Impl {
         bytes
     }
 
+    /// A big-endian amount of up to 32 bytes, as `u128_to_bytes` writes it; empty is
+    /// zero. `None` if it does not fit in a `u128`.
+    fn bytes_to_u128(bytes: &[u8]) -> Option<u128> {
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        let significant = &bytes[start..];
+        if significant.len() > 16 {
+            return None;
+        }
+        let mut padded = [0u8; 16];
+        padded[16 - significant.len()..].copy_from_slice(significant);
+        Some(u128::from_be_bytes(padded))
+    }
+
+    /// The transaction a call or gas estimate simulates: no fee, nonce 0.
+    // Errors are tonic `Status`es, returned as they are by the handlers.
+    #[allow(clippy::result_large_err)]
+    fn call_transaction(call: &TransactionCall) -> Result<BlockchainTx, Status> {
+        let to = Self::parse_address(&call.to)?;
+        let from = if call.from.is_empty() {
+            Address::zero()
+        } else {
+            Self::parse_address(&call.from)?
+        };
+        let value = Self::bytes_to_u128(&call.value)
+            .ok_or_else(|| Status::invalid_argument("Value too large"))?;
+        Ok(BlockchainTx::with_data(
+            from,
+            to,
+            value,
+            0,
+            0,
+            call.data.clone(),
+            call.gas_limit
+                .clamp(1_000_000, crate::blockchain::MAX_BLOCK_GAS),
+        ))
+    }
+
+    /// Simulate `tx` on top of the latest block, under the next block's rules.
+    /// Nothing it does is committed: the caller names `from` and `value` without a
+    /// signature. `Ok(Err)` is a call the EVM refused.
+    // Errors are tonic `Status`es, returned as they are by the handlers.
+    #[allow(clippy::result_large_err)]
+    fn simulate(
+        bc: &Blockchain,
+        tx: &BlockchainTx,
+    ) -> Result<Result<crate::evm::ExecutionResult, String>, Status> {
+        let executor = bc
+            .evm_executor()
+            .ok_or_else(|| Status::failed_precondition("EVM not enabled"))?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let env = bc
+            .latest_evm_block_env()
+            .unwrap_or_else(|| crate::evm::BlockEnv::at(bc.latest_block_number(), timestamp));
+        Ok(executor.execute_readonly(tx, &env, bc.next_block_is_fork5()))
+    }
+
     /// Convert blockchain Block to proto Block
     fn block_to_proto(block: &Block, include_transactions: bool) -> proto_v2::Block {
         let parent_hash = block
@@ -286,12 +345,11 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         let tx: BlockchainTx = serde_json::from_slice(&raw)
             .map_err(|e| Status::invalid_argument(format!("Invalid transaction JSON: {}", e)))?;
 
-        if !tx.verify_signature(1).unwrap_or(false) {
-            // arg is block height (never genesis here), not chain id
-            return Err(Status::invalid_argument("Invalid transaction signature"));
-        }
-
         let bc = self.acquire_read().await?;
+        // The pool's own check: a post-quantum signature (consensus refuses ECDSA and
+        // Ed25519), no multisig, no unused signature fields.
+        bc.precheck_transaction(&tx)
+            .map_err(|e| Status::invalid_argument(format!("Transaction refused: {}", e)))?;
         let current_nonce = bc.get_nonce(tx.from);
         let balance = bc.get_balance(tx.from);
         drop(bc);
@@ -320,6 +378,11 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         mm.add_transaction(tx.clone())
             .await
             .map_err(|e| Status::internal(format!("Failed to add transaction: {}", e)))?;
+        // Pass it on, as eth_sendRawTransaction does: otherwise only a block this
+        // node mines could include it.
+        if let Some(nm) = &self.network_manager {
+            let _ = nm.broadcast_transaction(&tx).await;
+        }
 
         info!("gRPC v2: submitted tx {}", hex::encode(&tx.hash.0[..8]));
         Ok(Response::new(SendRawTransactionResponse {
@@ -431,94 +494,56 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
 
     /// Contract call (read-only) - binary result
     async fn call(&self, request: Request<CallRequest>) -> Result<Response<CallResponse>, Status> {
-        let req = request.into_inner();
-        let call = req
+        let call = request
+            .into_inner()
             .call
             .ok_or_else(|| Status::invalid_argument("Missing call data"))?;
-
-        let to = Self::parse_address(&call.to)?;
+        let tx = Self::call_transaction(&call)?;
         let bc = self.acquire_read().await?;
-
-        if let Some(executor) = bc.evm_executor() {
-            // Create a call transaction
-            let from = if call.from.is_empty() {
-                Address::zero()
-            } else {
-                Self::parse_address(&call.from)?
-            };
-
-            let value = if call.value.len() > 16 {
-                return Err(Status::invalid_argument("Value too large"));
-            } else if call.value.is_empty() {
-                0u128
-            } else {
-                // Parse big-endian bytes to u128
-                let mut padded = [0u8; 16];
-                let start = 16 - call.value.len().min(16);
-                padded[start..].copy_from_slice(&call.value[call.value.len().saturating_sub(16)..]);
-                u128::from_be_bytes(padded)
-            };
-
-            let tx = crate::blockchain::Transaction::with_data(
-                from,
-                to,
-                value,
-                0, // No fee for calls
-                0, // Nonce doesn't matter for calls
-                call.data.clone(),
-                call.gas_limit
-                    .clamp(1_000_000, crate::blockchain::MAX_BLOCK_GAS),
-            );
-
-            // Get block context
-            let block_number = bc.latest_block_number();
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-
-            // Simulate only: the caller names `from` and `value` without a signature,
-            // so nothing this call does may be committed.
-            match executor.execute_readonly(
-                &tx,
-                &bc.latest_evm_block_env()
-                    .unwrap_or_else(|| crate::evm::BlockEnv::at(block_number, timestamp)),
-                bc.next_block_is_fork5(),
-            ) {
-                Ok(result) => Ok(Response::new(CallResponse {
-                    result: result.output,
-                    success: result.success,
-                })),
-                Err(e) => Ok(Response::new(CallResponse {
-                    result: e.to_string().into_bytes(),
-                    success: false,
-                })),
-            }
-        } else {
-            Err(Status::failed_precondition("EVM not enabled"))
-        }
+        Ok(Response::new(match Self::simulate(&bc, &tx)? {
+            Ok(result) => CallResponse {
+                result: result.output,
+                success: result.success,
+            },
+            Err(e) => CallResponse {
+                result: e.into_bytes(),
+                success: false,
+            },
+        }))
     }
 
-    /// Estimate gas - native u64
+    /// Estimate gas - native u64. A call to an address is simulated, as
+    /// eth_estimateGas does, and the estimate is the gas it used plus a tenth, at
+    /// least 21,000. A plain transfer is 21,000. A deployment, or a call the EVM
+    /// refuses, gets the byte-count guess: 21,000, 16 per data byte, and 32,000 for
+    /// a deployment.
     async fn estimate_gas(
         &self,
         request: Request<EstimateGasRequest>,
     ) -> Result<Response<EstimateGasResponse>, Status> {
-        let req = request.into_inner();
-        let call = req.call;
-
-        // Simple estimation based on data size
-        let base_gas: u64 = 21_000; // Base transaction cost
-        let data_gas = call
-            .as_ref()
-            .map(|c| c.data.len() as u64 * 16) // 16 gas per byte
-            .unwrap_or(0);
-        let contract_gas = call
-            .as_ref()
-            .map(|c| if c.to.is_empty() { 32_000 } else { 0 }) // Contract creation
-            .unwrap_or(0);
-
-        let gas_estimate = base_gas + data_gas + contract_gas;
+        let call = request.into_inner().call.unwrap_or_default();
+        let guess =
+            21_000 + call.data.len() as u64 * 16 + if call.to.is_empty() { 32_000 } else { 0 };
+        if call.to.is_empty() {
+            return Ok(Response::new(EstimateGasResponse {
+                gas_estimate: guess,
+            }));
+        }
+        if call.data.is_empty() {
+            return Ok(Response::new(EstimateGasResponse {
+                gas_estimate: 21_000,
+            }));
+        }
+        let tx = Self::call_transaction(&call)?;
+        let bc = self.acquire_read().await?;
+        let gas_estimate = match Self::simulate(&bc, &tx) {
+            Ok(Ok(result)) => result
+                .gas_used
+                .saturating_add(result.gas_used / 10)
+                .max(21_000),
+            // No EVM on this node, or a call the EVM refused.
+            _ => guess,
+        };
         Ok(Response::new(EstimateGasResponse { gas_estimate }))
     }
 
@@ -1013,14 +1038,69 @@ mod tests {
         }
     }
 
-    /// Empty, non-JSON and unsigned transactions are refused before the pool.
+    /// Amounts arrive in the 32-byte form `u128_to_bytes` writes; shorter is fine,
+    /// and only an amount past `u128` is refused.
+    #[test]
+    fn amounts_read_back_what_they_write() {
+        for v in [0u128, 1, 1_000_000_007, u128::MAX] {
+            let bytes = BlockchainServiceV2Impl::u128_to_bytes(v);
+            assert_eq!(bytes.len(), 32);
+            assert_eq!(BlockchainServiceV2Impl::bytes_to_u128(&bytes), Some(v));
+        }
+        assert_eq!(BlockchainServiceV2Impl::bytes_to_u128(&[]), Some(0));
+        assert_eq!(BlockchainServiceV2Impl::bytes_to_u128(&[1, 0]), Some(256));
+        let mut too_big = vec![0u8; 32];
+        too_big[15] = 1;
+        assert_eq!(BlockchainServiceV2Impl::bytes_to_u128(&too_big), None);
+    }
+
+    /// A transfer is 21,000; a deployment, or a call this node cannot simulate,
+    /// gets the byte-count guess.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gas_estimates_without_a_simulation() {
+        let (service, _, funded) = one_block_service().await;
+        let estimate = |to: Vec<u8>, data: Vec<u8>| {
+            service.estimate_gas(Request::new(EstimateGasRequest {
+                call: Some(TransactionCall {
+                    from: funded.0.to_vec(),
+                    to,
+                    value: BlockchainServiceV2Impl::u128_to_bytes(5),
+                    data,
+                    gas_price: 0,
+                    gas_limit: 0,
+                }),
+            }))
+        };
+        let gas =
+            |r: Result<Response<EstimateGasResponse>, Status>| r.unwrap().into_inner().gas_estimate;
+        assert_eq!(gas(estimate(vec![0x44; 20], vec![]).await), 21_000);
+        assert_eq!(
+            gas(estimate(vec![], vec![1; 10]).await),
+            21_000 + 160 + 32_000
+        );
+        assert_eq!(gas(estimate(vec![0x44; 20], vec![1; 4]).await), 21_000 + 64);
+    }
+
+    /// Empty, non-JSON, unsigned and Ed25519-signed transactions are refused
+    /// before the pool: consensus takes only post-quantum signatures.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_bad_raw_transactions_are_refused() {
         let (service, _, funded) = one_block_service().await;
         let unsigned =
             serde_json::to_vec(&BlockchainTx::new(funded, Address([0x44; 20]), 1, 1, 0)).unwrap();
 
-        for raw in [Vec::new(), b"not json".to_vec(), b"{}".to_vec(), unsigned] {
+        let classical = serde_json::to_vec(
+            &BlockchainTx::new(funded, Address([0x44; 20]), 1, 1, 0).sign(&[7u8; 32]),
+        )
+        .unwrap();
+
+        for raw in [
+            Vec::new(),
+            b"not json".to_vec(),
+            b"{}".to_vec(),
+            unsigned,
+            classical,
+        ] {
             let refused = service
                 .send_raw_transaction(Request::new(SendRawTransactionRequest {
                     raw_transaction: raw.clone(),

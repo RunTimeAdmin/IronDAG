@@ -708,6 +708,9 @@ In addition to JSON-RPC, IronDAG supports gRPC for high-performance binary commu
 - Native uint64 fields
 - Off unless the node runs with `--enable-grpc-v2`; listens on 127.0.0.1 only
 - When the node has an API key, every v2 call needs it in the `x-api-key` metadata (v2 has no public methods)
+- Amounts (`value`) are big-endian, up to 32 bytes
+- `SendRawTransaction` applies the pool's checks (post-quantum signature only) and passes an accepted transaction on to peers
+- `EstimateGas` simulates a call to an address and adds a tenth; a transfer is 21,000, and a deployment gets 21,000 plus 16 per data byte plus 32,000
 
 ### gRPC Methods
 
