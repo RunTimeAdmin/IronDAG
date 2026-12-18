@@ -101,7 +101,7 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | `quinn` | 0.11 | 0.11.12 | QUIC transport |
 | `rcgen` | 0.13 | 0.13.2 | Self-signed node certificates |
 | `x509-parser` | 0.16 | 0.16.0 | Peer certificate parsing |
-| `time` | 0.3 | 0.3.55 | Certificate validity dates |
+| `time` | 0.3 | 0.3.55 | Certificate validity dates, error log timestamps |
 | `socket2` | 0.5 | 0.5.10 | `SO_REUSEADDR` on the UDP socket |
 
 ### Mining
@@ -129,7 +129,6 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `hex` | 0.4 | 0.4.3 | Hex encoding/decoding |
-| `chrono` | 0.4 | 0.4.45 | Date/time handling |
 | `config` | 0.14 | 0.14.1 | Declared; no direct use in `src/` (config is parsed with `toml`) |
 
 ---

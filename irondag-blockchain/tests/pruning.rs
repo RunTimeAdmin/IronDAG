@@ -10,7 +10,12 @@ use std::sync::Arc;
 fn linear_chain(dir: &std::path::Path, len: u64) -> (Blockchain, Vec<Hash>) {
     let database = Arc::new(Database::open(dir.join("db")).unwrap());
     let mut chain = Blockchain::with_storage(database).unwrap();
-    let start = chrono::Utc::now().timestamp() as u64 - 2 * len - 100;
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 2 * len
+        - 100;
     let mut hashes = Vec::new();
     let mut parents = vec![];
     for number in 0..=len {

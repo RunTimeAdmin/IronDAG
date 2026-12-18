@@ -1416,7 +1416,6 @@ async fn start_rpc_server(
     data_dir: String, // Data directory for error log path
     chain_watch: Option<Arc<ChainWatch>>,
 ) {
-    use chrono::Utc;
     use std::path::PathBuf;
     use tokio::net::TcpListener;
 
@@ -1426,7 +1425,16 @@ async fn start_rpc_server(
     // Helper function to log errors with timestamp and append to log file
     let log_error = move |msg: &str| {
         // Format timestamp as readable date/time
-        let datetime = Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+        let now = time::OffsetDateTime::now_utc();
+        let datetime = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            now.year(),
+            u8::from(now.month()),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        );
         let error_msg = format!("[{}] {}", datetime, msg);
         error!("{}", error_msg);
 

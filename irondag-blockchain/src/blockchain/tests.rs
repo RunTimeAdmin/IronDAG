@@ -4,6 +4,14 @@
 #[allow(clippy::module_inception)]
 mod tests {
     use crate::blockchain::{Block, BlockHeader, Blockchain, Transaction};
+
+    /// Seconds since the Unix epoch.
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
     use crate::types::{Address, StreamType};
     use ed25519_dalek::SigningKey;
 
@@ -370,7 +378,7 @@ mod tests {
         use crate::error::BlockchainError;
 
         let mut chain = Blockchain::new();
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = now_secs();
         let mut genesis_header =
             BlockHeader::new(vec![], 0, StreamType::StreamA, 512, 1_000_000_000);
         genesis_header.timestamp = now - 100;
@@ -451,7 +459,7 @@ mod tests {
     #[test]
     fn test_difficulty_is_fixed_by_ancestry() {
         let mut blockchain = Blockchain::new();
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = now_secs();
         let g = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, now - 100);
         // Two Stream A blocks one second apart, then a Stream B block on top.
         let a1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamA, now - 50);
@@ -722,7 +730,7 @@ mod tests {
     #[test]
     fn test_unknown_parent_cannot_skip_consensus_rules() {
         let mut blockchain = Blockchain::new();
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = now_secs();
         let g = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, now - 100);
         let a1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamA, now - 50);
         let a2 = local_block(&mut blockchain, vec![a1], 2, StreamType::StreamA, now - 49);
@@ -761,7 +769,7 @@ mod tests {
     #[test]
     fn test_block_number_is_highest_parent_plus_one() {
         let mut blockchain = Blockchain::new();
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = now_secs();
         let g = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, now - 100);
         let a1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamA, now - 50);
         let a2 = local_block(&mut blockchain, vec![a1], 2, StreamType::StreamA, now - 49);
@@ -795,7 +803,7 @@ mod tests {
     #[test]
     fn test_median_time_past_follows_ancestry() {
         let mut blockchain = Blockchain::new();
-        let base = chrono::Utc::now().timestamp() as u64 - 1_000;
+        let base = now_secs() - 1_000;
 
         // Genesis then ten blocks, one every 10 seconds.
         let genesis = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, base);
@@ -952,7 +960,7 @@ mod tests {
         use crate::consensus::kcluster::KCLUSTER_K;
         use crate::types::Hash;
 
-        let t0 = chrono::Utc::now().timestamp() as u64 - 10_000;
+        let t0 = now_secs() - 10_000;
         let mut chain = classical_test_chain();
         let mut genesis_header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE);
         genesis_header.timestamp = t0;
@@ -1061,7 +1069,7 @@ mod tests {
         let honest = Address([1u8; 20]);
         let attacker = Address([2u8; 20]);
         let late = Address([3u8; 20]);
-        let t0 = chrono::Utc::now().timestamp() as u64 - 10_000;
+        let t0 = now_secs() - 10_000;
         let mut chain = Blockchain::new();
         let genesis = local_block(&mut chain, vec![], 0, StreamType::StreamA, t0);
 
@@ -1518,7 +1526,7 @@ mod tests {
     #[test]
     fn test_repeated_parent_counts_once() {
         let mut blockchain = Blockchain::new();
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = now_secs();
         let g = local_block(&mut blockchain, vec![], 0, StreamType::StreamA, now - 100);
         let a1 = local_block(&mut blockchain, vec![g], 1, StreamType::StreamA, now - 50);
 
@@ -2263,7 +2271,7 @@ mod tests {
         use futures::executor::block_on;
 
         let mut chain = Blockchain::new();
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = now_secs();
         let g = local_block(&mut chain, vec![], 0, StreamType::StreamA, now - 100);
         let a1 = local_block(&mut chain, vec![g], 1, StreamType::StreamA, now - 50);
         let b1 = local_block(&mut chain, vec![g], 1, StreamType::StreamB, now - 49);
