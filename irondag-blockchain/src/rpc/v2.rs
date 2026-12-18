@@ -519,22 +519,24 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
     /// eth_estimateGas does, and the estimate is the gas it used plus a tenth, at
     /// least 21,000. A plain transfer is 21,000. A deployment, or a call the EVM
     /// refuses, gets the byte-count guess: 21,000, 16 per data byte, and 32,000 for
-    /// a deployment.
+    /// a deployment. Every estimate then adds ML-DSA-87's signature surcharge
+    /// (`blockchain::estimate_signature_surcharge`).
     async fn estimate_gas(
         &self,
         request: Request<EstimateGasRequest>,
     ) -> Result<Response<EstimateGasResponse>, Status> {
         let call = request.into_inner().call.unwrap_or_default();
+        let surcharge = crate::blockchain::estimate_signature_surcharge();
         let guess =
             21_000 + call.data.len() as u64 * 16 + if call.to.is_empty() { 32_000 } else { 0 };
         if call.to.is_empty() {
             return Ok(Response::new(EstimateGasResponse {
-                gas_estimate: guess,
+                gas_estimate: guess + surcharge,
             }));
         }
         if call.data.is_empty() {
             return Ok(Response::new(EstimateGasResponse {
-                gas_estimate: 21_000,
+                gas_estimate: 21_000 + surcharge,
             }));
         }
         let tx = Self::call_transaction(&call)?;
@@ -547,7 +549,9 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
             // No EVM on this node, or a call the EVM refused.
             _ => guess,
         };
-        Ok(Response::new(EstimateGasResponse { gas_estimate }))
+        Ok(Response::new(EstimateGasResponse {
+            gas_estimate: gas_estimate + surcharge,
+        }))
     }
 
     /// Get contract code - binary bytecode
@@ -1080,12 +1084,16 @@ mod tests {
         };
         let gas =
             |r: Result<Response<EstimateGasResponse>, Status>| r.unwrap().into_inner().gas_estimate;
-        assert_eq!(gas(estimate(vec![0x44; 20], vec![]).await), 21_000);
+        let s = crate::blockchain::estimate_signature_surcharge();
+        assert_eq!(gas(estimate(vec![0x44; 20], vec![]).await), 21_000 + s);
         assert_eq!(
             gas(estimate(vec![], vec![1; 10]).await),
-            21_000 + 160 + 32_000
+            21_000 + 160 + 32_000 + s
         );
-        assert_eq!(gas(estimate(vec![0x44; 20], vec![1; 4]).await), 21_000 + 64);
+        assert_eq!(
+            gas(estimate(vec![0x44; 20], vec![1; 4]).await),
+            21_000 + 64 + s
+        );
     }
 
     /// Empty, non-JSON, unsigned and Ed25519-signed transactions are refused
@@ -1178,12 +1186,13 @@ mod tests {
             .estimate_gas(Request::new(estimate(vec![1; 20], vec![])))
             .await
             .unwrap();
-        assert_eq!(transfer.into_inner().gas_estimate, 21_000);
+        let s = crate::blockchain::estimate_signature_surcharge();
+        assert_eq!(transfer.into_inner().gas_estimate, 21_000 + s);
         let create = service
             .estimate_gas(Request::new(estimate(vec![], vec![0; 10])))
             .await
             .unwrap();
-        assert_eq!(create.into_inner().gas_estimate, 21_000 + 160 + 32_000);
+        assert_eq!(create.into_inner().gas_estimate, 21_000 + 160 + 32_000 + s);
         let price = service
             .get_gas_price(Request::new(GetGasPriceRequest {}))
             .await

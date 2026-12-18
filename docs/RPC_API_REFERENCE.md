@@ -192,9 +192,11 @@ The call runs on top of the latest block, under the rules the next block will us
 Estimates gas for a transaction.
 
 **Parameters**:
-- `transaction`: Object with `from`, `to`, `data`, `value`
+- `transaction`: Object with `from`, `to`, `data` (or `input`), `value`
 
 **Returns**: `String` - Hex gas estimate
+
+A transfer is 21,000; a call is simulated and gets the gas it used plus a tenth. Every estimate then adds 6,000 for the signature check of ML-DSA-87, the desktop wallet's default scheme. ML-DSA-65 needs no surcharge, and gas is charged only as used, so the extra 6,000 costs nothing. An SLH-DSA-SHA2-192s sender must add another 48,000 and a SQIsign sender another 784,000, or the node refuses the transaction for too low a gas limit.
 
 ### eth_gasPrice
 Returns the current gas price.
@@ -712,7 +714,7 @@ In addition to JSON-RPC, IronDAG supports gRPC for high-performance binary commu
 - When the node has an API key, every v2 call needs it in the `x-api-key` metadata (v2 has no public methods)
 - Amounts (`value`) are big-endian, up to 32 bytes
 - `SendRawTransaction` applies the pool's checks (post-quantum signature only) and passes an accepted transaction on to peers
-- `EstimateGas` simulates a call to an address and adds a tenth; a transfer is 21,000, and a deployment gets 21,000 plus 16 per data byte plus 32,000
+- `EstimateGas` simulates a call to an address and adds a tenth; a transfer is 21,000, and a deployment gets 21,000 plus 16 per data byte plus 32,000. Every estimate then adds ML-DSA-87's 6,000 signature surcharge, as `eth_estimateGas` does
 
 ### gRPC Methods
 

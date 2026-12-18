@@ -146,6 +146,17 @@ pub fn signature_surcharge(tx: &Transaction) -> u64 {
     })
 }
 
+/// The signature surcharge gas estimates add (`eth_estimateGas`, gRPC v2
+/// `EstimateGas`): ML-DSA-87's, the desktop wallet's default scheme. Gas is charged
+/// for what a transaction uses, so an ML-DSA-65 sender, who owes no surcharge,
+/// declares 6,000 more than it needs and is never charged for it. SLH-DSA and
+/// SQIsign senders add the rest of their scheme's surcharge themselves.
+pub fn estimate_signature_surcharge() -> u64 {
+    crate::pqc::PqAccountType::MlDsa87
+        .verification_gas()
+        .saturating_sub(crate::pqc::SIGNATURE_GAS_IN_BASE)
+}
+
 /// Whether `tx.fee` pays `base_fee` for every unit of gas it declares, and an
 /// EIP-1559 `max_fee_per_gas`, when set, is at least `base_fee` (consensus rule).
 pub fn covers_base_fee(tx: &Transaction, base_fee: u128) -> bool {
