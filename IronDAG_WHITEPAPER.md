@@ -463,11 +463,11 @@ Measured on the testnet (two nodes run by the maintainer, ML-DSA-87 transfers, 1
 
 ### 15.1 Overview
 
-The IronDAG Protocol implements a **hybrid fair launch model** that balances community funding needs with fair distribution principles. The tokenomics model ensures long-term sustainability while maintaining the fairest launch structure in the industry.
+The IronDAG Protocol implements a **fair launch model**: every token is generated through mining. The tokenomics model ensures long-term sustainability while maintaining the fairest launch structure in the industry.
 
 **Key Principles**:
-- **97% Fair Launch**: 97% of tokens generated through mining
-- **3% Community Presale**: Small pre-mine for community development funding
+- **100% Fair Launch**: All tokens generated through mining
+- **0% Pre-mine**: No presale and no pre-mined tokens
 - **0% Team Allocation**: No tokens allocated to founders or team
 - **10% Development Fund**: Long-term sustainability from mining rewards
 - **10 Billion Max Supply**: Hard cap ensures scarcity
@@ -496,31 +496,7 @@ Block Creation → Token Generation → Reward Distribution
 - Stream B: ~432,000 IDAG/day (25 IDAG × 17,280 blocks)
 - **Total**: ~864,000 IDAG/day from mining, before fees, shared by all miners in proportion to hashrate
 
-**Fair Launch Percentage**: 97% of total supply (8.7 billion IDAG) generated through mining
-
----
-
-#### 15.2.2 Community Presale Matching (Pre-Launch)
-
-To fund initial development, security audits, and exchange listings, a **community presale** is conducted on Pump.fun before mainnet launch. Presale tokens are matched 1:1 with native IDAG, capped at 1 billion IDAG (10% of max supply).
-
-**Allocation Details**:
-- **Matching Cap**: Up to 1,000,000,000 IDAG (10% of 10 billion max supply)
-- **Purpose**: Community development funding
-- **Distribution**: Sold to community members (not team, not VCs)
-- **Price**: Determined by Pump.fun bonding curve (early buyers get better prices)
-- **Target Raise**: $300,000+ USD
-- **Matching**: 1:1 migration to native IDAG (up to 1B cap)
-- **If Over Cap**: Proportional matching if presale creates more than 1B tokens
-
-**Presale Justification**:
-- Smallest pre-launch allocation in the industry (vs competitors' 20-65%)
-- Community-funded (not team-funded)
-- Transparent allocation and spending
-- Necessary for initial development and security audits
-- Flexible matching works with Pump.fun's bonding curve model
-
-**Fair Launch Impact**: Up to 10% presale match means 90% fair launch (still fairest in industry)
+**Fair Launch Percentage**: 100% of total supply (10 billion IDAG) generated through mining, 10% of it to the development fund
 
 ---
 
@@ -537,7 +513,7 @@ To fund initial development, security audits, and exchange listings, a **communi
 - Investor confidence
 
 **Supply Schedule**:
-- **Year 1**: ~2.13 billion IDAG (21.3% of cap, includes up to 1B presale match)
+- **Year 1**: ~1.13 billion IDAG (11.3% of cap)
 - **Year 5**: ~6.65 billion IDAG (66.5% of cap)
 - **Year 10**: ~9.33 billion IDAG (93.3% of cap)
 - **Year 20**: ~10 billion IDAG (100% cap reached)
@@ -547,23 +523,14 @@ To fund initial development, security audits, and exchange listings, a **communi
 
 #### 15.3.2 Distribution Breakdown
 
-**Initial Distribution (Pre-Launch)**:
-- **Community Presale Match**: Up to 1,000,000,000 IDAG (10% cap)
-  - Purpose: Development funding
-  - Source: Pump.fun presale tokens (matched 1:1)
-  - Matching: 1:1 up to 1B cap (proportional if over cap)
-  - Allocation: Community members only
-  - Transparency: Public wallet, spending reports
-  - **Fair Launch**: 90% (9B from mining + dev fund, 1B from presale match)
-
 **Ongoing Distribution (Post-Launch)**:
-- **Mining Rewards**: 8,700,000,000 IDAG (87%)
+- **Mining Rewards**: 9,000,000,000 IDAG (90%)
   - Stream A: ~157.68M IDAG/year (Year 1)
   - Stream B: ~157.68M IDAG/year (Year 1)
   - Total: ~315.36M IDAG/year (Year 1)
   - Fair Launch: All tokens generated through mining
 
-- **Development Fund**: 300,000,000 IDAG (3%)
+- **Development Fund**: 1,000,000,000 IDAG (10%)
   - Source: 10% of all mining rewards
   - Generation: ~86,400 IDAG/day (Year 1)
   - Annual: ~31.536M IDAG/year (Year 1)
@@ -571,11 +538,9 @@ To fund initial development, security audits, and exchange listings, a **communi
   - Use: Audits, listings, grants, infrastructure
 
 **Total Distribution**:
-- Presale Match: Up to 1B IDAG (10% cap) - Matched from Pump.fun
-- Mining: 8.7B IDAG (87%) - Fair launch
-- Dev Fund: 300M IDAG (3%) - From mining rewards
+- Mining: 9B IDAG (90%) - Fair launch
+- Dev Fund: 1B IDAG (10%) - From mining rewards
 - **Total**: 10B IDAG (100%)
-- **Fair Launch**: 90% (9B from mining + dev fund, 1B from presale match)
 
 ---
 
@@ -583,22 +548,16 @@ To fund initial development, security audits, and exchange listings, a **communi
 
 #### 15.4.1 Fair Launch Principles
 
-The IronDAG Protocol implements a **90% fair launch model**, the fairest in the industry:
+The IronDAG Protocol implements a **100% fair launch model**, the fairest in the industry:
 
 **Fair Launch Components**:
-- ✅ **90% Mining-Based**: 9 billion IDAG generated through mining and development fund
+- ✅ **100% Mining-Based**: All 10 billion IDAG generated through mining, the development fund's share included
+- ✅ **0% Pre-mine**: No presale and no pre-mined tokens
 - ✅ **0% Team Allocation**: No tokens to founders or team
 - ✅ **0% Advisor Allocation**: No tokens to advisors
 - ✅ **0% VC Allocation**: No tokens to venture capitalists
 - ✅ **Equal Opportunity**: Anyone can mine and earn tokens
 - ✅ **Transparent**: All allocations public and verifiable
-
-**Pre-Launch Components** (Up to 10%):
-- ⚠️ **Up to 10% Community Presale Match**: Up to 1B IDAG matched from Pump.fun presale
-- ✅ **Community-Funded**: Sold to community, not team
-- ✅ **Transparent**: Public allocation and spending
-- ✅ **Smallest in Industry**: vs competitors' 20-65% pre-mine
-- ✅ **Flexible Matching**: Works with Pump.fun bonding curve model
 
 ---
 
@@ -609,7 +568,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 | **Bitcoin** | 0% | 100% | 0% | 0% |
 | **Ethereum** | ~12% | 88% | ~12% | 0% |
 | **Typical L1** | 20-65% | 35-80% | 10-20% | 15-30% |
-| **IronDAG** | **Up to 10%** | **90%** | **0%** | **Up to 10%** |
+| **IronDAG** | **0%** | **100%** | **0%** | **0%** |
 
 **IronDAG is the fairest launch in the industry** ✅
 
@@ -736,93 +695,25 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
    - Legal structure
    - Regulatory compliance
 
-**Total Year 1 Budget**: ~$600,000+ (from dev fund + presale)
+**Total Year 1 Budget**: ~$600,000+ (from dev fund)
 
 ---
 
-### 15.7 Community Presale
+### 15.7 Supply Projections
 
-#### 15.7.1 Presale Structure
-
-**Allocation**: 300,000,000 IDAG (3% of max supply)
-
-**Pricing**:
-- Fixed Price: $0.001 per IDAG
-- Target Raise: $300,000 USD
-- Accepted Currencies: USDC, USDT, ETH, BTC
-
-**Purchase Limits**:
-- Minimum: 1,000 IDAG ($1.00)
-- Maximum: 10,000,000 IDAG ($10,000) per address
-- Whale Protection: Hard cap prevents single address dominance
-
-**Timeline**:
-- Announcement: TBD
-- Registration: TBD (KYC if required)
-- Presale Period: 30-60 days (or until sold out)
-- Token Distribution: Within 7 days after presale ends
-- Mainnet Launch: TBD (after security audit)
-
----
-
-#### 15.7.2 Presale Transparency
-
-**Public Transparency**:
-- ✅ Public wallet address for fund collection
-- ✅ Real-time tracking dashboard
-- ✅ Live statistics (raised, sold, contributors)
-- ✅ Monthly spending reports
-- ✅ Multi-sig wallet (3-of-5)
-
-**Fund Usage**:
-- 33% Security audits
-- 25% Exchange listings
-- 17% Marketing & community
-- 17% Infrastructure
-- 8% Legal & compliance
-
-**Governance**:
-- Community oversight
-- Public proposals
-- Transparent spending
-- Regular reports
-
----
-
-#### 15.7.3 Fair Launch Justification
-
-**Why 3% Pre-mine is Acceptable**:
-1. **Smallest in Industry**: vs competitors' 20-65% pre-mine
-2. **Community-Funded**: Not team, not VCs
-3. **Transparent**: Public allocation and spending
-4. **Necessary**: Funds development, audits, listings
-5. **Still 97% Fair**: Remaining 97% from mining
-
-**Fair Launch Comparison**:
-- Bitcoin: 100% fair launch (0% pre-mine)
-- Ethereum: 88% fair launch (12% pre-mine)
-- Typical L1: 35-80% fair launch (20-65% pre-mine)
-- **IronDAG: 97% fair launch (3% pre-mine)** ← Fairest!
-
----
-
-### 15.8 Supply Projections
-
-#### 15.8.1 Cumulative Supply Growth
+#### 15.7.1 Cumulative Supply Growth
 
 | Year | Cumulative Supply | Annual Emission | Inflation Rate | % of Cap |
 |------|------------------|----------------|---------------|----------|
-| 1 | ~2.43B | 2.13B | N/A | 24.3% |
+| 1 | ~1.13B | 1.13B | N/A | 11.3% |
 | 5 | ~6.95B | 1.06B | ~15.3% | 69.5% |
 | 10 | ~9.63B | 0.53B | ~5.5% | 96.3% |
 | 15 | ~9.89B | 0.27B | ~2.7% | 98.9% |
 | 20 | ~10B | 0 | ~0% | 100% |
 
-**Note**: Includes up to 1B IDAG from presale match (Year 1)
-
 ---
 
-#### 15.8.2 Inflation Model
+#### 15.7.2 Inflation Model
 
 **Deflationary with Cap**:
 - **Year 1-4**: High emission (building network)
@@ -839,9 +730,9 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 
 ---
 
-### 15.9 Token Utility
+### 15.8 Token Utility
 
-#### 15.9.1 Primary Uses
+#### 15.8.1 Primary Uses
 
 1. **Transaction Fees**: Pay for blockchain transactions
 2. **Smart Contract Gas**: Execute EVM smart contracts
@@ -849,7 +740,7 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 4. **Governance** (Future): Vote on protocol changes
 5. **Staking** (Future): Potential staking mechanism
 
-#### 15.9.2 Value Drivers
+#### 15.8.2 Value Drivers
 
 - **Network Security**: Mining rewards incentivize participation
 - **Transaction Demand**: Fees create demand for IDAG
@@ -859,27 +750,24 @@ The IronDAG Protocol implements a **90% fair launch model**, the fairest in the 
 
 ---
 
-### 15.10 Fair Launch Summary
+### 15.9 Fair Launch Summary
 
-#### 15.10.1 Fair Launch Metrics
+#### 15.9.1 Fair Launch Metrics
 
 **Distribution**:
-- **90% Fair Launch**: 9B IDAG from mining + dev fund
-- **Up to 10% Presale Match**: Up to 1B IDAG matched from Pump.fun
+- **100% Fair Launch**: 10B IDAG from mining, dev fund included
 - **0% Team**: No team allocation
 - **0% VCs**: No venture capital allocation
 - **10% Dev Fund**: From mining rewards (not pre-mined)
 
-**Fair Launch Score**: **90%** (Fairest in Industry)
+**Fair Launch Score**: **100%** (Fairest in Industry)
 
-#### 15.10.2 Competitive Advantage
+#### 15.9.2 Competitive Advantage
 
 **IronDAG vs Competitors**:
-- ✅ **Smallest Pre-mine**: 3% vs 20-65%
+- ✅ **No Pre-mine**: 0% vs 20-65%
 - ✅ **No Team Allocation**: 0% vs 10-20%
 - ✅ **Transparent**: Public allocation vs private
-- ✅ **Community-Funded**: Presale to community vs VCs
-- ✅ **Fair Limits**: Max 10M per address vs unlimited
 
 **Result**: IronDAG is the fairest launch in the industry
 
