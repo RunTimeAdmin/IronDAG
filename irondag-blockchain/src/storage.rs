@@ -1749,6 +1749,22 @@ const SNAPSHOT_VERSION: u32 = 2;
 /// Snapshot file magic bytes for format detection
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MDSN";
 
+/// Largest snapshot, uncompressed, that is written or read: the 100 recent blocks
+/// a snapshot carries at the 4 MiB block limit, plus about 2.5 million accounts.
+/// A file that decompresses or decodes past it is refused, not loaded into memory.
+/// shortcut: fixed; derive it from the block count and accounts if snapshots grow.
+const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// bincode as `bincode::serialize` writes it (fixed-size integers, trailing
+/// bytes allowed), refusing to decode more than `limit` bytes.
+fn snapshot_decoding(limit: u64) -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(limit)
+}
+
 impl BlockchainSnapshot {
     /// Create a new empty snapshot
     pub fn new(block_number: u64, block_hash: Hash) -> Self {
@@ -1786,6 +1802,14 @@ impl BlockchainSnapshot {
                 e
             ))
         })?;
+        // A snapshot this node could not load again is not written.
+        if data.len() as u64 > MAX_SNAPSHOT_BYTES {
+            return Err(crate::error::BlockchainError::Storage(format!(
+                "Snapshot is {} bytes, over the {} byte limit",
+                data.len(),
+                MAX_SNAPSHOT_BYTES
+            )));
+        }
 
         // Compress with zstd (level 3 for good ratio/speed balance)
         let compressed = zstd::encode_all(data.as_slice(), 3).map_err(|e| {
@@ -1807,41 +1831,63 @@ impl BlockchainSnapshot {
 
     /// Load snapshot from a file (supports both compressed and legacy formats)
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> crate::error::BlockchainResult<Self> {
+        Self::load_with_limit(path, MAX_SNAPSHOT_BYTES)
+    }
+
+    /// Load a snapshot that is at most `limit` bytes uncompressed. Decompression
+    /// stops one byte past the limit, and decoding refuses to read past it, so a
+    /// small file that claims or inflates to a huge one fails instead of filling
+    /// memory.
+    fn load_with_limit<P: AsRef<Path>>(
+        path: P,
+        limit: u64,
+    ) -> crate::error::BlockchainResult<Self> {
+        use bincode::Options;
+        use std::io::Read;
         let file = fs::File::open(&path).map_err(|e| {
             crate::error::BlockchainError::Storage(format!("Failed to open snapshot file: {}", e))
         })?;
         let mut reader = BufReader::new(file);
 
         // Read first 4 bytes to check for magic
-        use std::io::Read;
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic).map_err(|e| {
             crate::error::BlockchainError::Storage(format!("Failed to read snapshot header: {}", e))
         })?;
+        let deserialize_error = |e: bincode::Error| {
+            crate::error::BlockchainError::Serialization(format!(
+                "Failed to deserialize snapshot: {}",
+                e
+            ))
+        };
 
         if &magic == SNAPSHOT_MAGIC {
             // New compressed format
-            let mut compressed = Vec::new();
-            reader.read_to_end(&mut compressed).map_err(|e| {
-                crate::error::BlockchainError::Storage(format!(
-                    "Failed to read snapshot data: {}",
-                    e
-                ))
-            })?;
-
-            let decompressed = zstd::decode_all(compressed.as_slice()).map_err(|e| {
+            let decoder = zstd::stream::read::Decoder::new(reader).map_err(|e| {
                 crate::error::BlockchainError::Storage(format!(
                     "Failed to decompress snapshot: {}",
                     e
                 ))
             })?;
-
-            bincode::deserialize(&decompressed).map_err(|e| {
-                crate::error::BlockchainError::Serialization(format!(
-                    "Failed to deserialize snapshot: {}",
-                    e
-                ))
-            })
+            let mut decompressed = Vec::new();
+            decoder
+                .take(limit + 1)
+                .read_to_end(&mut decompressed)
+                .map_err(|e| {
+                    crate::error::BlockchainError::Storage(format!(
+                        "Failed to decompress snapshot: {}",
+                        e
+                    ))
+                })?;
+            if decompressed.len() as u64 > limit {
+                return Err(crate::error::BlockchainError::Storage(format!(
+                    "Snapshot decompresses to more than {} bytes",
+                    limit
+                )));
+            }
+            snapshot_decoding(limit)
+                .deserialize(&decompressed)
+                .map_err(deserialize_error)
         } else {
             // Legacy uncompressed format - reopen file and read from beginning
             let file = fs::File::open(&path).map_err(|e| {
@@ -1850,14 +1896,9 @@ impl BlockchainSnapshot {
                     e
                 ))
             })?;
-            let reader = BufReader::new(file);
-
-            bincode::deserialize_from(reader).map_err(|e| {
-                crate::error::BlockchainError::Serialization(format!(
-                    "Failed to deserialize snapshot: {}",
-                    e
-                ))
-            })
+            snapshot_decoding(limit)
+                .deserialize_from(BufReader::new(file))
+                .map_err(deserialize_error)
         }
     }
 
@@ -2573,6 +2614,45 @@ mod tests {
         let loaded = BlockchainSnapshot::load_from_file(&snapshot_path).unwrap();
         assert_eq!(loaded.metadata.block_number, 100);
         assert_eq!(loaded.accounts.len(), 2);
+    }
+
+    /// A snapshot that inflates past the limit is refused, whether it is a zstd
+    /// file or the legacy plain format, and one within it loads.
+    #[test]
+    fn an_oversized_snapshot_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snapshot = BlockchainSnapshot::new(7, Hash([1u8; 32]));
+        snapshot.accounts = (0..20_000u32)
+            .map(|n| {
+                let mut address = [0u8; 20];
+                address[..4].copy_from_slice(&n.to_be_bytes());
+                AccountSnapshot {
+                    address: Address(address),
+                    balance: 1,
+                    nonce: 0,
+                    code: None,
+                }
+            })
+            .collect();
+        let size = bincode::serialize(&snapshot).unwrap().len() as u64;
+
+        let compressed = dir.path().join("big.snapshot");
+        snapshot.save_to_file(&compressed).unwrap();
+        // Accounts this alike compress far below their size.
+        assert!(fs::metadata(&compressed).unwrap().len() < size / 4);
+        let err = BlockchainSnapshot::load_with_limit(&compressed, size - 1).unwrap_err();
+        assert!(
+            err.to_string().contains("decompresses to more than"),
+            "{err}"
+        );
+        let loaded = BlockchainSnapshot::load_with_limit(&compressed, size).unwrap();
+        assert_eq!(loaded.accounts.len(), 20_000);
+
+        let legacy = dir.path().join("legacy.snapshot");
+        fs::write(&legacy, bincode::serialize(&snapshot).unwrap()).unwrap();
+        assert!(BlockchainSnapshot::load_with_limit(&legacy, size - 1).is_err());
+        let loaded = BlockchainSnapshot::load_with_limit(&legacy, size).unwrap();
+        assert_eq!(loaded.accounts.len(), 20_000);
     }
 
     #[test]
