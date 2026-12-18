@@ -96,13 +96,16 @@ fn is_read_method(method: &str) -> bool {
     !is_state_changing_method(method)
 }
 
-/// Check if a method modifies state (for rate limiting)
-/// State-changing methods get stricter rate limits
+/// Check if a method modifies state. These get the write timeout
+/// (`RPC_DEFAULT_TIMEOUT_SECS`) instead of the read one.
 #[inline]
 fn is_state_changing_method(method: &str) -> bool {
     matches!(
         method,
-        "eth_sendRawTransaction" | "eth_sendTransaction" | "irondag_faucet"
+        "eth_sendRawTransaction"
+            | "irondag_sendRawTransaction"
+            | "eth_sendTransaction"
+            | "irondag_faucet"
     )
 }
 
@@ -5817,6 +5820,7 @@ mod tests {
     #[test]
     fn test_is_state_changing_method() {
         assert!(is_state_changing_method("eth_sendRawTransaction"));
+        assert!(is_state_changing_method("irondag_sendRawTransaction"));
         assert!(is_state_changing_method("eth_sendTransaction"));
         assert!(is_state_changing_method("irondag_faucet"));
     }

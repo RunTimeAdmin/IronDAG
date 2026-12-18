@@ -1593,21 +1593,13 @@ impl MiningManager {
             }
         }
 
-        // Record transaction arrival time for fairness analysis
+        // Arrival time, for fairness analysis and ordering. It is recorded only once
+        // the pool or the future-nonce queue takes the transaction: both maps are
+        // bounded, and a refused one would push out the record of one that waits.
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        {
-            let mut analyzer = self.fairness_analyzer.write().await;
-            analyzer.record_transaction_arrival(tx.hash, timestamp);
-        }
-
-        // Record arrival in ordering context
-        {
-            let mut context = self.ordering_context.write().await;
-            context.record_arrival(tx.hash, timestamp);
-        }
 
         // A block can only take a transaction whose fee covers its base fee times
         // its gas limit, and no base fee is below the floor, so refuse anything that
@@ -1643,6 +1635,7 @@ impl MiningManager {
                     reason.to_string(),
                 ));
             }
+            self.record_arrival(tx_hash, timestamp).await;
             // Check if any future txs are now unblocked
             self.promote_future_txs(sender).await;
             return Ok(());
@@ -1686,6 +1679,8 @@ impl MiningManager {
                 expected_nonce
             );
             futures.insert(PooledTransaction::new(tx));
+            drop(futures);
+            self.record_arrival(tx_hash, timestamp).await;
             return Ok(());
         } else if tx.nonce < expected_nonce {
             // Nonce too low - reject
@@ -1700,6 +1695,18 @@ impl MiningManager {
                 "nonce too far ahead".to_string(),
             ));
         }
+    }
+
+    /// Note when a transaction the pool or future queue took arrived.
+    async fn record_arrival(&self, tx_hash: Hash, timestamp: u64) {
+        self.fairness_analyzer
+            .write()
+            .await
+            .record_transaction_arrival(tx_hash, timestamp);
+        self.ordering_context
+            .write()
+            .await
+            .record_arrival(tx_hash, timestamp);
     }
 
     /// Get fairness metrics for a block
@@ -4248,6 +4255,8 @@ mod block_processor_tests {
                 Err(crate::error::BlockchainError::PoolRejected(_))
             ));
             assert!(!manager.pool_tx_hashes.read().await.contains(&tx.hash));
+            // Nor a record of its arrival, which could push out a waiting one's.
+            assert!(!manager.ordering_context.read().await.has_arrival(&tx.hash));
         }
         // Nothing was evicted for it.
         assert!(manager
@@ -4265,8 +4274,11 @@ mod block_processor_tests {
             .set_balance(sender.address(), cost)
             .unwrap();
         manager.add_transaction(ready.clone()).await.unwrap();
-        manager.add_transaction(queued).await.unwrap();
+        manager.add_transaction(queued.clone()).await.unwrap();
         assert!(stream_a_pool_hashes(&manager).await.contains(&ready.hash));
+        for tx in [&ready, &queued] {
+            assert!(manager.ordering_context.read().await.has_arrival(&tx.hash));
+        }
     }
 
     /// With both streams mining and one pool full, transactions go to the other one

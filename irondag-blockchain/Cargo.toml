@@ -24,7 +24,7 @@ thiserror = "1.0"
 async-trait = "0.1"
 # SputnikVM for EVM execution
 evm = { version = "0.41", features = ["tracing"] }
-# primitive-types for SputnikVM (H160, H256, U256) - SputnikVM 0.41 supports up to the Berlin EVM revision
+# primitive-types for SputnikVM (H160, H256, U256); the EVM runs SputnikVM 0.41's Shanghai config
 primitive-types = "0.12"
 sled = "0.34"
 # Secure memory zeroing for cryptographic keys

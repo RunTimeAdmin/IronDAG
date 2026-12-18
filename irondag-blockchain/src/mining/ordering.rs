@@ -55,7 +55,7 @@ impl OrderingContext {
             arrival_times: HashMap::new(),
             current_time: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs(),
         }
     }
@@ -81,11 +81,16 @@ impl OrderingContext {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_arrival(&self, tx_hash: &Hash) -> bool {
+        self.arrival_times.contains_key(tx_hash)
+    }
+
     /// Update current time
     pub fn update_time(&mut self) {
         self.current_time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
     }
 }
@@ -140,7 +145,10 @@ pub fn order_transactions(
                 .iter()
                 .map(|t| t.max_priority_fee_per_gas.unwrap_or(t.fee))
                 .max()
-                .unwrap_or(1) as f64;
+                .unwrap_or(1)
+                // All-zero tips would make every fee score 0 / 0, which is NaN and
+                // turns the comparison into "equal" for every pair.
+                .max(1) as f64;
 
             txs.sort_by(|a, b| {
                 let age_a = context.get_age(&a.hash) as f64;
@@ -220,6 +228,26 @@ mod tests {
 
     fn create_tx(fee: u128, value: u128) -> Transaction {
         Transaction::new([0u8; 20], [0u8; 20], value, fee, 0)
+    }
+
+    /// With no tips at all the age bonus still orders the transactions: the fee
+    /// score used to be 0 / 0, NaN, which made every pair compare equal.
+    #[test]
+    fn test_hybrid_orders_by_age_when_no_tx_pays_a_tip() {
+        let mut context = OrderingContext::new();
+        let now = context.current_time;
+        let newer = create_tx(0, 1);
+        let older = create_tx(0, 2);
+        context.record_arrival(newer.hash, now);
+        context.record_arrival(older.hash, now - 50);
+
+        let ordered = order_transactions(
+            vec![newer.clone(), older.clone()],
+            OrderingPolicy::Hybrid,
+            &mut context,
+        );
+        assert_eq!(ordered[0].hash, older.hash);
+        assert_eq!(ordered[1].hash, newer.hash);
     }
 
     #[test]

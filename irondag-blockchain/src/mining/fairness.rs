@@ -99,7 +99,7 @@ impl FairnessAnalyzer {
         // Calculate average transaction age
         let current_time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
         let mut total_age = 0u64;
         let mut age_count = 0;
