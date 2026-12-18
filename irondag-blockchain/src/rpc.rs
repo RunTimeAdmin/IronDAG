@@ -2581,6 +2581,7 @@ impl RpcServer {
                 &blockchain
                     .latest_evm_block_env()
                     .unwrap_or_else(|| crate::evm::BlockEnv::at(block_num, block_timestamp)),
+                blockchain.next_block_is_fork5(),
             ) {
                 Ok(result) => {
                     // Add 10% safety buffer on top of actual gas used
@@ -2725,6 +2726,7 @@ impl RpcServer {
                 &blockchain
                     .latest_evm_block_env()
                     .unwrap_or_else(|| crate::evm::BlockEnv::at(block_num, block_timestamp)),
+                blockchain.next_block_is_fork5(),
             ) {
                 Ok(result) => {
                     // Return the EVM output directly - the EVM is authoritative

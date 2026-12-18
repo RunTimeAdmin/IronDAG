@@ -183,6 +183,8 @@ Executes a read-only contract call.
 
 **Returns**: `String` - Return data hex
 
+The call runs on top of the latest block, under the rules the next block will use. Before Fork 5, a call to an address without contract code (a plain account or a precompile), or a call with no data, is an error, since a block would skip that transaction. Under Fork 5 it runs as on Ethereum: a plain account returns `0x`, a precompile its output.
+
 ### eth_estimateGas
 Estimates gas for a transaction.
 
