@@ -1554,19 +1554,7 @@ impl RpcServer {
 
         let blockchain = self.acquire_blockchain_read().await?;
 
-        let block = if block_num_str == "latest" || block_num_str == "pending" {
-            blockchain.get_latest_block()
-        } else if block_num_str == "finalized" || block_num_str == "safe" {
-            // Do not fall back to `latest`: callers (e.g. explorer) need a distinct finalized height.
-            // By hash: in a DAG several blocks can share the finalized block's number.
-            match blockchain.get_finalized_block_hash() {
-                Ok(Some(hash)) => blockchain.get_block_by_hash(&hash),
-                _ => None,
-            }
-        } else {
-            let block_number = parse_hex_number(block_num_str)?;
-            blockchain.get_block_by_number(block_number)
-        };
+        let block = block_for_param(&blockchain, block_num_str)?;
 
         Ok(block_to_json(block))
     }
@@ -2186,24 +2174,7 @@ impl RpcServer {
             .ok_or_else(|| invalid_param_error("block number"))?;
 
         let blockchain = self.acquire_blockchain_read().await?;
-
-        let block_number = if block_num_str == "latest" || block_num_str == "pending" {
-            let count = blockchain.get_block_count();
-            if count == 0 {
-                0
-            } else {
-                (count - 1) as u64
-            }
-        } else if block_num_str == "finalized" || block_num_str == "safe" {
-            blockchain
-                .get_finalized_block_number()
-                .unwrap_or(None)
-                .unwrap_or(0)
-        } else {
-            parse_hex_number(block_num_str)?
-        };
-
-        let block = blockchain.get_block_by_number(block_number);
+        let block = block_for_param(&blockchain, block_num_str)?;
 
         let count = block.map(|b| b.transactions.len()).unwrap_or(0);
         Ok(Value::String(format!("0x{:x}", count)))
@@ -5130,6 +5101,25 @@ fn snapshot_file_name(name: &str) -> Result<&str, JsonRpcError> {
     }
 }
 
+/// The block a block-number parameter names: a hex number, or `latest`, `pending`,
+/// `finalized` or `safe`. `latest` is the applied tip, not the block count less
+/// one: in the DAG several blocks share a number, so the count runs ahead of it.
+/// `finalized` is looked up by hash for the same reason, and has no fallback to
+/// `latest` (the explorer needs a distinct finalized height).
+fn block_for_param(
+    blockchain: &Blockchain,
+    param: &str,
+) -> Result<Option<crate::blockchain::Block>, JsonRpcError> {
+    Ok(match param {
+        "latest" | "pending" => blockchain.get_latest_block(),
+        "finalized" | "safe" => match blockchain.get_finalized_block_hash() {
+            Ok(Some(hash)) => blockchain.get_block_by_hash(&hash),
+            _ => None,
+        },
+        number => blockchain.get_block_by_number(parse_hex_number(number)?),
+    })
+}
+
 /// Parse hex number string to u64
 fn parse_hex_number(s: &str) -> Result<u64, JsonRpcError> {
     let s = s.strip_prefix("0x").unwrap_or(s);
@@ -6533,6 +6523,49 @@ mod tests {
         let mut server = RpcServer::without_auth(blockchain);
         server.snapshot_dir = dir.to_path_buf();
         server
+    }
+
+    /// With two blocks at number 1 the chain holds three blocks, so the old answer
+    /// for `latest` (the block count less one) named block 2, which does not exist.
+    /// `latest` is the applied tip, for both methods that resolve it.
+    #[tokio::test]
+    async fn latest_is_the_tip_not_the_block_count() {
+        use crate::consensus::order::{CanonicalDag, DagNode};
+        // Each header declares the work its block adds to its parents', as the chain checks.
+        let mut dag = CanonicalDag::default();
+        let mut built = |mut block: crate::blockchain::Block| {
+            let (_, node) = DagNode::of(&block);
+            block.header.cumulative_work = dag.work_for(&node);
+            block.hash = block.calculate_hash();
+            dag.insert(block.hash, node);
+            block
+        };
+        let blockchain = create_test_blockchain();
+        let genesis = built(create_test_block(0, vec![]));
+        let light = built(create_test_block(1, vec![genesis.hash]));
+        let mut heavy = create_test_block(1, vec![genesis.hash]);
+        heavy.header.difficulty = 64;
+        let heavy = built(heavy);
+        {
+            let mut chain = blockchain.write().await;
+            for block in [genesis, light, heavy.clone()] {
+                chain.add_block_unchecked(block).await.unwrap();
+            }
+            assert_eq!(chain.get_block_count(), 3);
+            assert!(chain.get_block_by_number(2).is_none());
+            let latest = block_for_param(&chain, "latest").unwrap().unwrap();
+            assert_eq!(latest.hash, heavy.hash);
+        }
+        let server = RpcServer::without_auth(blockchain);
+        let count = call(
+            &server,
+            "eth_getBlockTransactionCountByNumber",
+            json!(["latest"]),
+        )
+        .await;
+        assert_eq!(count.result, Some(json!("0x0")));
+        let block = call(&server, "eth_getBlockByNumber", json!(["latest", false])).await;
+        assert_eq!(block.result.unwrap()["hash"], json!(heavy.hash.to_string()));
     }
 
     async fn call(server: &RpcServer, method: &str, params: Value) -> JsonRpcResponse {
