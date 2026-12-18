@@ -1,0 +1,80 @@
+# cargo-deny settings for every Rust crate in this repository. CI runs
+# `cargo deny check` with this file for the node, the desktop app, the fuzz
+# targets and the tools (.github/workflows/ci.yml, job "deny").
+
+[graph]
+all-features = true
+
+[advisories]
+# A crate with a known security hole, or one its authors mark unsound, fails
+# the check, as does an unmaintained crate one of ours depends on directly.
+# Every entry in `ignore` needs a reason that still holds: re-check it when
+# dependencies change.
+unmaintained = "workspace"
+ignore = [
+    # curve25519-dalek 4 (via ed25519-dalek 2): AVX-512 backend bug. That backend
+    # needs a nightly compiler; Ed25519 is no longer accepted by consensus.
+    "RUSTSEC-2026-0620",
+    # crypto-bigint 0.5 (via k256): timing variability in secret-key operations.
+    # The node only verifies ECDSA over public data; k256 signing appears only in
+    # tests and the sig_test dev tool.
+    "RUSTSEC-2026-0387",
+    # bincode 1: development stopped for good, no known hole. It encodes stored
+    # data and network messages, so replacing it is its own change.
+    "RUSTSEC-2025-0141",
+    # chrono: marked unmaintained, no known hole and no safe upgrade yet.
+    "RUSTSEC-2026-0543",
+]
+
+[licenses]
+# The node is BUSL-1.1 and others may run it, so nothing it links may carry a
+# copyleft licence. A crate offered under several licences passes when one of
+# them is here.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# One file serves four crates, so a licence one of them never meets is normal.
+unused-allowed-license = "allow"
+exceptions = [
+    # This repository's own crates.
+    { allow = ["BUSL-1.1"], crate = "irondag" },
+    { allow = ["BUSL-1.1"], crate = "argon2d-gpu-bench" },
+    # Desktop app only, through Tauri's HTML handling and `dirs`. MPL-2.0 applies
+    # file by file: unchanged crates need nothing from us.
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
+    # Fuzz targets only: libFuzzer's own licence, a permissive one.
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
+
+[licenses.private]
+# Crates marked `publish = false` are this repository's own.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Crates come from crates.io only.
+unknown-registry = "deny"
+unknown-git = "deny"
