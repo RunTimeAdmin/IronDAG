@@ -600,7 +600,7 @@ Submits a transaction signed with ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s or SQI
 
 Test vectors: `irondag-blockchain/src/blockchain/testdata/tx_hash_v2_vectors.json`.
 
-**Amount limit:** the node parses JSON numbers as at most a u64, so `value` and `fee` can each be at most 18446744073709551615 base units (about 18.4 IDAG) per transaction.
+**Amounts:** a JSON number holds at most a u64, 18446744073709551615 base units (about 18.4 IDAG). For more, send `value` or `fee` as a string, `"0x"` hex or decimal, which the node reads as a u128. The desktop wallet sends a number when the amount fits and a hex string when it doesn't. Nodes older than this change read numbers only.
 
 **Request:**
 ```json

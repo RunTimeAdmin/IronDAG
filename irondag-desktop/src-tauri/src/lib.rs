@@ -1620,12 +1620,12 @@ impl Transaction {
     /// JSON as the node's `irondag_sendRawTransaction` deserializes it: addresses and hashes
     /// as 0x hex strings, byte vectors as arrays.
     fn to_json(&self) -> Result<Value, String> {
-        // serde_json numbers carry at most u64; larger u128 values would be rejected or
-        // silently rounded on the way to the node.
-        let value = u64::try_from(self.value)
-            .map_err(|_| "Amount too large for one transaction (max 18.4 IDAG)".to_string())?;
-        let fee = u64::try_from(self.fee)
-            .map_err(|_| "Fee too large for one transaction".to_string())?;
+        // A JSON number carries at most u64 (18.4 IDAG); a larger amount goes as a hex
+        // string, which the node reads (`irondag::rpc::transaction_from_json`).
+        let amount = |v: u128| {
+            u64::try_from(v).map_or_else(|_| Value::String(format!("0x{v:x}")), Value::from)
+        };
+        let (value, fee) = (amount(self.value), amount(self.fee));
         let (scheme, signature, public_key) =
             self.pq_signature.as_ref().ok_or("Transaction is not signed")?;
         Ok(serde_json::json!({
@@ -1981,7 +1981,30 @@ mod node_compat_tests {
     }
 
     fn to_node(tx: &Transaction) -> irondag::blockchain::Transaction {
-        serde_json::from_value(tx.to_json().unwrap()).expect("node parses the wallet's JSON")
+        irondag::rpc::transaction_from_json(&tx.to_json().unwrap())
+            .expect("node parses the wallet's JSON")
+    }
+
+    /// Amounts over 18.4 IDAG go as strings, and the node reads the same amounts, so
+    /// the hash and signature still match. Smaller ones stay JSON numbers, which
+    /// nodes without string support read too.
+    #[test]
+    fn amounts_over_u64_reach_the_node_intact() {
+        let key = WalletKey::from_secret(Scheme::MlDsa87, &[42u8; 32]).unwrap();
+        let mut tx = signed_transfer(&key, key.address());
+        tx.value = 20 * 10u128.pow(18);
+        tx.fee = u128::from(u64::MAX) + 1;
+        let tx = tx.sign(&key).unwrap();
+        let json = tx.to_json().unwrap();
+        assert!(json["value"].is_string() && json["fee"].is_string());
+
+        let node_tx = to_node(&tx);
+        assert_eq!((node_tx.value, node_tx.fee), (tx.value, tx.fee));
+        assert_eq!(node_tx.calculate_hash().0, tx.hash);
+        assert_eq!(node_tx.verify_signature_for_consensus(1, false), Ok(true));
+
+        let small = signed_transfer(&key, key.address()).to_json().unwrap();
+        assert!(small["value"].is_u64() && small["fee"].is_u64());
     }
 
     #[test]
