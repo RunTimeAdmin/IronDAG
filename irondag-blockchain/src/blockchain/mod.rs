@@ -99,6 +99,10 @@ const MAX_GAS_LIMIT: u64 = 30_000_000;
 /// valid transaction fits in an empty block.
 pub const MAX_BLOCK_GAS: u64 = 30_000_000;
 
+/// Most accounts the in-memory account cache holds when a database backs it
+/// (`Blockchain::cache_insert`), about 10 MB.
+const MAX_CACHED_ACCOUNTS: usize = 100_000;
+
 /// Longest window `get_tps` reads. Anyone can call it through `irondag_getTps`.
 const MAX_TPS_WINDOW_SECS: u64 = 3600;
 
@@ -1624,13 +1628,17 @@ impl Blockchain {
     }
 
     /// Set the cached balance and/or nonce of an account to a committed value.
-    /// `None` leaves that field as it is.
+    /// `None` leaves that field as it is. With a database the EVM reads accounts
+    /// from it, so only a chain without one keeps them in the EVM's memory too.
     fn cache_account(&mut self, address: Address, balance: Option<u128>, nonce: Option<u64>) {
         let state = AccountState {
             balance: balance.unwrap_or_else(|| self.base_balance(address)),
             nonce: nonce.unwrap_or_else(|| self.base_nonce(address)),
         };
-        self.accounts.insert(address, state);
+        self.cache_insert(address, state);
+        if self.database.is_some() {
+            return;
+        }
         if let Some(ref executor) = self.evm_executor {
             if let Some(balance) = balance {
                 executor.state().set_balance(address, balance);
@@ -1639,6 +1647,21 @@ impl Blockchain {
                 executor.state().set_nonce(address, nonce);
             }
         }
+    }
+
+    /// Put an account in the cache. With a database the cache is only a copy of
+    /// it, so once it holds `MAX_CACHED_ACCOUNTS` accounts it is emptied before a
+    /// new one goes in. Without a database it is the state itself and only grows.
+    fn cache_insert(&self, address: Address, state: AccountState) {
+        if self.database.is_some()
+            && self.accounts.len() >= MAX_CACHED_ACCOUNTS
+            && !self.accounts.contains_key(&address)
+        {
+            // shortcut: empties the whole cache rather than evicting the coldest
+            // accounts; use an LRU if refills after a clear show in RPC latency.
+            self.accounts.clear();
+        }
+        self.accounts.insert(address, state);
     }
 
     /// Commit the overlay of an executed block (design item D3a).
@@ -1754,7 +1777,8 @@ impl Blockchain {
                 overlay.nonces.get(&address).copied(),
             );
         }
-        if let Some(ref executor) = self.evm_executor {
+        // With a database the code is in the batch, and the EVM reads it there.
+        if let (Some(executor), None) = (&self.evm_executor, &self.database) {
             for (address, code) in &overlay.code {
                 executor.state().store_contract(*address, code.clone());
             }
@@ -2052,7 +2076,7 @@ impl Blockchain {
                     .remove_if(&address, |_, state| state.balance == 0 && state.nonce == 0);
             }
         }
-        if let Some(ref executor) = self.evm_executor {
+        if let (Some(executor), None) = (&self.evm_executor, &self.database) {
             for (address, old, _) in &undo.code {
                 match old {
                     Some(code) => executor.state().store_contract(*address, code.clone()),
@@ -4196,10 +4220,8 @@ impl Blockchain {
         balance: u128,
     ) -> crate::error::BlockchainResult<()> {
         let address = address.into();
-        // Get existing nonce or default to 0
-        let nonce = self.accounts.get(&address).map(|a| a.nonce).unwrap_or(0);
-        self.accounts
-            .insert(address, AccountState { balance, nonce });
+        // The nonce is kept: from the cache, or else the database.
+        self.cache_account(address, Some(balance), None);
 
         // Persist balance (for recovery)
         if let Some(db) = &self.database {
@@ -4298,10 +4320,8 @@ impl Blockchain {
         address: Address,
         nonce: u64,
     ) -> crate::error::BlockchainResult<()> {
-        // Get existing balance or default to 0
-        let balance = self.accounts.get(&address).map(|a| a.balance).unwrap_or(0);
-        self.accounts
-            .insert(address, AccountState { balance, nonce });
+        // The balance is kept: from the cache, or else the database.
+        self.cache_account(address, None, Some(nonce));
 
         // Persist nonce (for recovery)
         if let Some(db) = &self.database {
@@ -4351,13 +4371,8 @@ impl Blockchain {
                     account.balance = balance;
                 } else {
                     // Insert new cache entry
-                    self.accounts.insert(
-                        address,
-                        AccountState {
-                            balance,
-                            nonce: self.base_nonce(address),
-                        },
-                    );
+                    let nonce = self.base_nonce(address);
+                    self.cache_insert(address, AccountState { balance, nonce });
                 }
                 return balance;
             }
@@ -4399,8 +4414,7 @@ impl Blockchain {
                         .ok()
                         .flatten()
                         .unwrap_or(0);
-                    self.accounts
-                        .insert(address, AccountState { balance, nonce });
+                    self.cache_insert(address, AccountState { balance, nonce });
                 }
                 return nonce;
             }
