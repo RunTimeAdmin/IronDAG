@@ -1,0 +1,16 @@
+# cargo-mutants settings (https://mutants.rs). cargo-mutants changes the code one
+# small step at a time (a condition flipped, a value replaced, a body emptied) and
+# checks that some test fails each time. A change no test notices is a gap in the
+# tests. Each change is a build and a test run, so run it by hand or with the
+# Mutants workflow (.github/workflows/mutants.yml), on a few files at a time.
+
+# Unit tests only. They cover the consensus and state code in minutes; the
+# integration tests start whole nodes and would make each change far slower.
+additional_cargo_test_args = ["--lib"]
+
+# Command-line programs, benchmarks and examples: what they print is not tested.
+exclude_globs = ["src/bin/**", "benches/**", "examples/**"]
+
+# A change that makes the tests hang is stopped at three times the normal test
+# time and counted as caught.
+timeout_multiplier = 3.0
