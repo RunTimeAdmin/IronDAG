@@ -1831,6 +1831,21 @@ impl RpcServer {
     async fn eth_send_raw_transaction(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
         let params = params.ok_or_else(missing_params_error)?;
 
+        // Every transaction this method decodes is signed with ECDSA, which the
+        // chain refuses unless a test build allows classical signatures. Say so
+        // before decoding it, rather than fail later on its nonce, balance or pool.
+        if !self
+            .acquire_blockchain_read()
+            .await?
+            .allow_classical_signatures()
+        {
+            return Err(JsonRpcError {
+                code: RPC_INVALID_TX,
+                message: ECDSA_REFUSED.to_string(),
+                data: None,
+            });
+        }
+
         let raw_tx_hex = params
             .as_array()
             .and_then(|arr| arr.get(0))
@@ -5174,6 +5189,10 @@ fn parse_block_number(value: &Value, latest_block: u64) -> Result<u64, JsonRpcEr
     }
 }
 
+/// Why `eth_sendRawTransaction` refuses every transaction outside test builds.
+const ECDSA_REFUSED: &str = "IronDAG accepts only post-quantum signatures: sign with an IronDAG \
+     wallet and send the transaction with irondag_sendRawTransaction";
+
 /// Parse hex number string to u128
 /// Note: For block numbers with tag support, use parse_block_number instead
 fn parse_hex_u128(s: &str) -> Result<u128, JsonRpcError> {
@@ -6576,6 +6595,26 @@ mod tests {
             id: Some(json!(1)),
         };
         server.handle_request(request, None, None).await
+    }
+
+    /// An ECDSA-signed transaction gets a clear refusal before it is decoded,
+    /// whatever its bytes, and a test build that allows classical signatures still
+    /// decodes it.
+    #[tokio::test]
+    async fn ecdsa_raw_transactions_are_refused_up_front() {
+        let blockchain = create_test_blockchain();
+        let server = RpcServer::without_auth(blockchain.clone());
+        let response = call(&server, "eth_sendRawTransaction", json!(["0xf86c"])).await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, RPC_INVALID_TX);
+        assert_eq!(error.message, ECDSA_REFUSED);
+
+        blockchain
+            .write()
+            .await
+            .set_allow_classical_signatures(true);
+        let response = call(&server, "eth_sendRawTransaction", json!(["0xf86c"])).await;
+        assert_ne!(response.error.unwrap().message, ECDSA_REFUSED);
     }
 
     /// After a restart the chain's account cache holds only the accounts touched
