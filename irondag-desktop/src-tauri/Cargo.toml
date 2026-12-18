@@ -6,6 +6,10 @@ authors = ["IronDAG Protocol"]
 edition = "2021"
 license = "MIT"
 
+# cargo-machete reads source only: build.rs uses tauri-build.
+[package.metadata.cargo-machete]
+ignored = ["tauri-build"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]

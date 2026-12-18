@@ -8,6 +8,11 @@ authors = ["IronDAG Team"]
 description = "IronDAG Protocol ($IDAG) - Dual-stream GhostDAG blockchain with post-quantum P2P and EVM"
 license = "BUSL-1.1"
 
+# cargo-machete reads source only: prost is used by the gRPC code tonic-build
+# generates, and tonic-build by build.rs.
+[package.metadata.cargo-machete]
+ignored = ["prost", "tonic-build"]
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -87,8 +92,6 @@ rcgen = "0.13"
 socket2 = "0.5"
 x509-parser = "0.16"
 time = "0.3"
-# OpenCL for GPU mining (optional)
-ocl = { version = "0.19", optional = true }
 # CPU count for mining thread configuration
 num_cpus = "1.16"
 # Parallel iterators for CPU-bound signature pre-pass
@@ -98,7 +101,6 @@ rayon = "1"
 tonic-build = "0.12"
 
 [features]
-gpu = ["ocl"]
 # Test-only entry points (Blockchain::add_block_unchecked and
 # set_allow_classical_signatures). Never in a node build.
 test-support = []
@@ -128,7 +130,8 @@ name = "consensus_bench"
 harness = false
 
 [dev-dependencies]
-tokio-test = "0.4"
+# Tests pause and advance tokio's clock (tokio::time::pause).
+tokio = { version = "1", features = ["test-util"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
 proptest = "1.4"
