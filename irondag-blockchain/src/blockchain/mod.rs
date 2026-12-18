@@ -318,8 +318,6 @@ struct BlocksData {
     block_hashes: HashSet<crate::types::Hash>,
     /// O(1) block lookup by hash (hash → Vec index)
     block_by_hash: HashMap<crate::types::Hash, usize>,
-    /// O(1) block lookup by height (block_number → Vec index)
-    block_by_number: HashMap<u64, usize>,
     /// O(1) transaction lookup: hash → (block_index, tx_index_in_block)
     tx_by_hash: HashMap<crate::types::Hash, (usize, usize)>,
     /// Per stream (A, B, C), each block as (highest number first, Vec index), so
@@ -360,7 +358,6 @@ impl BlocksData {
         self.stream_tips.push(tips);
         self.block_hashes.insert(block.hash);
         self.block_by_hash.insert(block.hash, idx);
-        self.block_by_number.insert(number, idx);
         self.by_stream[stream_slot(block.header.stream_type)].insert((Reverse(number), idx));
         self.by_time.insert((block.header.timestamp, idx));
         self.by_number.insert((number, idx));
@@ -3989,13 +3986,21 @@ impl Blockchain {
             .map(|block| block.hash)
     }
 
-    /// Get block by number — O(1) via index.
+    /// The block with this number. Several blocks can share a number in the DAG:
+    /// this is the first of them in the applied order, else the one with the
+    /// lowest hash, so nodes holding the same blocks give the same answer whatever
+    /// order the blocks arrived in.
     pub fn get_block_by_number(&self, number: u64) -> Option<Block> {
         let blocks_data = self.blocks_read();
-        blocks_data
-            .block_by_number
-            .get(&number)
-            .and_then(|&idx| self.full_block(&blocks_data, idx))
+        let idx = blocks_data
+            .by_number
+            .range((number, 0)..=(number, usize::MAX))
+            .map(|&(_, idx)| idx)
+            .min_by_key(|&idx| {
+                let hash = blocks_data.blocks[idx].hash;
+                (self.applied.position(&hash).unwrap_or(usize::MAX), hash)
+            })?;
+        self.full_block(&blocks_data, idx)
     }
 
     /// Get all blocks (safe to call from both async and sync contexts).

@@ -2894,6 +2894,45 @@ mod tests {
             assert_eq!(chain.last_applied_block().unwrap(), Some((0, genesis.hash)));
         }
 
+        /// Blocks that share a number give the same answer by number in any arrival
+        /// order: the first of them in the applied order, else the lowest hash.
+        #[test]
+        fn test_a_shared_number_gives_the_same_block_in_any_arrival_order() {
+            let genesis = genesis_block();
+            let a1 = block_with_work(vec![genesis.hash], 1, 10, vec![]);
+            let b1 = block_with_work(vec![genesis.hash], 1, 5, vec![]);
+            let c1 = block_with_work(vec![genesis.hash], 1, 4, vec![]);
+            // Two lighter side blocks: number 2 has no applied block.
+            let b2 = block_with_work(vec![b1.hash], 2, 1, vec![]);
+            let c2 = block_with_work(vec![c1.hash], 2, 1, vec![]);
+            let merge = block_with_work(vec![a1.hash, b1.hash], 2, 10, vec![]);
+
+            let mut answers = Vec::new();
+            for arrival in [[&a1, &b1, &c1, &b2, &c2], [&c1, &b1, &a1, &c2, &b2]] {
+                let mut chain = test_chain(None, &genesis);
+                for block in arrival {
+                    block_on(chain.add_block_unchecked((*block).clone())).unwrap();
+                }
+                let at =
+                    |chain: &Blockchain, number| chain.get_block_by_number(number).unwrap().hash;
+                assert_eq!(chain.applied_blocks(), &[genesis.hash, a1.hash]);
+                assert_eq!(at(&chain, 1), a1.hash);
+                assert_eq!(at(&chain, 2), b2.hash.min(c2.hash));
+
+                // The merge applies b1 too, and is applied at number 2.
+                block_on(chain.add_block_unchecked(merge.clone())).unwrap();
+                let applied = chain.applied_blocks();
+                let first = [a1.hash, b1.hash]
+                    .into_iter()
+                    .min_by_key(|h| applied.iter().position(|a| a == h))
+                    .unwrap();
+                assert_eq!(at(&chain, 1), first);
+                assert_eq!(at(&chain, 2), merge.hash);
+                answers.push((at(&chain, 1), at(&chain, 2)));
+            }
+            assert_eq!(answers[0], answers[1]);
+        }
+
         /// A block on `parents` with the given difficulty, for the local path, which
         /// takes the declared difficulty as given (peer blocks must match D1).
         fn block_with_work(
