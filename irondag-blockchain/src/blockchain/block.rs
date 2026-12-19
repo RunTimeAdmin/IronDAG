@@ -1677,19 +1677,26 @@ impl Block {
             || self.transactions.iter().any(|tx| emptied(&tx.pq_signature))
     }
 
-    /// Bytes of the signatures and public keys that `slim` drops.
-    pub(crate) fn signature_bytes(&self) -> usize {
-        std::iter::once(&self.header.pq_signature)
+    /// Bytes that `slim` drops: signatures, public keys and transaction data.
+    pub(crate) fn slim_bytes(&self) -> usize {
+        let signatures: usize = std::iter::once(&self.header.pq_signature)
             .chain(self.transactions.iter().map(|tx| &tx.pq_signature))
             .flatten()
             .map(|sig| sig.signature.len() + sig.public_key.len())
-            .sum()
+            .sum();
+        signatures
+            + self
+                .transactions
+                .iter()
+                .map(|tx| tx.data.len())
+                .sum::<usize>()
     }
 
     /// Make this a slim copy: empty the signature and public key bytes of the
-    /// header's and every transaction's `pq_signature` and free their memory. They
-    /// are nearly all of a block's size (about 7.2 KB each for ML-DSA-87). The
-    /// account types and every other field, `hash` included, stay as they are.
+    /// header's and every transaction's `pq_signature`, and every transaction's
+    /// `data`, and free their memory. Signatures are nearly all of a transfer's size
+    /// (about 7.2 KB each for ML-DSA-87); `data` can be up to 128 KB a transaction.
+    /// The account types and every other field, `hash` included, stay as they are.
     /// The chain keeps old blocks this way in memory and reads the full block from
     /// the block store when one is asked for (`Blockchain::full_block`).
     pub(crate) fn slim(&mut self) {
@@ -1702,6 +1709,7 @@ impl Block {
         empty(&mut self.header.pq_signature);
         for tx in &mut self.transactions {
             empty(&mut tx.pq_signature);
+            tx.data = Vec::new();
         }
     }
 
