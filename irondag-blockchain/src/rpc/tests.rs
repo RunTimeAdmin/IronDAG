@@ -1,0 +1,1491 @@
+use super::*;
+
+/// Only a connection from the trusted proxy may name another client address.
+#[tokio::test]
+async fn client_address_comes_from_the_trusted_proxy_only() {
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let proxy = ip("127.0.0.1");
+    let mut server = RpcServer::without_auth(Arc::new(RwLock::new(Blockchain::new())));
+    assert_eq!(server.client_ip(proxy, Some("203.0.113.9")), proxy);
+    server.set_trusted_proxy(Some(proxy));
+    assert_eq!(
+        server.client_ip(proxy, Some("203.0.113.9")),
+        ip("203.0.113.9")
+    );
+    assert_eq!(server.client_ip(proxy, Some("not an address")), proxy);
+    assert_eq!(server.client_ip(proxy, None), proxy);
+    let direct = ip("198.51.100.4");
+    assert_eq!(server.client_ip(direct, Some("203.0.113.9")), direct);
+}
+
+/// `eth_call` runs outside the chain lock: while a long call runs, a block can
+/// take the write lock at once instead of waiting for the call to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_call_leaves_the_chain_lock_free() {
+    let mut chain = Blockchain::new();
+    let executor = crate::evm::EvmTransactionExecutor::new();
+    let contract = Address([7u8; 20]);
+    // JUMPDEST, PUSH1 0, JUMP: loops until its 10M gas runs out.
+    executor
+        .state()
+        .store_contract(contract, hex::decode("5b600056").unwrap());
+    chain.evm_enabled = true;
+    chain.evm_executor = Some(executor);
+    let chain = Arc::new(RwLock::new(chain));
+    let server = Arc::new(RpcServer::without_auth(chain.clone()));
+    let call = json!([{
+        "to": format!("0x{}", hex::encode(contract)),
+        "data": "0x00",
+        "gas": "0x989680"
+    }]);
+    let running = tokio::spawn(async move { server.eth_call(Some(call)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let writer = tokio::time::timeout(Duration::from_millis(200), chain.write()).await;
+    assert!(writer.is_ok(), "a block waited for the call");
+    drop(writer);
+    assert!(!running.is_finished(), "the call ended too soon to test");
+    // Out of gas: the call fails, as it did before.
+    assert!(running.await.unwrap().is_err());
+}
+
+/// A call that runs while a block writes state must not mix the two states. The
+/// contract reads slot 0, loops, then reads slot 1. Both slots go from 0 to 1
+/// during the loop, so a single run would return (0, 1). The write count
+/// changed under it, so the call runs again and returns (1, 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_overlaps_a_state_write_runs_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+    let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+    let executor = crate::evm::EvmTransactionExecutor::with_database(db.clone());
+    let contract = Address([9u8; 20]);
+    // SLOAD 0; 400,000 turns of a countdown loop; SLOAD 1; return both words.
+    let code = "600054\
+                62061a80\
+                5b600190038060075750\
+                600154\
+                602052600052\
+                60406000f3";
+    executor
+        .state()
+        .store_contract(contract, hex::decode(code).unwrap());
+    chain.evm_enabled = true;
+    chain.evm_executor = Some(executor);
+    let server = Arc::new(RpcServer::without_auth(Arc::new(RwLock::new(chain))));
+    let call = json!([{
+        "to": format!("0x{}", hex::encode(contract)),
+        "data": "0x00",
+        "gas": "0x1c9c380"
+    }]);
+    let running = tokio::spawn(async move { server.eth_call(Some(call)).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let store = crate::storage::StateStore::new(&db);
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    store
+        .put_contract_storage(&contract, &[0u8; 32], &one)
+        .unwrap();
+    store.put_contract_storage(&contract, &one, &one).unwrap();
+    assert!(!running.is_finished(), "the call ended before the write");
+
+    let output = running.await.unwrap().unwrap();
+    let output = hex::decode(output.as_str().unwrap().trim_start_matches("0x")).unwrap();
+    assert_eq!((output[31], output[63]), (1, 1), "{output:?}");
+}
+
+/// `eth_call` runs with at most a block's gas, whatever the request asks for.
+#[tokio::test]
+async fn eth_call_gas_is_capped_at_a_block() {
+    let mut chain = Blockchain::new();
+    let executor = crate::evm::EvmTransactionExecutor::new();
+    let contract = Address([7u8; 20]);
+    // GAS, then return it as a 32-byte word.
+    executor
+        .state()
+        .store_contract(contract, hex::decode("5a60005260206000f3").unwrap());
+    chain.evm_enabled = true;
+    chain.evm_executor = Some(executor);
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    let call = json!([{
+        "to": format!("0x{}", hex::encode(contract)),
+        "data": "0x00",
+        "gas": "0xffffffffffffffff"
+    }]);
+    let reply = server.eth_call(Some(call)).await.unwrap();
+    let left = u128::from_str_radix(reply.as_str().unwrap().trim_start_matches("0x"), 16);
+    let left = left.unwrap();
+    let cap = crate::blockchain::MAX_BLOCK_GAS as u128;
+    assert!(left <= cap && left > cap - 100_000, "{left}");
+}
+
+// =========================================================================
+// parse_block_number() helper tests
+// =========================================================================
+
+#[test]
+fn test_parse_block_number_latest() {
+    let value = Value::String("latest".to_string());
+    let result = parse_block_number(&value, 100);
+    assert_eq!(result.unwrap(), 100);
+}
+
+#[test]
+fn test_parse_block_number_pending() {
+    let value = Value::String("pending".to_string());
+    let result = parse_block_number(&value, 200);
+    assert_eq!(result.unwrap(), 200);
+}
+
+#[test]
+fn test_parse_block_number_earliest() {
+    let value = Value::String("earliest".to_string());
+    let result = parse_block_number(&value, 100);
+    assert_eq!(result.unwrap(), 0);
+}
+
+#[test]
+fn test_parse_block_number_hex() {
+    // Test hex block number
+    let value = Value::String("0x1a".to_string());
+    let result = parse_block_number(&value, 100);
+    assert_eq!(result.unwrap(), 26);
+}
+
+#[test]
+fn test_parse_block_number_hex_without_prefix() {
+    // Test hex block number without 0x prefix
+    let value = Value::String("ff".to_string());
+    let result = parse_block_number(&value, 100);
+    assert_eq!(result.unwrap(), 255);
+}
+
+#[test]
+fn test_parse_block_number_numeric() {
+    // Test numeric value (non-string)
+    let value = Value::Number(42u64.into());
+    let result = parse_block_number(&value, 100);
+    assert_eq!(result.unwrap(), 42);
+}
+
+#[test]
+fn test_parse_block_number_invalid_hex() {
+    // Test invalid hex string
+    let value = Value::String("0xgg".to_string());
+    let result = parse_block_number(&value, 100);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().code, -32602);
+}
+
+#[test]
+fn test_parse_block_number_invalid_type() {
+    // Test invalid type (object instead of string/number)
+    let value = json!({"block": 100});
+    let result = parse_block_number(&value, 100);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().code, -32602);
+}
+
+// =========================================================================
+// Error helper function tests
+// =========================================================================
+
+/// Every error code means one thing. Unauthorized and block-not-found once
+/// shared -32001, so a client could not tell them apart by code.
+#[test]
+fn test_error_codes_are_distinct() {
+    let codes = [
+        RPC_PARSE_ERROR,
+        RPC_INVALID_REQUEST,
+        RPC_METHOD_NOT_FOUND,
+        RPC_INVALID_PARAMS,
+        RPC_INTERNAL_ERROR,
+        RPC_UNAUTHORIZED,
+        RPC_BLOCK_NOT_FOUND,
+        RPC_TX_NOT_FOUND,
+        RPC_INVALID_ADDRESS,
+        RPC_INVALID_TX,
+        RPC_RATE_LIMITED,
+        RPC_RESOURCE_UNAVAILABLE,
+    ];
+    let unique: std::collections::HashSet<i32> = codes.iter().copied().collect();
+    assert_eq!(unique.len(), codes.len(), "{codes:?}");
+    // Clients check for -32001 on a missing or wrong key.
+    assert_eq!(RPC_UNAUTHORIZED, -32001);
+}
+
+#[test]
+fn test_rpc_error() {
+    let error = rpc_error(-32000, "Test error message");
+    assert_eq!(error.code, -32000);
+    assert_eq!(error.message, "Test error message");
+    assert!(error.data.is_none());
+}
+
+#[test]
+fn test_missing_params_error() {
+    let error = missing_params_error();
+    assert_eq!(error.code, RPC_INVALID_PARAMS);
+    assert_eq!(error.message, "Invalid params");
+}
+
+#[test]
+fn test_missing_param_error() {
+    let error = missing_param_error("blockNumber");
+    assert_eq!(error.code, RPC_INVALID_PARAMS);
+    assert_eq!(error.message, "Missing blockNumber parameter");
+}
+
+#[test]
+fn test_invalid_param_error() {
+    let error = invalid_param_error("address");
+    assert_eq!(error.code, RPC_INVALID_PARAMS);
+    assert_eq!(error.message, "Invalid address parameter");
+}
+
+#[test]
+fn test_internal_error() {
+    let error = internal_error("Database connection failed");
+    assert_eq!(error.code, RPC_INTERNAL_ERROR);
+    assert_eq!(error.message, "Database connection failed");
+}
+
+#[test]
+fn test_method_not_found_error() {
+    let error = method_not_found_error("eth_unknownMethod");
+    assert_eq!(error.code, RPC_METHOD_NOT_FOUND);
+    assert!(error.message.contains("eth_unknownMethod"));
+}
+
+// =========================================================================
+// Parameter extraction helper tests
+// =========================================================================
+
+#[test]
+fn test_extract_str_param_valid() {
+    let params = vec![json!("test_value"), json!(123)];
+    let result = extract_str_param(&params, 0);
+    assert_eq!(result, Some("test_value"));
+}
+
+#[test]
+fn test_extract_str_param_not_string() {
+    let params = vec![json!(123), json!("test")];
+    let result = extract_str_param(&params, 0);
+    assert_eq!(result, None);
+}
+
+#[test]
+fn test_extract_str_param_out_of_bounds() {
+    let params = vec![json!("test")];
+    let result = extract_str_param(&params, 5);
+    assert_eq!(result, None);
+}
+
+#[test]
+fn test_extract_hex_param_valid() {
+    let params = vec![json!("0xdeadbeef"), json!(123)];
+    let result = extract_hex_param(&params, 0);
+    assert_eq!(result, Some(vec![0xde, 0xad, 0xbe, 0xef]));
+}
+
+#[test]
+fn test_extract_hex_param_without_prefix() {
+    let params = vec![json!("cafe"), json!(123)];
+    let result = extract_hex_param(&params, 0);
+    assert_eq!(result, Some(vec![0xca, 0xfe]));
+}
+
+#[test]
+fn test_extract_hex_param_invalid_hex() {
+    let params = vec![json!("0xgggg"), json!(123)];
+    let result = extract_hex_param(&params, 0);
+    assert_eq!(result, None);
+}
+
+#[test]
+fn test_extract_hex_param_not_string() {
+    let params = vec![json!(123), json!("test")];
+    let result = extract_hex_param(&params, 0);
+    assert_eq!(result, None);
+}
+
+#[test]
+fn test_extract_address_param_valid() {
+    let params = vec![json!("0x1234567890123456789012345678901234567890")];
+    let result = extract_address_param(&params, 0);
+    assert!(result.is_ok());
+    let addr = result.unwrap();
+    assert_eq!(addr.0[0], 0x12);
+    assert_eq!(addr.0[19], 0x90);
+}
+
+#[test]
+fn test_extract_address_param_invalid_length() {
+    let params = vec![json!("0x1234")];
+    let result = extract_address_param(&params, 0);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().code, RPC_INVALID_ADDRESS);
+}
+
+#[test]
+fn test_extract_address_param_missing() {
+    let params: Vec<Value> = vec![];
+    let result = extract_address_param(&params, 0);
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().code, RPC_INVALID_PARAMS);
+}
+
+#[test]
+fn test_extract_hash_param_valid() {
+    let hash_str = "0x1234567890123456789012345678901234567890123456789012345678901234";
+    let params = vec![json!(hash_str)];
+    let result = extract_hash_param(&params, 0);
+    assert!(result.is_ok());
+}
+
+#[test]
+fn test_extract_hash_param_invalid_length() {
+    let params = vec![json!("0x1234")];
+    let result = extract_hash_param(&params, 0);
+    assert!(result.is_err());
+}
+
+// =========================================================================
+// Validation helper tests
+// =========================================================================
+
+#[test]
+fn test_validate_hex_valid() {
+    assert!(validate_hex("0xdeadbeef").is_ok());
+    assert!(validate_hex("0x").is_ok());
+    assert!(validate_hex("0x1234567890abcdef").is_ok());
+}
+
+#[test]
+fn test_validate_hex_missing_prefix() {
+    let result = validate_hex("deadbeef");
+    assert!(result.is_err());
+    assert!(result.unwrap_err().message.contains("must start with 0x"));
+}
+
+#[test]
+fn test_validate_hex_invalid_chars() {
+    let result = validate_hex("0xgggg");
+    assert!(result.is_err());
+    assert!(result.unwrap_err().message.contains("Invalid hex"));
+}
+
+#[test]
+fn test_validate_address_valid() {
+    assert!(validate_address("0x1234567890123456789012345678901234567890").is_ok());
+}
+
+#[test]
+fn test_validate_address_too_short() {
+    let result = validate_address("0x1234");
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().code, RPC_INVALID_ADDRESS);
+}
+
+#[test]
+fn test_validate_address_too_long() {
+    let result = validate_address("0x123456789012345678901234567890123456789012");
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_validate_hash_valid() {
+    let hash = "0x1234567890123456789012345678901234567890123456789012345678901234";
+    assert!(validate_hash(hash).is_ok());
+}
+
+#[test]
+fn test_validate_hash_too_short() {
+    let result = validate_hash("0x1234");
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_validate_block_param_tags() {
+    assert!(validate_block_param("latest").is_ok());
+    assert!(validate_block_param("pending").is_ok());
+    assert!(validate_block_param("earliest").is_ok());
+    assert!(validate_block_param("safe").is_ok());
+    assert!(validate_block_param("finalized").is_ok());
+}
+
+#[test]
+fn test_validate_block_param_hex() {
+    assert!(validate_block_param("0x1a").is_ok());
+    assert!(validate_block_param("0x0").is_ok());
+}
+
+#[test]
+fn test_validate_block_param_unreasonably_high() {
+    let result = validate_block_param("0x2540be401"); // 10_000_000_001 (just over the limit)
+    assert!(result.is_err());
+    assert!(result.unwrap_err().message.contains("unreasonably high"));
+}
+
+// =========================================================================
+// Constant-time comparison tests (security)
+// =========================================================================
+
+#[test]
+fn test_constant_time_eq_equal() {
+    let a = b"secret_key_12345";
+    let b = b"secret_key_12345";
+    assert!(constant_time_eq(a, b));
+}
+
+#[test]
+fn test_constant_time_eq_different() {
+    let a = b"secret_key_12345";
+    let b = b"secret_key_54321";
+    assert!(!constant_time_eq(a, b));
+}
+
+#[test]
+fn test_constant_time_eq_different_lengths() {
+    let a = b"short";
+    let b = b"longer_string";
+    assert!(!constant_time_eq(a, b));
+}
+
+#[test]
+fn test_constant_time_eq_empty() {
+    assert!(constant_time_eq(b"", b""));
+    assert!(!constant_time_eq(b"", b"x"));
+}
+
+// =========================================================================
+// API key hashing tests
+// =========================================================================
+
+#[test]
+fn test_hash_api_key_deterministic() {
+    let key = "test_api_key_123";
+    let hash1 = hash_api_key(key);
+    let hash2 = hash_api_key(key);
+    assert_eq!(hash1, hash2);
+}
+
+#[test]
+fn test_hash_api_key_different_inputs() {
+    let hash1 = hash_api_key("key1");
+    let hash2 = hash_api_key("key2");
+    assert_ne!(hash1, hash2);
+}
+
+#[test]
+fn test_hash_api_key_produces_32_bytes() {
+    let hash = hash_api_key("any_key");
+    assert_eq!(hash.len(), 32);
+}
+
+// =========================================================================
+// Method classification tests
+// =========================================================================
+
+/// The health method says when a fork starts and which peers are not ready.
+#[tokio::test]
+async fn test_network_health_shows_the_fork_schedule() {
+    use crate::consensus::forks::ForkSchedule;
+    let chain = create_test_blockchain();
+    for forks in [
+        ForkSchedule::default(),
+        ForkSchedule::for_chain(1, Some(500)).unwrap(),
+    ] {
+        let mut network =
+            crate::network::NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap());
+        network.set_forks(forks);
+        let mut server = RpcServer::without_auth(chain.clone());
+        server.set_network_manager(Arc::new(network));
+        let health = server.irondag_get_network_health().await.unwrap();
+        let expected = match forks.fork5_height() {
+            None => serde_json::json!([]),
+            Some(height) => serde_json::json!([{
+                "name": "fork5",
+                "height": height,
+                "active": false,
+                "blocks_remaining": height,
+            }]),
+        };
+        assert_eq!(health["forks"], expected);
+        assert_eq!(health["peers_not_ready"], 0);
+        assert_eq!(health["peers_on_newer_rules"], 0);
+    }
+}
+
+#[test]
+fn test_is_public_method() {
+    assert!(is_public_method("eth_blockNumber"));
+    assert!(is_public_method("net_version"));
+    assert!(is_public_method("eth_chainId"));
+    assert!(is_public_method("irondag_getDagStats"));
+    assert!(is_public_method("irondag_getNetworkHealth"));
+}
+
+#[test]
+fn test_explorer_reads_are_public() {
+    for m in [
+        "eth_getBlockByNumber",
+        "eth_getBlockByHash",
+        "eth_getTransactionByHash",
+        "eth_getTransactionReceipt",
+        "eth_getBalance",
+        "eth_getTransactionCount",
+        "net_peerCount",
+    ] {
+        assert!(is_public_method(m), "{} should be public", m);
+        assert!(!is_state_changing_method(m), "{} must be read-only", m);
+    }
+    // Writes, node control and the faucet still need the key.
+    for m in [
+        "eth_sendTransaction",
+        "irondag_sendRawTransaction",
+        "irondag_faucet",
+        "irondag_startMining",
+        "irondag_getNodeStatus",
+    ] {
+        assert!(!is_public_method(m), "{} must need the key", m);
+    }
+}
+
+#[test]
+fn test_is_public_method_private() {
+    assert!(!is_public_method("eth_sendRawTransaction"));
+    assert!(!is_public_method("irondag_restoreSnapshot"));
+    assert!(!is_public_method("unknown_method"));
+}
+
+#[test]
+fn test_is_state_changing_method() {
+    assert!(is_state_changing_method("eth_sendRawTransaction"));
+    assert!(is_state_changing_method("irondag_sendRawTransaction"));
+    assert!(is_state_changing_method("eth_sendTransaction"));
+    assert!(is_state_changing_method("irondag_faucet"));
+}
+
+#[test]
+fn test_is_state_changing_method_readonly() {
+    assert!(!is_state_changing_method("eth_getBalance"));
+    assert!(!is_state_changing_method("eth_blockNumber"));
+}
+
+#[test]
+fn test_is_read_method() {
+    assert!(is_read_method("eth_getBalance"));
+    assert!(is_read_method("eth_blockNumber"));
+    assert!(!is_read_method("eth_sendRawTransaction"));
+}
+
+// =========================================================================
+// EIP-2718 Transaction Type Detection Tests (TEST-02)
+// =========================================================================
+
+/// Test the EIP-2718 envelope detection logic
+/// Legacy transactions start with RLP list prefix (0xc0-0xff), so first byte > 0x7f
+/// Typed transactions have first byte as the type (0x00-0x7f)
+
+#[test]
+fn test_eip2718_legacy_transaction_detection() {
+    // Legacy transaction: first byte is RLP list prefix (0xc0-0xff), so > 0x7f
+    // RLP encoding of empty list is 0xc0
+    let legacy_tx = vec![0xc0]; // Empty RLP list
+    assert!(!legacy_tx.is_empty());
+    assert!(
+        legacy_tx[0] > 0x7f,
+        "Legacy tx first byte should be > 0x7f (RLP prefix)"
+    );
+
+    // Simulate the detection logic
+    let (tx_type, _rlp_bytes): (u8, &[u8]) = if !legacy_tx.is_empty() && legacy_tx[0] <= 0x7f {
+        (legacy_tx[0], &legacy_tx[1..])
+    } else {
+        (0u8, legacy_tx.as_slice())
+    };
+    assert_eq!(tx_type, 0, "Legacy transaction should have type 0");
+}
+
+#[test]
+fn test_eip2718_eip1559_transaction_detection() {
+    // EIP-1559 transaction: type 0x02, followed by RLP
+    let eip1559_tx = vec![0x02, 0xc0]; // Type 2 + empty RLP
+    assert!(!eip1559_tx.is_empty());
+    assert!(
+        eip1559_tx[0] <= 0x7f,
+        "EIP-1559 tx first byte (0x02) should be <= 0x7f"
+    );
+
+    // Simulate the detection logic
+    let (tx_type, rlp_bytes): (u8, &[u8]) = if !eip1559_tx.is_empty() && eip1559_tx[0] <= 0x7f {
+        (eip1559_tx[0], &eip1559_tx[1..])
+    } else {
+        (0u8, eip1559_tx.as_slice())
+    };
+    assert_eq!(tx_type, 0x02, "Transaction type should be 0x02 (EIP-1559)");
+    assert_eq!(
+        rlp_bytes,
+        &[0xc0],
+        "RLP bytes should be the rest of the payload"
+    );
+}
+
+#[test]
+fn test_eip2718_eip2930_transaction_detection() {
+    // EIP-2930 transaction: type 0x01 (access list transactions)
+    let eip2930_tx = vec![0x01, 0xc0];
+    assert!(!eip2930_tx.is_empty());
+    assert!(eip2930_tx[0] <= 0x7f);
+
+    let (tx_type, _rlp_bytes): (u8, &[u8]) = if !eip2930_tx.is_empty() && eip2930_tx[0] <= 0x7f {
+        (eip2930_tx[0], &eip2930_tx[1..])
+    } else {
+        (0u8, eip2930_tx.as_slice())
+    };
+    assert_eq!(tx_type, 0x01, "Transaction type should be 0x01 (EIP-2930)");
+}
+
+#[test]
+fn test_eip2718_unknown_type_handling() {
+    // Unknown transaction type (e.g., 0x03 which is not yet standardized)
+    let unknown_tx = vec![0x03, 0xc0];
+    assert!(!unknown_tx.is_empty());
+    assert!(
+        unknown_tx[0] <= 0x7f,
+        "Unknown tx type byte should still be <= 0x7f"
+    );
+
+    let (tx_type, _rlp_bytes): (u8, &[u8]) = if !unknown_tx.is_empty() && unknown_tx[0] <= 0x7f {
+        (unknown_tx[0], &unknown_tx[1..])
+    } else {
+        (0u8, unknown_tx.as_slice())
+    };
+    assert_eq!(tx_type, 0x03, "Transaction type should be 0x03 (unknown)");
+    // The code will handle unknown types during RLP parsing
+}
+
+#[test]
+fn test_eip2718_empty_transaction() {
+    // Empty transaction data
+    let empty_tx: Vec<u8> = vec![];
+    assert!(empty_tx.is_empty());
+
+    // Should fall through to legacy path for empty data
+    let (tx_type, rlp_bytes): (u8, &[u8]) = if !empty_tx.is_empty() && empty_tx[0] <= 0x7f {
+        (empty_tx[0], &empty_tx[1..])
+    } else {
+        (0u8, empty_tx.as_slice())
+    };
+    assert_eq!(tx_type, 0, "Empty tx should default to type 0 (legacy)");
+    assert!(rlp_bytes.is_empty());
+}
+
+#[test]
+fn test_eip2718_boundary_values() {
+    // Test boundary values for type byte
+    // 0x7f is the maximum valid type byte for typed transactions
+    let max_typed_tx = vec![0x7f, 0xc0];
+    let (tx_type, _) = if !max_typed_tx.is_empty() && max_typed_tx[0] <= 0x7f {
+        (max_typed_tx[0], &max_typed_tx[1..])
+    } else {
+        (0u8, max_typed_tx.as_slice())
+    };
+    assert_eq!(tx_type, 0x7f);
+
+    // 0x80 is the minimum RLP string prefix, so > 0x7f means legacy
+    let min_rlp_tx = vec![0x80];
+    let (tx_type, _) = if !min_rlp_tx.is_empty() && min_rlp_tx[0] <= 0x7f {
+        (min_rlp_tx[0], &min_rlp_tx[1..])
+    } else {
+        (0u8, min_rlp_tx.as_slice())
+    };
+    assert_eq!(tx_type, 0, "0x80 should be treated as legacy (RLP prefix)");
+}
+
+// =========================================================================
+// Auth Logic Tests (TEST-03)
+// =========================================================================
+
+use crate::blockchain::Blockchain;
+use tempfile::tempdir;
+
+fn create_test_blockchain() -> Arc<RwLock<Blockchain>> {
+    let blockchain = Blockchain::new();
+    Arc::new(RwLock::new(blockchain))
+}
+
+#[test]
+fn test_verify_api_key_valid_match() {
+    let blockchain = create_test_blockchain();
+    let api_key = "test_api_key_secret".to_string();
+    let server = RpcServer::with_auth(blockchain, api_key.clone());
+
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        method: "test".to_string(),
+        params: None,
+        id: None,
+    };
+
+    assert!(server.verify_api_key(&request, Some(&api_key)));
+}
+
+#[test]
+fn test_verify_api_key_invalid_key() {
+    let blockchain = create_test_blockchain();
+    let api_key = "correct_api_key".to_string();
+    let server = RpcServer::with_auth(blockchain, api_key);
+
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        method: "test".to_string(),
+        params: None,
+        id: None,
+    };
+
+    // Wrong API key should fail
+    assert!(!server.verify_api_key(&request, Some("wrong_key")));
+}
+
+#[test]
+fn test_verify_api_key_missing_header() {
+    let blockchain = create_test_blockchain();
+    let api_key = "test_api_key".to_string();
+    let server = RpcServer::with_auth(blockchain, api_key);
+
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        method: "test".to_string(),
+        params: None,
+        id: None,
+    };
+
+    // Missing API key header should fail
+    assert!(!server.verify_api_key(&request, None));
+}
+
+#[test]
+fn test_verify_api_key_no_auth_configured() {
+    let blockchain = create_test_blockchain();
+    let server = RpcServer::without_auth(blockchain);
+
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        method: "test".to_string(),
+        params: None,
+        id: None,
+    };
+
+    // When no auth is configured, verification should pass
+    assert!(server.verify_api_key(&request, None));
+    assert!(server.verify_api_key(&request, Some("any_key")));
+}
+
+fn numbered_response(i: u64) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        result: Some(json!("x".repeat(100))),
+        error: None,
+        id: Some(json!(i)),
+    }
+}
+
+/// A batch reply is written as serde_json writes the array, and the first
+/// response past the limit ends it: the rest are never produced.
+#[tokio::test]
+async fn batch_reply_stops_at_the_size_limit() {
+    use futures::StreamExt;
+    let all: Vec<JsonRpcResponse> = (0..10).map(numbered_response).collect();
+    let whole = serde_json::to_vec(&all).unwrap();
+    let stream = futures::stream::iter(all);
+    assert_eq!(
+        serialize_batch(stream, whole.len()).await,
+        Ok(whole.clone())
+    );
+    let empty = futures::stream::iter(Vec::<JsonRpcResponse>::new());
+    assert_eq!(serialize_batch(empty, 10).await, Ok(b"[]".to_vec()));
+
+    let produced = std::sync::atomic::AtomicUsize::new(0);
+    let counted = futures::stream::iter(0..10).map(|i| {
+        produced.fetch_add(1, Ordering::Relaxed);
+        numbered_response(i)
+    });
+    let one = serde_json::to_vec(&numbered_response(0)).unwrap().len();
+    let result = serialize_batch(counted, 3 * one).await;
+    assert!(matches!(result, Err(BatchTooLarge::Size(size)) if size > 3 * one));
+    assert_eq!(produced.load(Ordering::Relaxed), 3);
+}
+
+/// eth_syncing is false until a sync pauses mining to catch up, then gives the
+/// starting, current and highest downloaded block numbers, and false again after.
+#[tokio::test]
+async fn eth_syncing_reports_a_catch_up_in_progress() {
+    let manager = Arc::new(crate::mining::mining_start_tests::idle_manager());
+    let mut server = RpcServer::without_auth(create_test_blockchain());
+    server.set_mining_manager(manager.clone());
+    assert_eq!(server.eth_syncing(), Value::Bool(false));
+
+    manager.pause_for_sync(0);
+    manager.sync_saw_block(0x5a);
+    let current = server
+        .blockchain_cached_block_number
+        .load(Ordering::Acquire);
+    assert_eq!(
+        server.eth_syncing(),
+        json!({
+            "startingBlock": "0x0",
+            "currentBlock": format!("0x{:x}", current),
+            "highestBlock": "0x5a",
+        })
+    );
+
+    manager.resume_after_sync(false);
+    assert_eq!(server.eth_syncing(), Value::Bool(false));
+}
+
+/// irondag_startMining on a node that is already mining keeps its one set of
+/// mining loops and its streams (a single-stream node gets no Stream B).
+#[tokio::test]
+async fn test_start_mining_while_mining_is_a_no_op() {
+    use crate::mining::mining_start_tests::{idle_manager, wait_for_tasks};
+    let manager = Arc::new(idle_manager());
+    manager.start_mining_single_stream().await;
+    let mut server = RpcServer::without_auth(create_test_blockchain());
+    server.set_mining_manager(manager.clone());
+
+    let reply = server.irondag_start_mining(None).await.unwrap();
+    assert_eq!(reply["status"], "already_running");
+    // Stream A and its pruner only.
+    assert_eq!(manager.running_mining_tasks(), 2);
+
+    server.irondag_stop_mining(None).await.unwrap();
+    wait_for_tasks(&manager, 0).await;
+    let reply = server.irondag_start_mining(None).await.unwrap();
+    assert_eq!(reply["status"], "started");
+    assert_eq!(manager.running_mining_tasks(), 2);
+
+    manager.stop_mining().await;
+    wait_for_tasks(&manager, 0).await;
+}
+
+/// D3b-4: state is derived from executing blocks, so a snapshot is not written
+/// into the live chain. The call is refused and the chain is untouched.
+#[tokio::test]
+async fn test_restore_snapshot_is_refused() {
+    let blockchain = create_test_blockchain();
+    let blocks_before = blockchain.read().await.get_blocks().len();
+    let server = RpcServer::with_auth(blockchain.clone(), "test_key".to_string());
+    let err = server
+        .irondag_restore_snapshot(Some(json!({ "filename": "snap.json" })), Some("test_key"))
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("not supported"), "{}", err.message);
+    assert_eq!(blockchain.read().await.get_blocks().len(), blocks_before);
+}
+
+#[test]
+fn test_requires_auth_with_api_key() {
+    let blockchain = create_test_blockchain();
+    let server = RpcServer::with_auth(blockchain, "test_key".to_string());
+
+    // Private methods should require auth
+    assert!(server.requires_auth("irondag_restoreSnapshot"));
+    assert!(server.requires_auth("eth_sendRawTransaction"));
+
+    // Public methods should not require auth
+    assert!(!server.requires_auth("eth_blockNumber"));
+    assert!(!server.requires_auth("net_version"));
+}
+
+#[test]
+fn test_requires_auth_without_api_key() {
+    let blockchain = create_test_blockchain();
+    let server = RpcServer::without_auth(blockchain);
+
+    // When no API key is set, nothing should require auth
+    assert!(!server.requires_auth("irondag_restoreSnapshot"));
+    assert!(!server.requires_auth("eth_sendRawTransaction"));
+    assert!(!server.requires_auth("eth_blockNumber"));
+}
+
+// =========================================================================
+// Snapshot Chain Continuity Tests (TEST-08)
+// =========================================================================
+
+/// Helper function to create a test block with specific block number
+fn create_test_block(block_number: u64, parent_hashes: Vec<Hash>) -> crate::blockchain::Block {
+    use crate::blockchain::{Block, BlockHeader};
+    use crate::types::StreamType;
+
+    let header = BlockHeader::new(
+        parent_hashes,
+        block_number,
+        StreamType::StreamA,
+        8,             // difficulty
+        1_000_000_000, // base fee
+    );
+    Block::new(header, vec![])
+}
+
+#[test]
+#[allow(clippy::explicit_counter_loop)]
+fn test_chain_continuity_valid_chain() {
+    // Test that a valid continuous chain passes validation
+    let blocks = vec![
+        create_test_block(0, vec![]),
+        create_test_block(1, vec![Hash([0u8; 32])]),
+        create_test_block(2, vec![Hash([1u8; 32])]),
+        create_test_block(3, vec![Hash([2u8; 32])]),
+    ];
+
+    // Validate chain continuity
+    let mut expected_number = 0u64;
+    let mut valid = true;
+    for block in &blocks {
+        if block.header.block_number != expected_number {
+            valid = false;
+            break;
+        }
+        expected_number += 1;
+    }
+    assert!(valid, "Valid chain should pass continuity check");
+}
+
+#[test]
+#[allow(clippy::explicit_counter_loop)]
+fn test_chain_continuity_gap_detected() {
+    // Test that a gap in block sequence is detected
+    let blocks = vec![
+        create_test_block(0, vec![]),
+        create_test_block(1, vec![Hash([0u8; 32])]),
+        // Gap: missing block 2
+        create_test_block(3, vec![Hash([2u8; 32])]),
+    ];
+
+    // Validate chain continuity
+    let mut expected_number = 0u64;
+    let mut gap_detected = false;
+    for block in &blocks {
+        if block.header.block_number != expected_number {
+            gap_detected = true;
+            break;
+        }
+        expected_number += 1;
+    }
+    assert!(gap_detected, "Gap in chain should be detected");
+}
+
+#[test]
+#[allow(clippy::explicit_counter_loop)]
+fn test_chain_continuity_empty_snapshot() {
+    // Test that empty snapshot is handled correctly
+    let blocks: Vec<crate::blockchain::Block> = vec![];
+
+    // Empty snapshot should be considered valid (nothing to validate)
+    let valid = blocks.is_empty() || {
+        let mut expected_number = 0u64;
+        let mut continuity_valid = true;
+        for block in &blocks {
+            if block.header.block_number != expected_number {
+                continuity_valid = false;
+                break;
+            }
+            expected_number += 1;
+        }
+        continuity_valid
+    };
+    assert!(valid, "Empty snapshot should be valid");
+}
+
+#[test]
+#[allow(clippy::explicit_counter_loop)]
+fn test_chain_continuity_single_block() {
+    // Test that a single block (genesis) passes
+    let blocks = vec![create_test_block(0, vec![])];
+
+    let mut expected_number = 0u64;
+    let mut valid = true;
+    for block in &blocks {
+        if block.header.block_number != expected_number {
+            valid = false;
+            break;
+        }
+        expected_number += 1;
+    }
+    assert!(valid, "Single genesis block should pass");
+}
+
+#[test]
+#[allow(clippy::explicit_counter_loop)]
+fn test_chain_continuity_wrong_start() {
+    // Test that chain not starting at 0 is detected
+    let blocks = vec![
+        create_test_block(1, vec![Hash([0u8; 32])]), // Starts at 1, not 0
+        create_test_block(2, vec![Hash([1u8; 32])]),
+    ];
+
+    let mut expected_number = 0u64;
+    let mut wrong_start = false;
+    for block in &blocks {
+        if block.header.block_number != expected_number {
+            wrong_start = true;
+            break;
+        }
+        expected_number += 1;
+    }
+    assert!(wrong_start, "Chain not starting at 0 should be detected");
+}
+
+#[test]
+#[allow(clippy::explicit_counter_loop)]
+fn test_chain_continuity_duplicate_blocks() {
+    // Test that duplicate block numbers are detected
+    let blocks = vec![
+        create_test_block(0, vec![]),
+        create_test_block(1, vec![Hash([0u8; 32])]),
+        create_test_block(1, vec![Hash([0u8; 32])]), // Duplicate block 1
+        create_test_block(2, vec![Hash([1u8; 32])]),
+    ];
+
+    let mut expected_number = 0u64;
+    let mut duplicate_detected = false;
+    for block in &blocks {
+        if block.header.block_number != expected_number {
+            duplicate_detected = true;
+            break;
+        }
+        expected_number += 1;
+    }
+    assert!(
+        duplicate_detected,
+        "Duplicate block numbers should be detected"
+    );
+}
+
+#[test]
+#[allow(clippy::explicit_counter_loop)]
+fn test_chain_continuity_large_gap() {
+    // Test detection of large gaps
+    let blocks = vec![
+        create_test_block(0, vec![]),
+        create_test_block(1, vec![Hash([0u8; 32])]),
+        create_test_block(1000, vec![Hash([99u8; 32])]), // Large gap
+    ];
+
+    let mut expected_number = 0u64;
+    let mut gap_detected = false;
+    for block in &blocks {
+        if block.header.block_number != expected_number {
+            gap_detected = true;
+            break;
+        }
+        expected_number += 1;
+    }
+    assert!(gap_detected, "Large gap should be detected");
+}
+
+#[test]
+#[allow(clippy::explicit_counter_loop)]
+fn test_chain_continuity_out_of_order() {
+    // Test that out-of-order blocks are detected
+    let blocks = vec![
+        create_test_block(0, vec![]),
+        create_test_block(2, vec![Hash([1u8; 32])]), // Out of order
+        create_test_block(1, vec![Hash([0u8; 32])]),
+    ];
+
+    let mut expected_number = 0u64;
+    let mut out_of_order = false;
+    for block in &blocks {
+        if block.header.block_number != expected_number {
+            out_of_order = true;
+            break;
+        }
+        expected_number += 1;
+    }
+    assert!(out_of_order, "Out-of-order blocks should be detected");
+}
+
+#[test]
+fn test_block_json_carries_cumulative_work() {
+    let mut block = create_test_block(1, vec![Hash([0u8; 32])]);
+    // Above 64 bits: the JSON value is a hex string, not a number.
+    block.header.cumulative_work = (1u128 << 64) + 0xab;
+    let json = block_to_json(Some(block));
+    assert_eq!(json["cumulativeWork"], "0x100000000000000ab");
+}
+
+/// The reply holds the block's own header values and its real size, signatures
+/// included, not placeholders.
+#[test]
+fn test_block_json_reports_the_blocks_own_values() {
+    let key = crate::pqc::PqAccount::new_dilithium3();
+    let tx = Transaction::new(key.address(), Address([2u8; 20]), 1, 1, 0)
+        .sign_pq(&key)
+        .unwrap();
+    let mut block = create_test_block(1, vec![Hash([0u8; 32])]);
+    block.header.nonce = 0xabc;
+    block.header.difficulty = 1234;
+    block.header.state_root = Hash([7u8; 32]);
+    block.transactions = vec![tx];
+    let size = bincode::serialize(&block).unwrap().len();
+    assert!(size > 5_000, "an ML-DSA-65 transfer alone is over 5 KB");
+
+    let json = block_to_json(Some(block));
+    assert_eq!(json["nonce"], "0x0000000000000abc");
+    assert_eq!(json["difficulty"], "0x4d2");
+    assert_eq!(json["stateRoot"], format!("0x{}", "07".repeat(32)));
+    assert_eq!(json["size"], format!("0x{size:x}"));
+    assert_eq!(json["gasLimit"], "0x1c9c380");
+}
+
+/// Estimates include ML-DSA-87's signature surcharge, and read `input` as well
+/// as `data`.
+#[tokio::test]
+async fn gas_estimates_include_the_signature_surcharge() {
+    let surcharge = crate::blockchain::estimate_signature_surcharge();
+    assert_eq!(surcharge, 6_000);
+    let server = RpcServer::without_auth(create_test_blockchain());
+    let to = "0x4444444444444444444444444444444444444444";
+    let estimate = |call_obj: Value| {
+        let server = &server;
+        async move {
+            let response = call(server, "eth_estimateGas", json!([call_obj])).await;
+            let hex = response.result.unwrap();
+            u64::from_str_radix(hex.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+        }
+    };
+    assert_eq!(estimate(json!({ "to": to })).await, 21_000 + surcharge);
+    let with_input = estimate(json!({ "to": to, "input": "0x01020304" })).await;
+    assert!(with_input > 21_000 + surcharge);
+    assert_eq!(
+        estimate(json!({ "to": to, "data": "0x01020304" })).await,
+        with_input
+    );
+}
+
+// =========================================================================
+// Snapshot methods stay inside the snapshots folder
+// =========================================================================
+
+/// A server with one block, so createSnapshot has something to save.
+async fn snapshot_server(dir: &std::path::Path) -> RpcServer {
+    let blockchain = create_test_blockchain();
+    blockchain
+        .write()
+        .await
+        .add_block_unchecked(create_test_block(0, vec![]))
+        .await
+        .unwrap();
+    let mut server = RpcServer::without_auth(blockchain);
+    server.snapshot_dir = dir.to_path_buf();
+    server
+}
+
+/// With two blocks at number 1 the chain holds three blocks, so the old answer
+/// for `latest` (the block count less one) named block 2, which does not exist.
+/// `latest` is the applied tip, for both methods that resolve it.
+#[tokio::test]
+async fn latest_is_the_tip_not_the_block_count() {
+    use crate::consensus::order::{CanonicalDag, DagNode};
+    // Each header declares the work its block adds to its parents', as the chain checks.
+    let mut dag = CanonicalDag::default();
+    let mut built = |mut block: crate::blockchain::Block| {
+        let (_, node) = DagNode::of(&block);
+        block.header.cumulative_work = dag.work_for(&node);
+        block.hash = block.calculate_hash();
+        dag.insert(block.hash, node);
+        block
+    };
+    let blockchain = create_test_blockchain();
+    let genesis = built(create_test_block(0, vec![]));
+    let light = built(create_test_block(1, vec![genesis.hash]));
+    let mut heavy = create_test_block(1, vec![genesis.hash]);
+    heavy.header.difficulty = 64;
+    let heavy = built(heavy);
+    {
+        let mut chain = blockchain.write().await;
+        for block in [genesis, light, heavy.clone()] {
+            chain.add_block_unchecked(block).await.unwrap();
+        }
+        assert_eq!(chain.get_block_count(), 3);
+        assert!(chain.get_block_by_number(2).is_none());
+        let latest = block_for_param(&chain, "latest").unwrap().unwrap();
+        assert_eq!(latest.hash, heavy.hash);
+    }
+    let server = RpcServer::without_auth(blockchain);
+    let count = call(
+        &server,
+        "eth_getBlockTransactionCountByNumber",
+        json!(["latest"]),
+    )
+    .await;
+    assert_eq!(count.result, Some(json!("0x0")));
+    let block = call(&server, "eth_getBlockByNumber", json!(["latest", false])).await;
+    assert_eq!(block.result.unwrap()["hash"], json!(heavy.hash.to_string()));
+}
+
+async fn call(server: &RpcServer, method: &str, params: Value) -> JsonRpcResponse {
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        method: method.to_string(),
+        params: Some(params),
+        id: Some(json!(1)),
+    };
+    server.handle_request(request, None, None).await
+}
+
+/// An ECDSA-signed transaction gets a clear refusal before it is decoded,
+/// whatever its bytes, and a test build that allows classical signatures still
+/// decodes it.
+#[tokio::test]
+async fn ecdsa_raw_transactions_are_refused_up_front() {
+    let blockchain = create_test_blockchain();
+    let server = RpcServer::without_auth(blockchain.clone());
+    let response = call(&server, "eth_sendRawTransaction", json!(["0xf86c"])).await;
+    let error = response.error.unwrap();
+    assert_eq!(error.code, RPC_INVALID_TX);
+    assert_eq!(error.message, ECDSA_REFUSED);
+
+    blockchain
+        .write()
+        .await
+        .set_allow_classical_signatures(true);
+    let response = call(&server, "eth_sendRawTransaction", json!(["0xf86c"])).await;
+    assert_ne!(response.error.unwrap().message, ECDSA_REFUSED);
+}
+
+/// After a restart the chain's account cache holds only the accounts touched
+/// since, so account reads must load the others from the database. They used to
+/// answer 0 for every untouched account, and the send methods refused its
+/// transactions for a zero balance.
+#[tokio::test]
+async fn account_reads_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = Address([7u8; 20]);
+    {
+        let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+        let mut chain = Blockchain::with_storage(db).unwrap();
+        chain.set_balance(address, 5_000).unwrap();
+        chain.set_nonce(address, 3).unwrap();
+    }
+    // sled can release its file lock a moment after the last handle is dropped.
+    let mut db = None;
+    for _ in 0..100 {
+        if let Ok(opened) = crate::storage::Database::open(dir.path().join("db")) {
+            db = Some(opened);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let chain = Blockchain::with_storage(Arc::new(db.expect("reopen the database"))).unwrap();
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    let hex_address = format!("0x{}", hex::encode(address.0));
+
+    let balance = call(&server, "eth_getBalance", json!([hex_address, "latest"])).await;
+    assert_eq!(balance.result, Some(json!("0x1388")), "{:?}", balance.error);
+    let nonce = call(
+        &server,
+        "eth_getTransactionCount",
+        json!([hex_address, "latest"]),
+    )
+    .await;
+    assert_eq!(nonce.result, Some(json!("0x3")), "{:?}", nonce.error);
+}
+
+/// irondag_sendRawTransaction gossips the transaction, as eth_sendRawTransaction
+/// does. It used to only queue it locally, so it reached a block only if this
+/// node mined one.
+#[tokio::test]
+async fn irondag_send_raw_transaction_broadcasts() {
+    let key = crate::pqc::PqAccount::new_dilithium3();
+    let gas_limit = 21_000u64;
+    let fee = gas_limit as u128 * crate::blockchain::MIN_BASE_FEE_PER_GAS;
+    let chain = Arc::new(RwLock::new(Blockchain::new()));
+    chain
+        .write()
+        .await
+        .set_balance(key.address(), 1_000 + fee)
+        .unwrap();
+    let tx = Transaction::with_data(
+        key.address(),
+        Address([2u8; 20]),
+        1_000,
+        fee,
+        0,
+        vec![],
+        gas_limit,
+    )
+    .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+    .sign_pq(&key)
+    .unwrap();
+
+    let network = Arc::new(crate::network::NetworkManager::new(
+        chain.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+    ));
+    let mut server = RpcServer::without_auth(chain.clone());
+    server.set_mining_manager(Arc::new(crate::mining::MiningManager::new(
+        chain,
+        Address([9u8; 20]),
+    )));
+    server.set_network_manager(network.clone());
+
+    let sent = call(
+        &server,
+        "irondag_sendRawTransaction",
+        json!([serde_json::to_value(&tx).unwrap()]),
+    )
+    .await;
+    assert!(sent.error.is_none(), "{:?}", sent.error);
+    assert!(network.has_seen_transaction(&tx.hash).await);
+}
+
+/// A transaction's amounts may come as strings, for values a JSON number cannot
+/// hold. Numbers still work, and a malformed string is refused.
+#[test]
+fn raw_transaction_amounts_may_be_strings() {
+    let big = u128::from(u64::MAX) * 3;
+    let mut tx = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), big, 21, 0);
+    tx.hash = tx.calculate_hash();
+    // A JSON number cannot hold `big`, so build the object with 0 and put the
+    // amount in as the string a wallet sends.
+    let mut object = serde_json::to_value(Transaction {
+        value: 0,
+        ..tx.clone()
+    })
+    .unwrap();
+    object["value"] = json!(format!("0x{big:x}"));
+    object["fee"] = json!("21");
+    let parsed = transaction_from_json(&object).unwrap();
+    assert_eq!((parsed.value, parsed.fee), (big, 21));
+    assert_eq!(parsed.calculate_hash(), tx.hash);
+
+    let small = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), 5, 21, 0);
+    let parsed = transaction_from_json(&serde_json::to_value(&small).unwrap()).unwrap();
+    assert_eq!((parsed.value, parsed.fee), (5, 21));
+
+    for bad in ["0x", "0xzz", "-1", "1.5", ""] {
+        object["value"] = json!(bad);
+        assert!(
+            transaction_from_json(&object).is_err(),
+            "{bad:?} was accepted"
+        );
+    }
+}
+
+#[test]
+fn test_snapshot_file_names() {
+    assert!(snapshot_file_name("snapshot_block_12_time_1700000000.snapshot").is_ok());
+    for bad in [
+        "",
+        ".snapshot",
+        "..snapshot",
+        "x.txt",
+        "../x.snapshot",
+        "..\\x.snapshot",
+        "a/b.snapshot",
+        "daily/../../x.snapshot",
+        "/etc/x.snapshot",
+        "C:\\x.snapshot",
+        "C:x.snapshot",
+        "%2e%2e%2fx.snapshot",
+        "x.snapshot\0",
+        "x y.snapshot",
+    ] {
+        assert!(snapshot_file_name(bad).is_err(), "{bad:?} was accepted");
+    }
+    assert!(snapshot_file_name(&format!("{}.snapshot", "a".repeat(200))).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_snapshot_methods_refuse_a_directory() {
+    let dir = tempdir().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    let server = snapshot_server(&dir.path().join("snapshots")).await;
+
+    for method in ["irondag_createSnapshot", "irondag_listSnapshots"] {
+        let response = call(
+            &server,
+            method,
+            json!({"directory": elsewhere.to_string_lossy()}),
+        )
+        .await;
+        let error = response.error.expect("directory must be refused");
+        assert_eq!(
+            error.code, RPC_INVALID_PARAMS,
+            "{method}: {}",
+            error.message
+        );
+    }
+    assert!(
+        !elsewhere.exists(),
+        "a folder was created outside the snapshots folder"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_snapshot_info_opens_only_snapshot_names() {
+    let dir = tempdir().unwrap();
+    let server = snapshot_server(&dir.path().join("snapshots")).await;
+    // A real snapshot outside the folder: refused by path all the same.
+    let outside = snapshot_server(dir.path()).await;
+    let made = call(&outside, "irondag_createSnapshot", json!({})).await;
+    let name = made.result.expect("snapshot created")["filename"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let absolute = dir.path().join(&name);
+
+    for key in ["filename", "path"] {
+        for bad in [
+            absolute.to_string_lossy().to_string(),
+            format!("../{name}"),
+            "../Cargo.toml".to_string(),
+            "Cargo.toml".to_string(),
+        ] {
+            let response = call(&server, "irondag_getSnapshotInfo", json!({ key: bad })).await;
+            let error = response.error.expect("path must be refused");
+            assert_eq!(
+                error.code, RPC_INVALID_PARAMS,
+                "{key}={bad}: {}",
+                error.message
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_snapshot_create_list_and_info() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("snapshots");
+    let server = snapshot_server(&folder).await;
+
+    let made = call(&server, "irondag_createSnapshot", json!({})).await;
+    let made = made.result.expect("snapshot created");
+    let name = made["filename"].as_str().unwrap().to_string();
+    assert!(folder.join(&name).is_file());
+
+    let listed = call(&server, "irondag_listSnapshots", json!({})).await;
+    let listed = listed.result.expect("snapshots listed");
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["snapshots"][0]["filename"], name.as_str());
+
+    // `filename`, and the old `path` key with a bare file name, both work.
+    for key in ["filename", "path"] {
+        let info = call(
+            &server,
+            "irondag_getSnapshotInfo",
+            json!({ key: name.clone() }),
+        )
+        .await;
+        let info = info
+            .result
+            .unwrap_or_else(|| panic!("{key}: {:?}", info.error));
+        assert_eq!(info["metadata"]["blockNumber"], made["blockNumber"]);
+    }
+}
