@@ -1366,39 +1366,6 @@ impl<'a> BlockStore<'a> {
         Ok(mapped)
     }
 
-    /// Get blocks with block_number >= from_block, sorted by block_number, limited to count
-    ///
-    /// This is used by the sync server to serve blocks from a specific height.
-    /// It scans all blocks in storage and filters by block number.
-    pub fn get_blocks_from_number(
-        &self,
-        from_block: u64,
-        count: usize,
-    ) -> crate::error::BlockchainResult<Vec<Block>> {
-        use std::collections::HashSet;
-        let mut blocks = Vec::new();
-        let mut seen_hashes: HashSet<Vec<u8>> = HashSet::new();
-
-        let prefix = make_prefix(key_prefix::BLOCK);
-        for (key, value) in self.db.scan_prefix_bytes(&prefix) {
-            if seen_hashes.insert(key.to_vec()) {
-                if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                    if block.header.block_number >= from_block {
-                        blocks.push(block);
-                    }
-                }
-            }
-        }
-
-        // Sort by block number ascending
-        blocks.sort_by_key(|b| b.header.block_number);
-
-        // Take only the first `count` blocks
-        blocks.truncate(count);
-
-        Ok(blocks)
-    }
-
     /// Delete a single block by hash.
     /// Returns true if a block was deleted, false if not found
     pub fn delete_block(&self, hash: &Hash) -> crate::error::BlockchainResult<bool> {

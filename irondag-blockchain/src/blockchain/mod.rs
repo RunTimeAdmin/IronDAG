@@ -4296,33 +4296,6 @@ impl Blockchain {
         Some((block, tx, tx_idx))
     }
 
-    /// Get blocks from storage with block_number >= from_block, sorted by block_number, limited to count
-    ///
-    /// This is used by the sync server to serve historical blocks that may not be in the in-memory cache.
-    /// It queries the persistent storage directly to get blocks by number range.
-    pub fn get_blocks_from_storage(&self, from_block: u64, count: usize) -> Vec<Block> {
-        if let Some(db) = &self.database {
-            use crate::storage::BlockStore;
-            let block_store = BlockStore::new(db);
-            match block_store.get_blocks_from_number(from_block, count) {
-                Ok(blocks) => return blocks,
-                Err(e) => {
-                    error!("Failed to get blocks from storage: {}", e);
-                    return Vec::new();
-                }
-            }
-        }
-        // If no storage, fall back to in-memory (shouldn't happen in production)
-        let blocks_data = self.blocks_read();
-        blocks_data
-            .blocks
-            .iter()
-            .filter(|b| b.header.block_number >= from_block)
-            .take(count)
-            .cloned()
-            .collect()
-    }
-
     /// Check if persistent storage has any blocks
     ///
     /// This is used during genesis creation to prevent recreating genesis
@@ -4341,26 +4314,6 @@ impl Blockchain {
             }
         }
         false
-    }
-
-    /// Get the number of blocks in persistent storage
-    ///
-    /// This is used during fork detection to verify that storage
-    /// has finished loading before clearing the chain for resync.
-    /// Returns 0 if storage doesn't exist or on error.
-    pub fn get_storage_block_count(&self) -> usize {
-        if let Some(db) = &self.database {
-            use crate::storage::BlockStore;
-            let block_store = BlockStore::new(db);
-            match block_store.get_all_blocks() {
-                Ok(blocks) => return blocks.len(),
-                Err(e) => {
-                    error!("Failed to count blocks in storage: {}", e);
-                    return 0;
-                }
-            }
-        }
-        0
     }
 
     /// Number of transactions applied on the current chain (the same count
