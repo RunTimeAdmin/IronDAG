@@ -347,7 +347,8 @@ mod tests {
     }
 
     /// A transaction whose signature does not match stops at the node that got it:
-    /// B counts it against A, and C never sees it.
+    /// B counts it against A, and C never sees it. Its sender is funded, so the pool's
+    /// cheap checks pass and the signature check is what refuses it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_invalid_transaction_is_not_forwarded() {
         let (a, b, c) = (
@@ -361,6 +362,9 @@ mod tests {
         let mut invalid = transfer(vec![]);
         invalid.value += 1;
         invalid.hash = Hash([7u8; 32]);
+        for node in [&b, &c] {
+            node.fund(std::slice::from_ref(&invalid)).await;
+        }
         a.network.broadcast_transaction(&invalid).await.unwrap();
         // Sent after it on the same streams, so once C has this one, the invalid one
         // would have arrived too.

@@ -1573,6 +1573,42 @@ impl MiningManager {
     pub async fn add_transaction(&self, tx: Transaction) -> crate::error::BlockchainResult<()> {
         // Mempool logging disabled to reduce console noise
 
+        // Checks that need no signature come first. A relayed transaction refused for a
+        // reason a peer could not know costs that peer nothing, so it must cost this node
+        // a lookup, not a post-quantum signature check.
+        //
+        // A block can only take a transaction whose fee covers its base fee times
+        // its gas limit, and no base fee is below the floor, so refuse anything that
+        // could never be mined.
+        if !covers_base_fee(&tx, MIN_BASE_FEE_PER_GAS) {
+            return Err(crate::error::BlockchainError::Validation(format!(
+                "fee {} below minimum base fee {} times gas limit {}",
+                tx.fee, MIN_BASE_FEE_PER_GAS, tx.gas_limit
+            )));
+        }
+        if self.pool_tx_hashes.read().await.contains(&tx.hash) {
+            return Err(crate::error::BlockchainError::PoolRejected(
+                "duplicate transaction".to_string(),
+            ));
+        }
+        let (balance, chain_nonce) = {
+            let chain = self.blockchain.read().await;
+            (chain.get_balance(tx.from), chain.get_nonce(tx.from))
+        };
+        // A place in the pool takes funds: without them, free keys naming any fee could
+        // push paying transactions out of a full pool. This node may not have the block
+        // that funds the sender yet, so it is no fault of a peer that relayed it.
+        if balance < tx.value.saturating_add(tx.fee) {
+            return Err(crate::error::BlockchainError::PoolRejected(
+                "sender cannot pay the value and fee".to_string(),
+            ));
+        }
+        if tx.nonce < chain_nonce {
+            return Err(crate::error::BlockchainError::PoolRejected(
+                "nonce too low".to_string(),
+            ));
+        }
+
         // Admission check: signature (post-quantum only), hash, chain ID and bounds.
         // Transactions arrive here from RPC and from gossip; nothing unchecked may be
         // relayed or offered to miners.
@@ -1600,28 +1636,6 @@ impl MiningManager {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-
-        // A block can only take a transaction whose fee covers its base fee times
-        // its gas limit, and no base fee is below the floor, so refuse anything that
-        // could never be mined.
-        if !covers_base_fee(&tx, MIN_BASE_FEE_PER_GAS) {
-            self.pool_tx_hashes.write().await.remove(&tx_hash);
-            return Err(crate::error::BlockchainError::Validation(format!(
-                "fee {} below minimum base fee {} times gas limit {}",
-                tx.fee, MIN_BASE_FEE_PER_GAS, tx.gas_limit
-            )));
-        }
-
-        // A place in the pool takes funds: without them, free keys naming any fee could
-        // push paying transactions out of a full pool. This node may not have the block
-        // that funds the sender yet, so it is no fault of a peer that relayed it.
-        let balance = self.blockchain.read().await.get_balance(tx.from);
-        if balance < tx.value.saturating_add(tx.fee) {
-            self.pool_tx_hashes.write().await.remove(&tx_hash);
-            return Err(crate::error::BlockchainError::PoolRejected(
-                "sender cannot pay the value and fee".to_string(),
-            ));
-        }
 
         // QUA-009: Check nonce to determine if tx is ready or should be queued
         let expected_nonce = self.get_sender_nonce(tx.from).await;
@@ -4311,6 +4325,50 @@ mod block_processor_tests {
         assert!(stream_a_pool_hashes(&manager).await.contains(&ready.hash));
         for tx in [&ready, &queued] {
             assert!(manager.ordering_context.read().await.has_arrival(&tx.hash));
+        }
+    }
+
+    /// A transaction the pool would refuse anyway is refused before its signature is
+    /// checked. These have none, and the reason given is the cheap one.
+    #[tokio::test]
+    async fn test_cheap_refusals_come_before_the_signature_check() {
+        use crate::error::BlockchainError::PoolRejected;
+        let (poor, spent, funded) = (
+            PqAccount::new_dilithium3(),
+            PqAccount::new_dilithium3(),
+            PqAccount::new_dilithium3(),
+        );
+        let (blockchain, _) = funded_chain(&[(&spent, FUNDS), (&funded, FUNDS)]).await;
+        blockchain
+            .write()
+            .await
+            .set_nonce(spent.address(), 1)
+            .unwrap();
+        let manager = single_stream_manager(&blockchain);
+        let unsigned = |account: &PqAccount, nonce: u64| {
+            let mut tx = signed(account, nonce);
+            tx.pq_signature = None;
+            tx
+        };
+
+        // Signed by nobody, and the signature check says so: a fault, not a refusal.
+        let refused = manager.add_transaction(unsigned(&funded, 0)).await;
+        assert!(
+            matches!(refused, Err(ref e) if !matches!(e, PoolRejected(_))),
+            "{:?}",
+            refused
+        );
+        manager.add_transaction(signed(&funded, 0)).await.unwrap();
+
+        for (tx, reason) in [
+            (unsigned(&poor, 0), "sender cannot pay the value and fee"),
+            (unsigned(&spent, 0), "nonce too low"),
+            (unsigned(&funded, 0), "duplicate transaction"),
+        ] {
+            match manager.add_transaction(tx).await {
+                Err(PoolRejected(given)) => assert_eq!(given, reason),
+                other => panic!("expected {:?}, got {:?}", reason, other),
+            }
         }
     }
 
