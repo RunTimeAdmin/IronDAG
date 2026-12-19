@@ -4880,6 +4880,53 @@ mod tests {
             assert!(chain.get_blocks().iter().all(|block| !block.is_slim()));
         }
 
+        /// A slim copy drops each transaction's `data` as well as its signature, and
+        /// readers still return the data from the block store.
+        #[test]
+        fn test_slim_blocks_drop_transaction_data() {
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let payload = vec![0xab; 4096];
+            let mut blocks = vec![genesis_block()];
+            for number in 1..=5u64 {
+                let txs = if number == 2 {
+                    let tx = Transaction::with_data(
+                        account.address(),
+                        RECEIVER,
+                        0,
+                        FEE,
+                        0,
+                        payload.clone(),
+                        100_000,
+                    )
+                    .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                    .sign_pq(&account)
+                    .expect("ML-DSA signing");
+                    vec![tx]
+                } else {
+                    vec![]
+                };
+                let parent = blocks.last().unwrap().hash;
+                let block = block_with_work(vec![parent], number, 1, txs);
+                blocks.push(with_header_signature(block));
+            }
+            let chain = slim_test_chain(dir.path(), &blocks, account.address());
+
+            // Block 2 is three below block 5, and `assert_served_in_full` looks for
+            // the transaction there.
+            {
+                let data = chain.blocks_read();
+                let held = &data.blocks[data.block_by_hash[&blocks[2].hash]];
+                assert!(held.is_slim());
+                assert!(held.transactions[0].data.is_empty());
+                assert_eq!(held.slim_bytes(), 0);
+            }
+            let tx_hash = blocks[2].transactions[0].hash;
+            let (_, served, _) = chain.get_transaction_by_hash(&tx_hash).unwrap();
+            assert_eq!(served.data, payload);
+            assert_served_in_full(&chain, &blocks);
+        }
+
         /// A restart loads the same chain: tip, applied order, counts, indexes and
         /// DAG. Old blocks are slim from the start, recent ones are full, and
         /// slimming goes on as blocks arrive.
@@ -4941,8 +4988,8 @@ mod tests {
             };
             let held = |chain: &Blockchain| {
                 let data = chain.blocks_read();
-                let held: usize = data.blocks.iter().map(Block::signature_bytes).sum();
-                assert_eq!(held, data.full_signature_bytes);
+                let held: usize = data.blocks.iter().map(Block::slim_bytes).sum();
+                assert_eq!(held, data.full_slim_bytes);
                 held
             };
 
