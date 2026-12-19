@@ -53,7 +53,7 @@ impl Default for DagStorageConfig {
 ///
 /// Architecture:
 /// - Hot DAG (recent blocks) in RAM for fast access
-/// - Finalized blocks on disk (sled database)
+/// - Finalized blocks on disk (database)
 /// - LRU-style eviction: insertion order (oldest inserted evicted first)
 pub struct HybridDagStorage {
     /// Database for persistent storage
@@ -390,7 +390,7 @@ impl HybridDagStorage {
         self.blocks_since_checkpoint
     }
 
-    /// Load all blue scores from sled
+    /// Load all blue scores from the database
     pub fn load_blue_scores(&self) -> crate::error::BlockchainResult<HashMap<Hash, u64>> {
         let mut scores = HashMap::new();
         if let Some(ref db) = self.database {
@@ -407,7 +407,7 @@ impl HybridDagStorage {
         Ok(scores)
     }
 
-    /// Load the blue set from sled
+    /// Load the blue set from the database
     pub fn load_blue_set(&self) -> crate::error::BlockchainResult<HashSet<Hash>> {
         let mut blue_set = HashSet::new();
         if let Some(ref db) = self.database {
@@ -422,7 +422,7 @@ impl HybridDagStorage {
         Ok(blue_set)
     }
 
-    /// Load the ordering from sled
+    /// Load the ordering from the database
     pub fn load_ordering(&self) -> crate::error::BlockchainResult<Vec<Hash>> {
         let mut ordering_map: HashMap<u64, Hash> = HashMap::new();
         if let Some(ref db) = self.database {
@@ -449,10 +449,10 @@ impl HybridDagStorage {
         Ok(ordering)
     }
 
-    /// Save a checkpoint of all consensus state as one atomic sled batch.
+    /// Save a checkpoint of all consensus state as one atomic batch.
     ///
     /// No explicit flush: this runs under the consensus lock, and an fsync here
-    /// froze block processing and RPC for minutes on a slow disk. sled's
+    /// froze block processing and RPC for minutes on a slow disk. The database's
     /// background flusher (`flush_every_ms`) makes the batch durable shortly after.
     pub fn save_checkpoint(
         &self,
@@ -509,7 +509,7 @@ impl HybridDagStorage {
         Ok(())
     }
 
-    /// Load the last checkpoint from sled
+    /// Load the last checkpoint from the database
     /// Returns (genesis_hash, blue_set, blue_scores, ordering) if checkpoint exists
     pub fn load_checkpoint(
         &self,

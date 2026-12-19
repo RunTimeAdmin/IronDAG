@@ -73,7 +73,10 @@ struct TomlConfig {
     keep_red_blocks: Option<bool>,
     prune_batch_size: Option<usize>,
 
-    // Sled storage
+    // Database
+    db_cache_mb: Option<u64>,
+    db_flush_ms: Option<u64>,
+    // Old names from the sled store, accepted with a warning for one release.
     sled_cache_mb: Option<u64>,
     sled_flush_ms: Option<u64>,
     sled_high_throughput: Option<bool>,
@@ -212,8 +215,8 @@ fn print_help() {
     println!("    --try-stun                       Enable STUN discovery for public IP");
     println!("    --rpc-no-auth                    Disable RPC authentication (dev only, NOT for production)");
     println!("    --rpc-api-key <KEY>              Set a static RPC API key (persists across restarts; also via IRONDAG_API_KEY env var)");
-    println!("    --sled-cache-mb <MB>             Sled page cache in MB (default: 256)");
-    println!("    --sled-flush-ms <MS>             Sled flush interval in ms (default: 200)");
+    println!("    --db-cache-mb <MB>               Database page cache in MB (default: 256)");
+    println!("    --db-flush-ms <MS>               How often writes are made durable, in ms (default: 200)");
     println!("    --ghostdag-k <K>                 GhostDAG K parameter: max tips/parents (default: 4, range: 1-64)");
     println!("    --rpc-rate-limit <N>             RPC rate limit: requests per minute per IP (default: 1000)");
     println!("    --rpc-burst-size <N>             RPC burst size: burst allowance for rate limiting (default: 50)");
@@ -493,18 +496,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("[config] prune_batch_size = {}", batch_size);
         }
 
-        // Sled storage config
-        if let Some(sled_cache) = cfg.sled_cache_mb {
-            config.sled_cache_mb = sled_cache;
-            info!("[config] sled_cache_mb = {}", sled_cache);
+        // Database config
+        if let Some(cache) = cfg.sled_cache_mb {
+            warn!("[config] sled_cache_mb is renamed db_cache_mb; the old name goes in a later release");
+            config.db_cache_mb = cache;
         }
-        if let Some(sled_flush) = cfg.sled_flush_ms {
-            config.sled_flush_ms = sled_flush;
-            info!("[config] sled_flush_ms = {}", sled_flush);
+        if let Some(flush) = cfg.sled_flush_ms {
+            warn!("[config] sled_flush_ms is renamed db_flush_ms; the old name goes in a later release");
+            config.db_flush_ms = flush;
         }
-        if let Some(sled_ht) = cfg.sled_high_throughput {
-            config.sled_high_throughput = sled_ht;
-            info!("[config] sled_high_throughput = {}", sled_ht);
+        if cfg.sled_high_throughput.is_some() {
+            warn!("[config] sled_high_throughput is ignored: the database has no such mode");
+        }
+        if let Some(cache) = cfg.db_cache_mb {
+            config.db_cache_mb = cache;
+            info!("[config] db_cache_mb = {}", cache);
+        }
+        if let Some(flush) = cfg.db_flush_ms {
+            config.db_flush_ms = flush;
+            info!("[config] db_flush_ms = {}", flush);
         }
 
         // Consensus config
@@ -860,16 +870,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if arg == "--disable-tls-warning" {
             config.disable_tls_warning = true;
             info!("TLS warning disabled via --disable-tls-warning");
-        } else if arg == "--sled-cache-mb" && idx + 1 < args.len() {
+        } else if (arg == "--db-cache-mb" || arg == "--sled-cache-mb") && idx + 1 < args.len() {
+            if arg == "--sled-cache-mb" {
+                warn!("--sled-cache-mb is renamed --db-cache-mb; the old name goes in a later release");
+            }
             if let Ok(cache_mb) = args[idx + 1].parse::<u64>() {
                 if cache_mb == 0 {
-                    eprintln!("--sled-cache-mb must be > 0");
+                    eprintln!("{} must be > 0", arg);
                     std::process::exit(1);
                 }
-                config.sled_cache_mb = cache_mb;
-                info!("Sled cache: {}MB", cache_mb);
+                config.db_cache_mb = cache_mb;
+                info!("Database cache: {}MB", cache_mb);
             } else {
-                eprintln!("Invalid --sled-cache-mb value: {}", args[idx + 1]);
+                eprintln!("Invalid {} value: {}", arg, args[idx + 1]);
                 std::process::exit(1);
             }
             skip_indices.insert(idx + 1);
@@ -892,20 +905,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
-        } else if arg == "--sled-flush-ms" && idx + 1 < args.len() {
+        } else if (arg == "--db-flush-ms" || arg == "--sled-flush-ms") && idx + 1 < args.len() {
+            if arg == "--sled-flush-ms" {
+                warn!("--sled-flush-ms is renamed --db-flush-ms; the old name goes in a later release");
+            }
             if let Ok(flush_ms) = args[idx + 1].parse::<u64>() {
-                const MAX_SLED_FLUSH_MS: u64 = 3_600_000; // 1 hour
-                if flush_ms > MAX_SLED_FLUSH_MS {
+                const MAX_DB_FLUSH_MS: u64 = 3_600_000; // 1 hour
+                if flush_ms > MAX_DB_FLUSH_MS {
                     eprintln!(
-                        "--sled-flush-ms exceeds maximum allowed value of {} (1 hour), got {}",
-                        MAX_SLED_FLUSH_MS, flush_ms
+                        "{} exceeds maximum allowed value of {} (1 hour), got {}",
+                        arg, MAX_DB_FLUSH_MS, flush_ms
                     );
                     std::process::exit(1);
                 }
-                config.sled_flush_ms = flush_ms;
-                info!("Sled flush interval: {}ms", flush_ms);
+                config.db_flush_ms = flush_ms;
+                info!("Database flush interval: {}ms", flush_ms);
             } else {
-                eprintln!("Invalid --sled-flush-ms value: {}", args[idx + 1]);
+                eprintln!("Invalid {} value: {}", arg, args[idx + 1]);
                 std::process::exit(1);
             }
             skip_indices.insert(idx + 1);
@@ -1112,8 +1128,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--tls-key",
         "--cors-origin",
         "--mining-backend",
+        "--db-cache-mb",
         "--sled-cache-mb",
         "--stream-b-workers",
+        "--db-flush-ms",
         "--sled-flush-ms",
         "--ghostdag-k",
         "--rpc-rate-limit",

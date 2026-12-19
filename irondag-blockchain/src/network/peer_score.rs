@@ -590,7 +590,7 @@ pub(super) async fn evict_lowest_peer(
         connection.close(PEER_DROPPED_CLOSE.into(), b"evicted");
     }
     let was_present = peers.write().await.remove(&evict_addr);
-    // TODO: Peer persistence - pass Database reference to remove from sled storage.
+    // TODO: Peer persistence - pass Database reference to remove from storage.
     // This function doesn't have database access, so evicted peers remain in persistence
     // and will be reconnected on restart (acceptable for eviction scenario).
     if was_present {

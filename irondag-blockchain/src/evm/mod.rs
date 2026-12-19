@@ -529,8 +529,8 @@ impl<'a> ApplyBackend for SputnikBackend<'a> {
             return;
         }
 
-        // Outside a block (direct executor use): write straight to sled.
-        // C8: Collect all persistent sled writes into a single atomic batch.
+        // Outside a block (direct executor use): write straight to the database.
+        // C8: Collect all persistent writes into a single atomic batch.
         // If the node crashes mid-block, either all changes land or none do -
         // no partial state is possible.
         let mut batch: Option<crate::storage::Batch> =
@@ -1611,11 +1611,11 @@ mod tests {
     /// TST-003: Test EVM state persistence across executor restart
     ///
     /// This test verifies that account balances and nonces persist to the
-    /// sled database and can be retrieved after dropping and recreating
+    /// database and can be retrieved after dropping and recreating
     /// the EvmTransactionExecutor.
     #[test]
     fn test_evm_state_persistence_across_restart() {
-        // 1. Create a temp directory for sled DB
+        // 1. Create a temp directory for the database
         let temp_dir = TempDir::new().expect("Failed to create temp directory");
         let db_path = temp_dir.path().join("evm_test.db");
 

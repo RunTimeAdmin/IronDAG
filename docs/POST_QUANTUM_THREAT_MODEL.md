@@ -121,7 +121,7 @@ D3a, atomic blocks (done):
 Known limits of D3a:
 - GhostDAG persists its parent/child index after the batch. A crash in between leaves the block stored with its state applied but without those index entries.
 - Undo records are never pruned. Chains without a database keep no undo records.
-- Each block commit is one sled batch, and sled writes its log buffer to disk around every batch (a full file flush on Windows, a range sync on Linux). On the Windows development machine that is about 0.1 s per block, which matters when syncing a long chain. Before D3a only contract transactions paid this. Accepted for now. A later option is to commit several blocks in one batch during sync.
+- Each block commit is one redb write transaction. It is atomic but not durable on its own: a background thread makes all commits so far durable every `db_flush_ms` (200 ms by default), so a crash loses at most the newest blocks, never part of one, and the applied-block log and state stay in step. Nodes that ran sled convert their data in place on first start.
 
 D3b-1, skip transactions that do not apply (done):
 - Problem: transactions are broadcast to every miner, so sibling blocks often carry the same transaction. Each node executes blocks as they arrive and rejected the second sibling whole (double-spend map or nonce check), then every descendant of it. Two nodes could keep opposite siblings and never converge.

@@ -377,8 +377,7 @@ sudo taskset -c 0-7 ./node
 ### Storage Optimization
 
 1. **Use NVMe SSD** for data directory
-2. **Enable sled high-throughput mode** (default)
-3. **Separate data directory** from OS drive
+2. **Separate data directory** from OS drive
 
 ---
 
@@ -427,9 +426,9 @@ sudo taskset -c 0-7 ./node
 **Problem**: Out of memory crashes
 
 **Solutions**:
-1. Reduce sled cache:
+1. Reduce the database cache:
    ```toml
-   sled_cache_mb = 128
+   db_cache_mb = 128
    ```
 
 2. Enable more aggressive pruning:

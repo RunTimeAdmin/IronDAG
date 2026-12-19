@@ -1273,7 +1273,7 @@ async fn account_reads_survive_a_restart() {
         chain.set_balance(address, 5_000).unwrap();
         chain.set_nonce(address, 3).unwrap();
     }
-    // sled can release its file lock a moment after the last handle is dropped.
+    // Retry briefly in case another clone of the handle is still being dropped.
     let mut db = None;
     for _ in 0..100 {
         if let Ok(opened) = crate::storage::Database::open(dir.path().join("db")) {
