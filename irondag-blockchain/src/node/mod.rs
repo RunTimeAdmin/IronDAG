@@ -74,15 +74,13 @@ pub struct NodeConfig {
     pub prune_interval_secs: u64,
     /// Keep red blocks in DAG (default: false, prune them)
     pub keep_red_blocks: bool,
-    /// Sled cache capacity in megabytes (default: 256)
-    pub sled_cache_mb: u64,
+    /// Database page cache in megabytes (default: 256)
+    pub db_cache_mb: u64,
     /// Stream B hash workers, each holding one 64 MiB buffer from startup (N-8).
     /// `None`: one per CPU, at most `STREAM_B_MEMORY_BUDGET` worth.
     pub stream_b_workers: Option<usize>,
-    /// Sled flush interval in milliseconds (default: 1000)
-    pub sled_flush_ms: u64,
-    /// Use sled high-throughput mode (default: true)
-    pub sled_high_throughput: bool,
+    /// How often database writes are made durable, in milliseconds (default: 200)
+    pub db_flush_ms: u64,
     /// GhostDAG K parameter - maximum number of parents per block and tips selection
     /// Controls DAG security and throughput. Default: 4 (as per Kaspa/BlockDAG spec)
     /// Higher values = more parallelism but slower convergence
@@ -141,10 +139,9 @@ impl Default for NodeConfig {
             mining_backend: "cpu".to_string(), // Default to CPU mining
             prune_interval_secs: 60,    // Default: prune every 60 seconds
             keep_red_blocks: false,     // Default: prune red blocks
-            sled_cache_mb: 256,         // Default: 256MB cache
+            db_cache_mb: 256,           // Default: 256MB cache
             stream_b_workers: None,     // Default: one per CPU, within the budget
-            sled_flush_ms: 200,         // 200ms for faster durability on crash
-            sled_high_throughput: true, // Default: high-throughput mode
+            db_flush_ms: 200,           // 200ms for faster durability on crash
             ghostdag_k: 4,              // Default: K=4 (Kaspa standard)
             rpc_rate_limit: 1000,       // Default: 1000 requests/minute per IP
             rpc_burst_size: 50,         // Default: 50 burst allowance
@@ -180,9 +177,8 @@ impl Node {
     pub async fn new(config: NodeConfig) -> Self {
         // Build storage config from node config
         let storage_config = StorageConfig {
-            cache_capacity: config.sled_cache_mb * 1024 * 1024, // Convert MB to bytes
-            flush_every_ms: Some(config.sled_flush_ms),
-            high_throughput: config.sled_high_throughput,
+            cache_capacity: config.db_cache_mb * 1024 * 1024, // Convert MB to bytes
+            flush_every_ms: Some(config.db_flush_ms),
             ..Default::default()
         };
 
@@ -192,7 +188,7 @@ impl Node {
             Ok(db) => {
                 info!(
                     "Opened database at: {} (cache: {}MB, flush: {}ms)",
-                    config.data_dir, config.sled_cache_mb, config.sled_flush_ms
+                    config.data_dir, config.db_cache_mb, config.db_flush_ms
                 );
                 Some(Arc::new(db))
             }
@@ -549,7 +545,7 @@ impl Node {
         {
             let mut blockchain = self.blockchain.write().await;
 
-            // GENESIS PERSISTENCE GUARD: Check both in-memory AND sled storage
+            // GENESIS PERSISTENCE GUARD: Check both in-memory AND database storage
             // This prevents recreating genesis with a different hash when:
             // - Sled has a genesis block but in-memory cache is empty (partial load)
             // - Node was restarted and load_from_storage hasn't run yet
@@ -558,7 +554,7 @@ impl Node {
                 if !in_memory_empty {
                     false // In-memory has blocks, no genesis needed
                 } else {
-                    // In-memory is empty, check sled storage
+                    // In-memory is empty, check database storage
                     !blockchain.has_blocks_in_storage()
                 }
             });

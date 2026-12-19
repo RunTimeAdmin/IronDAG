@@ -190,7 +190,7 @@ pub const SLIM_DEPTH: u64 = 1000;
 pub const FULL_BLOCK_SLIM_BYTES: usize = 128 * 1024 * 1024;
 
 /// Persisted receipt for a processed transaction.
-/// Stored in sled under RECEIPT key prefix, indexed by tx hash.
+/// Stored in the database under RECEIPT key prefix, indexed by tx hash.
 /// Covers both EVM contract calls and plain native transfers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxReceipt {
@@ -286,7 +286,7 @@ pub struct Blockchain {
     block_overlay: overlay::OverlaySlot,
 
     /// The blocks whose state is applied, in the order applied. It mirrors the
-    /// applied-block log in sled and ends at the tip it was built for (D3b-3).
+    /// applied-block log in the database and ends at the tip it was built for (D3b-3).
     applied: crate::consensus::order::AppliedOrder,
     /// Undo records of applied blocks, on a chain without a database.
     memory_undo: HashMap<crate::types::Hash, BlockUndo>,
@@ -327,7 +327,7 @@ pub struct Blockchain {
     total_fees_burned: Arc<tokio::sync::RwLock<u128>>,
 
     /// Startup synchronization barrier: prevents sync/mining before load_from_storage completes
-    /// When sled has 5000 blocks but only 100 are loaded into memory, latest_block_number() returns 100
+    /// When the database has 5000 blocks but only 100 are loaded into memory, latest_block_number() returns 100
     /// Sync compares against peer height (5000), sees a massive gap, and triggers fork recovery
     /// This flag ensures sync/mining wait until all blocks are loaded from storage
     blockchain_ready: Arc<AtomicBool>,
@@ -1232,7 +1232,7 @@ impl Blockchain {
         })?;
 
         // PERF (PER-003): Pass &Block reference instead of cloning.
-        // GhostDAG's storage writes the block to sled when it shares our
+        // GhostDAG's storage writes the block to the database when it shares our
         // database; then store_block need not write it a second time.
         let database = self.database.clone();
         let stored = match self.with_ghostdag_write(|g| {
@@ -1717,7 +1717,7 @@ impl Blockchain {
     }
 
     /// Execute a block against a fresh overlay (design item D3a). Nothing reaches
-    /// sled or the caches here: the caller commits the returned overlay. On any error,
+    /// the database or the caches here: the caller commits the returned overlay. On any error,
     /// or if this future is dropped, the overlay is discarded.
     async fn execute_block(
         &mut self,
@@ -1738,7 +1738,7 @@ impl Blockchain {
                 return Ok(Some(balance));
             }
         }
-        // Not in sled: the account may exist only in memory.
+        // Not in the database: the account may exist only in memory.
         let balance = self.base_balance(*address);
         Ok((balance != 0).then_some(balance))
     }
@@ -1772,7 +1772,7 @@ impl Blockchain {
             .and_then(|executor| executor.state().get_contract_code(*address)))
     }
 
-    /// Committed value of a contract storage slot. Storage is kept in sled only.
+    /// Committed value of a contract storage slot. Storage is kept in the database only.
     fn committed_storage(
         &self,
         address: &Address,
@@ -1824,7 +1824,7 @@ impl Blockchain {
     /// Commit the overlay of an executed block (design item D3a).
     ///
     /// With a database, the state changes, the receipts, the undo record and the
-    /// applied-block log entry go to sled in one atomic batch (the block itself was
+    /// applied-block log entry go to the database in one atomic batch (the block itself was
     /// stored when it arrived), and the in-memory caches, the applied order and the
     /// transaction index are updated only after the batch succeeds. Returns the undo
     /// record and the in-memory side effects, which the caller applies with
@@ -1881,7 +1881,7 @@ impl Blockchain {
         };
         undo.state_digest = state_digest_after(&previous, &undo, &overlay.receipts)?;
 
-        // One atomic sled batch: state, receipts, undo record and the block.
+        // One atomic batch: state, receipts, undo record and the block.
         if let Some(db) = &self.database {
             use crate::storage::key_prefix;
             let mut batch = db.begin_batch();
@@ -2173,7 +2173,7 @@ impl Blockchain {
             )));
         }
 
-        // One atomic sled batch: old values back, receipts and undo record gone.
+        // One atomic batch: old values back, receipts and undo record gone.
         if let Some(db) = &self.database {
             use crate::storage::key_prefix;
             let mut batch = db.begin_batch();
@@ -4299,7 +4299,7 @@ impl Blockchain {
     /// Get blocks from storage with block_number >= from_block, sorted by block_number, limited to count
     ///
     /// This is used by the sync server to serve historical blocks that may not be in the in-memory cache.
-    /// It queries the persistent storage (sled) directly to get blocks by number range.
+    /// It queries the persistent storage directly to get blocks by number range.
     pub fn get_blocks_from_storage(&self, from_block: u64, count: usize) -> Vec<Block> {
         if let Some(db) = &self.database {
             use crate::storage::BlockStore;
@@ -4323,11 +4323,11 @@ impl Blockchain {
             .collect()
     }
 
-    /// Check if persistent storage (sled) has any blocks
+    /// Check if persistent storage has any blocks
     ///
     /// This is used during genesis creation to prevent recreating genesis
-    /// when in-memory blocks are empty but sled still has data.
-    /// Returns true if sled storage exists and contains at least one block.
+    /// when in-memory blocks are empty but the database still has data.
+    /// Returns true if storage exists and contains at least one block.
     pub fn has_blocks_in_storage(&self) -> bool {
         if let Some(db) = &self.database {
             use crate::storage::BlockStore;
@@ -4343,11 +4343,11 @@ impl Blockchain {
         false
     }
 
-    /// Get the number of blocks in persistent storage (sled)
+    /// Get the number of blocks in persistent storage
     ///
-    /// This is used during fork detection to verify that sled storage
+    /// This is used during fork detection to verify that storage
     /// has finished loading before clearing the chain for resync.
-    /// Returns 0 if sled storage doesn't exist or on error.
+    /// Returns 0 if storage doesn't exist or on error.
     pub fn get_storage_block_count(&self) -> usize {
         if let Some(db) = &self.database {
             use crate::storage::BlockStore;
@@ -4829,7 +4829,7 @@ impl Blockchain {
             .map(|position| applied[position]))
     }
 
-    /// Get a reference to the database (for sled-level block deletion during pruning)
+    /// Get a reference to the database (for block deletion during pruning)
     pub fn database(&self) -> Option<Arc<Database>> {
         self.database.clone()
     }
@@ -4851,7 +4851,7 @@ impl Blockchain {
         Vec::new()
     }
 
-    /// Delete a block from sled storage by hash (for red block pruning)
+    /// Delete a block from storage by hash (for red block pruning)
     /// Returns Ok(true) if block was deleted, Ok(false) if not found
     pub fn delete_block_from_storage(
         &self,
@@ -4866,7 +4866,7 @@ impl Blockchain {
         }
     }
 
-    /// Retrieve a persisted transaction receipt from sled.
+    /// Retrieve a persisted transaction receipt from the database.
     pub fn get_tx_receipt(&self, tx_hash: &crate::types::Hash) -> Option<TxReceipt> {
         let db = self.database.as_ref()?;
         let key = make_key(crate::storage::key_prefix::RECEIPT, &tx_hash.0);

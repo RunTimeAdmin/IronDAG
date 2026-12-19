@@ -132,7 +132,7 @@ pub(super) fn log_peer_diversity(peer_count: usize, subnet_counts: &HashMap<[u8;
     }
 }
 
-/// Persist a peer address to sled storage for reconnection on restart, with the
+/// Persist a peer address to storage for reconnection on restart, with the
 /// node ID it proved, so the reconnection is pinned to that ID (D5-4).
 pub(super) async fn persist_peer(
     blockchain: &Arc<RwLock<Blockchain>>,
@@ -144,24 +144,24 @@ pub(super) async fn persist_peer(
         if let Err(e) = db.insert_raw(key, node_id.0.to_vec()) {
             warn!("Failed to persist peer {}: {}", addr, e);
         } else {
-            debug!("Persisted peer {} to sled storage", addr);
+            debug!("Persisted peer {} to storage", addr);
         }
     }
 }
 
-/// Remove a peer address from sled storage.
+/// Remove a peer address from storage.
 pub(super) async fn remove_persisted_peer(blockchain: &Arc<RwLock<Blockchain>>, addr: &SocketAddr) {
     if let Some(db) = blockchain.read().await.database() {
         let key = [PEER_PREFIX, addr.to_string().as_bytes()].concat();
         if let Err(e) = db.remove_raw(&key) {
             warn!("Failed to remove persisted peer {}: {}", addr, e);
         } else {
-            debug!("Removed persisted peer {} from sled storage", addr);
+            debug!("Removed persisted peer {} from storage", addr);
         }
     }
 }
 
-/// Load persisted peers from sled storage, each with the node ID it proved when
+/// Load persisted peers from storage, each with the node ID it proved when
 /// it was saved (none for peers saved before D5-4).
 pub(super) async fn load_persisted_peers(
     blockchain: &Arc<RwLock<Blockchain>>,
@@ -179,7 +179,7 @@ pub(super) async fn load_persisted_peers(
             }
         }
         if !peers.is_empty() {
-            info!("Loaded {} persisted peers from sled storage", peers.len());
+            info!("Loaded {} persisted peers from storage", peers.len());
         }
     }
     peers

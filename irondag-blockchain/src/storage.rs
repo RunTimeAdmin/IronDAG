@@ -9,22 +9,40 @@
 use crate::blockchain::Block;
 use crate::types::{Address, Hash};
 use fs2::FileExt;
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
-use sled::Db;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use tracing::{debug, info, warn};
+
+// ============================================================================
+// DATABASE FILE
+// ============================================================================
+
+/// The one table every key lives in, as it did in sled's single tree.
+const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
+/// The database file in the data directory.
+const DB_FILE: &str = "irondag.redb";
+/// A conversion from sled under way. It becomes `DB_FILE` by rename only after every
+/// entry is copied and compared, so a half-done conversion is never opened.
+const CONVERTING_FILE: &str = "irondag.redb.converting";
+/// Entries copied per transaction during the conversion from sled, by size.
+const CONVERT_CHUNK_BYTES: usize = 64 << 20;
+
+fn db_err(e: impl Into<redb::Error>) -> crate::error::BlockchainError {
+    crate::error::BlockchainError::Storage(e.into().to_string())
+}
 
 // ============================================================================
 // DATABASE VERSIONING
 // ============================================================================
 
-/// Key used to store the database version marker in sled
+/// Key used to store the database version marker
 const DB_VERSION_KEY: &[u8] = b"__db_version__";
 /// Key of the network era the data directory belongs to (D-1)
 const NETWORK_ERA_KEY: &[u8] = b"__network_era__";
@@ -112,16 +130,16 @@ const FLAG_UNCOMPRESSED: u8 = 0x00;
 // STORAGE CONFIGURATION
 // ============================================================================
 
-/// Configuration for sled database storage
+/// Configuration for the database
 /// Used to tune performance for production 4-core VPS nodes
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
-    /// Sled page cache capacity in bytes (default: 256MB)
+    /// Page cache capacity in bytes (default: 256MB)
     pub cache_capacity: u64,
-    /// Flush interval in milliseconds (default: 1000ms)
+    /// How often writes are made durable, in milliseconds (default: 200). A crash
+    /// loses at most this much of the newest writes, and what survives is a prefix
+    /// of what was written. `None` makes every write durable before it returns.
     pub flush_every_ms: Option<u64>,
-    /// Use high-throughput mode (default: true)
-    pub high_throughput: bool,
     /// Application-level compression threshold in bytes (default: 512)
     pub compression_threshold: usize,
     /// Zstd compression level (default: 3)
@@ -133,7 +151,6 @@ impl Default for StorageConfig {
         Self {
             cache_capacity: 256 * 1024 * 1024, // 256MB
             flush_every_ms: Some(200),         // 200ms for faster durability
-            high_throughput: true,
             compression_threshold: COMPRESSION_THRESHOLD,
             compression_level: COMPRESSION_LEVEL,
         }
@@ -337,42 +354,56 @@ pub struct AccountState {
 /// Batch operation for atomic multi-key writes
 /// Provides 5-10x performance improvement for bulk operations
 pub struct Batch {
-    batch: sled::Batch,
+    /// Writes in order; a later write to the same key wins, as in one transaction.
+    ops: Vec<BatchOp>,
     key_builder: KeyBuilder,
+}
+
+enum BatchOp {
+    Put(Vec<u8>, Vec<u8>),
+    Remove(Vec<u8>),
 }
 
 impl Batch {
     /// Create a new batch
     pub fn new() -> Self {
         Self {
-            batch: sled::Batch::default(),
+            ops: Vec::new(),
             key_builder: KeyBuilder::new(),
         }
+    }
+
+    fn insert(&mut self, key: Vec<u8>, value: impl AsRef<[u8]>) {
+        self.ops.push(BatchOp::Put(key, value.as_ref().to_vec()));
+    }
+
+    fn remove(&mut self, key: Vec<u8>) {
+        self.ops.push(BatchOp::Remove(key));
     }
 
     /// Add balance to batch
     pub fn put_balance(&mut self, address: &Address, balance: u128) {
         let key = self.key_builder.balance_key(address).to_vec();
-        self.batch.insert(key, balance.to_le_bytes().as_slice());
+        self.insert(key, balance.to_le_bytes().as_slice());
     }
 
     /// Add nonce to batch
     pub fn put_nonce(&mut self, address: &Address, nonce: u64) {
         let key = self.key_builder.nonce_key(address).to_vec();
-        self.batch.insert(key, nonce.to_le_bytes().as_slice());
+        self.insert(key, nonce.to_le_bytes().as_slice());
     }
 
     /// Add contract code to batch (with compression)
     pub fn put_contract_code(&mut self, address: &Address, code: &[u8]) {
         let key = self.key_builder.contract_key(address).to_vec();
         let value = compress_if_beneficial(code);
-        self.batch.insert(key, value);
+        self.insert(key, value);
     }
 
     /// Add storage value to batch
     pub fn put_storage(&mut self, address: &Address, storage_key: &[u8], value: &[u8]) {
         let key = self.key_builder.storage_key(address, storage_key).to_vec();
-        self.batch.insert(key, value.to_vec());
+        self.insert(key, value);
     }
 
     /// Add block to batch. A slim block (`Block::is_slim`) is refused.
@@ -382,42 +413,42 @@ impl Batch {
         }
         let key = self.key_builder.block_key(&block.hash).to_vec();
         let value = bincode::serialize(block).map_err(|e| format!("Serialization error: {}", e))?;
-        self.batch.insert(key, value);
+        self.insert(key, value);
         Ok(())
     }
 
     /// Remove a balance entry in this batch
     pub fn remove_balance(&mut self, address: &Address) {
         let key = self.key_builder.balance_key(address).to_vec();
-        self.batch.remove(key);
+        self.remove(key);
     }
 
     /// Remove a nonce entry in this batch
     pub fn remove_nonce(&mut self, address: &Address) {
         let key = self.key_builder.nonce_key(address).to_vec();
-        self.batch.remove(key);
+        self.remove(key);
     }
 
     /// Remove contract code in this batch
     pub fn remove_contract_code(&mut self, address: &Address) {
         let key = self.key_builder.contract_key(address).to_vec();
-        self.batch.remove(key);
+        self.remove(key);
     }
 
     /// Remove a storage slot in this batch
     pub fn remove_storage(&mut self, address: &Address, storage_key: &[u8]) {
         let key = self.key_builder.storage_key(address, storage_key).to_vec();
-        self.batch.remove(key);
+        self.remove(key);
     }
 
     /// Add a raw key-value pair to batch
     pub fn put_raw(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        self.batch.insert(key, value);
+        self.insert(key, value);
     }
 
     /// Remove a raw key in this batch
     pub fn remove_raw(&mut self, key: Vec<u8>) {
-        self.batch.remove(key);
+        self.remove(key);
     }
 
     /// Add full account state to batch (balance + nonce + optional code)
@@ -444,33 +475,28 @@ impl Default for Batch {
 /// This should be called immediately after opening the database, before any reads.
 /// Whether the database holds nothing but the version, migration and era markers,
 /// so it belongs to no era yet. Stops at the first other key.
-fn holds_no_chain_data(db: &sled::Db) -> crate::error::BlockchainResult<bool> {
-    for key in db.iter().keys() {
-        let key = key?;
-        let marker = [
-            DB_VERSION_KEY,
-            MIGRATION_IN_PROGRESS_KEY,
-            NETWORK_ERA_KEY,
-            STORAGE_FORMAT_KEY,
-            CHAIN_ID_KEY,
-        ]
-        .contains(&key.as_ref());
-        if !marker {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+fn holds_no_chain_data(db: &Database) -> crate::error::BlockchainResult<bool> {
+    let markers = [
+        DB_VERSION_KEY,
+        MIGRATION_IN_PROGRESS_KEY,
+        NETWORK_ERA_KEY,
+        STORAGE_FORMAT_KEY,
+        CHAIN_ID_KEY,
+    ];
+    Ok(db
+        .scan_prefix_bytes(&[])
+        .all(|(key, _)| markers.contains(&key.as_slice())))
 }
 
 /// Stamp a fresh database with this build's network era, and refuse a database of
 /// any other era (D-1). Data written before eras were stamped (eras 1 and 2) has no
 /// stamp and counts as era 0. Unlike a schema version there is no migration: a chain
 /// of another era is another network.
-fn check_network_era(db: &sled::Db, fresh: bool) -> crate::error::BlockchainResult<()> {
+fn check_network_era(db: &Database, fresh: bool) -> crate::error::BlockchainResult<()> {
     let current = crate::types::NETWORK_ERA;
-    let found = match db.get(NETWORK_ERA_KEY)? {
+    let found = match db.get_raw(NETWORK_ERA_KEY)? {
         Some(bytes) => {
-            let arr: [u8; 4] = bytes.as_ref().try_into().map_err(|_| {
+            let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
                 crate::error::BlockchainError::CorruptedVersion(
                     "Network era key is not 4 bytes".to_string(),
                 )
@@ -478,7 +504,7 @@ fn check_network_era(db: &sled::Db, fresh: bool) -> crate::error::BlockchainResu
             u32::from_le_bytes(arr)
         }
         None if fresh => {
-            db.insert(NETWORK_ERA_KEY, &current.to_le_bytes())?;
+            db.insert_raw(NETWORK_ERA_KEY.to_vec(), current.to_le_bytes().to_vec())?;
             db.flush()?;
             return Ok(());
         }
@@ -494,11 +520,11 @@ fn check_network_era(db: &sled::Db, fresh: bool) -> crate::error::BlockchainResu
 /// stamped with another (R-4). Call after `check_network_era`, so the data is of
 /// this era. An era-3 directory written before the stamp existed is format 2 if a
 /// stored block decodes under its own key, and format 0 otherwise; both are refused.
-fn check_storage_format(db: &sled::Db, fresh: bool) -> crate::error::BlockchainResult<()> {
+fn check_storage_format(db: &Database, fresh: bool) -> crate::error::BlockchainResult<()> {
     let current = CURRENT_STORAGE_FORMAT;
-    let found = match db.get(STORAGE_FORMAT_KEY)? {
+    let found = match db.get_raw(STORAGE_FORMAT_KEY)? {
         Some(bytes) => {
-            let arr: [u8; 4] = bytes.as_ref().try_into().map_err(|_| {
+            let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
                 crate::error::BlockchainError::CorruptedVersion(
                     "Storage format key is not 4 bytes".to_string(),
                 )
@@ -506,11 +532,11 @@ fn check_storage_format(db: &sled::Db, fresh: bool) -> crate::error::BlockchainR
             u32::from_le_bytes(arr)
         }
         None if fresh => {
-            db.insert(STORAGE_FORMAT_KEY, &current.to_le_bytes())?;
+            db.insert_raw(STORAGE_FORMAT_KEY.to_vec(), current.to_le_bytes().to_vec())?;
             db.flush()?;
             return Ok(());
         }
-        None if first_block_reads_back(db)? => UNSTAMPED_READABLE_FORMAT,
+        None if first_block_reads_back(db) => UNSTAMPED_READABLE_FORMAT,
         None => 0,
     };
     if found != current {
@@ -522,42 +548,44 @@ fn check_storage_format(db: &sled::Db, fresh: bool) -> crate::error::BlockchainR
 /// Whether the first stored block decodes in this build's format and sits under the
 /// key of its own hash. A block written in another format either fails to decode
 /// or decodes to a different hash. False when no block is stored.
-fn first_block_reads_back(db: &sled::Db) -> crate::error::BlockchainResult<bool> {
-    let Some(entry) = db.scan_prefix(make_prefix(key_prefix::BLOCK)).next() else {
-        return Ok(false);
+fn first_block_reads_back(db: &Database) -> bool {
+    let Some((key, value)) = db.scan_prefix_bytes(&make_prefix(key_prefix::BLOCK)).next() else {
+        return false;
     };
-    let (key, value) = entry?;
-    Ok(match bincode::deserialize::<Block>(&value) {
-        Ok(block) => key.as_ref() == make_key(key_prefix::BLOCK, block.hash.as_ref()).as_slice(),
+    match bincode::deserialize::<Block>(&value) {
+        Ok(block) => key == make_key(key_prefix::BLOCK, block.hash.as_ref()),
         Err(_) => false,
-    })
+    }
 }
 
-fn check_and_migrate(db: &sled::Db) -> crate::error::BlockchainResult<()> {
+fn check_and_migrate(db: &Database) -> crate::error::BlockchainResult<()> {
     // Check for incomplete migration from previous run
-    if let Some(incomplete) = db.get(MIGRATION_IN_PROGRESS_KEY)? {
+    if let Some(incomplete) = db.get_raw(MIGRATION_IN_PROGRESS_KEY)? {
         let version_being_migrated =
-            u32::from_le_bytes(incomplete.as_ref().try_into().unwrap_or([0u8; 4]));
+            u32::from_le_bytes(incomplete.as_slice().try_into().unwrap_or([0u8; 4]));
         warn!(
             "Detected incomplete migration from version {}. Retrying...",
             version_being_migrated
         );
         // Clear the marker and let the migration retry
-        db.remove(MIGRATION_IN_PROGRESS_KEY)?;
+        db.remove_raw(MIGRATION_IN_PROGRESS_KEY)?;
     }
 
-    let current_version = match db.get(DB_VERSION_KEY)? {
+    let current_version = match db.get_raw(DB_VERSION_KEY)? {
         Some(bytes) => {
-            let arr: [u8; 4] = bytes.as_ref().try_into().map_err(|_| {
+            let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
                 crate::error::BlockchainError::CorruptedVersion(
                     "Version key is not 4 bytes".to_string(),
                 )
             })?;
             u32::from_le_bytes(arr)
         }
-        None if db.is_empty() => {
+        None if db.is_empty()? => {
             // Fresh database: nothing to migrate, start at the current version.
-            db.insert(DB_VERSION_KEY, &CURRENT_DB_VERSION.to_le_bytes())?;
+            db.insert_raw(
+                DB_VERSION_KEY.to_vec(),
+                CURRENT_DB_VERSION.to_le_bytes().to_vec(),
+            )?;
             db.flush()?;
             info!("New database stamped version {}", CURRENT_DB_VERSION);
             return Ok(());
@@ -592,7 +620,10 @@ fn check_and_migrate(db: &sled::Db) -> crate::error::BlockchainResult<()> {
             });
         }
         // Mark migration as in progress
-        db.insert(MIGRATION_IN_PROGRESS_KEY, &version.to_le_bytes())?;
+        db.insert_raw(
+            MIGRATION_IN_PROGRESS_KEY.to_vec(),
+            version.to_le_bytes().to_vec(),
+        )?;
         db.flush()?;
 
         match version {
@@ -607,9 +638,9 @@ fn check_and_migrate(db: &sled::Db) -> crate::error::BlockchainResult<()> {
         }
         version += 1;
         // Update stored version after each successful migration
-        db.insert(DB_VERSION_KEY, &version.to_le_bytes())?;
+        db.insert_raw(DB_VERSION_KEY.to_vec(), version.to_le_bytes().to_vec())?;
         // Clear migration marker after successful completion
-        db.remove(MIGRATION_IN_PROGRESS_KEY)?;
+        db.remove_raw(MIGRATION_IN_PROGRESS_KEY)?;
         db.flush()?;
         info!("Database migrated to version {}", version);
     }
@@ -619,7 +650,7 @@ fn check_and_migrate(db: &sled::Db) -> crate::error::BlockchainResult<()> {
 
 /// Migration from v0 to v1: establishes the versioning system
 /// No actual schema changes for v1 — just stamps the version
-fn migrate_v0_to_v1(_db: &sled::Db) -> crate::error::BlockchainResult<()> {
+fn migrate_v0_to_v1(_db: &Database) -> crate::error::BlockchainResult<()> {
     info!("Running migration v0 -> v1: stamping version");
     // No actual schema changes for v1 — just establishes the versioning system
     // Future migrations will have real transformation logic here
@@ -633,8 +664,67 @@ impl From<sled::Error> for crate::error::BlockchainError {
 }
 
 // ============================================================================
-// DATABASE
+// CONVERSION FROM SLED
 // ============================================================================
+
+/// Whether `path` holds a database written by sled 0.34, the store before redb.
+fn holds_sled_data(path: &Path) -> bool {
+    path.join("conf").is_file() && path.join("db").is_file()
+}
+
+/// Copy the sled database in `path` into `DB_FILE`, entry by entry in key order, then
+/// compare the two before the copy takes the name `DB_FILE`. The sled files are left
+/// as they are; the operator deletes them once the node runs.
+fn convert_from_sled(path: &Path, config: &StorageConfig) -> crate::error::BlockchainResult<()> {
+    let converting = path.join(CONVERTING_FILE);
+    if converting.exists() {
+        warn!(
+            "Discarding an unfinished conversion from sled ({})",
+            converting.display()
+        );
+        fs::remove_file(&converting).map_err(|e| {
+            crate::error::BlockchainError::Storage(format!(
+                "Cannot remove {}: {}",
+                converting.display(),
+                e
+            ))
+        })?;
+    }
+    info!(
+        "Converting the sled database in {} to {} (a one-time copy; it needs about as much free disk as the database)",
+        path.display(),
+        DB_FILE
+    );
+    let started = std::time::Instant::now();
+    let result = copy_sled(path, &converting, config);
+    if result.is_err() {
+        // Free the disk; the next start converts again.
+        let _ = fs::remove_file(&converting);
+    }
+    let (entries, bytes) = result?;
+    fs::rename(&converting, path.join(DB_FILE)).map_err(|e| {
+        crate::error::BlockchainError::Storage(format!(
+            "Cannot rename {}: {}",
+            converting.display(),
+            e
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        // Make the rename itself durable.
+        if let Ok(dir) = File::open(path) {
+            let _ = dir.sync_all();
+        }
+    }
+    info!(
+        "Converted {} entries ({:.2} GB) from sled in {:.0} s. The old sled files (conf, db, blobs, snap.*) in {} are no longer used and can be deleted.",
+        entries,
+        bytes as f64 / 1e9,
+        started.elapsed().as_secs_f64(),
+        path.display()
+    );
+    Ok(())
+}
 
 /// How long to wait for sled's file lock before giving up.
 const SLED_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -646,7 +736,7 @@ const SLED_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// fail with "could not acquire lock". sled waits on the lock in its own test
 /// builds for this reason. Any other error, or a lock still held after `wait`,
 /// is returned as is.
-fn open_sled(config: &sled::Config, wait: std::time::Duration) -> sled::Result<Db> {
+fn open_sled(config: &sled::Config, wait: std::time::Duration) -> sled::Result<sled::Db> {
     let deadline = std::time::Instant::now() + wait;
     loop {
         match config.open() {
@@ -661,11 +751,170 @@ fn open_sled(config: &sled::Config, wait: std::time::Duration) -> sled::Result<D
     }
 }
 
+/// Copy, then compare. Returns the number of entries and their key and value bytes.
+fn copy_sled(
+    path: &Path,
+    target: &Path,
+    config: &StorageConfig,
+) -> crate::error::BlockchainResult<(u64, u64)> {
+    let sled = open_sled(
+        &sled::Config::new()
+            .path(path)
+            .cache_capacity(config.cache_capacity)
+            .flush_every_ms(None),
+        SLED_LOCK_WAIT,
+    )?;
+    let out = redb::Builder::new()
+        .set_cache_size(config.cache_capacity as usize)
+        .create(target)
+        .map_err(db_err)?;
+
+    let write_chunk = |chunk: &mut Vec<(sled::IVec, sled::IVec)>,
+                       durable: bool|
+     -> crate::error::BlockchainResult<()> {
+        let mut tx = out.begin_write().map_err(db_err)?;
+        tx.set_two_phase_commit(true);
+        tx.set_quick_repair(true);
+        if !durable {
+            tx.set_durability(redb::Durability::None).map_err(db_err)?;
+        }
+        {
+            let mut table = tx.open_table(KV).map_err(db_err)?;
+            for (key, value) in chunk.drain(..) {
+                table.insert(key.as_ref(), value.as_ref()).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    };
+    let (mut entries, mut bytes) = (0u64, 0u64);
+    let mut chunk = Vec::new();
+    let mut chunk_bytes = 0usize;
+    for entry in sled.iter() {
+        let (key, value) = entry?;
+        entries += 1;
+        bytes += (key.len() + value.len()) as u64;
+        chunk_bytes += key.len() + value.len();
+        chunk.push((key, value));
+        if chunk_bytes >= CONVERT_CHUNK_BYTES {
+            write_chunk(&mut chunk, false)?;
+            chunk_bytes = 0;
+        }
+    }
+    // The last chunk is durable, and with it everything before it.
+    write_chunk(&mut chunk, true)?;
+
+    let tx = out.begin_read().map_err(db_err)?;
+    let table = tx.open_table(KV).map_err(db_err)?;
+    let mut copied = table.range(..).map_err(db_err)?;
+    let mismatch = |what: &str| {
+        crate::error::BlockchainError::Storage(format!(
+            "Conversion from sled failed its check: {}; the sled files are untouched",
+            what
+        ))
+    };
+    for entry in sled.iter() {
+        let (key, value) = entry?;
+        match copied.next() {
+            Some(Ok((k, v))) if k.value() == key.as_ref() && v.value() == value.as_ref() => {}
+            Some(Ok(_)) => return Err(mismatch("an entry differs")),
+            Some(Err(e)) => return Err(db_err(e)),
+            None => return Err(mismatch("the copy is short")),
+        }
+    }
+    if copied.next().is_some() {
+        return Err(mismatch("the copy has extra entries"));
+    }
+    Ok((entries, bytes))
+}
+
+// ============================================================================
+// DATABASE
+// ============================================================================
+
+/// The redb handle, and whether commits since the last durable one are waiting.
+struct Store {
+    db: redb::Database,
+    /// A commit landed since the last durable commit.
+    dirty: AtomicBool,
+    /// No flush interval: every commit is durable before it returns.
+    always_durable: bool,
+}
+
+impl Store {
+    /// One write transaction. Commits are not durable on their own: the flusher
+    /// thread (or `flush`) makes them durable in order, so a crash keeps a prefix.
+    fn write(
+        &self,
+        f: impl FnOnce(
+            &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+        ) -> Result<(), redb::StorageError>,
+    ) -> crate::error::BlockchainResult<()> {
+        let mut tx = self.db.begin_write().map_err(db_err)?;
+        // Quick repair keeps the reopen after a crash under a second; two-phase
+        // commit is the setting its crash fixes were checked against.
+        tx.set_two_phase_commit(true);
+        tx.set_quick_repair(true);
+        if !self.always_durable {
+            tx.set_durability(redb::Durability::None).map_err(db_err)?;
+        }
+        {
+            let mut table = tx.open_table(KV).map_err(db_err)?;
+            f(&mut table).map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        if !self.always_durable {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Make every commit so far durable, with an empty durable commit.
+    fn persist(&self) -> crate::error::BlockchainResult<()> {
+        if !self.dirty.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let result = (|| {
+            let mut tx = self.db.begin_write().map_err(db_err)?;
+            tx.set_two_phase_commit(true);
+            tx.set_quick_repair(true);
+            tx.commit().map_err(db_err)
+        })();
+        if result.is_err() {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+}
+
+/// Owns the store and its flusher thread. Dropped with the last `Database` clone:
+/// stops the thread, then makes the last commits durable.
+struct Inner {
+    store: Arc<Store>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    flusher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        {
+            let (stopped, wake) = &*self.stop;
+            *stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            wake.notify_all();
+        }
+        if let Some(flusher) = self.flusher.take() {
+            let _ = flusher.join();
+        }
+        if let Err(e) = self.store.persist() {
+            warn!("Final database flush failed: {}", e);
+        }
+    }
+}
+
 /// Database handle with optimized operations.
 /// Holds an exclusive lock on `db.lock` in the data directory to prevent multi-process use.
 #[derive(Clone)]
 pub struct Database {
-    db: Db,
+    inner: Arc<Inner>,
     _lock: Arc<File>,
     /// Counts state writes, raised before each one: block state batches and the
     /// `StateStore` puts. A reader running outside the chain lock compares it before
@@ -678,10 +927,11 @@ impl Database {
     /// another: its blocks and state belong to that chain. A database written
     /// before the stamp existed takes `chain_id` now. Returns whether it stamped.
     pub fn check_chain_id(&self, chain_id: u64) -> Result<bool, String> {
-        let read = |e: sled::Error| format!("Cannot read the chain ID stamp: {}", e);
-        match self.db.get(CHAIN_ID_KEY).map_err(read)? {
+        let read =
+            |e: crate::error::BlockchainError| format!("Cannot read the chain ID stamp: {}", e);
+        match self.get_raw(CHAIN_ID_KEY).map_err(read)? {
             Some(bytes) => {
-                let found = <[u8; 8]>::try_from(bytes.as_ref())
+                let found = <[u8; 8]>::try_from(bytes.as_slice())
                     .map(u64::from_le_bytes)
                     .map_err(|_| "The chain ID stamp is not 8 bytes".to_string())?;
                 if found != chain_id {
@@ -694,11 +944,12 @@ impl Database {
                 Ok(false)
             }
             None => {
-                let write = |e: sled::Error| format!("Cannot write the chain ID stamp: {}", e);
-                self.db
-                    .insert(CHAIN_ID_KEY, &chain_id.to_le_bytes())
+                let write = |e: crate::error::BlockchainError| {
+                    format!("Cannot write the chain ID stamp: {}", e)
+                };
+                self.insert_raw(CHAIN_ID_KEY.to_vec(), chain_id.to_le_bytes().to_vec())
                     .map_err(write)?;
-                self.db.flush().map_err(write)?;
+                self.flush().map_err(write)?;
                 Ok(true)
             }
         }
@@ -714,15 +965,16 @@ impl Database {
     /// Open database at the given path with explicit configuration.
     /// Creates and holds an exclusive lock on `path/db.lock`;
     /// if another process holds the lock, returns an error to prevent corruption.
+    /// A directory that holds a sled database from an older build is converted first.
     pub fn open_with_config<P: AsRef<Path>>(
         path: P,
         config: StorageConfig,
     ) -> crate::error::BlockchainResult<Self> {
         let path = path.as_ref();
 
-        // Create the directory ourselves so it can be locked down before sled
-        // writes any state into it. On Unix, owner-only access is the minimum
-        // for a directory that holds node state and possibly keys.
+        // Create the directory ourselves so it can be locked down before the
+        // database writes any state into it. On Unix, owner-only access is the
+        // minimum for a directory that holds node state and possibly keys.
         std::fs::create_dir_all(path).map_err(|e| {
             crate::error::BlockchainError::Storage(format!(
                 "Failed to create data directory {}: {}",
@@ -743,31 +995,8 @@ impl Database {
             }
         }
 
-        // Build sled config with explicit settings
-        let mut sled_config = sled::Config::new()
-            .path(path)
-            .cache_capacity(config.cache_capacity);
-
-        // Set flush interval if specified
-        if let Some(flush_ms) = config.flush_every_ms {
-            sled_config = sled_config.flush_every_ms(Some(flush_ms as u64));
-        }
-
-        // Set high-throughput mode if enabled
-        if config.high_throughput {
-            sled_config = sled_config.mode(sled::Mode::HighThroughput);
-        }
-
-        let db = open_sled(&sled_config, SLED_LOCK_WAIT).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Failed to open database: {}", e))
-        })?;
-
-        // Check and apply database migrations before any reads
-        let fresh = holds_no_chain_data(&db)?;
-        check_and_migrate(&db)?;
-        check_network_era(&db, fresh)?;
-        check_storage_format(&db, fresh)?;
-
+        // Take the directory lock before touching the database, so a second
+        // process can neither open it nor start a conversion alongside.
         let lock_path = path.join("db.lock");
         let lock_file = OpenOptions::new()
             .read(true)
@@ -800,11 +1029,97 @@ impl Database {
                 "Database already in use by another process (lock file {}). Stop the other process or use a different data directory.",
                 lock_path.display()
             )))?;
-        Ok(Self {
+
+        let file = path.join(DB_FILE);
+        if !file.exists() && holds_sled_data(path) {
+            convert_from_sled(path, &config)?;
+        }
+
+        let decile = Arc::new(AtomicU64::new(0));
+        let db = redb::Builder::new()
+            .set_cache_size(config.cache_capacity as usize)
+            .set_repair_callback(move |session| {
+                // Log each tenth of a repair after an unclean shutdown.
+                let now = (session.progress() * 10.0) as u64;
+                if decile.swap(now, Ordering::SeqCst) != now {
+                    info!(
+                        "Repairing the database after an unclean shutdown: {}%",
+                        now * 10
+                    );
+                }
+            })
+            .create(&file)
+            .map_err(|e| {
+                crate::error::BlockchainError::Storage(format!(
+                    "Failed to open database {}: {}",
+                    file.display(),
+                    e
+                ))
+            })?;
+        let store = Arc::new(Store {
             db,
+            dirty: AtomicBool::new(false),
+            always_durable: config.flush_every_ms.is_none(),
+        });
+        // Create the table, so reads never meet a missing one.
+        store.write(|_| Ok(()))?;
+        store.persist()?;
+
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let flusher = match config.flush_every_ms {
+            Some(ms) => {
+                let (store, stop) = (store.clone(), stop.clone());
+                let every = std::time::Duration::from_millis(ms.max(1));
+                Some(
+                    std::thread::Builder::new()
+                        .name("db-flush".into())
+                        .spawn(move || {
+                            let (stopped, wake) = &*stop;
+                            let mut guard = stopped.lock().unwrap_or_else(|e| e.into_inner());
+                            while !*guard {
+                                guard = wake
+                                    .wait_timeout(guard, every)
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0;
+                                if *guard {
+                                    break;
+                                }
+                                if let Err(e) = store.persist() {
+                                    warn!("Database flush failed: {}", e);
+                                }
+                            }
+                        })
+                        .map_err(|e| {
+                            crate::error::BlockchainError::Storage(format!(
+                                "Cannot start the database flush thread: {}",
+                                e
+                            ))
+                        })?,
+                )
+            }
+            None => None,
+        };
+
+        let database = Self {
+            inner: Arc::new(Inner {
+                store,
+                stop,
+                flusher,
+            }),
             _lock: Arc::new(lock_file),
             state_writes: Arc::new(AtomicU64::new(0)),
-        })
+        };
+
+        // Check and apply database migrations before any reads
+        let fresh = holds_no_chain_data(&database)?;
+        check_and_migrate(&database)?;
+        check_network_era(&database, fresh)?;
+        check_storage_format(&database, fresh)?;
+        Ok(database)
+    }
+
+    fn store(&self) -> &Store {
+        &self.inner.store
     }
 
     /// The storage slots `address` holds on disk (Fork 4: SELFDESTRUCT clears them).
@@ -816,19 +1131,46 @@ impl Database {
             .collect()
     }
 
-    /// Every key and value under a binary prefix, in key order. A read error ends
-    /// nothing: it is logged and the entry skipped.
+    /// Every key and value under a binary prefix, in key order, read from one
+    /// snapshot. A read error ends nothing: it is logged and the entry skipped.
     pub fn scan_prefix_bytes(
         &self,
         prefix: &[u8],
     ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
-        self.db.scan_prefix(prefix).filter_map(|r| match r {
-            Ok((key, value)) => Some((key.to_vec(), value.to_vec())),
+        let range = (|| -> Result<_, redb::Error> {
+            let tx = self.store().db.begin_read()?;
+            let table = tx.open_table(KV)?;
+            Ok(table.range_owned(prefix..)?)
+        })();
+        let range = match range {
+            Ok(range) => Some(range),
             Err(e) => {
                 warn!("⚠️ scan_prefix_bytes error: {}", e);
                 None
             }
-        })
+        };
+        let prefix = prefix.to_vec();
+        range
+            .into_iter()
+            .flatten()
+            .map_while(move |entry| match entry {
+                Ok((key, value)) => key
+                    .value()
+                    .starts_with(&prefix)
+                    .then(|| Some((key.value().to_vec(), value.value().to_vec()))),
+                Err(e) => {
+                    warn!("⚠️ scan_prefix_bytes error: {}", e);
+                    Some(None)
+                }
+            })
+            .flatten()
+    }
+
+    /// Whether the database holds no keys at all.
+    fn is_empty(&self) -> crate::error::BlockchainResult<bool> {
+        let tx = self.store().db.begin_read().map_err(db_err)?;
+        let table = tx.open_table(KV).map_err(db_err)?;
+        table.is_empty().map_err(db_err)
     }
 
     /// Begin a batch operation
@@ -850,53 +1192,65 @@ impl Database {
     /// Commit a batch atomically
     pub fn commit_batch(&self, batch: Batch) -> crate::error::BlockchainResult<()> {
         self.note_state_write();
-        self.db.apply_batch(batch.batch).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Batch commit failed: {}", e))
-        })?;
-        Ok(())
+        self.store()
+            .write(|table| {
+                for op in batch.ops {
+                    match op {
+                        BatchOp::Put(key, value) => {
+                            table.insert(key.as_slice(), value.as_slice())?;
+                        }
+                        BatchOp::Remove(key) => {
+                            table.remove(key.as_slice())?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| {
+                crate::error::BlockchainError::Storage(format!("Batch commit failed: {}", e))
+            })
     }
 
-    /// Flush to disk
+    /// Make every write so far durable.
     pub fn flush(&self) -> crate::error::BlockchainResult<()> {
-        self.db
-            .flush()
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Flush failed: {}", e)))?;
-        Ok(())
+        self.store()
+            .persist()
+            .map_err(|e| crate::error::BlockchainError::Storage(format!("Flush failed: {}", e)))
     }
 
     /// Insert a raw key-value pair (for consensus state persistence)
     pub fn insert_raw(&self, key: Vec<u8>, value: Vec<u8>) -> crate::error::BlockchainResult<()> {
-        self.db
-            .insert(key, value)
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Insert failed: {}", e)))?;
-        Ok(())
+        self.store()
+            .write(|table| table.insert(key.as_slice(), value.as_slice()).map(|_| ()))
+            .map_err(|e| crate::error::BlockchainError::Storage(format!("Insert failed: {}", e)))
     }
 
     /// Get a raw value by key (for consensus state persistence)
     pub fn get_raw(&self, key: &[u8]) -> crate::error::BlockchainResult<Option<Vec<u8>>> {
-        let value = self
-            .db
-            .get(key)
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Get failed: {}", e)))?;
-        Ok(value.map(|v| v.to_vec()))
+        let get = || -> Result<Option<Vec<u8>>, redb::Error> {
+            let tx = self.store().db.begin_read()?;
+            let table = tx.open_table(KV)?;
+            let value = table.get(key)?.map(|v| v.value().to_vec());
+            Ok(value)
+        };
+        get().map_err(|e| crate::error::BlockchainError::Storage(format!("Get failed: {}", e)))
     }
 
     /// Remove a raw key. True if it was there.
     pub fn remove_raw(&self, key: &[u8]) -> crate::error::BlockchainResult<bool> {
-        let old = self
-            .db
-            .remove(key)
+        let mut existed = false;
+        self.store()
+            .write(|table| {
+                existed = table.remove(key)?.is_some();
+                Ok(())
+            })
             .map_err(|e| crate::error::BlockchainError::Storage(format!("Remove failed: {}", e)))?;
-        Ok(old.is_some())
+        Ok(existed)
     }
 
     /// Scan all keys with a binary prefix and collect results (for consensus state persistence)
     pub fn scan_prefix_collect(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.db
-            .scan_prefix(prefix)
-            .filter_map(|r| r.ok())
-            .map(|(k, v)| (k.to_vec(), v.to_vec()))
-            .collect()
+        self.scan_prefix_bytes(prefix).collect()
     }
 }
 
@@ -1743,7 +2097,7 @@ mod tests {
             let db = Database::open(&db_path).unwrap();
             assert!(db.check_chain_id(11569).unwrap());
             assert!(!db.check_chain_id(11569).unwrap());
-            assert!(holds_no_chain_data(&db.db).unwrap());
+            assert!(holds_no_chain_data(&db).unwrap());
         }
         let db = Database::open(&db_path).unwrap();
         let err = db.check_chain_id(11570).unwrap_err();
@@ -1767,6 +2121,144 @@ mod tests {
         });
         open_sled(&config, std::time::Duration::from_secs(10)).unwrap();
         releaser.join().unwrap();
+    }
+
+    /// A data dir with a sled database from an older build is converted on open:
+    /// every entry reads back, the sled files stay, and a second open uses the
+    /// converted file without copying again.
+    #[test]
+    fn a_sled_data_dir_is_converted_once() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data");
+        let mut entries = this_era_entries();
+        entries.push(kv(
+            STORAGE_FORMAT_KEY,
+            &CURRENT_STORAGE_FORMAT.to_le_bytes(),
+        ));
+        for n in 0..2_000u32 {
+            entries.push(kv(
+                &make_key(key_prefix::BALANCE, &n.to_be_bytes()),
+                &(n as u128).to_le_bytes(),
+            ));
+        }
+        // One value larger than a page, as blocks are.
+        entries.push(kv(
+            &make_key(key_prefix::BLOCK, &[7u8; 32]),
+            &vec![9u8; 40_000],
+        ));
+        {
+            let sled = sled::Config::new()
+                .path(&path)
+                .flush_every_ms(None)
+                .open()
+                .unwrap();
+            for (key, value) in &entries {
+                sled.insert(key.as_slice(), value.as_slice()).unwrap();
+            }
+            sled.flush().unwrap();
+        }
+        assert!(holds_sled_data(&path));
+
+        {
+            let db = Database::open(&path).unwrap();
+            for (key, value) in &entries {
+                assert_eq!(db.get_raw(key).unwrap().as_ref(), Some(value));
+            }
+            assert_eq!(db.scan_prefix_bytes(&[]).count(), entries.len());
+        }
+        assert!(path.join(DB_FILE).is_file());
+        assert!(!path.join(CONVERTING_FILE).exists());
+        assert!(
+            holds_sled_data(&path),
+            "the sled files are left for the operator"
+        );
+
+        // A key only sled has now stays unseen: the converted file is used as is.
+        {
+            let sled = open_sled(
+                &sled::Config::new().path(&path).flush_every_ms(None),
+                SLED_LOCK_WAIT,
+            )
+            .unwrap();
+            sled.insert(b"only in sled", b"x").unwrap();
+            sled.flush().unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_raw(b"only in sled").unwrap(), None);
+    }
+
+    /// A conversion that stopped before its rename leaves `CONVERTING_FILE`. The next
+    /// open throws it away and converts again.
+    #[test]
+    fn an_unfinished_conversion_is_redone() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data");
+        let mut entries = this_era_entries();
+        entries.push(kv(
+            STORAGE_FORMAT_KEY,
+            &CURRENT_STORAGE_FORMAT.to_le_bytes(),
+        ));
+        entries.push(kv(b"balance:old", b"kept"));
+        {
+            let sled = sled::Config::new()
+                .path(&path)
+                .flush_every_ms(None)
+                .open()
+                .unwrap();
+            for (key, value) in &entries {
+                sled.insert(key.as_slice(), value.as_slice()).unwrap();
+            }
+            sled.flush().unwrap();
+        }
+        fs::write(path.join(CONVERTING_FILE), b"half a database").unwrap();
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(
+            db.get_raw(b"balance:old").unwrap().as_deref(),
+            Some(&b"kept"[..])
+        );
+        assert!(!path.join(CONVERTING_FILE).exists());
+    }
+
+    /// Writes that were never flushed by hand survive closing and reopening: the
+    /// last handle makes them durable when it drops.
+    #[test]
+    fn writes_survive_a_clean_close() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data");
+        {
+            let db = Database::open(&path).unwrap();
+            let copy = db.clone();
+            let mut batch = db.begin_batch();
+            batch.put_raw(b"a".to_vec(), b"1".to_vec());
+            batch.put_raw(b"b".to_vec(), b"2".to_vec());
+            batch.remove_raw(b"a".to_vec());
+            db.commit_batch(batch).unwrap();
+            drop(db);
+            copy.insert_raw(b"c".to_vec(), b"3".to_vec()).unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        assert_eq!(
+            db.get_raw(b"a").unwrap(),
+            None,
+            "a later write in a batch wins"
+        );
+        assert_eq!(db.get_raw(b"b").unwrap().as_deref(), Some(&b"2"[..]));
+        assert_eq!(db.get_raw(b"c").unwrap().as_deref(), Some(&b"3"[..]));
+        assert!(db.remove_raw(b"b").unwrap());
+        assert!(!db.remove_raw(b"b").unwrap());
+    }
+
+    /// A second open of a data dir in use is refused by the directory lock.
+    #[test]
+    fn a_data_dir_in_use_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data");
+        let db = Database::open(&path).unwrap();
+        let err = Database::open(&path).err().expect("second open refused");
+        assert!(err.to_string().contains("already in use"), "{err}");
+        drop(db);
+        Database::open(&path).expect("free again once closed");
     }
 
     #[test]
@@ -1991,16 +2483,14 @@ mod tests {
             ("newer", Some(crate::types::NETWORK_ERA + 1)),
         ] {
             let path = temp_dir.path().join(name);
-            {
-                let db = sled::Config::new().path(&path).open().unwrap();
-                db.insert(DB_VERSION_KEY, &CURRENT_DB_VERSION.to_le_bytes())
-                    .unwrap();
-                db.insert(b"block:old", b"another era's chain").unwrap();
-                if let Some(era) = stamp {
-                    db.insert(NETWORK_ERA_KEY, &era.to_le_bytes()).unwrap();
-                }
-                db.flush().unwrap();
+            let mut entries = vec![
+                kv(DB_VERSION_KEY, &CURRENT_DB_VERSION.to_le_bytes()),
+                kv(b"block:old", b"another era's chain"),
+            ];
+            if let Some(era) = stamp {
+                entries.push(kv(NETWORK_ERA_KEY, &era.to_le_bytes()));
             }
+            raw_dir(&path, &entries);
             match Database::open(&path) {
                 Err(crate::error::BlockchainError::WrongNetworkEra { found, current }) => {
                     assert_eq!(found, stamp.unwrap_or(0), "{}", name);
@@ -2030,13 +2520,10 @@ mod tests {
 
         for (name, format) in [("older", 1u32), ("newer", CURRENT_STORAGE_FORMAT + 1)] {
             let path = temp_dir.path().join(name);
-            {
-                let db = this_era_dir(&path);
-                db.insert(b"block:old", b"some chain data").unwrap();
-                db.insert(STORAGE_FORMAT_KEY, &format.to_le_bytes())
-                    .unwrap();
-                db.flush().unwrap();
-            }
+            let mut entries = this_era_entries();
+            entries.push(kv(b"block:old", b"some chain data"));
+            entries.push(kv(STORAGE_FORMAT_KEY, &format.to_le_bytes()));
+            raw_dir(&path, &entries);
             match Database::open(&path) {
                 Err(crate::error::BlockchainError::WrongStorageFormat { found, current }) => {
                     assert_eq!(found, format, "{}", name);
@@ -2080,14 +2567,12 @@ mod tests {
         ];
         for (name, value, expected) in refused {
             let path = temp_dir.path().join(name);
-            {
-                let db = this_era_dir(&path);
-                match value {
-                    Some(value) => db.insert(&block_key, value).unwrap(),
-                    None => db.insert(b"balance:old", b"state without blocks").unwrap(),
-                };
-                db.flush().unwrap();
-            }
+            let mut entries = this_era_entries();
+            entries.push(match value {
+                Some(value) => (block_key.clone(), value),
+                None => kv(b"balance:old", b"state without blocks"),
+            });
+            raw_dir(&path, &entries);
             match Database::open(&path) {
                 Err(crate::error::BlockchainError::WrongStorageFormat { found, current }) => {
                     assert_eq!(found, expected, "{}", name);
@@ -2099,14 +2584,32 @@ mod tests {
         }
     }
 
-    /// A data dir of this schema version and era, with no storage format stamp.
-    fn this_era_dir(path: &std::path::Path) -> sled::Db {
-        let db = sled::Config::new().path(path).open().unwrap();
-        db.insert(DB_VERSION_KEY, &CURRENT_DB_VERSION.to_le_bytes())
-            .unwrap();
-        db.insert(NETWORK_ERA_KEY, &crate::types::NETWORK_ERA.to_le_bytes())
-            .unwrap();
-        db
+    /// The stamps of a data dir of this schema version and era, without the
+    /// storage format stamp.
+    fn this_era_entries() -> Vec<(Vec<u8>, Vec<u8>)> {
+        vec![
+            kv(DB_VERSION_KEY, &CURRENT_DB_VERSION.to_le_bytes()),
+            kv(NETWORK_ERA_KEY, &crate::types::NETWORK_ERA.to_le_bytes()),
+        ]
+    }
+
+    fn kv(key: &[u8], value: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        (key.to_vec(), value.to_vec())
+    }
+
+    /// A data dir whose database holds `entries` and nothing else, as an older
+    /// build might have left it.
+    fn raw_dir(path: &std::path::Path, entries: &[(Vec<u8>, Vec<u8>)]) {
+        fs::create_dir_all(path).unwrap();
+        let db = redb::Database::create(path.join(DB_FILE)).unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let mut table = tx.open_table(KV).unwrap();
+            for (key, value) in entries {
+                table.insert(key.as_slice(), value.as_slice()).unwrap();
+            }
+        }
+        tx.commit().unwrap();
     }
 
     #[test]
@@ -2115,16 +2618,13 @@ mod tests {
         let db_path = temp_dir.path().join("v1_db_test");
 
         // A data dir written before Fork 1 carries version 1
-        {
-            let db = sled::Config::new()
-                .path(&db_path)
-                .flush_every_ms(None)
-                .open()
-                .unwrap();
-            db.insert(DB_VERSION_KEY, &1u32.to_le_bytes()).unwrap();
-            db.insert(b"block:old", b"pre-fork data").unwrap();
-            db.flush().unwrap();
-        }
+        raw_dir(
+            &db_path,
+            &[
+                kv(DB_VERSION_KEY, &1u32.to_le_bytes()),
+                kv(b"block:old", b"pre-fork data"),
+            ],
+        );
 
         match Database::open(&db_path) {
             Err(crate::error::BlockchainError::MigrationFailed { from, to, reason }) => {
@@ -2142,15 +2642,7 @@ mod tests {
         let db_path = temp_dir.path().join("v0_db_test");
 
         // Data with no version key comes from before versioning, so also pre-Fork 1
-        {
-            let db = sled::Config::new()
-                .path(&db_path)
-                .flush_every_ms(None)
-                .open()
-                .unwrap();
-            db.insert(b"block:old", b"pre-versioning data").unwrap();
-            db.flush().unwrap();
-        }
+        raw_dir(&db_path, &[kv(b"block:old", b"pre-versioning data")]);
 
         assert!(matches!(
             Database::open(&db_path),
@@ -2164,15 +2656,7 @@ mod tests {
         let db_path = temp_dir.path().join("future_db_test");
 
         // Create database with future version (99)
-        {
-            let db = sled::Config::new()
-                .path(&db_path)
-                .flush_every_ms(None)
-                .open()
-                .unwrap();
-            db.insert(DB_VERSION_KEY, &99u32.to_le_bytes()).unwrap();
-            db.flush().unwrap();
-        }
+        raw_dir(&db_path, &[kv(DB_VERSION_KEY, &99u32.to_le_bytes())]);
 
         // Try to open - should fail with FutureVersion error
         let result = Database::open(&db_path);
@@ -2193,15 +2677,7 @@ mod tests {
         let db_path = temp_dir.path().join("corrupted_db_test");
 
         // Create database with corrupted version key (not 4 bytes)
-        {
-            let db = sled::Config::new()
-                .path(&db_path)
-                .flush_every_ms(None)
-                .open()
-                .unwrap();
-            db.insert(DB_VERSION_KEY, b"bad").unwrap(); // Only 3 bytes
-            db.flush().unwrap();
-        }
+        raw_dir(&db_path, &[kv(DB_VERSION_KEY, b"bad")]); // Only 3 bytes
 
         // Try to open - should fail with CorruptedVersion error
         let result = Database::open(&db_path);
@@ -2270,18 +2746,11 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("migration_cleared_test");
 
-        // Create database
-        let db = sled::Config::new()
-            .path(&db_path)
-            .flush_every_ms(None)
-            .open()
-            .unwrap();
-
-        // Manually set a marker as if migration was interrupted
-        db.insert(MIGRATION_IN_PROGRESS_KEY, &0u32.to_le_bytes())
-            .unwrap();
-        db.flush().unwrap();
-        drop(db);
+        // A database left with a marker, as if migration was interrupted
+        raw_dir(
+            &db_path,
+            &[kv(MIGRATION_IN_PROGRESS_KEY, &0u32.to_le_bytes())],
+        );
 
         // Now open with our Database wrapper - it should detect and clear the marker
         let db = Database::open(&db_path).unwrap();
@@ -2304,20 +2773,12 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("incomplete_migration_test");
 
-        // Create raw sled database with background flush disabled so drop() is
-        // synchronous and releases the file lock before Database::open below.
-        let db = sled::Config::new()
-            .path(&db_path)
-            .flush_every_ms(None)
-            .open()
-            .unwrap();
-
-        // Simulate an incomplete migration from version 0
-        db.insert(MIGRATION_IN_PROGRESS_KEY, &0u32.to_le_bytes())
-            .unwrap();
-        // Don't set version - simulating crash during migration
-        db.flush().unwrap();
-        drop(db);
+        // Simulate an incomplete migration from version 0, with no version set,
+        // as a crash during migration leaves it.
+        raw_dir(
+            &db_path,
+            &[kv(MIGRATION_IN_PROGRESS_KEY, &0u32.to_le_bytes())],
+        );
 
         // Open with Database wrapper - should detect incomplete migration
         let db = Database::open(&db_path).unwrap();

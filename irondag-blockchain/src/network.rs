@@ -729,7 +729,7 @@ impl NetworkManager {
             self.listen_addr
         );
 
-        // Load persisted peers from sled storage and queue for reconnection
+        // Load persisted peers from storage and queue for reconnection
         // FIX: Also register them as known peers to avoid rejection on reconnect
         let mut persisted_peers = load_persisted_peers(&self.blockchain).await;
         persisted_peers.truncate(MAX_SAVED_PEERS);

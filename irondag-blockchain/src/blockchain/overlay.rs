@@ -110,7 +110,7 @@ impl Drop for OverlayGuard {
     }
 }
 
-/// What a committed block overwrote. Stored in sled under
+/// What a committed block overwrote. Stored in the database under
 /// `[STORAGE_VERSION][key_prefix::BLOCK_UNDO][block hash]`, bincode encoded.
 ///
 /// Each state entry holds the key, the value before the block (`None` when the key

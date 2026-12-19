@@ -26,7 +26,8 @@ async-trait = "0.1"
 evm = { version = "0.41", features = ["tracing"] }
 # primitive-types for SputnikVM (H160, H256, U256); the EVM runs SputnikVM 0.41's Shanghai config
 primitive-types = "0.12"
-sled = "0.34"
+sled = "0.34" # read only by the one-time conversion to redb (storage.rs)
+redb = "=5.0.1"
 # Secure memory zeroing for cryptographic keys
 zeroize = { version = "1", features = ["alloc"] }
 # Storage compression for large values (contract code)

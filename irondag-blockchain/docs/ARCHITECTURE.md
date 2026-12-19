@@ -17,7 +17,7 @@ graph TB
         subgraph "Core Layer"
             BC["Blockchain<br/>blocks: RwLock&lt;BlocksData&gt;<br/>accounts: DashMap&lt;Addr, AccountState&gt;"]
             GHOST["GhostDAG Consensus<br/>K=4 (configurable)<br/>blue_set / red_set / blue_score"]
-            STORE["Storage (Sled)<br/>Versioned binary keys<br/>Zstd compression"]
+            STORE["Storage (redb)<br/>Versioned binary keys<br/>Zstd compression"]
         end
         
         subgraph "Execution Layer"
@@ -312,10 +312,10 @@ graph TB
         B09["0x09: Transaction"]
     end
     
-    subgraph "Sled Database"
-        DB["sled::Db<br/>Embedded B-tree<br/>ACID transactions"]
+    subgraph "redb Database"
+        DB["redb::Database<br/>Embedded B-tree<br/>ACID transactions"]
         CACHE["Page Cache: 256MB"]
-        FLUSH["Flush: every 1000ms"]
+        FLUSH["Durable: every 200ms"]
         LOCK["File Lock (fs2)<br/>Single-process safety"]
     end
     

@@ -2503,7 +2503,7 @@ mod tests {
             ))
         }
 
-        /// A chain with the EVM on and `genesis` added, on sled when `dir` is given.
+        /// A chain with the EVM on and `genesis` added, on disk when `dir` is given.
         /// It accepts Ed25519 signatures, which these tests sign with.
         fn test_chain(dir: Option<&std::path::Path>, genesis: &Block) -> Blockchain {
             let mut chain = match dir {
@@ -2594,7 +2594,7 @@ mod tests {
         }
 
         fn snapshot(chain: &Blockchain, addresses: &[Address]) -> StateSnapshot {
-            // Read the cache first: get_balance refreshes it from sled.
+            // Read the cache first: get_balance refreshes it from the database.
             let cached = addresses
                 .iter()
                 .map(|a| chain.accounts.get(a).map(|s| (s.balance, s.nonce)))
@@ -3135,8 +3135,8 @@ mod tests {
             assert_eq!(chain.get_finalized_block_hash().unwrap(), finalized);
         }
 
-        /// Reopen the database a chain in `dir` just closed. sled can release its
-        /// file lock a moment after the last handle is dropped, so retry briefly.
+        /// Reopen the database a chain in `dir` just closed, retrying briefly in
+        /// case another clone of the handle is still being dropped.
         fn reopen(dir: &std::path::Path) -> Arc<Database> {
             for _ in 0..100 {
                 if let Ok(db) = Database::open(dir.join("db")) {
@@ -3145,6 +3145,133 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Arc::new(Database::open(dir.join("db")).unwrap())
+        }
+
+        /// Blocks in the crash test, each on the last.
+        const CRASH_BLOCKS: u64 = 300;
+        /// Set for the child process of the crash test: its data directory.
+        const CRASH_DIR_ENV: &str = "IRONDAG_CRASH_TEST_DIR";
+
+        /// The crash test's chain: block n moves 1 from Alice to the receiver.
+        /// Headers carry the time, so the parent builds the blocks once and hands
+        /// them to each child in this file of the data directory.
+        const CRASH_BLOCKS_FILE: &str = "crash-blocks.bin";
+
+        fn crash_blocks(genesis: &Block) -> Vec<Block> {
+            let mut parent = genesis.hash;
+            (1..=CRASH_BLOCKS)
+                .map(|n| {
+                    let block = block_on_top(parent, n, vec![transfer(&ALICE, RECEIVER, 1, n - 1)]);
+                    parent = block.hash;
+                    block
+                })
+                .collect()
+        }
+
+        /// The crash test's chain in `dir`, reopened from its database.
+        fn reopen_crash_chain(dir: &std::path::Path, blocks: &[Block]) -> Blockchain {
+            let db = reopen(dir);
+            let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+            chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+            chain.evm_enabled = true;
+            chain.set_allow_classical_signatures(true);
+            chain.exempt_from_state_root_checks(blocks.iter().map(|b| b.hash));
+            chain
+        }
+
+        /// The child process of `a_killed_node_reopens_with_state_matching_its_log`:
+        /// applies the crash test's blocks to the chain in `CRASH_DIR_ENV` until killed.
+        #[test]
+        #[ignore = "run only as the child of the crash test"]
+        fn crash_test_child() {
+            let dir = std::path::PathBuf::from(std::env::var(CRASH_DIR_ENV).unwrap());
+            let (genesis, blocks): (Block, Vec<Block>) =
+                bincode::deserialize(&std::fs::read(dir.join(CRASH_BLOCKS_FILE)).unwrap()).unwrap();
+            let mut chain = if dir.join("db").exists() {
+                let mut chain = reopen_crash_chain(&dir, &blocks);
+                block_on(chain.resume()).unwrap();
+                chain
+            } else {
+                let mut chain = test_chain(Some(&dir), &genesis);
+                chain
+                    .set_balance(address_of(&ALICE), CRASH_BLOCKS as u128 * (FEE + 1))
+                    .unwrap();
+                chain.database().unwrap().flush().unwrap();
+                chain
+            };
+            let done = chain.applied_blocks().len() - 1;
+            println!("crash-test-child ready at {}", done);
+            for block in &blocks[done..] {
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
+            }
+        }
+
+        /// A node killed while applying blocks reopens with its state matching its
+        /// applied-block log: the applied blocks are a prefix of the chain, and the
+        /// balance and nonce they move are exactly that prefix's. Each round kills a
+        /// child process at a different moment and continues from what it left.
+        #[test]
+        fn a_killed_node_reopens_with_state_matching_its_log() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let blocks = crash_blocks(&genesis);
+            std::fs::write(
+                dir.path().join(CRASH_BLOCKS_FILE),
+                bincode::serialize(&(&genesis, &blocks)).unwrap(),
+            )
+            .unwrap();
+            let child_test = concat!(module_path!(), "::crash_test_child")
+                .split_once("::")
+                .unwrap()
+                .1;
+            let mut applied_before = 0;
+            for round in 0..6u64 {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([child_test, "--exact", "--ignored", "--nocapture"])
+                    .args(["--test-threads", "1"])
+                    .env(CRASH_DIR_ENV, dir.path())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut lines =
+                    std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap()));
+                let ready = lines
+                    .by_ref()
+                    .map_while(Result::ok)
+                    // libtest prints the test's name on the same line first.
+                    .any(|line| line.contains("crash-test-child ready"));
+                assert!(ready, "round {round}: the child never got ready");
+                // Spread the kills over the run, from before the first durable flush
+                // (200 ms) to several flushes in, landing mid-block most of the time.
+                std::thread::sleep(std::time::Duration::from_millis(150 + round * 230));
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+
+                let chain = reopen_crash_chain(dir.path(), &blocks);
+                let applied = chain.applied_blocks();
+                let k = applied.len() - 1;
+                println!("round {round}: {k} blocks applied, child {status}");
+                assert_eq!(applied[0], genesis.hash);
+                let expected: Vec<Hash> = blocks[..k].iter().map(|b| b.hash).collect();
+                assert_eq!(&applied[1..], &expected[..], "round {round}: not a prefix");
+                assert_eq!(chain.get_balance(RECEIVER), k as u128, "round {round}");
+                assert_eq!(
+                    chain.get_nonce(address_of(&ALICE)),
+                    k as u64,
+                    "round {round}"
+                );
+                assert!(
+                    k >= applied_before,
+                    "round {round}: lost blocks a clean reopen kept"
+                );
+                applied_before = k;
+                drop(chain);
+                if status.success() {
+                    // The child finished before the kill: nothing left to crash.
+                    assert_eq!(k as u64, CRASH_BLOCKS);
+                    break;
+                }
+            }
         }
 
         /// Sync `client` from `server` the way `full_sync_impl` does, without the
@@ -4955,7 +5082,7 @@ mod tests {
             Blockchain::with_storage_and_slim_limits(db, TEST_SLIM_DEPTH, usize::MAX).unwrap()
         }
 
-        /// A chain on sled in `dir` that slims blocks `TEST_SLIM_DEPTH` below its
+        /// A chain on disk in `dir` that slims blocks `TEST_SLIM_DEPTH` below its
         /// highest, with `blocks` added and `funded` able to pay.
         fn slim_test_chain(dir: &std::path::Path, blocks: &[Block], funded: Address) -> Blockchain {
             let db = Arc::new(Database::open(dir.join("db")).unwrap());
