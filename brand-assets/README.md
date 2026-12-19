@@ -47,7 +47,7 @@ There is no current banner. The old banners are in `archive/` and carry a taglin
 
 ### Logos (`/logos/`)
 
-Every file here is the same 1024x1024 image. Sized variants have not been made yet, so scale the file yourself where a smaller size is needed.
+Every file here is the same image. `irondag_project_logo.png` and `idag_token_logo.png` are 1024x1024; the `irondag-logo-N.png` files are N by N pixels.
 
 | File | Intended use |
 |------|--------------|
