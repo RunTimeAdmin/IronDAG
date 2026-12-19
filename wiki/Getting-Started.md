@@ -172,7 +172,7 @@ Balances are in base units (1 IDAG = 10^18) and are written as strings, since th
 | 8546 (TCP) | JSON-RPC and `/metrics` | localhost (loopback) unless `--rpc-bind` is set |
 | 9546 (TCP) | gRPC v1 (RPC port + 1000) | localhost (loopback) only |
 
-If the RPC port is taken, the node tries the next ports (up to 10 attempts) and logs the one it bound.
+If the RPC port is taken, the node does not start: stop whatever holds it (often an older node) or pick another port.
 
 ---
 

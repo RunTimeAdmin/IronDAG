@@ -23,7 +23,7 @@ Send JSON-RPC requests as `POST` with `Content-Type: application/json` and a `Co
 | HTTPS | Off | `--tls-cert <PATH>` and `--tls-key <PATH>` (both required) |
 | Allowed CORS origins | `http://localhost:3000`, `http://localhost:8080`, `http://127.0.0.1:3000`, `http://127.0.0.1:8080` | `--cors-origin <ORIGIN>` (repeatable, adds to the defaults; `*` allows any origin) |
 
-The JSON-RPC server listens on localhost only unless `--rpc-bind` names another address. On a non-loopback address without TLS the node logs a warning at startup; `--disable-tls-warning` silences it when the node sits behind a TLS reverse proxy. If port 8546 is already in use, the node tries the next ports and logs the one it picked.
+The JSON-RPC server listens on localhost only unless `--rpc-bind` names another address. On a non-loopback address without TLS the node logs a warning at startup; `--disable-tls-warning` silences it when the node sits behind a TLS reverse proxy. If port 8546 is already in use, or the TLS files cannot be read, the node does not start and says why in its log and in `node.err`.
 
 Request limits:
 

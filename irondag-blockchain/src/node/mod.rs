@@ -737,7 +737,6 @@ impl Node {
         ));
         tokio::spawn(watch_for_stalls(chain_watch.clone()));
         let chain_watch_for_rpc = chain_watch;
-        let data_dir_for_rpc = self.config.data_dir.clone();
 
         let rpc_bind = self.config.rpc_bind;
 
@@ -757,24 +756,32 @@ impl Node {
             info!("CORS origins: none allowed");
         }
 
-        tokio::spawn(async move {
-            start_rpc_server(
-                rpc_bind,
-                rpc_port,
-                rpc_server,
-                metrics,
-                ready_flag,
-                tls_cert_path,
-                tls_key_path,
-                cors_allowed_origins,
-                Some(network_for_rpc),
-                Some(mining_for_rpc),
-                Some(blockchain_for_rpc),
-                data_dir_for_rpc,
-                Some(chain_watch_for_rpc),
-            )
-            .await;
-        });
+        let (listener, tls_acceptor) = match bind_rpc(
+            rpc_bind,
+            rpc_port,
+            tls_cert_path.as_deref(),
+            tls_key_path.as_deref(),
+        )
+        .await
+        {
+            Ok(bound) => bound,
+            Err(e) => {
+                log_node_error(&self.config.data_dir, &e);
+                return Err(e);
+            }
+        };
+        tokio::spawn(start_rpc_server(
+            listener,
+            tls_acceptor,
+            rpc_server,
+            metrics,
+            ready_flag,
+            cors_allowed_origins,
+            Some(network_for_rpc),
+            Some(mining_for_rpc),
+            Some(blockchain_for_rpc),
+            Some(chain_watch_for_rpc),
+        ));
         let scheme = if is_tls { "https" } else { "http" };
         info!(
             "JSON-RPC API starting on {}://{}",
@@ -1399,202 +1406,104 @@ async fn watch_for_stalls(watch: Arc<ChainWatch>) {
     }
 }
 
-/// Start JSON-RPC HTTP server with port conflict detection and automatic fallback
+/// Append a dated line to `node.err` in the data directory, and log it.
+fn log_node_error(data_dir: &str, msg: &str) {
+    use std::io::Write;
+    let now = time::OffsetDateTime::now_utc();
+    let datetime = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let error_msg = format!("[{}] {}", datetime, msg);
+    error!("{}", error_msg);
+
+    let log_path = std::path::PathBuf::from(data_dir).join("node.err");
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(mut file) => {
+            if let Err(e) = writeln!(file, "{}", error_msg) {
+                error!("Failed to write to error log: {}", e);
+            }
+        }
+        Err(e) => error!("Failed to open error log {}: {}", log_path.display(), e),
+    }
+}
+
+/// Listen on the JSON-RPC port and load its TLS files. Either failing stops the node.
+/// Clients use the configured port, so the node never moves to another one: whatever
+/// holds this port (an older node, say) would answer them in its place.
+async fn bind_rpc(
+    rpc_bind: std::net::IpAddr,
+    port: u16,
+    tls_cert_path: Option<&str>,
+    tls_key_path: Option<&str>,
+) -> Result<(tokio::net::TcpListener, Option<tokio_rustls::TlsAcceptor>), String> {
+    let addr = SocketAddr::new(rpc_bind, port);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("Cannot listen for JSON-RPC on {}: {}", addr, e))?;
+
+    let (Some(cert_path), Some(key_path)) = (tls_cert_path, tls_key_path) else {
+        return Ok((listener, None));
+    };
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::io::BufReader;
+
+    let cert_file = std::fs::File::open(cert_path)
+        .map_err(|e| format!("Failed to open TLS certificate file {}: {}", cert_path, e))?;
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_reader_iter(&mut BufReader::new(cert_file))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("Failed to parse TLS certificate: {}", e))?;
+    let key_file = std::fs::File::open(key_path)
+        .map_err(|e| format!("Failed to open TLS private key file {}: {}", key_path, e))?;
+    let key = PrivatePkcs8KeyDer::from_pem_reader(&mut BufReader::new(key_file))
+        .map(PrivateKeyDer::Pkcs8)
+        .map_err(|e| format!("Failed to parse TLS private key: {}", e))?;
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("Failed to create TLS config: {}", e))?;
+    info!("TLS enabled for RPC server");
+    Ok((
+        listener,
+        Some(tokio_rustls::TlsAcceptor::from(Arc::new(config))),
+    ))
+}
+
+/// Serve JSON-RPC over HTTP on a listener `bind_rpc` opened.
 #[allow(clippy::too_many_arguments)]
 async fn start_rpc_server(
-    rpc_bind: std::net::IpAddr,
-    initial_port: u16,
+    listener: tokio::net::TcpListener,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     rpc_server: Arc<crate::rpc::RpcServer>,
     metrics: Option<crate::metrics::MetricsHandle>,
     ready: Arc<tokio::sync::RwLock<bool>>, // Ready flag for startup sequencing
-    tls_cert_path: Option<String>,
-    tls_key_path: Option<String>,
     cors_allowed_origins: Vec<String>,
     network_manager: Option<Arc<NetworkManager>>,
     mining_manager: Option<Arc<MiningManager>>,
     blockchain: Option<Arc<RwLock<Blockchain>>>,
-    data_dir: String, // Data directory for error log path
     chain_watch: Option<Arc<ChainWatch>>,
 ) {
-    use std::path::PathBuf;
-    use tokio::net::TcpListener;
-
-    // Clone data_dir for the log_error closure
-    let data_dir_for_log = data_dir.clone();
-
-    // Helper function to log errors with timestamp and append to log file
-    let log_error = move |msg: &str| {
-        // Format timestamp as readable date/time
-        let now = time::OffsetDateTime::now_utc();
-        let datetime = format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-            now.year(),
-            u8::from(now.month()),
-            now.day(),
-            now.hour(),
-            now.minute(),
-            now.second()
-        );
-        let error_msg = format!("[{}] {}", datetime, msg);
-        error!("{}", error_msg);
-
-        // Append to error log file in data_dir (don't overwrite)
-        let log_path = PathBuf::from(&data_dir_for_log).join("node.err");
-        use std::fs::OpenOptions;
-        use std::io::Write;
-
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-            if let Err(e) = writeln!(file, "{}", error_msg) {
-                error!("Failed to write to error log: {}", e);
-            }
-        } else {
-            // Fallback: try writing directly (will overwrite, but better than nothing)
-            if let Err(e) = std::fs::write(&log_path, format!("{}\n", error_msg)) {
-                error!("Failed to write error log: {}", e);
-            }
-        }
-    };
-
-    // Try to bind to the requested port, with automatic fallback
-    let mut port = initial_port;
-    let max_attempts = 10;
-    let mut listener = None;
-
-    for attempt in 0..max_attempts {
-        let addr = SocketAddr::new(rpc_bind, port);
-        match TcpListener::bind(addr).await {
-            Ok(l) => {
-                info!("JSON-RPC server listening on http://{}", addr);
-                listener = Some((l, port));
-                break;
-            }
-            Err(e) => {
-                if attempt == 0 {
-                    log_error(&format!(
-                        "RPC port {} is in use, trying alternative ports...",
-                        port
-                    ));
-                }
-
-                // Try next port
-                port = initial_port + (attempt as u16) + 1;
-
-                // Avoid conflicts with common ports
-                if port == 8080 || port == 8081 {
-                    port += 1;
-                }
-
-                if attempt == max_attempts - 1 {
-                    log_error(&format!(
-                        "Failed to start RPC server after {} attempts. Last error: {}",
-                        max_attempts, e
-                    ));
-                    return;
-                }
-            }
-        }
-    }
-
-    let (listener, actual_port) = match listener {
-        Some((l, p)) => (l, p),
-        None => {
-            log_error("Failed to bind to any port for RPC server");
-            return;
-        }
-    };
-
-    // If we used a different port, log it
-    if actual_port != initial_port {
-        log_error(&format!(
-            "RPC server using port {} instead of {} (port conflict resolved)",
-            actual_port, initial_port
-        ));
-        warn!(
-            "Note: RPC server is using port {} instead of requested port {}",
-            actual_port, initial_port
-        );
-    }
-
-    // Load TLS configuration if provided
-    let tls_acceptor: Option<tokio_rustls::TlsAcceptor> = match (&tls_cert_path, &tls_key_path) {
-        (Some(cert_path), Some(key_path)) => {
-            use rustls::pki_types::pem::PemObject;
-            use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-            use std::fs::File;
-            use std::io::BufReader;
-            use std::sync::Arc;
-
-            // Load certificate from PEM file
-            let cert_file = match File::open(cert_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    log_error(&format!(
-                        "Failed to open TLS certificate file {}: {}",
-                        cert_path, e
-                    ));
-                    return;
-                }
-            };
-            let mut cert_reader = BufReader::new(cert_file);
-            let certs: Vec<CertificateDer<'static>> =
-                match CertificateDer::pem_reader_iter(&mut cert_reader).collect() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        log_error(&format!("Failed to parse TLS certificate: {}", e));
-                        return;
-                    }
-                };
-
-            // Load private key from PEM file
-            let key_file = match File::open(key_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    log_error(&format!(
-                        "Failed to open TLS private key file {}: {}",
-                        key_path, e
-                    ));
-                    return;
-                }
-            };
-            let mut key_reader = BufReader::new(key_file);
-            let key: PrivateKeyDer<'static> =
-                match PrivatePkcs8KeyDer::from_pem_reader(&mut key_reader) {
-                    Ok(k) => PrivateKeyDer::Pkcs8(k),
-                    Err(e) => {
-                        log_error(&format!("Failed to parse TLS private key: {}", e));
-                        return;
-                    }
-                };
-
-            // Create TLS server config
-            let config = match rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-            {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    log_error(&format!("Failed to create TLS config: {}", e));
-                    return;
-                }
-            };
-
-            info!("TLS enabled for RPC server");
-            Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
-        }
-        _ => None,
-    };
-
     // Update scheme based on TLS status
     let scheme = if tls_acceptor.is_some() {
         "https"
     } else {
         "http"
     };
-    info!(
-        "JSON-RPC server ready on {}://{}",
-        scheme,
-        SocketAddr::new(rpc_bind, actual_port)
-    );
+    match listener.local_addr() {
+        Ok(addr) => info!("JSON-RPC server ready on {}://{}", scheme, addr),
+        Err(_) => info!("JSON-RPC server ready ({})", scheme),
+    }
 
     // Log CORS configuration
     if !cors_allowed_origins.is_empty() {
@@ -2478,6 +2387,24 @@ mod rpc_exposure_tests {
         String::from_utf8_lossy(&reply).into_owned()
     }
 
+    /// TLS files that cannot be read stop the node. The RPC server used to give up
+    /// alone and leave the node running without it.
+    #[tokio::test]
+    async fn unreadable_tls_files_are_an_error() {
+        let missing = std::env::temp_dir().join("irondag-no-such-cert.pem");
+        let missing = missing.to_string_lossy();
+        let err = bind_rpc(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            Some(&missing),
+            Some(&missing),
+        )
+        .await
+        .err()
+        .expect("missing TLS files are refused");
+        assert!(err.contains("TLS certificate"), "{}", err);
+    }
+
     /// A node's RPC server with these allowed origins and TLS files, and its port.
     async fn serve(origins: &[&str], tls: Option<(String, String)>) -> u16 {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -2487,19 +2414,24 @@ mod rpc_exposure_tests {
             .port();
         let blockchain = Arc::new(RwLock::new(Blockchain::new()));
         let (cert, key) = tls.unzip();
-        tokio::spawn(start_rpc_server(
+        let (listener, tls) = bind_rpc(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             port,
+            cert.as_deref(),
+            key.as_deref(),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(start_rpc_server(
+            listener,
+            tls,
             Arc::new(RpcServer::without_auth(blockchain)),
             None,
             Arc::new(RwLock::new(true)),
-            cert,
-            key,
             origins.iter().map(|o| o.to_string()).collect(),
             None,
             None,
             None,
-            std::env::temp_dir().to_string_lossy().into_owned(),
             None,
         ));
         port
@@ -2617,20 +2549,19 @@ mod rpc_exposure_tests {
             .port();
         let blockchain = Arc::new(RwLock::new(Blockchain::new()));
         let rpc_server = Arc::new(RpcServer::without_auth(blockchain));
-        let data_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let (listener, tls) = bind_rpc(IpAddr::V4(Ipv4Addr::LOCALHOST), port, None, None)
+            .await
+            .unwrap();
         tokio::spawn(start_rpc_server(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
+            listener,
+            tls,
             rpc_server,
             None,
             Arc::new(RwLock::new(true)),
-            None,
-            None,
             vec![],
             None,
             None,
             None,
-            data_dir,
             None,
         ));
 
@@ -2686,23 +2617,22 @@ mod rpc_exposure_tests {
             .port();
         let blockchain = Arc::new(RwLock::new(Blockchain::new()));
         let rpc_server = Arc::new(RpcServer::without_auth(blockchain));
-        let data_dir = std::env::temp_dir().to_string_lossy().into_owned();
         let number = Arc::new(std::sync::atomic::AtomicU64::new(3));
         let last_block_ms = now_ms() - STALL_AFTER.as_millis() as u64 - 60_000;
         let watch = Arc::new(ChainWatch::new(number, last_block_ms));
+        let (listener, tls) = bind_rpc(IpAddr::V4(Ipv4Addr::LOCALHOST), port, None, None)
+            .await
+            .unwrap();
         tokio::spawn(start_rpc_server(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
+            listener,
+            tls,
             rpc_server,
             None,
             Arc::new(RwLock::new(true)),
-            None,
-            None,
             vec![],
             None,
             None,
             None,
-            data_dir,
             Some(watch),
         ));
         let reply = exchange(
@@ -2730,20 +2660,19 @@ Host: localhost
         let blockchain = Arc::new(RwLock::new(Blockchain::new()));
         blockchain.read().await.add_burned_fees(7).await;
         let rpc_server = Arc::new(RpcServer::without_auth(blockchain.clone()));
-        let data_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let (listener, tls) = bind_rpc(IpAddr::V4(Ipv4Addr::LOCALHOST), port, None, None)
+            .await
+            .unwrap();
         tokio::spawn(start_rpc_server(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
+            listener,
+            tls,
             rpc_server,
             Some(crate::metrics::create_metrics().unwrap()),
             Arc::new(RwLock::new(true)),
-            None,
-            None,
             vec![],
             None,
             None,
             Some(blockchain),
-            data_dir,
             None,
         ));
         let reply = exchange(port, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
@@ -2763,20 +2692,19 @@ Host: localhost
         let blockchain = Arc::new(RwLock::new(Blockchain::new()));
         let mut rpc_server = RpcServer::without_auth(blockchain.clone());
         rpc_server.set_api_key("metrics-test-key".to_string());
-        let data_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let (listener, tls) = bind_rpc(IpAddr::V4(Ipv4Addr::LOCALHOST), port, None, None)
+            .await
+            .unwrap();
         tokio::spawn(start_rpc_server(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
+            listener,
+            tls,
             Arc::new(rpc_server),
             Some(crate::metrics::create_metrics().unwrap()),
             Arc::new(RwLock::new(true)),
-            None,
-            None,
             vec![],
             None,
             None,
             Some(blockchain),
-            data_dir,
             None,
         ));
         for (headers, status) in [
