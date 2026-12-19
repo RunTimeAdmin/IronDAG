@@ -6343,80 +6343,6 @@ mod tests {
     }
 
     // =========================================================================
-    // Path Traversal Protection Tests (TEST-03)
-    // =========================================================================
-
-    #[test]
-    fn test_path_traversal_detection_simple() {
-        // Test basic path traversal patterns that should be detected
-        let malicious_paths = vec![
-            "../../../etc/passwd",
-            "..\\..\\..\\windows\\system32\\config\\sam",
-            "snapshot.dat/../../etc/shadow",
-            "./../../secret.txt",
-            "snapshot/../../../etc/hosts",
-        ];
-
-        for path in malicious_paths {
-            // Path with traversal components should be suspicious
-            assert!(
-                path.contains("../") || path.contains("..\\"),
-                "Path traversal pattern should be detected in: {}",
-                path
-            );
-        }
-    }
-
-    #[test]
-    fn test_safe_snapshot_paths() {
-        // These paths should be considered safe
-        let safe_paths = vec![
-            "snapshot_2024_01_15.dat",
-            "backup/snapshot_v1.bin",
-            "snapshot-1234567890.json",
-            "daily/snapshot_001.dat",
-        ];
-
-        for path in safe_paths {
-            assert!(
-                !path.contains("../") && !path.contains("..\\"),
-                "Safe path should not contain traversal: {}",
-                path
-            );
-        }
-    }
-
-    #[test]
-    fn test_path_traversal_canonicalization() {
-        // Create a temporary directory for testing
-        let temp_dir = tempdir().unwrap();
-        let snapshots_dir = temp_dir.path().join("snapshots");
-        std::fs::create_dir(&snapshots_dir).unwrap();
-
-        // Create a valid snapshot file
-        let valid_file = snapshots_dir.join("valid_snapshot.dat");
-        std::fs::write(&valid_file, b"test data").unwrap();
-
-        // Test canonicalization of valid path
-        let valid_path = snapshots_dir.join("valid_snapshot.dat");
-        let canonical = valid_path.canonicalize();
-        assert!(canonical.is_ok());
-        assert!(canonical
-            .unwrap()
-            .starts_with(&snapshots_dir.canonicalize().unwrap()));
-
-        // Test that path traversal attempt doesn't escape snapshots dir
-        // The canonicalize() function resolves ".." components
-        let traversal_path = snapshots_dir.join("../outside.txt");
-        // This resolves to temp_dir/outside.txt, which is outside snapshots_dir
-        let canonical_traversal = traversal_path.canonicalize();
-        // This will succeed but point outside the snapshots directory
-        if let Ok(canonical) = canonical_traversal {
-            assert!(!canonical.starts_with(&snapshots_dir.canonicalize().unwrap()));
-        }
-    }
-
-    // =========================================================================
     // Snapshot Chain Continuity Tests (TEST-08)
     // =========================================================================
 
@@ -6893,6 +6819,7 @@ mod tests {
             "../x.snapshot",
             "..\\x.snapshot",
             "a/b.snapshot",
+            "daily/../../x.snapshot",
             "/etc/x.snapshot",
             "C:\\x.snapshot",
             "C:x.snapshot",
