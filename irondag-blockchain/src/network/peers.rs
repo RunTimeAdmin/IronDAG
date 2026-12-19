@@ -172,7 +172,7 @@ pub(super) async fn load_persisted_peers(
             let key_str = String::from_utf8_lossy(&key);
             let addr_str = key_str.strip_prefix("peer:").unwrap_or(&key_str);
             if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-                let node_id = <[u8; 32]>::try_from(value.as_ref())
+                let node_id = <[u8; 32]>::try_from(value.as_slice())
                     .ok()
                     .map(crate::types::Hash);
                 peers.push((addr, node_id));
