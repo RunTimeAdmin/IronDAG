@@ -294,6 +294,13 @@ pub struct Blockchain {
     /// (H-2), since tests build them before the state they would commit exists.
     /// Always empty in a node build.
     unchecked_blocks: HashSet<crate::types::Hash>,
+    /// Fork 5: whether a merged block whose selected parent is off the merging
+    /// chain declares the right state root (`merged_root_is_right`). It depends on
+    /// the block's past alone, so it never changes once found.
+    // shortcut: kept in memory without a bound (about 600 entries a day at
+    // testnet rates) and found again after a restart; prune below the merge
+    // depth when DAG pruning lands.
+    merged_root_verdicts: HashMap<crate::types::Hash, bool>,
     /// Transactions a branch switch undid, for the miner to put back in its pool.
     reorged_transactions: Vec<Transaction>,
     /// Set when the applied order may not be the order of any one block: a
@@ -670,6 +677,7 @@ impl Blockchain {
             applied: Default::default(),
             memory_undo: HashMap::new(),
             unchecked_blocks: HashSet::new(),
+            merged_root_verdicts: HashMap::new(),
             reorged_transactions: Vec::new(),
             needs_resync: false,
             evm_enabled: false,
@@ -745,6 +753,7 @@ impl Blockchain {
             applied: Default::default(),
             memory_undo: HashMap::new(),
             unchecked_blocks: HashSet::new(),
+            merged_root_verdicts: HashMap::new(),
             reorged_transactions: Vec::new(),
             needs_resync: false,
             evm_enabled: false,
@@ -1424,13 +1433,24 @@ impl Blockchain {
                 "The best tip moved to another branch: undoing blocks after the fork"
             );
         }
+        self.run_transition(transition, true).await
+    }
+
+    /// Undo and apply the blocks of `transition`. With `requeue`, the transactions
+    /// of undone blocks go back to the miner; a state move made only to check a
+    /// merged block's state root (Fork 5) reapplies them, so it passes false.
+    async fn run_transition(
+        &mut self,
+        transition: crate::consensus::order::Transition,
+        requeue: bool,
+    ) -> crate::error::BlockchainResult<()> {
         for hash in &transition.undo {
             let undo = self.get_block_undo(hash).ok_or_else(|| {
                 crate::error::BlockchainError::Storage(format!("No undo record for block {}", hash))
             })?;
             let block = self.get_block_by_hash(hash);
             self.revert_block_state(hash, &undo).await?;
-            if let Some(block) = block {
+            if let (true, Some(block)) = (requeue, block) {
                 let applied: HashSet<&crate::types::Hash> = undo.tx_hashes.iter().collect();
                 self.reorged_transactions.extend(
                     block
@@ -1448,17 +1468,154 @@ impl Blockchain {
             .saturating_sub(MAX_REORGED_TRANSACTIONS);
         self.reorged_transactions.drain(..excess);
 
-        for hash in &transition.apply {
-            let block = self.get_block_by_hash(hash).ok_or_else(|| {
-                crate::error::BlockchainError::Storage(format!("Block {} is not stored", hash))
-            })?;
-            if transition.chain.contains(hash) {
-                self.check_chain_state_root(&block)?;
+        // One chain block at a time: its merge set, then the chain block. Before the
+        // merge set, state holds the order of the chain block's selected parent,
+        // which is where the state roots of the chain block and of its merged blocks
+        // can be checked.
+        let mut start = 0;
+        while start < transition.apply.len() {
+            let end = transition.apply[start..]
+                .iter()
+                .position(|hash| transition.chain.contains(hash))
+                .map_or(transition.apply.len(), |i| start + i + 1);
+            let blocks = transition.apply[start..end]
+                .iter()
+                .map(|hash| {
+                    self.get_block_by_hash(hash).ok_or_else(|| {
+                        crate::error::BlockchainError::Storage(format!(
+                            "Block {} is not stored",
+                            hash
+                        ))
+                    })
+                })
+                .collect::<crate::error::BlockchainResult<Vec<Block>>>()?;
+            start = end;
+            if let Some(chain_block) = blocks.last().filter(|b| transition.chain.contains(&b.hash))
+            {
+                self.check_chain_state_root(chain_block)?;
             }
-            self.apply_block(&block, !transition.red.contains(hash))
-                .await?;
+            let mut red: HashSet<crate::types::Hash> = HashSet::new();
+            for block in &blocks {
+                if transition.red.contains(&block.hash)
+                    || (!transition.chain.contains(&block.hash)
+                        && !self.merged_root_is_right(block).await?)
+                {
+                    red.insert(block.hash);
+                }
+            }
+            for block in &blocks {
+                self.apply_block(block, !red.contains(&block.hash)).await?;
+            }
         }
         Ok(())
+    }
+
+    /// Fork 5: whether a blue block that a chain block merges declares the right
+    /// state root, the digest after its own selected parent in that parent's
+    /// order. One that does not is applied as red: its transactions apply, and it
+    /// mints nothing. State must hold the order of the merging block's selected
+    /// parent.
+    ///
+    /// When the block's selected parent is on that chain, its undo record holds
+    /// the digest. Otherwise state moves to the parent's order and back. A parent
+    /// further from that chain than a branch switch may undo (`MAX_REORG_UNDO`
+    /// applied blocks) counts as wrong: that bounds the work, and every node finds
+    /// the same.
+    async fn merged_root_is_right(
+        &mut self,
+        block: &Block,
+    ) -> crate::error::BlockchainResult<bool> {
+        if block.header.block_number == 0
+            || !self.forks.is_fork5(block.header.block_number)
+            || self.unchecked_blocks.contains(&block.hash)
+        {
+            return Ok(true);
+        }
+        if let Some(&right) = self.merged_root_verdicts.get(&block.hash) {
+            return Ok(right);
+        }
+        let Some(parent) = self.with_dag(|dag| dag.selected_parent(&block.hash)) else {
+            return Ok(true);
+        };
+        let digest_of = |chain: &Self| {
+            chain
+                .get_block_undo(&parent)
+                .map(|undo| undo.state_digest)
+                .ok_or_else(|| {
+                    crate::error::BlockchainError::Storage(format!(
+                        "No undo record for block {}",
+                        parent
+                    ))
+                })
+        };
+        if self.on_applied_chain(&parent) {
+            return Ok(block.header.state_root == digest_of(self)?);
+        }
+
+        let home = self.applied.last().ok_or_else(|| {
+            crate::error::BlockchainError::Consensus("No applied block to return to".into())
+        })?;
+        let cannot_move = |target, e| {
+            crate::error::BlockchainError::Consensus(format!(
+                "Cannot move state to block {}: {}",
+                target, e
+            ))
+        };
+        let started = std::time::Instant::now();
+        let there =
+            match self.with_dag(|dag| dag.transition_to(parent, &self.applied, MAX_REORG_UNDO)) {
+                Ok(there) => there,
+                Err(crate::consensus::order::TransitionError::TooDeep { .. }) => {
+                    self.merged_root_verdicts.insert(block.hash, false);
+                    return Ok(false);
+                }
+                Err(e) => return Err(cannot_move(parent, e)),
+            };
+        let (moved, applied_there) = (there.undo.len() + there.apply.len(), there.apply.len());
+        let right = match Box::pin(self.run_transition(there, false)).await {
+            Ok(()) => block.header.state_root == digest_of(self)?,
+            // A block on the parent's selected chain declares a wrong state root.
+            // It is disqualified, and so is this block, which is built on it.
+            Err(crate::error::BlockchainError::UnexpectedStateRoot { .. }) => false,
+            Err(e) => return Err(e),
+        };
+        let back = self
+            .with_dag(|dag| dag.transition_to(home, &self.applied, applied_there))
+            .map_err(|e| cannot_move(home, e))?;
+        Box::pin(self.run_transition(back, false)).await?;
+        info!(
+            block = %block.hash,
+            right,
+            blocks = moved,
+            millis = started.elapsed().as_millis() as u64,
+            "Moved state to a merged block's selected parent to check its state root"
+        );
+        self.merged_root_verdicts.insert(block.hash, right);
+        Ok(right)
+    }
+
+    /// Whether `block` is on the selected chain of the last applied block.
+    fn on_applied_chain(&self, block: &crate::types::Hash) -> bool {
+        let Some(tip) = self.applied.last() else {
+            return false;
+        };
+        self.with_dag(|dag| {
+            // Scores fall along a selected chain, so the walk stops below `block`.
+            let Some(floor) = dag.score(block) else {
+                return false;
+            };
+            let mut next = Some(tip);
+            while let Some(hash) = next {
+                if hash == *block {
+                    return true;
+                }
+                if dag.score(&hash).is_none_or(|score| score <= floor) {
+                    return false;
+                }
+                next = dag.selected_parent(&hash);
+            }
+            false
+        })
     }
 
     /// The state root a new block must declare, when it can be known before the
