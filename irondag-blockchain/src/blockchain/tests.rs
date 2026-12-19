@@ -4246,6 +4246,249 @@ mod tests {
             chain.with_dag(|dag| assert!(bad.iter().all(|hash| dag.is_disqualified(hash))));
         }
 
+        const SIDE_MINER: Address = Address([0x51; 20]);
+        const WRONG_MINER: Address = Address([0x52; 20]);
+        const RIGHT_MINER: Address = Address([0x53; 20]);
+
+        /// `block_with_root` with transactions, made under the rules `forks` gives
+        /// its number.
+        fn ruled_block(
+            forks: crate::consensus::forks::ForkSchedule,
+            parents: Vec<Hash>,
+            number: u64,
+            state_root: Hash,
+            coinbase: Address,
+            txs: Vec<Transaction>,
+        ) -> Block {
+            let mut header = BlockHeader::new(parents, number, StreamType::StreamA, 4, BASE_FEE);
+            header.coinbase = coinbase;
+            header.state_root = state_root;
+            header.hash_version = forks.rules_version(number);
+            built(Block::new(header, txs))
+        }
+
+        fn forked_chain(
+            dir: Option<&std::path::Path>,
+            genesis: &Block,
+            forks: crate::consensus::forks::ForkSchedule,
+        ) -> Blockchain {
+            let mut chain = test_chain(dir, genesis);
+            chain.set_forks(forks);
+            chain.set_balance(address_of(&ALICE), 10 * FEE).unwrap();
+            chain
+        }
+
+        /// Blocks a1, a2, a3 on genesis; s1 on genesis; two blocks on s1, one
+        /// declaring a wrong state root (with a transfer of 100 to `RECEIVER`) and
+        /// one the right root; and c on a3 merging all three. s1's selected parent
+        /// is on c's chain, the other two's (s1) is not. In that order.
+        fn off_chain_merge(
+            genesis: &Block,
+            forks: crate::consensus::forks::ForkSchedule,
+        ) -> Vec<Block> {
+            let mut main = forked_chain(None, genesis, forks);
+            let root = digest_after(&main, genesis);
+            let mut chain_blocks = Vec::new();
+            let mut parent = genesis.clone();
+            for number in 1..=3 {
+                let root = digest_after(&main, &parent);
+                let block = ruled_block(forks, vec![parent.hash], number, root, COINBASE, vec![]);
+                add_checked(&mut main, block.clone()).unwrap();
+                chain_blocks.push(block.clone());
+                parent = block;
+            }
+            let mut side = forked_chain(None, genesis, forks);
+            let s1 = ruled_block(forks, vec![genesis.hash], 1, root, SIDE_MINER, vec![]);
+            add_checked(&mut side, s1.clone()).unwrap();
+            let pay = transfer(&ALICE, RECEIVER, 100, 0);
+            let wrong = ruled_block(
+                forks,
+                vec![s1.hash],
+                2,
+                Hash([9u8; 32]),
+                WRONG_MINER,
+                vec![pay],
+            );
+            let right_root = digest_after(&side, &s1);
+            let right = ruled_block(forks, vec![s1.hash], 2, right_root, RIGHT_MINER, vec![]);
+            let parents = vec![parent.hash, wrong.hash, right.hash];
+            let c = ruled_block(
+                forks,
+                parents,
+                4,
+                digest_after(&main, &parent),
+                COINBASE,
+                vec![],
+            );
+            chain_blocks.extend([s1, wrong, right, c]);
+            chain_blocks
+        }
+
+        fn reward(number: u64) -> u128 {
+            crate::mining::get_block_reward(number, StreamType::StreamA)
+        }
+
+        /// Fork 5: a blue block merged with a wrong state root mints nothing, and
+        /// its transactions still apply. Before the fork height it is paid like any
+        /// blue block. A block merged with the right root is paid either way, also
+        /// when its selected parent is off the merging chain.
+        #[test]
+        fn test_merged_wrong_state_root_mints_nothing_from_fork5() {
+            use crate::consensus::forks::ForkSchedule;
+            let genesis = genesis_block();
+            for fork5 in [None, Some(1)] {
+                let forks = ForkSchedule::for_chain(1, fork5).unwrap();
+                let blocks = off_chain_merge(&genesis, forks);
+                let c = blocks.last().unwrap().hash;
+                let mut chain = forked_chain(None, &genesis, forks);
+                for block in &blocks {
+                    add_checked(&mut chain, block.clone()).unwrap();
+                }
+                assert_eq!(chain.applied.last(), Some(c));
+                assert_eq!(chain.applied_blocks(), chain.with_dag(|dag| dag.order(&c)));
+                // Before the fork: the reward and its share of the transfer's fee.
+                let wrong_paid = chain.get_balance(WRONG_MINER);
+                if fork5.is_some() {
+                    assert_eq!(wrong_paid, 0);
+                } else {
+                    assert!(wrong_paid > reward(2));
+                }
+                assert_eq!(chain.get_balance(RIGHT_MINER), reward(2));
+                assert_eq!(chain.get_balance(SIDE_MINER), reward(1));
+                assert_eq!(chain.get_balance(RECEIVER), 100);
+            }
+        }
+
+        /// Fork 5, a merged block whose selected parent is on the merging chain:
+        /// its parent's undo record gives the root, without moving state.
+        #[test]
+        fn test_merged_wrong_state_root_beside_the_chain_mints_nothing() {
+            use crate::consensus::forks::ForkSchedule;
+            let genesis = genesis_block();
+            let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
+            let mut chain = forked_chain(None, &genesis, forks);
+            let mut parent = genesis.clone();
+            let mut a = Vec::new();
+            for number in 1..=3 {
+                let root = digest_after(&chain, &parent);
+                let block = ruled_block(forks, vec![parent.hash], number, root, COINBASE, vec![]);
+                add_checked(&mut chain, block.clone()).unwrap();
+                a.push(block.clone());
+                parent = block;
+            }
+            let pay = transfer(&ALICE, RECEIVER, 100, 0);
+            let wrong = ruled_block(
+                forks,
+                vec![a[0].hash],
+                2,
+                Hash([9u8; 32]),
+                WRONG_MINER,
+                vec![pay],
+            );
+            add_checked(&mut chain, wrong.clone()).unwrap();
+            let root = digest_after(&chain, &a[0]);
+            let right = ruled_block(forks, vec![a[0].hash], 2, root, RIGHT_MINER, vec![]);
+            add_checked(&mut chain, right.clone()).unwrap();
+            let parents = vec![a[2].hash, wrong.hash, right.hash];
+            let c = ruled_block(
+                forks,
+                parents,
+                4,
+                digest_after(&chain, &a[2]),
+                COINBASE,
+                vec![],
+            );
+            add_checked(&mut chain, c.clone()).unwrap();
+
+            assert_eq!(chain.applied.last(), Some(c.hash));
+            assert_eq!(chain.get_balance(WRONG_MINER), 0);
+            assert_eq!(chain.get_balance(RIGHT_MINER), reward(2));
+            assert_eq!(chain.get_balance(RECEIVER), 100);
+            assert!(chain.merged_root_verdicts.is_empty());
+        }
+
+        /// Fork 5: the blocks of `off_chain_merge` given in two orders end in the
+        /// same state. In the second, the side branch is applied first and the block
+        /// with the wrong root is caught on arrival.
+        #[test]
+        fn test_merged_wrong_state_root_is_handled_alike_in_any_arrival_order() {
+            use crate::consensus::forks::ForkSchedule;
+            let genesis = genesis_block();
+            let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
+            let blocks = off_chain_merge(&genesis, forks);
+            let c = blocks.last().unwrap();
+            let run = |order: [usize; 7]| {
+                let mut chain = forked_chain(None, &genesis, forks);
+                for i in order {
+                    add_checked(&mut chain, blocks[i].clone()).unwrap();
+                }
+                assert_eq!(chain.applied.last(), Some(c.hash));
+                (
+                    digest_after(&chain, c),
+                    [WRONG_MINER, RIGHT_MINER, SIDE_MINER, RECEIVER].map(|a| chain.get_balance(a)),
+                )
+            };
+            let early = run([0, 1, 2, 3, 4, 5, 6]);
+            assert_eq!(early.1, [0, reward(2), reward(1), 100]);
+            assert_eq!(run([3, 4, 5, 0, 1, 2, 6]), early);
+        }
+
+        /// Fork 5 verdicts are not stored. After a restart, a branch switch that
+        /// merges the same blocks again under another chain block finds the same.
+        #[test]
+        fn test_merged_wrong_state_root_is_found_again_after_a_restart() {
+            use crate::consensus::forks::ForkSchedule;
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
+            let blocks = off_chain_merge(&genesis, forks);
+            let (a3, c) = (&blocks[2], &blocks[6]);
+
+            // c2 merges what c merges, and d2 on it makes that branch the best.
+            let other = Address([0x54; 20]);
+            let parents = c.header.parent_hashes.clone();
+            let c2 = ruled_block(forks, parents, 4, c.header.state_root, other, vec![]);
+            let d2_root = {
+                let mut chain = forked_chain(None, &genesis, forks);
+                for block in blocks[..6].iter().chain([&c2]) {
+                    add_checked(&mut chain, block.clone()).unwrap();
+                }
+                digest_after(&chain, &c2)
+            };
+            let d2 = ruled_block(forks, vec![c2.hash], 5, d2_root, other, vec![]);
+
+            {
+                let mut chain = forked_chain(Some(dir.path()), &genesis, forks);
+                for block in &blocks {
+                    add_checked(&mut chain, block.clone()).unwrap();
+                }
+                assert_eq!(chain.merged_root_verdicts.len(), 2);
+            }
+            let db = reopen(dir.path());
+            let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+            chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+            chain.evm_enabled = true;
+            chain.set_allow_classical_signatures(true);
+            chain.set_forks(forks);
+            block_on(chain.resume()).unwrap();
+            assert_eq!(chain.applied.last(), Some(c.hash));
+            assert!(chain.merged_root_verdicts.is_empty());
+
+            add_checked(&mut chain, c2.clone()).unwrap();
+            add_checked(&mut chain, d2.clone()).unwrap();
+            assert_eq!(chain.applied.last(), Some(d2.hash));
+            assert_eq!(
+                chain.applied_blocks(),
+                chain.with_dag(|dag| dag.order(&d2.hash))
+            );
+            assert!(chain.applied.contains(&a3.hash) && !chain.applied.contains(&c.hash));
+            assert_eq!(chain.get_balance(WRONG_MINER), 0);
+            assert_eq!(chain.get_balance(RIGHT_MINER), reward(2));
+            assert_eq!(chain.get_balance(RECEIVER), 100);
+            assert_eq!(chain.get_balance(COINBASE), 3 * reward(1));
+            assert_eq!(chain.get_balance(other), reward(4) + reward(5));
+        }
+
         /// A call that runs out of gas is the sender's own fault: failed receipt, fee
         /// paid, nonce advanced, block accepted.
         #[test]

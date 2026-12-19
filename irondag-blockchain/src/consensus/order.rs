@@ -576,9 +576,20 @@ impl CanonicalDag {
         applied: &AppliedOrder,
         max_undo: usize,
     ) -> Result<Transition, TransitionError> {
-        let Some(target) = self.best_tip() else {
-            return Ok(Transition::default());
-        };
+        match self.best_tip() {
+            Some(target) => self.transition_to(target, applied, max_undo),
+            None => Ok(Transition::default()),
+        }
+    }
+
+    /// `transition` to the order of `target`, a block in the set, instead of the
+    /// best tip's. `applied` must end at the block it was built for.
+    pub fn transition_to(
+        &self,
+        target: Hash,
+        applied: &AppliedOrder,
+        max_undo: usize,
+    ) -> Result<Transition, TransitionError> {
         let Some(current) = applied.last() else {
             return Ok(Transition {
                 undo: Vec::new(),
@@ -667,12 +678,19 @@ impl CanonicalDag {
             };
         };
         let target = self.order(&tip);
-        let common = applied
+        let tip_chain: HashSet<Hash> = self.selected_chain(&tip).into_iter().collect();
+        let mut common = applied
             .as_slice()
             .iter()
             .zip(&target)
             .take_while(|(a, b)| a == b)
             .count();
+        // Keep only up to a block of the tip's selected chain, so the applied order
+        // left is that block's order: merged blocks' state roots are checked from
+        // there (Fork 5).
+        while common > 0 && !tip_chain.contains(&target[common - 1]) {
+            common -= 1;
+        }
         let apply = target[common..].to_vec();
         let applying: HashSet<&Hash> = apply.iter().collect();
         let red = self
@@ -680,8 +698,7 @@ impl CanonicalDag {
             .into_iter()
             .filter(|h| applying.contains(h))
             .collect();
-        let chain = self
-            .selected_chain(&tip)
+        let chain = tip_chain
             .into_iter()
             .filter(|h| applying.contains(h))
             .collect();
@@ -826,9 +843,10 @@ pub struct Transition {
     /// The blocks of `apply` that are red: their transactions apply, but they
     /// mint nothing (Fork 3).
     pub red: HashSet<Hash>,
-    /// The blocks of `apply` on the best tip's selected chain. Only their headers'
-    /// state roots can be checked (H-2): a merged block's state root is about its
-    /// own selected parent, whose state this order never holds.
+    /// The blocks of `apply` on the best tip's selected chain. Their headers' state
+    /// roots are checked as state reaches them (H-2). A merged block's state root
+    /// is about its own selected parent, which may be off this chain; from Fork 5
+    /// the chain checks those too, and a wrong one mints nothing.
     pub chain: HashSet<Hash>,
 }
 
@@ -1300,7 +1318,13 @@ mod tests {
                 dag.insert(hash, node);
                 let transition = if broken {
                     repairs += 1;
-                    dag.resync(&applied)
+                    let transition = dag.resync(&applied);
+                    // What it keeps is the order of a block, where Fork 5 checks start.
+                    let kept = &applied.as_slice()[..applied.len() - transition.undo.len()];
+                    if let Some(last) = kept.last() {
+                        assert_eq!(dag.order(last), kept, "seed {seed}");
+                    }
+                    transition
                 } else {
                     dag.transition(&applied, usize::MAX).unwrap()
                 };
