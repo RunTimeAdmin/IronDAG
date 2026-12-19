@@ -191,11 +191,5 @@ impl From<String> for BlockchainError {
     }
 }
 
-impl From<sled::Error> for BlockchainError {
-    fn from(err: sled::Error) -> Self {
-        BlockchainError::Storage(err.to_string())
-    }
-}
-
 /// Result type alias for blockchain operations
 pub type BlockchainResult<T> = Result<T, BlockchainError>;

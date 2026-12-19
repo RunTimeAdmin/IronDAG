@@ -213,7 +213,7 @@ fn print_help() {
     println!("    --rpc-no-auth                    Disable RPC authentication (dev only, NOT for production)");
     println!("    --rpc-api-key <KEY>              Set a static RPC API key (persists across restarts; also via IRONDAG_API_KEY env var)");
     println!("    --sled-cache-mb <MB>             Sled page cache in MB (default: 256)");
-    println!("    --sled-flush-ms <MS>             Sled flush interval in ms (default: 1000)");
+    println!("    --sled-flush-ms <MS>             Sled flush interval in ms (default: 200)");
     println!("    --ghostdag-k <K>                 GhostDAG K parameter: max tips/parents (default: 4, range: 1-64)");
     println!("    --rpc-rate-limit <N>             RPC rate limit: requests per minute per IP (default: 1000)");
     println!("    --rpc-burst-size <N>             RPC burst size: burst allowance for rate limiting (default: 50)");

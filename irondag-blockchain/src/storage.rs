@@ -82,18 +82,6 @@ pub mod key_prefix {
     // Reserve 0x0F-0xFF for future entity types
 }
 
-/// Legacy key prefix bytes (v0 format without version byte)
-/// Used for backward compatibility during migration
-mod legacy_prefix {
-    pub const BALANCE: u8 = 0x00;
-    pub const NONCE: u8 = 0x01;
-    pub const CONTRACT: u8 = 0x02;
-    pub const STORAGE: u8 = 0x03;
-    pub const CHILDREN: u8 = 0x04;
-    pub const PARENTS: u8 = 0x05;
-    pub const BLOCK: u8 = 0x06;
-}
-
 /// Build a storage key with version and type prefix
 /// Format: [STORAGE_VERSION][type_tag][entity_key_bytes]
 #[inline]
@@ -638,6 +626,12 @@ fn migrate_v0_to_v1(_db: &sled::Db) -> crate::error::BlockchainResult<()> {
     Ok(())
 }
 
+impl From<sled::Error> for crate::error::BlockchainError {
+    fn from(err: sled::Error) -> Self {
+        crate::error::BlockchainError::Storage(err.to_string())
+    }
+}
+
 // ============================================================================
 // DATABASE
 // ============================================================================
@@ -813,17 +807,6 @@ impl Database {
         })
     }
 
-    /// Scan all keys with a given string prefix (legacy compatibility)
-    pub fn scan_prefix(&self, prefix: &str) -> impl Iterator<Item = (sled::IVec, sled::IVec)> + '_ {
-        self.db.scan_prefix(prefix).filter_map(|r| match r {
-            Ok(item) => Some(item),
-            Err(e) => {
-                warn!("⚠️ sled scan_prefix error: {}", e);
-                None
-            }
-        })
-    }
-
     /// The storage slots `address` holds on disk (Fork 4: SELFDESTRUCT clears them).
     pub fn contract_storage_keys(&self, address: &Address) -> Vec<[u8; 32]> {
         let mut prefix = vec![STORAGE_VERSION, key_prefix::CONTRACT_STORAGE];
@@ -833,15 +816,16 @@ impl Database {
             .collect()
     }
 
-    /// Scan all keys with a given binary prefix (optimized)
+    /// Every key and value under a binary prefix, in key order. A read error ends
+    /// nothing: it is logged and the entry skipped.
     pub fn scan_prefix_bytes(
         &self,
         prefix: &[u8],
-    ) -> impl Iterator<Item = (sled::IVec, sled::IVec)> + '_ {
+    ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
         self.db.scan_prefix(prefix).filter_map(|r| match r {
-            Ok(item) => Some(item),
+            Ok((key, value)) => Some((key.to_vec(), value.to_vec())),
             Err(e) => {
-                warn!("⚠️ sled scan_prefix_bytes error: {}", e);
+                warn!("⚠️ scan_prefix_bytes error: {}", e);
                 None
             }
         })
@@ -897,12 +881,13 @@ impl Database {
         Ok(value.map(|v| v.to_vec()))
     }
 
-    /// Remove a raw key (for consensus state persistence)
-    pub fn remove_raw(&self, key: &[u8]) -> crate::error::BlockchainResult<()> {
-        self.db
+    /// Remove a raw key. True if it was there.
+    pub fn remove_raw(&self, key: &[u8]) -> crate::error::BlockchainResult<bool> {
+        let old = self
+            .db
             .remove(key)
             .map_err(|e| crate::error::BlockchainError::Storage(format!("Remove failed: {}", e)))?;
-        Ok(())
+        Ok(old.is_some())
     }
 
     /// Scan all keys with a binary prefix and collect results (for consensus state persistence)
@@ -952,36 +937,14 @@ impl<'a> BlockStore<'a> {
             .block_key(&block.hash)
             .to_vec();
         let value = bincode::serialize(block)?;
-        self.db.db.insert(key, value).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-        })?;
-        Ok(())
+        self.db.insert_raw(key, value)
     }
 
-    /// Get a block by hash (supports both binary and legacy keys)
+    /// Get a block by hash
     pub fn get(&self, hash: &Hash) -> crate::error::BlockchainResult<Option<Block>> {
-        // Try binary key first (new format)
         let key = self.key_builder.borrow_mut().block_key(hash).to_vec();
-        if let Some(value) =
-            self.db.db.get(&key).map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?
-        {
-            let block: Block = bincode::deserialize(&value)?;
-            return Ok(Some(block));
-        }
-
-        // Fallback to legacy key (raw hash) for backward compatibility
-        match self
-            .db
-            .db
-            .get(hash)
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Database error: {}", e)))?
-        {
-            Some(value) => {
-                let block: Block = bincode::deserialize(&value)?;
-                Ok(Some(block))
-            }
+        match self.db.get_raw(&key)? {
+            Some(value) => Ok(Some(bincode::deserialize(&value)?)),
             None => Ok(None),
         }
     }
@@ -994,34 +957,14 @@ impl<'a> BlockStore<'a> {
         self.get_all_blocks_paginated(0, usize::MAX)
     }
 
-    /// Whether the store holds at least one block, in any of the formats
-    /// `get_all_blocks` reads. Stops at the first block found.
+    /// Whether the store holds at least one block that decodes. Stops at the
+    /// first one.
     pub fn has_any_block(&self) -> crate::error::BlockchainResult<bool> {
-        let is_block = |value: &[u8]| bincode::deserialize::<Block>(value).is_ok();
         let prefix = make_prefix(key_prefix::BLOCK);
-        if self
+        Ok(self
             .db
             .scan_prefix_bytes(&prefix)
-            .any(|(_, v)| is_block(&v))
-        {
-            return Ok(true);
-        }
-        if self
-            .db
-            .scan_prefix_bytes(&[legacy_prefix::BLOCK])
-            .any(|(_, v)| is_block(&v))
-        {
-            return Ok(true);
-        }
-        for result in self.db.db.iter() {
-            let (key, value) = result.map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?;
-            if key.len() == 32 && is_block(&value) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+            .any(|(_, v)| bincode::deserialize::<Block>(&v).is_ok()))
     }
 
     /// Get all blocks with pagination support using optimized prefix scanning
@@ -1057,40 +1000,11 @@ impl<'a> BlockStore<'a> {
         let mut mapped = Vec::new();
         let mut seen_hashes: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
 
-        // Scan new versioned binary-keyed blocks
         let prefix = make_prefix(key_prefix::BLOCK);
         for (_, value) in self.db.scan_prefix_bytes(&prefix) {
             if let Ok(block) = bincode::deserialize::<Block>(&value) {
                 if seen_hashes.insert(block.hash.0) {
                     mapped.push(map(block));
-                }
-            }
-        }
-
-        // Always also scan legacy v0 format (single-byte prefix) — databases can have
-        // blocks in BOTH formats if written by different binary versions.
-        for (_, value) in self.db.scan_prefix_bytes(&[legacy_prefix::BLOCK]) {
-            if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                if seen_hashes.insert(block.hash.0) {
-                    mapped.push(map(block));
-                }
-            }
-        }
-
-        // Also scan raw hash keys (oldest format) only if nothing found yet
-        if mapped.is_empty() {
-            for result in self.db.db.iter() {
-                let (key, value) = result.map_err(|e| {
-                    crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-                })?;
-
-                // Legacy blocks stored with 32-byte hash keys
-                if key.len() == 32 {
-                    if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                        if seen_hashes.insert(block.hash.0) {
-                            mapped.push(map(block));
-                        }
-                    }
                 }
             }
         }
@@ -1111,38 +1025,9 @@ impl<'a> BlockStore<'a> {
         let mut blocks = Vec::new();
         let mut seen_hashes: HashSet<Vec<u8>> = HashSet::new();
 
-        // Scan ALL key formats unconditionally to find blocks across storage migrations.
-        // The DB may contain blocks in multiple formats (versioned, legacy prefix, raw hash).
-
-        // 1. Versioned prefix (current format)
         let prefix = make_prefix(key_prefix::BLOCK);
         for (key, value) in self.db.scan_prefix_bytes(&prefix) {
             if seen_hashes.insert(key.to_vec()) {
-                if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                    if block.header.block_number >= from_block {
-                        blocks.push(block);
-                    }
-                }
-            }
-        }
-
-        // 2. Legacy v0 prefix format
-        for (key, value) in self.db.scan_prefix_bytes(&[legacy_prefix::BLOCK]) {
-            if seen_hashes.insert(key.to_vec()) {
-                if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                    if block.header.block_number >= from_block {
-                        blocks.push(block);
-                    }
-                }
-            }
-        }
-
-        // 3. Raw 32-byte hash keys (oldest format)
-        for result in self.db.db.iter() {
-            let (key, value) = result.map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?;
-            if key.len() == 32 && seen_hashes.insert(key.to_vec()) {
                 if let Ok(block) = bincode::deserialize::<Block>(&value) {
                     if block.header.block_number >= from_block {
                         blocks.push(block);
@@ -1160,103 +1045,11 @@ impl<'a> BlockStore<'a> {
         Ok(blocks)
     }
 
-    /// Delete a single block by hash from sled storage
+    /// Delete a single block by hash.
     /// Returns true if a block was deleted, false if not found
     pub fn delete_block(&self, hash: &Hash) -> crate::error::BlockchainResult<bool> {
         let key = self.key_builder.borrow_mut().block_key(hash).to_vec();
-        if self
-            .db
-            .db
-            .remove(&key)
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Database error: {}", e)))?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        // Try legacy key format (raw hash)
-        if self
-            .db
-            .db
-            .remove(hash.as_ref())
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Database error: {}", e)))?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Clear all blockchain data from storage (used during full resync)
-    /// Returns the total number of entries cleared across all prefixes
-    pub fn clear_all(&self) -> crate::error::BlockchainResult<usize> {
-        let mut cleared = 0;
-
-        // Collect all keys to delete across all prefixes
-        let mut keys_to_delete: Vec<Vec<u8>> = Vec::new();
-
-        // Helper to collect keys for a versioned prefix
-        let collect_versioned = |prefix_type: u8, keys: &mut Vec<Vec<u8>>| {
-            let prefix = make_prefix(prefix_type);
-            for (key, _) in self.db.scan_prefix_bytes(&prefix) {
-                keys.push(key.to_vec());
-            }
-        };
-
-        // Helper to collect keys for a legacy prefix
-        let collect_legacy = |prefix_byte: u8, keys: &mut Vec<Vec<u8>>| {
-            for (key, _) in self.db.scan_prefix_bytes(&[prefix_byte]) {
-                keys.push(key.to_vec());
-            }
-        };
-
-        // Clear all versioned prefixes (new format with STORAGE_VERSION)
-        collect_versioned(key_prefix::BALANCE, &mut keys_to_delete);
-        collect_versioned(key_prefix::NONCE, &mut keys_to_delete);
-        collect_versioned(key_prefix::CONTRACT, &mut keys_to_delete);
-        collect_versioned(key_prefix::CONTRACT_STORAGE, &mut keys_to_delete);
-        collect_versioned(key_prefix::CHILDREN, &mut keys_to_delete);
-        collect_versioned(key_prefix::PARENTS, &mut keys_to_delete);
-        collect_versioned(key_prefix::BLOCK, &mut keys_to_delete);
-        collect_versioned(key_prefix::BLOCK_HEIGHT, &mut keys_to_delete);
-        collect_versioned(key_prefix::TRANSACTION, &mut keys_to_delete);
-        collect_versioned(key_prefix::DAG_NODE, &mut keys_to_delete);
-        collect_versioned(key_prefix::DAG_EDGE, &mut keys_to_delete);
-
-        // Clear all legacy prefixes (v0 format without version byte)
-        collect_legacy(legacy_prefix::BALANCE, &mut keys_to_delete);
-        collect_legacy(legacy_prefix::NONCE, &mut keys_to_delete);
-        collect_legacy(legacy_prefix::CONTRACT, &mut keys_to_delete);
-        collect_legacy(legacy_prefix::STORAGE, &mut keys_to_delete);
-        collect_legacy(legacy_prefix::CHILDREN, &mut keys_to_delete);
-        collect_legacy(legacy_prefix::PARENTS, &mut keys_to_delete);
-        collect_legacy(legacy_prefix::BLOCK, &mut keys_to_delete);
-
-        // Also find legacy blocks (32-byte hash keys)
-        for result in self.db.db.iter() {
-            let (key, value) = result.map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?;
-
-            // Legacy blocks stored with 32-byte hash keys
-            if key.len() == 32 {
-                // Verify it's actually a block by trying to deserialize
-                if bincode::deserialize::<Block>(&value).is_ok() {
-                    keys_to_delete.push(key.to_vec());
-                }
-            }
-        }
-
-        // Delete all collected keys
-        for key in keys_to_delete {
-            if self.db.db.remove(&key).is_ok() {
-                cleared += 1;
-            }
-        }
-
-        // Flush to ensure deletion is persisted
-        let _ = self.db.db.flush();
-
-        Ok(cleared)
+        self.db.remove_raw(&key)
     }
 }
 
@@ -1288,50 +1081,20 @@ impl<'a> StateStore<'a> {
         let key = self.key_builder.borrow_mut().balance_key(address).to_vec();
         let value = balance.to_le_bytes();
         self.db.note_state_write();
-        self.db.db.insert(key, &value[..]).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-        })?;
-        Ok(())
+        self.db.insert_raw(key, value.to_vec())
     }
 
-    /// Get balance for an address (supports both binary and legacy keys)
+    /// Get balance for an address. A value of the wrong length reads as none.
     pub fn get_balance(
         &self,
         address: &crate::types::Address,
     ) -> crate::error::BlockchainResult<Option<u128>> {
-        // Try binary key first (new format)
         let key = self.key_builder.borrow_mut().balance_key(address).to_vec();
-        if let Some(value) =
-            self.db.db.get(&key).map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?
-        {
-            if value.len() == 16 {
-                let mut bytes = [0u8; 16];
-                bytes.copy_from_slice(&value);
-                return Ok(Some(u128::from_le_bytes(bytes)));
-            }
-        }
-
-        // Fallback to legacy key for backward compatibility
-        let legacy_key = format!("balance:{}", hex::encode(address));
-        match self
+        Ok(self
             .db
-            .db
-            .get(legacy_key.as_bytes())
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Database error: {}", e)))?
-        {
-            Some(value) => {
-                if value.len() == 16 {
-                    let mut bytes = [0u8; 16];
-                    bytes.copy_from_slice(&value);
-                    Ok(Some(u128::from_le_bytes(bytes)))
-                } else {
-                    Ok(None)
-                }
-            }
-            None => Ok(None),
-        }
+            .get_raw(&key)?
+            .and_then(|value| <[u8; 16]>::try_from(value.as_slice()).ok())
+            .map(u128::from_le_bytes))
     }
 
     /// Store nonce for an address (binary key encoding)
@@ -1340,48 +1103,19 @@ impl<'a> StateStore<'a> {
         let value = nonce.to_le_bytes();
         self.db.note_state_write();
         self.db
-            .db
-            .insert(key, &value[..])
-            .map_err(|e| format!("Database error: {}", e))?;
-        Ok(())
+            .insert_raw(key, value.to_vec())
+            .map_err(|e| e.to_string())
     }
 
-    /// Get nonce for an address (supports both binary and legacy keys)
+    /// Get nonce for an address. A value of the wrong length reads as none.
     pub fn get_nonce(&self, address: &crate::types::Address) -> Result<Option<u64>, String> {
-        // Try binary key first
         let key = self.key_builder.borrow_mut().nonce_key(address).to_vec();
-        if let Some(value) = self
+        Ok(self
             .db
-            .db
-            .get(&key)
-            .map_err(|e| format!("Database error: {}", e))?
-        {
-            if value.len() == 8 {
-                let mut bytes = [0u8; 8];
-                bytes.copy_from_slice(&value);
-                return Ok(Some(u64::from_le_bytes(bytes)));
-            }
-        }
-
-        // Fallback to legacy key
-        let legacy_key = format!("nonce:{}", hex::encode(address));
-        match self
-            .db
-            .db
-            .get(legacy_key.as_bytes())
-            .map_err(|e| format!("Database error: {}", e))?
-        {
-            Some(value) => {
-                if value.len() == 8 {
-                    let mut bytes = [0u8; 8];
-                    bytes.copy_from_slice(&value);
-                    Ok(Some(u64::from_le_bytes(bytes)))
-                } else {
-                    Ok(None)
-                }
-            }
-            None => Ok(None),
-        }
+            .get_raw(&key)
+            .map_err(|e| e.to_string())?
+            .and_then(|value| <[u8; 8]>::try_from(value.as_slice()).ok())
+            .map(u64::from_le_bytes))
     }
 
     /// Store contract code with compression (2-5x smaller for large contracts)
@@ -1393,38 +1127,19 @@ impl<'a> StateStore<'a> {
         let key = self.key_builder.borrow_mut().contract_key(address).to_vec();
         let value = compress_if_beneficial(&code);
         self.db.note_state_write();
-        self.db.db.insert(key, value).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-        })?;
-        Ok(())
+        self.db.insert_raw(key, value)
     }
 
-    /// Get contract code (supports both compressed and legacy formats)
+    /// Get contract code (compressed or not)
     pub fn get_contract_code(
         &self,
         address: &crate::types::Address,
     ) -> crate::error::BlockchainResult<Option<Vec<u8>>> {
-        // Try binary key first
         let key = self.key_builder.borrow_mut().contract_key(address).to_vec();
-        if let Some(value) =
-            self.db.db.get(&key).map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?
-        {
-            let decompressed = decompress_if_needed(&value)
-                .map_err(|e| crate::error::BlockchainError::Storage(e))?;
-            return Ok(Some(decompressed));
-        }
-
-        // Fallback to legacy key
-        let legacy_key = format!("contract:{}", hex::encode(address));
-        match self
-            .db
-            .db
-            .get(legacy_key.as_bytes())
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Database error: {}", e)))?
-        {
-            Some(value) => Ok(Some(value.to_vec())),
+        match self.db.get_raw(&key)? {
+            Some(value) => Ok(Some(
+                decompress_if_needed(&value).map_err(crate::error::BlockchainError::Storage)?,
+            )),
             None => Ok(None),
         }
     }
@@ -1448,10 +1163,7 @@ impl<'a> StateStore<'a> {
             value.len()
         );
         self.db.note_state_write();
-        self.db.db.insert(key, value.to_vec()).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-        })?;
-        Ok(())
+        self.db.insert_raw(key, value.to_vec())
     }
 
     /// Get contract storage value for a specific storage slot.
@@ -1470,41 +1182,18 @@ impl<'a> StateStore<'a> {
     /// # Key Format
     ///
     /// Uses binary key encoding: `[VERSION (1 byte)][TYPE (1 byte)][address (20 bytes)][storage_key (32 bytes)]`
-    /// for a total of 53 bytes. Falls back to legacy 52-byte format `[address][storage_key]`
-    /// for backward compatibility with older databases.
+    /// for a total of 54 bytes.
     pub fn get_contract_storage(
         &self,
         address: &crate::types::Address,
         storage_key: &[u8],
     ) -> crate::error::BlockchainResult<Option<Vec<u8>>> {
-        // Try binary key first
         let key = self
             .key_builder
             .borrow_mut()
             .storage_key(address, storage_key)
             .to_vec();
-        if let Some(value) =
-            self.db.db.get(&key).map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?
-        {
-            return Ok(Some(value.to_vec()));
-        }
-
-        // Fallback to legacy key format (20-byte address + 32-byte storage key)
-        let mut legacy_key = Vec::with_capacity(52);
-        legacy_key.extend_from_slice(address.as_ref());
-        legacy_key.extend_from_slice(storage_key);
-
-        match self
-            .db
-            .db
-            .get(legacy_key)
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Database error: {}", e)))?
-        {
-            Some(value) => Ok(Some(value.to_vec())),
-            None => Ok(None),
-        }
+        self.db.get_raw(&key)
     }
 
     /// Get full account state in one call (balance + nonce + code)
@@ -1567,41 +1256,20 @@ impl<'a> ParentChildStore<'a> {
             .to_vec();
         let value = bincode::serialize(children)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-        self.db.db.insert(key, value).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-        })?;
-        Ok(())
+        self.db.insert_raw(key, value)
     }
 
-    /// Get children of a parent block (supports both binary and legacy keys)
+    /// Get children of a parent block
     pub fn get_children(
         &self,
         parent_hash: &crate::types::Hash,
     ) -> crate::error::BlockchainResult<Option<Vec<crate::types::Hash>>> {
-        // Try binary key first
         let key = self
             .key_builder
             .borrow_mut()
             .children_key(parent_hash)
             .to_vec();
-        if let Some(value) =
-            self.db.db.get(&key).map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?
-        {
-            let children: Vec<crate::types::Hash> = bincode::deserialize(&value)
-                .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-            return Ok(Some(children));
-        }
-
-        // Fallback to legacy key
-        let legacy_key = format!("children:{}", hex::encode(parent_hash));
-        match self
-            .db
-            .db
-            .get(legacy_key.as_bytes())
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Database error: {}", e)))?
-        {
+        match self.db.get_raw(&key)? {
             Some(value) => {
                 let children: Vec<crate::types::Hash> = bincode::deserialize(&value)
                     .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
@@ -1624,41 +1292,20 @@ impl<'a> ParentChildStore<'a> {
             .to_vec();
         let value = bincode::serialize(parents)
             .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-        self.db.db.insert(key, value).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-        })?;
-        Ok(())
+        self.db.insert_raw(key, value)
     }
 
-    /// Get parent hashes of a child block (supports both binary and legacy keys)
+    /// Get parent hashes of a child block
     pub fn get_parents(
         &self,
         child_hash: &crate::types::Hash,
     ) -> crate::error::BlockchainResult<Option<Vec<crate::types::Hash>>> {
-        // Try binary key first
         let key = self
             .key_builder
             .borrow_mut()
             .parents_key(child_hash)
             .to_vec();
-        if let Some(value) =
-            self.db.db.get(&key).map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Database error: {}", e))
-            })?
-        {
-            let parents: Vec<crate::types::Hash> = bincode::deserialize(&value)
-                .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-            return Ok(Some(parents));
-        }
-
-        // Fallback to legacy key
-        let legacy_key = format!("parents:{}", hex::encode(child_hash));
-        match self
-            .db
-            .db
-            .get(legacy_key.as_bytes())
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Database error: {}", e)))?
-        {
+        match self.db.get_raw(&key)? {
             Some(value) => {
                 let parents: Vec<crate::types::Hash> = bincode::deserialize(&value)
                     .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
@@ -1969,45 +1616,6 @@ impl<'a> SnapshotManager<'a> {
             }
         }
 
-        // Fallback: also scan legacy v0 prefix format
-        if snapshot.storage.is_empty() {
-            for (key, value) in self.db.scan_prefix_bytes(&[legacy_prefix::STORAGE]) {
-                // Legacy v0 format: [PREFIX][20-byte address][32-byte storage key]
-                if key.len() == 53 {
-                    // 1 + 20 + 32
-                    let mut address = [0u8; 20];
-                    let mut storage_key = [0u8; 32];
-                    address.copy_from_slice(&key[1..21]);
-                    storage_key.copy_from_slice(&key[21..53]);
-
-                    snapshot.storage.push(StorageEntry {
-                        address: Address(address),
-                        key: storage_key,
-                        value: value.to_vec(),
-                    });
-                }
-            }
-        }
-
-        // Fallback: also scan legacy format if no storage found with prefix
-        if snapshot.storage.is_empty() {
-            for (key, value) in self.db.db.iter().flatten() {
-                // Legacy storage keys are exactly 52 bytes (20 address + 32 storage key)
-                if key.len() == 52 {
-                    let mut address = [0u8; 20];
-                    let mut storage_key = [0u8; 32];
-                    address.copy_from_slice(&key[..20]);
-                    storage_key.copy_from_slice(&key[20..52]);
-
-                    snapshot.storage.push(StorageEntry {
-                        address: Address(address),
-                        key: storage_key,
-                        value: value.to_vec(),
-                    });
-                }
-            }
-        }
-
         // Add recent blocks
         snapshot.blocks = recent_blocks.to_vec();
 
@@ -2068,9 +1676,7 @@ impl<'a> SnapshotManager<'a> {
         self.db.commit_batch(batch)?;
 
         // Final flush to ensure durability
-        self.db.db.flush().map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Failed to flush database: {}", e))
-        })?;
+        self.db.flush()?;
 
         Ok(())
     }
@@ -2117,418 +1723,6 @@ impl<'a> SnapshotManager<'a> {
             "snapshot_block_{}_time_{}.snapshot",
             block_number, timestamp
         )
-    }
-}
-
-// ============================================================================
-// STORAGE MIGRATOR (Hex → Binary key migration)
-// ============================================================================
-
-/// Storage migrator for converting legacy hex-encoded keys to binary encoding
-/// Provides 70% faster key operations after migration
-pub struct StorageMigrator<'a> {
-    db: &'a Database,
-}
-
-impl<'a> StorageMigrator<'a> {
-    /// Create a new storage migrator
-    pub fn new(db: &'a Database) -> Self {
-        Self { db }
-    }
-
-    /// Migrate all legacy hex-encoded keys to binary format
-    /// Returns the number of entries migrated
-    pub fn migrate(&self) -> crate::error::BlockchainResult<usize> {
-        let mut migrated = 0;
-        let mut keys_to_delete = Vec::new();
-        let mut key_builder = KeyBuilder::new();
-
-        // Scan all keys
-        for result in self.db.db.iter() {
-            let (key, value) = result.map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Iteration error: {}", e))
-            })?;
-
-            // Check for legacy hex-encoded keys
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                // Migrate balance keys: "balance:hexaddress"
-                if let Some(hex_addr) = key_str.strip_prefix("balance:") {
-                    if let Ok(addr_bytes) = hex::decode(hex_addr) {
-                        if addr_bytes.len() == 20 {
-                            let mut address = [0u8; 20];
-                            address.copy_from_slice(&addr_bytes);
-
-                            // Add new binary key
-                            let new_key = key_builder.balance_key(&Address(address)).to_vec();
-                            self.db.db.insert(new_key, value.to_vec()).map_err(|e| {
-                                crate::error::BlockchainError::Storage(format!(
-                                    "Insert error: {}",
-                                    e
-                                ))
-                            })?;
-
-                            keys_to_delete.push(key.to_vec());
-                            migrated += 1;
-                        }
-                    }
-                }
-                // Migrate nonce keys: "nonce:hexaddress"
-                else if let Some(hex_addr) = key_str.strip_prefix("nonce:") {
-                    if let Ok(addr_bytes) = hex::decode(hex_addr) {
-                        if addr_bytes.len() == 20 {
-                            let mut address = [0u8; 20];
-                            address.copy_from_slice(&addr_bytes);
-
-                            let new_key = key_builder.nonce_key(&Address(address)).to_vec();
-                            self.db.db.insert(new_key, value.to_vec()).map_err(|e| {
-                                crate::error::BlockchainError::Storage(format!(
-                                    "Insert error: {}",
-                                    e
-                                ))
-                            })?;
-
-                            keys_to_delete.push(key.to_vec());
-                            migrated += 1;
-                        }
-                    }
-                }
-                // Migrate contract keys: "contract:hexaddress"
-                else if let Some(hex_addr) = key_str.strip_prefix("contract:") {
-                    if let Ok(addr_bytes) = hex::decode(hex_addr) {
-                        if addr_bytes.len() == 20 {
-                            let mut address = [0u8; 20];
-                            address.copy_from_slice(&addr_bytes);
-
-                            let new_key = key_builder.contract_key(&Address(address)).to_vec();
-                            self.db.db.insert(new_key, value.to_vec()).map_err(|e| {
-                                crate::error::BlockchainError::Storage(format!(
-                                    "Insert error: {}",
-                                    e
-                                ))
-                            })?;
-
-                            keys_to_delete.push(key.to_vec());
-                            migrated += 1;
-                        }
-                    }
-                }
-                // Migrate children keys: "children:hexhash"
-                else if let Some(hex_hash) = key_str.strip_prefix("children:") {
-                    if let Ok(hash_bytes) = hex::decode(hex_hash) {
-                        if hash_bytes.len() == 32 {
-                            let mut hash = [0u8; 32];
-                            hash.copy_from_slice(&hash_bytes);
-
-                            let new_key = key_builder.children_key(&Hash(hash)).to_vec();
-                            self.db.db.insert(new_key, value.to_vec()).map_err(|e| {
-                                crate::error::BlockchainError::Storage(format!(
-                                    "Insert error: {}",
-                                    e
-                                ))
-                            })?;
-
-                            keys_to_delete.push(key.to_vec());
-                            migrated += 1;
-                        }
-                    }
-                }
-                // Migrate parents keys: "parents:hexhash"
-                else if let Some(hex_hash) = key_str.strip_prefix("parents:") {
-                    if let Ok(hash_bytes) = hex::decode(hex_hash) {
-                        if hash_bytes.len() == 32 {
-                            let mut hash = [0u8; 32];
-                            hash.copy_from_slice(&hash_bytes);
-
-                            let new_key = key_builder.parents_key(&Hash(hash)).to_vec();
-                            self.db.db.insert(new_key, value.to_vec()).map_err(|e| {
-                                crate::error::BlockchainError::Storage(format!(
-                                    "Insert error: {}",
-                                    e
-                                ))
-                            })?;
-
-                            keys_to_delete.push(key.to_vec());
-                            migrated += 1;
-                        }
-                    }
-                }
-            }
-
-            // Migrate legacy block keys (raw 32-byte hash without prefix)
-            // Also check for v0 prefix format
-            let is_v0_prefix = key.starts_with(&[STORAGE_VERSION]); // v1 keys start with version byte
-            if key.len() == 32
-                && !is_v0_prefix
-                && !key.starts_with(&[legacy_prefix::BLOCK])
-                && !key.starts_with(&[legacy_prefix::CHILDREN])
-                && !key.starts_with(&[legacy_prefix::PARENTS])
-            {
-                // Check if it deserializes as a block
-                if bincode::deserialize::<crate::blockchain::Block>(&value).is_ok() {
-                    let mut hash = [0u8; 32];
-                    hash.copy_from_slice(&key);
-
-                    let new_key = key_builder.block_key(&Hash(hash)).to_vec();
-                    self.db.db.insert(new_key, value.to_vec()).map_err(|e| {
-                        crate::error::BlockchainError::Storage(format!("Insert error: {}", e))
-                    })?;
-
-                    keys_to_delete.push(key.to_vec());
-                    migrated += 1;
-                }
-            }
-
-            // Migrate legacy storage keys (52-byte: 20 address + 32 storage key)
-            if key.len() == 52 && key[0] != legacy_prefix::STORAGE && key[0] != STORAGE_VERSION {
-                let mut address = [0u8; 20];
-                let mut storage_key = [0u8; 32];
-                address.copy_from_slice(&key[..20]);
-                storage_key.copy_from_slice(&key[20..52]);
-
-                let new_key = key_builder
-                    .storage_key(&Address(address), &storage_key)
-                    .to_vec();
-                self.db.db.insert(new_key, value.to_vec()).map_err(|e| {
-                    crate::error::BlockchainError::Storage(format!("Insert error: {}", e))
-                })?;
-
-                keys_to_delete.push(key.to_vec());
-                migrated += 1;
-            }
-        }
-
-        // Delete old keys after migration
-        for key in keys_to_delete {
-            self.db.db.remove(key).map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Delete error: {}", e))
-            })?;
-        }
-
-        // Flush changes
-        self.db
-            .db
-            .flush()
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Flush error: {}", e)))?;
-
-        Ok(migrated)
-    }
-
-    /// Check how many legacy keys exist (for pre-migration assessment)
-    pub fn count_legacy_keys(&self) -> crate::error::BlockchainResult<usize> {
-        let mut count = 0;
-
-        for result in self.db.db.iter() {
-            let (key, value) = result.map_err(|e| {
-                crate::error::BlockchainError::Storage(format!("Iteration error: {}", e))
-            })?;
-
-            // Check for hex-encoded string keys
-            if let Ok(key_str) = std::str::from_utf8(&key) {
-                if key_str.starts_with("balance:")
-                    || key_str.starts_with("nonce:")
-                    || key_str.starts_with("contract:")
-                    || key_str.starts_with("children:")
-                    || key_str.starts_with("parents:")
-                {
-                    count += 1;
-                }
-            }
-
-            // Check for legacy block keys (raw 32-byte hash)
-            let is_v1_key = key.starts_with(&[STORAGE_VERSION]);
-            if key.len() == 32
-                && !is_v1_key
-                && !key.starts_with(&[legacy_prefix::BLOCK])
-                && !key.starts_with(&[legacy_prefix::CHILDREN])
-                && !key.starts_with(&[legacy_prefix::PARENTS])
-            {
-                if bincode::deserialize::<crate::blockchain::Block>(&value).is_ok() {
-                    count += 1;
-                }
-            }
-
-            // Check for legacy storage keys (52-byte without prefix)
-            if key.len() == 52 && key[0] != legacy_prefix::STORAGE && key[0] != STORAGE_VERSION {
-                count += 1;
-            }
-        }
-
-        Ok(count)
-    }
-
-    /// Check if storage needs migration from v0 (single-byte prefix) to v1 (versioned) format
-    /// Returns true if any v0 format keys are detected
-    pub fn needs_migration(&self) -> bool {
-        // Check for legacy v0 format keys (single-byte prefix without version)
-        // v1 keys start with STORAGE_VERSION byte
-
-        // Check for v0 balance keys
-        if self
-            .db
-            .scan_prefix_bytes(&[legacy_prefix::BALANCE])
-            .next()
-            .is_some()
-        {
-            return true;
-        }
-        // Check for v0 nonce keys
-        if self
-            .db
-            .scan_prefix_bytes(&[legacy_prefix::NONCE])
-            .next()
-            .is_some()
-        {
-            return true;
-        }
-        // Check for v0 contract keys
-        if self
-            .db
-            .scan_prefix_bytes(&[legacy_prefix::CONTRACT])
-            .next()
-            .is_some()
-        {
-            return true;
-        }
-        // Check for v0 storage keys
-        if self
-            .db
-            .scan_prefix_bytes(&[legacy_prefix::STORAGE])
-            .next()
-            .is_some()
-        {
-            return true;
-        }
-        // Check for v0 children keys
-        if self
-            .db
-            .scan_prefix_bytes(&[legacy_prefix::CHILDREN])
-            .next()
-            .is_some()
-        {
-            return true;
-        }
-        // Check for v0 parents keys
-        if self
-            .db
-            .scan_prefix_bytes(&[legacy_prefix::PARENTS])
-            .next()
-            .is_some()
-        {
-            return true;
-        }
-        // Check for v0 block keys
-        if self
-            .db
-            .scan_prefix_bytes(&[legacy_prefix::BLOCK])
-            .next()
-            .is_some()
-        {
-            return true;
-        }
-
-        false
-    }
-
-    /// Migrate v0 format keys (single-byte prefix) to v1 (versioned binary format)
-    /// This migrates keys that already have binary prefixes but no version byte
-    /// Returns the number of keys migrated
-    pub fn migrate_v0_to_v1(&self) -> crate::error::BlockchainResult<usize> {
-        use tracing::info;
-
-        let mut migrated = 0;
-        let mut key_builder = KeyBuilder::new();
-
-        // Map from legacy v0 prefixes to new v1 type tags
-        let v0_to_v1_mappings: [(u8, u8, fn(&mut KeyBuilder, &[u8]) -> Vec<u8>); 7] = [
-            (legacy_prefix::BALANCE, key_prefix::BALANCE, |kb, key| {
-                let mut addr = [0u8; 20];
-                addr.copy_from_slice(key);
-                kb.balance_key(&Address(addr)).to_vec()
-            }),
-            (legacy_prefix::NONCE, key_prefix::NONCE, |kb, key| {
-                let mut addr = [0u8; 20];
-                addr.copy_from_slice(key);
-                kb.nonce_key(&Address(addr)).to_vec()
-            }),
-            (legacy_prefix::CONTRACT, key_prefix::CONTRACT, |kb, key| {
-                let mut addr = [0u8; 20];
-                addr.copy_from_slice(key);
-                kb.contract_key(&Address(addr)).to_vec()
-            }),
-            (
-                legacy_prefix::STORAGE,
-                key_prefix::CONTRACT_STORAGE,
-                |kb, key| {
-                    // Storage key: 20-byte address + 32-byte storage key
-                    if key.len() >= 20 {
-                        let mut addr = [0u8; 20];
-                        addr.copy_from_slice(&key[..20]);
-                        let storage_key_part = &key[20..];
-                        kb.storage_key(&Address(addr), storage_key_part).to_vec()
-                    } else {
-                        Vec::new()
-                    }
-                },
-            ),
-            (legacy_prefix::CHILDREN, key_prefix::CHILDREN, |kb, key| {
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(key);
-                kb.children_key(&Hash(hash)).to_vec()
-            }),
-            (legacy_prefix::PARENTS, key_prefix::PARENTS, |kb, key| {
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(key);
-                kb.parents_key(&Hash(hash)).to_vec()
-            }),
-            (legacy_prefix::BLOCK, key_prefix::BLOCK, |kb, key| {
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(key);
-                kb.block_key(&Hash(hash)).to_vec()
-            }),
-        ];
-
-        for (v0_prefix, _v1_tag, build_v1_key) in &v0_to_v1_mappings {
-            // Collect all keys with this v0 prefix
-            let entries: Vec<(Vec<u8>, Vec<u8>)> = self
-                .db
-                .scan_prefix_bytes(&[*v0_prefix])
-                .map(|(k, v)| (k.to_vec(), v.to_vec()))
-                .collect();
-
-            for (old_key, value) in entries {
-                // Skip if already migrated (starts with STORAGE_VERSION)
-                if old_key.starts_with(&[STORAGE_VERSION]) {
-                    continue;
-                }
-
-                // Extract entity key (after the v0 prefix byte)
-                let entity_key = &old_key[1..];
-                let new_key = build_v1_key(&mut key_builder, entity_key);
-
-                if !new_key.is_empty() {
-                    // Write new v1 key
-                    self.db.db.insert(new_key.clone(), value).map_err(|e| {
-                        crate::error::BlockchainError::Storage(format!("Insert error: {}", e))
-                    })?;
-
-                    // Delete old v0 key
-                    self.db.db.remove(&old_key).map_err(|e| {
-                        crate::error::BlockchainError::Storage(format!("Delete error: {}", e))
-                    })?;
-
-                    migrated += 1;
-                }
-            }
-        }
-
-        // Flush changes
-        self.db
-            .db
-            .flush()
-            .map_err(|e| crate::error::BlockchainError::Storage(format!("Flush error: {}", e)))?;
-
-        info!("Migrated {} keys from v0 to v1 format", migrated);
-        Ok(migrated)
     }
 }
 
