@@ -44,10 +44,8 @@ impl GhostDAG {
     /// Create GhostDAG with specific K parameter
     ///
     /// # Arguments
-    /// * `k` - most parents a miner names (1-64), the `ghostdag_k` setting.
-    ///   - K=4 is standard (Kaspa default)
-    ///   - Higher K = more parallelism, slower convergence
-    ///   - Lower K = faster convergence, less parallelism
+    /// * `k` - most parents a miner names (1-64), the `ghostdag_k` setting. It does
+    ///   not change consensus: the k-cluster parameter is `kcluster::KCLUSTER_K`.
     ///
     /// # Panics
     /// Panics if K is not in range [1, 64]
