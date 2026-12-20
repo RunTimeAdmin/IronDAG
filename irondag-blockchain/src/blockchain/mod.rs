@@ -905,27 +905,85 @@ impl Blockchain {
         f(slot.as_mut().expect("overlay used outside block execution"))
     }
 
+    /// The applied-block log (D3b-3), oldest first.
+    fn read_applied_log(db: &Database) -> crate::error::BlockchainResult<Vec<crate::types::Hash>> {
+        let prefix = make_key(crate::storage::key_prefix::APPLIED_BLOCK, &[]);
+        let mut applied = Vec::new();
+        for (seq, (key, value)) in db.scan_prefix_collect(&prefix).into_iter().enumerate() {
+            let hash: [u8; 32] = value.as_slice().try_into().map_err(|_| {
+                crate::error::BlockchainError::Storage("Malformed applied-block entry".to_string())
+            })?;
+            if key[prefix.len()..] != (seq as u64).to_be_bytes() {
+                return Err(crate::error::BlockchainError::Storage(
+                    "Applied-block log has a gap".to_string(),
+                ));
+            }
+            applied.push(crate::types::Hash(hash));
+        }
+        Ok(applied)
+    }
+
+    /// A block the slim index should hold and does not: one in the applied-block
+    /// log, or a parent of a loaded block whose full block is stored. A binary
+    /// older than the index stores blocks without slim records. A parent that is
+    /// not stored at all (below a restored snapshot) is not a gap.
+    fn slim_index_gap(
+        blocks: &[Block],
+        applied: &[crate::types::Hash],
+        block_store: &crate::storage::BlockStore,
+    ) -> crate::error::BlockchainResult<Option<crate::types::Hash>> {
+        let loaded: HashSet<&crate::types::Hash> = blocks.iter().map(|b| &b.hash).collect();
+        if let Some(missing) = applied.iter().find(|hash| !loaded.contains(hash)) {
+            return Ok(Some(*missing));
+        }
+        let mut checked = HashSet::new();
+        for parent in blocks.iter().flat_map(|b| &b.header.parent_hashes) {
+            if !loaded.contains(parent)
+                && checked.insert(*parent)
+                && block_store.contains(parent)?
+            {
+                return Ok(Some(*parent));
+            }
+        }
+        Ok(None)
+    }
+
     /// Load blocks and state from storage
     fn load_from_storage(&mut self) -> crate::error::BlockchainResult<()> {
         if let Some(ref db) = self.database {
             use crate::storage::BlockStore;
             let block_store = BlockStore::new(db);
 
-            // Load all blocks from disk, each as a slim copy from the moment it is
-            // decoded: the full blocks are never all in memory. The recent ones
-            // are read again in full below (`restore_recent`).
-            let stored_blocks = block_store.get_all_blocks_mapped(|mut block| {
-                block.slim();
-                block
-            })?;
+            // Load all blocks from disk as slim copies, sorted by number so that
+            // parents come before children (a block's number is above its
+            // parents'). They come from the slim index when it is built and holds
+            // every block the rest of the store refers to; otherwise from the full
+            // blocks, which writes the index. The full blocks are never all in
+            // memory. The recent ones are read again in full below
+            // (`restore_recent`).
+            let applied = Self::read_applied_log(db)?;
+            let stored_blocks = match block_store.get_all_slim_blocks()? {
+                Some(blocks) => match Self::slim_index_gap(&blocks, &applied, &block_store)? {
+                    None => blocks,
+                    Some(missing) => {
+                        warn!(
+                            block = %missing,
+                            "The slim block index is missing a stored block: rebuilding it from the full blocks"
+                        );
+                        block_store.get_all_blocks_slim_indexing()?
+                    }
+                },
+                None => {
+                    let blocks = block_store.get_all_blocks_slim_indexing()?;
+                    if !blocks.is_empty() {
+                        info!("Built the slim block index for {} blocks", blocks.len());
+                    }
+                    blocks
+                }
+            };
 
             if !stored_blocks.is_empty() {
                 info!("Loading {} blocks from storage...", stored_blocks.len());
-
-                // Sort blocks by block_number to ensure parents are processed before children.
-                // This is a topological approximation since parents always have lower block numbers.
-                let mut stored_blocks: Vec<_> = stored_blocks.into_iter().collect();
-                stored_blocks.sort_by_key(|b| b.header.block_number);
 
                 // Get mutable access to blocks data
                 let mut blocks_data = self
@@ -961,21 +1019,6 @@ impl Blockchain {
                     info!("Built the DAG from {} stored blocks", dag.len());
                     self.with_ghostdag_write(|g| g.set_dag(dag))
                         .expect("every chain has a GhostDAG");
-                }
-                let prefix = make_key(crate::storage::key_prefix::APPLIED_BLOCK, &[]);
-                let mut applied = Vec::new();
-                for (seq, (key, value)) in db.scan_prefix_collect(&prefix).into_iter().enumerate() {
-                    let hash: [u8; 32] = value.as_slice().try_into().map_err(|_| {
-                        crate::error::BlockchainError::Storage(
-                            "Malformed applied-block entry".to_string(),
-                        )
-                    })?;
-                    if key[prefix.len()..] != (seq as u64).to_be_bytes() {
-                        return Err(crate::error::BlockchainError::Storage(
-                            "Applied-block log has a gap".to_string(),
-                        ));
-                    }
-                    applied.push(crate::types::Hash(hash));
                 }
                 let mut total_tx_count = 0u64;
                 let mut burned_total = 0u128;
@@ -1319,19 +1362,22 @@ impl Blockchain {
         let Some(db) = self.database.clone() else {
             return Ok(0);
         };
-        let wrong = {
+        // Each with its number, which the key of its slim record needs.
+        let (wrong, numbers) = {
             let data = self.blocks_read();
             let mut wrong: HashSet<crate::types::Hash> = HashSet::new();
+            let mut numbers = Vec::new();
             // In order of number, so a block comes after its parents.
-            for &(_, index) in &data.by_number {
+            for &(number, index) in &data.by_number {
                 let block = &data.blocks[index];
                 if self.forks.check_rules_version(&block.header).is_err()
                     || block.header.parent_hashes.iter().any(|p| wrong.contains(p))
                 {
                     wrong.insert(block.hash);
+                    numbers.push((number, block.hash));
                 }
             }
-            wrong
+            (wrong, numbers)
         };
         if wrong.is_empty() {
             return Ok(0);
@@ -1345,8 +1391,9 @@ impl Blockchain {
         self.resume().await?;
 
         let mut batch = db.begin_batch();
-        for hash in &wrong {
+        for (number, hash) in &numbers {
             batch.remove_raw(make_key(crate::storage::key_prefix::BLOCK, &hash.0));
+            batch.remove_raw(crate::storage::slim_block_key(*number, hash));
         }
         db.commit_batch(batch)?;
         db.flush()?;

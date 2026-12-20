@@ -97,7 +97,36 @@ pub mod key_prefix {
     /// Order in which blocks' state was committed: big-endian sequence number to
     /// block hash (D3b). Undo must take the last entry.
     pub const APPLIED_BLOCK: u8 = 0x0E;
-    // Reserve 0x0F-0xFF for future entity types
+    /// The chain's slim copy of a block (`Block::slim`), keyed by big-endian
+    /// block number then hash, so startup reads every block in number order
+    /// without reading the full ones (`BlockStore::get_all_slim_blocks`).
+    pub const SLIM_BLOCK: u8 = 0x0F;
+    // Reserve 0x10-0xFF for future entity types
+}
+
+/// Set once every stored block has a slim record (`key_prefix::SLIM_BLOCK`).
+/// Every block write after that adds the record in the same transaction.
+pub(crate) const SLIM_INDEX_KEY: &[u8] = b"__slim_index__";
+
+/// Slim records written per transaction while the index is built.
+const SLIM_INDEX_BUILD_BATCH: usize = 1_000;
+
+/// Key and value of a block's slim record. `block` may be full or slim.
+fn slim_record(block: &Block) -> Result<(Vec<u8>, Vec<u8>), bincode::Error> {
+    let mut slim = block.clone();
+    slim.slim();
+    Ok((
+        slim_block_key(block.header.block_number, &block.hash),
+        bincode::serialize(&slim)?,
+    ))
+}
+
+/// `[VERSION][SLIM_BLOCK][8-byte number BE][32-byte hash]`
+pub(crate) fn slim_block_key(number: u64, hash: &Hash) -> Vec<u8> {
+    let mut entity = Vec::with_capacity(40);
+    entity.extend_from_slice(&number.to_be_bytes());
+    entity.extend_from_slice(hash.as_ref());
+    make_key(key_prefix::SLIM_BLOCK, &entity)
 }
 
 /// Build a storage key with version and type prefix
@@ -406,14 +435,18 @@ impl Batch {
         self.insert(key, value);
     }
 
-    /// Add block to batch. A slim block (`Block::is_slim`) is refused.
+    /// Add block to batch, with its slim record. A slim block (`Block::is_slim`)
+    /// is refused.
     pub fn put_block(&mut self, block: &Block) -> Result<(), String> {
         if block.is_slim() {
             return Err(format!("Refusing to store slim block {}", block.hash));
         }
         let key = self.key_builder.block_key(&block.hash).to_vec();
         let value = bincode::serialize(block).map_err(|e| format!("Serialization error: {}", e))?;
+        let (slim_key, slim_value) =
+            slim_record(block).map_err(|e| format!("Serialization error: {}", e))?;
         self.insert(key, value);
+        self.insert(slim_key, slim_value);
         Ok(())
     }
 
@@ -1273,25 +1306,84 @@ impl<'a> BlockStore<'a> {
         }
     }
 
-    /// Store a block with binary key encoding.
+    /// Store a block with binary key encoding, and its slim record in the same
+    /// transaction.
     ///
     /// A slim block (`Block::is_slim`, the chain's in-memory copy of an old block
     /// without its signature bytes) is refused, so it can never replace the full
     /// block stored under the same hash.
     pub fn put(&self, block: &Block) -> crate::error::BlockchainResult<()> {
-        if block.is_slim() {
-            return Err(crate::error::BlockchainError::Storage(format!(
-                "Refusing to store slim block {}",
-                block.hash
-            )));
+        let mut batch = self.db.begin_batch();
+        batch
+            .put_block(block)
+            .map_err(crate::error::BlockchainError::Storage)?;
+        self.db.commit_batch(batch)
+    }
+
+    /// Whether the full block is stored, without decoding it.
+    pub fn contains(&self, hash: &Hash) -> crate::error::BlockchainResult<bool> {
+        let key = self.key_builder.borrow_mut().block_key(hash).to_vec();
+        Ok(self.db.get_raw(&key)?.is_some())
+    }
+
+    /// Every block's slim record, by number then hash, if the index is marked
+    /// built (`SLIM_INDEX_KEY`). `None` if it is not: read the full blocks with
+    /// `get_all_blocks_slim_indexing`. The caller checks the records against the
+    /// rest of the store, since a binary older than the index writes blocks
+    /// without them.
+    pub fn get_all_slim_blocks(&self) -> crate::error::BlockchainResult<Option<Vec<Block>>> {
+        if self.db.get_raw(SLIM_INDEX_KEY)?.is_none() {
+            return Ok(None);
         }
-        let key = self
-            .key_builder
-            .borrow_mut()
-            .block_key(&block.hash)
-            .to_vec();
-        let value = bincode::serialize(block)?;
-        self.db.insert_raw(key, value)
+        let mut blocks = Vec::new();
+        let mut seen_hashes: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+        let prefix = make_prefix(key_prefix::SLIM_BLOCK);
+        for (_, value) in self.db.scan_prefix_bytes(&prefix) {
+            if let Ok(block) = bincode::deserialize::<Block>(&value) {
+                if seen_hashes.insert(block.hash.0) {
+                    blocks.push(block);
+                }
+            }
+        }
+        Ok(Some(blocks))
+    }
+
+    /// Every stored block as a slim copy (`Block::slim`), sorted by number then
+    /// hash, read from the full blocks. Writes each one's slim record as it goes,
+    /// `SLIM_INDEX_BUILD_BATCH` to a transaction, and marks the index built in
+    /// the last one. A crash part way leaves no mark, and the next call writes
+    /// the same records again.
+    pub fn get_all_blocks_slim_indexing(&self) -> crate::error::BlockchainResult<Vec<Block>> {
+        let mut batch = self.db.begin_batch();
+        let mut pending = 0;
+        let mut write_error = None;
+        let mut blocks = self.get_all_blocks_mapped(|mut block| {
+            block.slim();
+            if write_error.is_none() {
+                match slim_record(&block) {
+                    Ok((key, value)) => {
+                        batch.put_raw(key, value);
+                        pending += 1;
+                    }
+                    Err(e) => write_error = Some(e.into()),
+                }
+                if pending == SLIM_INDEX_BUILD_BATCH {
+                    let full = std::mem::replace(&mut batch, self.db.begin_batch());
+                    pending = 0;
+                    if let Err(e) = self.db.commit_batch(full) {
+                        write_error = Some(e);
+                    }
+                }
+            }
+            block
+        })?;
+        if let Some(e) = write_error {
+            return Err(e);
+        }
+        batch.put_raw(SLIM_INDEX_KEY.to_vec(), Vec::new());
+        self.db.commit_batch(batch)?;
+        blocks.sort_by_key(|b| b.header.block_number);
+        Ok(blocks)
     }
 
     /// Get a block by hash
@@ -1366,11 +1458,22 @@ impl<'a> BlockStore<'a> {
         Ok(mapped)
     }
 
-    /// Delete a single block by hash.
-    /// Returns true if a block was deleted, false if not found
+    /// Delete a single block by hash, and its slim record in the same
+    /// transaction. Returns true if a block was deleted, false if not found
     pub fn delete_block(&self, hash: &Hash) -> crate::error::BlockchainResult<bool> {
         let key = self.key_builder.borrow_mut().block_key(hash).to_vec();
-        self.db.remove_raw(&key)
+        let Some(value) = self.db.get_raw(&key)? else {
+            return Ok(false);
+        };
+        let mut batch = self.db.begin_batch();
+        batch.remove_raw(key);
+        // The slim record's key needs the number. A block that does not decode
+        // has none: the index is written from decoded blocks.
+        if let Ok(block) = bincode::deserialize::<Block>(&value) {
+            batch.remove_raw(slim_block_key(block.header.block_number, hash));
+        }
+        self.db.commit_batch(batch)?;
+        Ok(true)
     }
 }
 
@@ -2857,5 +2960,93 @@ mod tests {
         // The mapped scan hands each block to the closure once.
         let hashes = store.get_all_blocks_mapped(|b| b.hash).unwrap();
         assert_eq!(hashes, vec![block.hash]);
+    }
+
+    /// Each block write and delete keeps the block's slim record in step. Once the
+    /// index is marked built, reading it gives what a slimming read of the full
+    /// blocks gives, in number order, and `get` still returns the full block.
+    #[test]
+    fn test_slim_index_follows_block_writes_and_deletes() {
+        use crate::blockchain::BlockHeader;
+        use crate::types::StreamType;
+
+        let temp_dir = TempDir::new().unwrap();
+        let db = Database::open(temp_dir.path().join("db")).unwrap();
+        let store = BlockStore::new(&db);
+        let bytes = |blocks: &[Block]| -> Vec<Vec<u8>> {
+            blocks
+                .iter()
+                .map(|b| bincode::serialize(b).unwrap())
+                .collect()
+        };
+
+        // More blocks than one build transaction holds, two at each number, the
+        // first written alone and the second in a batch (snapshot restore).
+        let mut blocks = Vec::new();
+        let mut parents = vec![];
+        for number in 0..SLIM_INDEX_BUILD_BATCH as u64 + 200 {
+            let mut pair = Vec::new();
+            for side in 0..2u64 {
+                let mut header =
+                    BlockHeader::new(parents.clone(), number, StreamType::StreamA, 4, 1);
+                header.nonce = side;
+                header.pq_signature = Some(crate::pqc::PqSignature::new(
+                    crate::pqc::PqAccountType::MlDsa87,
+                    vec![7u8; 64],
+                    vec![9u8; 32],
+                ));
+                pair.push(Block::new(header, vec![]));
+            }
+            store.put(&pair[0]).unwrap();
+            let mut batch = db.begin_batch();
+            batch.put_block(&pair[1]).unwrap();
+            db.commit_batch(batch).unwrap();
+            parents = vec![pair[0].hash, pair[1].hash];
+            blocks.extend(pair);
+        }
+        let mut want = blocks.clone();
+        want.iter_mut().for_each(Block::slim);
+        want.sort_by_key(|b| (b.header.block_number, b.hash));
+
+        // Not marked built yet: the records are there but not trusted.
+        assert!(store.get_all_slim_blocks().unwrap().is_none());
+        let slim_keys = |db: &Database| {
+            db.scan_prefix_collect(&make_prefix(key_prefix::SLIM_BLOCK))
+                .len()
+        };
+        assert_eq!(slim_keys(&db), blocks.len());
+
+        // Building reads the full blocks and marks the index.
+        let built = store.get_all_blocks_slim_indexing().unwrap();
+        assert_eq!(bytes(&built), bytes(&want));
+        let indexed = store.get_all_slim_blocks().unwrap().unwrap();
+        assert_eq!(bytes(&indexed), bytes(&want));
+
+        // Building again with records missing (a crash part way, or blocks an
+        // older binary wrote) puts them back.
+        for block in &blocks[..10] {
+            db.remove_raw(&slim_block_key(block.header.block_number, &block.hash))
+                .unwrap();
+        }
+        assert_eq!(slim_keys(&db), blocks.len() - 10);
+        store.get_all_blocks_slim_indexing().unwrap();
+        assert_eq!(slim_keys(&db), blocks.len());
+
+        // Deleting a block removes its slim record with it.
+        let gone = &blocks[7];
+        assert!(store.delete_block(&gone.hash).unwrap());
+        assert!(!store.delete_block(&gone.hash).unwrap());
+        assert!(!store.contains(&gone.hash).unwrap());
+        want.retain(|b| b.hash != gone.hash);
+        let indexed = store.get_all_slim_blocks().unwrap().unwrap();
+        assert_eq!(bytes(&indexed), bytes(&want));
+
+        // The block store still hands out full blocks.
+        let kept = &blocks[8];
+        assert!(store.contains(&kept.hash).unwrap());
+        assert_eq!(
+            bincode::serialize(&store.get(&kept.hash).unwrap().unwrap()).unwrap(),
+            bincode::serialize(kept).unwrap()
+        );
     }
 }
