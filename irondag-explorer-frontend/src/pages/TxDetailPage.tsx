@@ -37,6 +37,10 @@ export function TxDetailPage() {
   const gas = hexToDecimal(tx.gas)
   const nonce = hexToDecimal(tx.nonce)
   const blockNum = tx.blockNumber ? hexToDecimal(tx.blockNumber) : null
+  // The transaction itself carries no block hash; its receipt does. Until the receipt
+  // loads, the link goes by number, which opens the first block at that height.
+  const blockHash = typeof receipt?.blockHash === 'string' ? receipt.blockHash : tx.blockHash
+  const blockLink = blockHash ? `/block/${blockHash}` : `/block/${blockNum}`
   const status = receipt
     ? (receipt.status === '0x1' ? 'Success' : 'Failed')
     : receiptQ.isSuccess ? 'Pending' : receiptQ.isError ? 'Could not load' : 'Loading…'
@@ -44,7 +48,7 @@ export function TxDetailPage() {
   const rows: [string, React.ReactNode][] = [
     ['Status', <StatusBadge status={status} />],
     ['Hash', <HashBadge hash={tx.hash} copyable />],
-    ...(blockNum !== null ? [['Block', <Link to={`/block/${tx.blockHash!}`} className="text-brand-orange hover:text-orange-400 font-semibold">#{blockNum}</Link>] as [string, React.ReactNode]] : []),
+    ...(blockNum !== null ? [['Block', <Link to={blockLink} className="text-brand-orange hover:text-orange-400 font-semibold">#{blockNum}</Link>] as [string, React.ReactNode]] : []),
     ['From', <HashBadge hash={tx.from} type="address" chars={20} />],
     ['To', tx.to
       ? <HashBadge hash={tx.to} type="address" chars={20} />

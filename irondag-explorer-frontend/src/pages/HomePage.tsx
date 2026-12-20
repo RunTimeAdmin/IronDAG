@@ -1,13 +1,13 @@
 import { lazy, Suspense } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { getLiveSnapshot } from '@/lib/rpc'
+import { getLiveSnapshot, getTransactionsByHashes } from '@/lib/rpc'
 import { useNetworkStats, useShareHead, linkState } from '@/lib/queries'
 import { useCountUp } from '@/lib/useCountUp'
 import { useSeries } from '@/lib/useSeries'
 import { useNow } from '@/lib/useNow'
 import { blockIntervals } from '@/lib/health'
-import { hexToDecimal } from '@/lib/utils'
+import { hexToDecimal, recentTxHashes } from '@/lib/utils'
 import { Panel } from '@/components/ui/Panel'
 import { Stat } from '@/components/ui/Stat'
 import { Button } from '@/components/ui/Button'
@@ -16,7 +16,6 @@ import { StatusDot } from '@/components/StatusDot'
 import { StreamHealthCard } from '@/components/StreamHealthCard'
 import { BlockRow } from '@/components/BlockRow'
 import { TxRow } from '@/components/TxRow'
-import type { RpcTransaction } from '@/lib/types'
 
 // The DAG renderer stays out of the first download; the hero strip loads it after.
 const DagRibbon = lazy(() => import('@/components/dag/DagRibbon').then(m => ({ default: m.DagRibbon })))
@@ -46,15 +45,17 @@ export function HomePage() {
   const peerSeries = useSeries(stats.data?.peers, stats.dataUpdatedAt)
   const healthSeries = useSeries(dagHealth(stats.data?.dag), stats.dataUpdatedAt)
 
-  const recentTxs: RpcTransaction[] = []
-  for (const b of latest ?? []) {
-    if (!Array.isArray(b.transactions)) continue
-    for (const tx of b.transactions) {
-      if (typeof tx === 'object' && 'hash' in tx) recentTxs.push(tx)
-      if (recentTxs.length >= LIST_ROWS) break
-    }
-    if (recentTxs.length >= LIST_ROWS) break
-  }
+  // Blocks list their transactions as hashes, so the rows come from a second request,
+  // made only when the hashes change (a transaction never changes once it is in a block).
+  const txHashes = recentTxHashes(latest ?? [], LIST_ROWS)
+  const txsQ = useQuery({
+    queryKey: ['recentTxs', txHashes],
+    queryFn: ({ signal }) => getTransactionsByHashes(txHashes, signal),
+    enabled: txHashes.length > 0,
+    staleTime: Infinity,
+    placeholderData: keepPreviousData,
+  })
+  const recentTxs = txHashes.length > 0 ? txsQ.data ?? [] : []
 
   const samples = (latest ?? []).map(b => ({ ts: hexToDecimal(b.timestamp), txs: 0 }))
   const intervals = blockIntervals(samples)
@@ -173,7 +174,9 @@ export function HomePage() {
         <Panel title="Latest transactions" meta={recentTxs.length ? `from the last ${latest?.length ?? 0} blocks` : undefined} padded={false}>
           {live.isPending && <SkeletonRows rows={LIST_ROWS} height="h-8" />}
           {listError && <ListError onRetry={() => void live.refetch()} />}
-          {latest && recentTxs.length === 0 && (
+          {latest && txHashes.length > 0 && !txsQ.data && !txsQ.isError && <SkeletonRows rows={Math.min(txHashes.length, LIST_ROWS)} height="h-8" />}
+          {txHashes.length > 0 && txsQ.isError && !txsQ.data && <ListError onRetry={() => void txsQ.refetch()} />}
+          {latest && txHashes.length === 0 && (
             <EmptyState
               title="No recent transactions"
               body={`None in the last ${latest.length} blocks. There is no public faucet yet, so blocks carry only their mining rewards.`}

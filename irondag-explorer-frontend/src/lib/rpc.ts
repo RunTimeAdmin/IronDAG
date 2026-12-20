@@ -166,6 +166,16 @@ export async function getTransactionByHash(hash: string): Promise<RpcTransaction
   return call<RpcTransaction | null>('eth_getTransactionByHash', [hash])
 }
 
+/** Transactions by hash in one request, in the order asked (at most 100). Missing ones are skipped. */
+export async function getTransactionsByHashes(hashes: string[], signal?: AbortSignal): Promise<RpcTransaction[]> {
+  if (hashes.length === 0) return []
+  const entries = await batch(
+    hashes.slice(0, 100).map(h => ({ method: 'eth_getTransactionByHash', params: [h] })),
+    signal,
+  )
+  return entries.map(e => value<RpcTransaction | null>(e, null)).filter((t): t is RpcTransaction => t !== null)
+}
+
 export async function getTransactionReceipt(hash: string): Promise<Record<string, unknown> | null> {
   return call<Record<string, unknown> | null>('eth_getTransactionReceipt', [hash])
 }
