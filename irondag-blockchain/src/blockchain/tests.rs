@@ -4542,7 +4542,7 @@ mod tests {
             assert_eq!(chain.get_balance(WRONG_MINER), 0);
             assert_eq!(chain.get_balance(RIGHT_MINER), reward(2));
             assert_eq!(chain.get_balance(RECEIVER), 100);
-            assert!(chain.merged_root_verdicts.is_empty());
+            assert!(chain.merged_parent_digests.is_empty());
         }
 
         /// Fork 5: the blocks of `off_chain_merge` given in two orders end in the
@@ -4600,7 +4600,8 @@ mod tests {
                 for block in &blocks {
                     add_checked(&mut chain, block.clone()).unwrap();
                 }
-                assert_eq!(chain.merged_root_verdicts.len(), 2);
+                // Both blocks off c's chain have s1 as their parent: one move.
+                assert_eq!(chain.merged_parent_digests.len(), 1);
             }
             let db = reopen(dir.path());
             let mut chain = Blockchain::with_storage(db.clone()).unwrap();
@@ -4610,7 +4611,7 @@ mod tests {
             chain.set_forks(forks);
             block_on(chain.resume()).unwrap();
             assert_eq!(chain.applied.last(), Some(c.hash));
-            assert!(chain.merged_root_verdicts.is_empty());
+            assert!(chain.merged_parent_digests.is_empty());
 
             add_checked(&mut chain, c2.clone()).unwrap();
             add_checked(&mut chain, d2.clone()).unwrap();
@@ -4625,6 +4626,123 @@ mod tests {
             assert_eq!(chain.get_balance(RECEIVER), 100);
             assert_eq!(chain.get_balance(COINBASE), 3 * reward(1));
             assert_eq!(chain.get_balance(other), reward(4) + reward(5));
+        }
+
+        /// Fork 5: one chain block merges blocks on two different parents off its
+        /// chain. State moves to one parent's order, straight on to the other's and
+        /// back, and each block is judged against its own parent.
+        #[test]
+        fn test_merged_blocks_on_two_off_chain_parents() {
+            use crate::consensus::forks::ForkSchedule;
+            let genesis = genesis_block();
+            let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
+            let mut chain = forked_chain(None, &genesis, forks);
+            let root = digest_after(&chain, &genesis);
+            let mut parent = genesis.clone();
+            let mut a = Vec::new();
+            for number in 1..=3 {
+                let root = digest_after(&chain, &parent);
+                let block = ruled_block(forks, vec![parent.hash], number, root, COINBASE, vec![]);
+                add_checked(&mut chain, block.clone()).unwrap();
+                a.push(block.clone());
+                parent = block;
+            }
+            let s1 = ruled_block(forks, vec![genesis.hash], 1, root, SIDE_MINER, vec![]);
+            let t1 = ruled_block(
+                forks,
+                vec![genesis.hash],
+                1,
+                root,
+                Address([0x55; 20]),
+                vec![],
+            );
+            let pay = transfer(&ALICE, RECEIVER, 100, 0);
+            let wrong = ruled_block(
+                forks,
+                vec![s1.hash],
+                2,
+                Hash([9u8; 32]),
+                WRONG_MINER,
+                vec![pay],
+            );
+            let right_root = {
+                let mut side = forked_chain(None, &genesis, forks);
+                add_checked(&mut side, t1.clone()).unwrap();
+                digest_after(&side, &t1)
+            };
+            let right = ruled_block(forks, vec![t1.hash], 2, right_root, RIGHT_MINER, vec![]);
+            for block in [&s1, &t1, &wrong, &right] {
+                add_checked(&mut chain, block.clone()).unwrap();
+            }
+            assert_eq!(chain.applied.last(), Some(a[2].hash));
+            let parents = vec![a[2].hash, wrong.hash, right.hash];
+            let c = ruled_block(
+                forks,
+                parents,
+                4,
+                digest_after(&chain, &a[2]),
+                COINBASE,
+                vec![],
+            );
+            add_checked(&mut chain, c.clone()).unwrap();
+
+            assert_eq!(chain.applied.last(), Some(c.hash));
+            assert_eq!(
+                chain.applied_blocks(),
+                chain.with_dag(|dag| dag.order(&c.hash))
+            );
+            assert_eq!(chain.merged_parent_digests.len(), 2);
+            assert_eq!(chain.get_balance(WRONG_MINER), 0);
+            assert_eq!(chain.get_balance(RIGHT_MINER), reward(2));
+            assert_eq!(chain.get_balance(RECEIVER), 100);
+        }
+
+        /// Fork 5: whether a merged block's parent is too far from the chain is
+        /// found against the applied order each time, even when that parent's
+        /// digest is already known. A block judged right under a short chain is
+        /// wrong once the chain has grown past `MAX_REORG_UNDO` above the parent's
+        /// branch, and the check leaves the applied order as it found it.
+        #[test]
+        fn test_too_deep_is_found_against_the_applied_order() {
+            use crate::blockchain::MAX_REORG_UNDO;
+            use crate::consensus::forks::ForkSchedule;
+            let genesis = genesis_block();
+            let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
+            let mut chain = forked_chain(None, &genesis, forks);
+            let root = digest_after(&chain, &genesis);
+            let s1 = ruled_block(forks, vec![genesis.hash], 1, root, SIDE_MINER, vec![]);
+            let b_root = {
+                let mut side = forked_chain(None, &genesis, forks);
+                add_checked(&mut side, s1.clone()).unwrap();
+                digest_after(&side, &s1)
+            };
+            let b = ruled_block(forks, vec![s1.hash], 2, b_root, RIGHT_MINER, vec![]);
+
+            let mut parent = genesis.clone();
+            let mut grow = |chain: &mut Blockchain, numbers: std::ops::RangeInclusive<u64>| {
+                for number in numbers {
+                    let root = digest_after(chain, &parent);
+                    let block =
+                        ruled_block(forks, vec![parent.hash], number, root, COINBASE, vec![]);
+                    add_checked(chain, block.clone()).unwrap();
+                    parent = block;
+                }
+            };
+            grow(&mut chain, 1..=3);
+            add_checked(&mut chain, s1.clone()).unwrap();
+            add_checked(&mut chain, b.clone()).unwrap();
+            let before = chain.applied_blocks().to_vec();
+            assert!(block_on(chain.wrong_merged_roots(&[&b]))
+                .unwrap()
+                .is_empty());
+            assert_eq!(chain.merged_parent_digests.len(), 1);
+            assert_eq!(chain.applied_blocks(), before);
+
+            grow(&mut chain, 4..=MAX_REORG_UNDO as u64 + 1);
+            let before = chain.applied_blocks().to_vec();
+            let wrong = block_on(chain.wrong_merged_roots(&[&b])).unwrap();
+            assert_eq!(wrong, std::collections::HashSet::from([b.hash]));
+            assert_eq!(chain.applied_blocks(), before);
         }
 
         /// A call that runs out of gas is the sender's own fault: failed receipt, fee
