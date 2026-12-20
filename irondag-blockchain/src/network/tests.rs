@@ -291,6 +291,28 @@ async fn test_an_oversized_message_drops_the_peer() {
     .expect("the peer is dropped");
 }
 
+/// An empty frame and a frame of an unknown kind each count as a malformed message,
+/// so a peer that keeps sending them is dropped, as one whose bytes do not decode is.
+#[tokio::test]
+async fn test_empty_and_unknown_frames_drop_the_peer() {
+    for frame in [vec![], vec![0x7f, 0]] {
+        let peer: SocketAddr = "10.0.0.7:30481".parse().unwrap();
+        let (ctx, mut send, _recv, _endpoints) = node_reading_a_peer(peer).await;
+        for _ in 0..MAX_INVALID_MESSAGES {
+            let mut bytes = (frame.len() as u32).to_be_bytes().to_vec();
+            bytes.extend_from_slice(&frame);
+            let _ = send.write_all(&bytes).await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while ctx.peers.read().await.contains(&peer) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the peer is dropped");
+    }
+}
+
 /// No more addresses are read from a peer list than a node sends in one. Two peers
 /// with the same list keep their scores: either may have copied the other's.
 #[tokio::test]
