@@ -250,6 +250,10 @@ impl Inside {
         self.node.blockchain().read().await.latest_block_number()
     }
 
+    async fn balance(&self, address: Address) -> u128 {
+        self.node.blockchain().read().await.get_balance(address)
+    }
+
     /// Mine a Stream A block with these transactions on the current tips. Every
     /// header field follows the rules, so only the transactions can make it invalid.
     async fn mine(&self, txs: &[Transaction]) -> Res<Block> {
@@ -558,8 +562,12 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
     );
 
     // --- Below the height ----------------------------------------------------
+    // This program builds the funding block on its own tips, so its own chain must
+    // hold the funds too. Built on a chain that has not caught up, the block would
+    // be valid but its transfers skipped for want of funds.
     wait_until(LONG, "the bank holds 500 IDAG", || async {
-        Ok(new_1.balance(bank.address()).await? >= 500 * IDAG)
+        Ok(new_1.balance(bank.address()).await? >= 500 * IDAG
+            && inside.balance(bank.address()).await >= 500 * IDAG)
     })
     .await?;
     let price = 4 * quantity(&new_1.call("eth_gasPrice", json!([])).await?)?;
@@ -587,7 +595,9 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
         .ok_or("the deployment made no contract")?;
     let contract = address(&contract)?;
 
-    // TX-14. The updated mempool refuses it; the old one takes it and mines it.
+    // TX-14. The updated mempool refuses it. A release from before the mempool rule
+    // takes it and mines it; one that has the rule refuses it at any height, so it
+    // goes in a block built by hand.
     let low_gas = pay(&alice, Address([0xa1; 20]), IDAG, 0, vec![], 20_000)?;
     let answer = new_1.send(&low_gas).await;
     report.check(
@@ -600,7 +610,14 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
     })
     .await?;
     let before = new_1.balance(alice.address()).await?;
-    old_mining.send(&low_gas).await?;
+    match old_mining.send(&low_gas).await {
+        Ok(()) => {}
+        Err(e) if e.contains("21000") => {
+            report.note("old-mining's mempool refuses it too; it goes in a block built by hand");
+            inside.publish(std::slice::from_ref(&low_gas)).await?;
+        }
+        Err(e) => return Err(e),
+    }
     let receipt = new_1.receipt(&low_gas).await?;
     let paid = before
         .saturating_sub(new_1.balance(alice.address()).await?)
