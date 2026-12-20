@@ -81,9 +81,8 @@ pub struct NodeConfig {
     pub stream_b_workers: Option<usize>,
     /// How often database writes are made durable, in milliseconds (default: 200)
     pub db_flush_ms: u64,
-    /// GhostDAG K parameter - maximum number of parents per block and tips selection
-    /// Controls DAG security and throughput. Default: 4 (as per Kaspa/BlockDAG spec)
-    /// Higher values = more parallelism but slower convergence
+    /// Most parents a block this node mines names (`--ghostdag-k`, default 4). Not
+    /// the k-cluster parameter of consensus, which is the constant `KCLUSTER_K`.
     pub ghostdag_k: usize,
     /// RPC rate limit: maximum requests per minute per IP (default: 1000)
     pub rpc_rate_limit: u32,
@@ -142,7 +141,7 @@ impl Default for NodeConfig {
             db_cache_mb: 256,           // Default: 256MB cache
             stream_b_workers: None,     // Default: one per CPU, within the budget
             db_flush_ms: 200,           // 200ms for faster durability on crash
-            ghostdag_k: 4,              // Default: K=4 (Kaspa standard)
+            ghostdag_k: 4,              // Default: up to 4 parents per mined block
             rpc_rate_limit: 1000,       // Default: 1000 requests/minute per IP
             rpc_burst_size: 50,         // Default: 50 burst allowance
             rpc_tx_submit_limit: TX_SUBMIT_PER_MINUTE,
@@ -225,7 +224,11 @@ impl Node {
                     ));
                     info!("Loaded blockchain state from storage");
                     info!("EVM enabled for smart contract support with persistent storage");
-                    info!("GhostDAG K={} for block selection", ghostdag_k);
+                    info!(
+                        "Mined blocks name up to {} parents (--ghostdag-k); consensus k = {}",
+                        ghostdag_k,
+                        crate::consensus::kcluster::KCLUSTER_K
+                    );
                     bc
                 }
                 Err(e) => {

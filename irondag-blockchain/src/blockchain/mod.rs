@@ -698,11 +698,11 @@ impl Blockchain {
         Self::with_storage_and_k(database, 4) // Default K=4
     }
 
-    /// Create new blockchain with storage and specific GhostDAG K parameter
+    /// Create new blockchain with storage and a cap on the parents it mines
     ///
     /// # Arguments
     /// * `database` - Database for persistent storage
-    /// * `ghostdag_k` - GhostDAG security parameter (1-64)
+    /// * `ghostdag_k` - most parents a mined block names (1-64); not the consensus k
     ///
     /// # Panics
     /// Panics if ghostdag_k is not in range [1, 64]

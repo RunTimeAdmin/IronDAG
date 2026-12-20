@@ -217,7 +217,7 @@ fn print_help() {
     println!("    --rpc-api-key <KEY>              Set a static RPC API key (persists across restarts; also via IRONDAG_API_KEY env var)");
     println!("    --db-cache-mb <MB>               Database page cache in MB (default: 256)");
     println!("    --db-flush-ms <MS>               How often writes are made durable, in ms (default: 200)");
-    println!("    --ghostdag-k <K>                 GhostDAG K parameter: max tips/parents (default: 4, range: 1-64)");
+    println!("    --ghostdag-k <K>                 Most parents a mined block names (default: 4, range: 1-64); not the consensus k");
     println!("    --rpc-rate-limit <N>             RPC rate limit: requests per minute per IP (default: 1000)");
     println!("    --rpc-burst-size <N>             RPC burst size: burst allowance for rate limiting (default: 50)");
     println!("    --rpc-tx-submit-limit <N>        Raw transaction submissions per minute per IP (default: 100)");
@@ -954,7 +954,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
                 config.ghostdag_k = k;
-                info!("GhostDAG K parameter: {}", k);
+                info!("Mined blocks name up to {} parents", k);
             } else {
                 eprintln!("Invalid --ghostdag-k value: {}", args[idx + 1]);
                 std::process::exit(1);
