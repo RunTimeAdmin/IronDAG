@@ -17,7 +17,8 @@ Other limits that were already in place:
 
 - At most 64 inbound connections in the TLS handshake or authentication at once
   (`MAX_PENDING_INBOUND`); more are refused.
-- 10 s to finish authentication (`AUTH_TIMEOUT`), 8 KiB per auth message.
+- 10 s to finish authentication (`AUTH_TIMEOUT`), 12 KiB per auth message
+  (`MAX_AUTH_MESSAGE`; an ML-DSA-87 proof is about 7.3 KB).
 - 10 MiB per gossip or sync message (`network::MAX_MESSAGE_SIZE`).
 - Per-IP bans, offense counts and verification budgets, with IPv6 grouped by /64
   (N-4, D-3), so a fresh node identity does not reset them; peer pinning (D5-4).
