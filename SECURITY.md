@@ -4,8 +4,7 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
-| 0.3.x-testnet | Testnet (Current) |
+| 1.0.x (public testnet, era 4) | :white_check_mark: |
 | < 1.0   | :x:                |
 
 ## Reporting a Vulnerability
@@ -74,7 +73,7 @@ IronDAG uses the three finalized NIST post-quantum standards. Consensus accepts 
 
 The protocol is designed so cryptographic algorithms can be upgraded across the network without a disruptive hard fork:
 
-- **`hash_version: u8` in `BlockHeader`** — The hash algorithm identifier is included as an input to the PoW hash itself. Current value: `0x01` (BLAKE3). Blocks with any other value are refused (`precheck_block`). Changing the algorithm is a hard fork shipped in a new release; there is no on-chain scheduler (the governance scheduler was removed in roadmap item 1.8).
+- **`hash_version: u8` in `BlockHeader`**: the hash algorithm identifier is included as an input to the PoW hash itself. Current value: `0x01` (BLAKE3). Fork 5 reserves `0x02` (`RULES_VERSION_FORK5`): the hash algorithms stay the same, and the byte marks the new rules so that a node without them refuses the block at once. Fork 5 has no height yet, so every block must declare `0x01`; from its height, every block must declare `0x02`. Blocks with any other value are refused (`precheck_block`). Changing the algorithm is a hard fork shipped in a new release; there is no on-chain scheduler (the governance scheduler was removed in roadmap item 1.8).
 
 - **`capabilities: u32` bitmask in P2P handshake**: each node advertises what it supports, and refuses a peer without Blake3 proof of work, Argon2d proof of work and the current era (`REQUIRED_CAPABILITIES` in `network.rs`). Retired bits are never reused.
 
