@@ -172,6 +172,39 @@ fn parse_rpc_bind(value: &str) -> std::net::IpAddr {
     }
 }
 
+/// A port given on the command line. A value that isn't a port stops the node
+/// instead of leaving the default in place.
+fn parse_port(flag: &str, value: &str) -> Result<u16, String> {
+    value
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid {} value: {}", flag, value))
+}
+
+/// A miner address: 40 hex characters with an optional 0x prefix. The command
+/// line and the config file both use this check, so neither can fall back to
+/// the placeholder address without saying so.
+fn parse_miner_address(value: &str) -> Result<Address, String> {
+    let addr_hex = value.strip_prefix("0x").unwrap_or(value);
+    if addr_hex.len() != 40 || !addr_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "miner address must be 40 hex characters (with optional 0x prefix), got '{}'",
+            value
+        ));
+    }
+    let bytes = hex::decode(addr_hex).map_err(|e| format!("Invalid miner address hex: {}", e))?;
+    let mut addr = [0u8; 20];
+    addr.copy_from_slice(&bytes);
+    Ok(Address(addr))
+}
+
+/// The value, or the error on stderr and exit code 1.
+fn or_exit<T>(result: Result<T, String>) -> T {
+    result.unwrap_or_else(|e| {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    })
+}
+
 fn print_help() {
     println!("IronDAG Blockchain Node v0.1.0");
     println!();
@@ -385,16 +418,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("[config] mining_backend = {}", mining_backend);
         }
         if let Some(ref miner_addr) = cfg.miner_address {
-            let addr_hex = miner_addr.strip_prefix("0x").unwrap_or(miner_addr);
-            if addr_hex.len() == 40 && addr_hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                if let Ok(bytes) = hex::decode(addr_hex) {
-                    let mut addr = [0u8; 20];
-                    addr.copy_from_slice(&bytes);
-                    config.miner_address = Address(addr);
-                    config_sets_placeholder_miner = config.miner_address == PLACEHOLDER_MINER;
-                    info!("[config] miner_address = 0x{}", hex::encode(addr));
-                }
-            }
+            let addr =
+                or_exit(parse_miner_address(miner_addr).map_err(|e| format!("[config] {}", e)));
+            config.miner_address = addr;
+            config_sets_placeholder_miner = config.miner_address == PLACEHOLDER_MINER;
+            info!("[config] miner_address = 0x{}", hex::encode(addr.0));
         }
         if let Some(ref genesis_file) = cfg.genesis_file {
             // Will be processed later if not overridden by CLI
@@ -579,22 +607,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if (arg == "--port" || arg == "--p2p-port") && idx + 1 < args.len() {
-            if let Ok(port) = args[idx + 1].parse::<u16>() {
-                config.port = port;
-                info!("Using P2P port: {}", port);
-                if port < 1024 {
-                    warn!("port {} is in the privileged range (< 1024), may require elevated permissions", port);
-                }
+            let port = or_exit(parse_port(arg, &args[idx + 1]));
+            config.port = port;
+            info!("Using P2P port: {}", port);
+            if port < 1024 {
+                warn!(
+                    "port {} is in the privileged range (< 1024), may require elevated permissions",
+                    port
+                );
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--rpc-port" && idx + 1 < args.len() {
-            if let Ok(rpc_port) = args[idx + 1].parse::<u16>() {
-                config.rpc_port = rpc_port;
-                info!("Using RPC port: {}", rpc_port);
-                if rpc_port < 1024 {
-                    warn!("port {} is in the privileged range (< 1024), may require elevated permissions", rpc_port);
-                }
+            let rpc_port = or_exit(parse_port(arg, &args[idx + 1]));
+            config.rpc_port = rpc_port;
+            info!("Using RPC port: {}", rpc_port);
+            if rpc_port < 1024 {
+                warn!(
+                    "port {} is in the privileged range (< 1024), may require elevated permissions",
+                    rpc_port
+                );
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
@@ -604,13 +636,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--http-api-port" && idx + 1 < args.len() {
-            if let Ok(http_port) = args[idx + 1].parse::<u16>() {
-                config.http_api_port = http_port;
-                http_api_port_set = true;
-                info!("Using HTTP API port: {}", http_port);
-                if http_port < 1024 {
-                    warn!("port {} is in the privileged range (< 1024), may require elevated permissions", http_port);
-                }
+            let http_port = or_exit(parse_port(arg, &args[idx + 1]));
+            config.http_api_port = http_port;
+            http_api_port_set = true;
+            info!("Using HTTP API port: {}", http_port);
+            if http_port < 1024 {
+                warn!(
+                    "port {} is in the privileged range (< 1024), may require elevated permissions",
+                    http_port
+                );
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
@@ -927,24 +961,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--miner-address" && idx + 1 < args.len() {
-            let addr_hex = args[idx + 1].clone();
-            let addr_hex = addr_hex.strip_prefix("0x").unwrap_or(&addr_hex);
-            if addr_hex.len() != 40 || !addr_hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                eprintln!("--miner-address must be 40 hex characters (with optional 0x prefix)");
-                std::process::exit(1);
-            }
-            match hex::decode(addr_hex) {
-                Ok(bytes) => {
-                    let mut addr = [0u8; 20];
-                    addr.copy_from_slice(&bytes);
-                    config.miner_address = Address(addr);
-                    info!("Miner address: 0x{}", hex::encode(addr));
-                }
-                Err(e) => {
-                    eprintln!("Invalid miner address hex: {}", e);
-                    std::process::exit(1);
-                }
-            }
+            let addr = or_exit(
+                parse_miner_address(&args[idx + 1]).map_err(|e| format!("--miner-address: {}", e)),
+            );
+            config.miner_address = addr;
+            info!("Miner address: 0x{}", hex::encode(addr.0));
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--ghostdag-k" && idx + 1 < args.len() {
@@ -1051,6 +1072,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
+        } else if arg == "--config" && idx + 1 < args.len() {
+            // Read by the pre-pass above; only its value is skipped here.
+            skip_indices.insert(idx + 1);
+            skip_next = true;
+        } else if arg.starts_with("--") {
+            // A misspelled flag used to be dropped without a word, so a node could
+            // start mining with settings its operator never asked for.
+            eprintln!("Unknown flag or missing value: {} (see --help)", arg);
+            std::process::exit(1);
         }
     }
 
@@ -1416,6 +1446,36 @@ mod tests {
         config.miner_address = PLACEHOLDER_MINER;
         config.enable_mining = false;
         assert!(!mines_to_config_placeholder(true, &config));
+    }
+
+    /// A port that doesn't parse is an error, not a silent fall back to the default.
+    #[test]
+    fn a_bad_port_value_is_an_error() {
+        assert_eq!(parse_port("--port", "30480"), Ok(30480));
+        for bad in ["", "abc", "65536", "-1", "30480x"] {
+            let err = parse_port("--rpc-port", bad).unwrap_err();
+            assert!(err.contains("--rpc-port"), "{}", err);
+        }
+    }
+
+    /// The config file's miner address gets the same check as --miner-address, so
+    /// a typo there stops the node instead of mining to the placeholder.
+    #[test]
+    fn a_malformed_miner_address_is_an_error() {
+        let hex40 = "ab".repeat(20);
+        assert_eq!(parse_miner_address(&hex40), Ok(Address([0xab; 20])));
+        assert_eq!(
+            parse_miner_address(&format!("0x{}", hex40)),
+            Ok(Address([0xab; 20]))
+        );
+        for bad in [
+            &hex40[1..],
+            &format!("{}0", hex40),
+            &format!("0x{}g", &hex40[1..]),
+            "",
+        ] {
+            assert!(parse_miner_address(bad).is_err(), "{}", bad);
+        }
     }
 
     // =========================================================================
