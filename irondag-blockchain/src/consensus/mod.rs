@@ -78,22 +78,13 @@ impl GhostDAG {
     /// # Panics
     /// Panics if K is not in range [1, 64]
     pub fn with_database_and_k(database: Arc<Database>, k: usize) -> Self {
-        assert!(
-            k >= 1 && k <= 64,
-            "GhostDAG K must be between 1 and 64, got {}",
-            k
-        );
-        let config = storage::DagStorageConfig {
-            hot_cache_size: 1000,
-            finalized_depth: 500,
-        };
+        let mut ghostdag = Self::with_database_unbuilt(database.clone(), k);
         // The DAG holds every stored block, in any order (`CanonicalDag::new`). It
         // needs only header fields, so each block is dropped as soon as it is read.
         let nodes = crate::storage::BlockStore::new(&database)
             .get_all_blocks_mapped(|block| DagNode::of(&block));
-        let storage = storage::HybridDagStorage::with_database(database, config);
 
-        let dag = match nodes {
+        ghostdag.dag = match nodes {
             Ok(nodes) => {
                 let dag = CanonicalDag::new(nodes);
                 if !dag.is_empty() {
@@ -109,11 +100,29 @@ impl GhostDAG {
                 CanonicalDag::default()
             }
         };
+        ghostdag
+    }
 
+    /// GhostDAG with database storage and an empty DAG, for a caller that reads
+    /// the stored blocks itself and sets the DAG from them (`set_dag`), so each
+    /// block is read from disk once at startup.
+    ///
+    /// # Panics
+    /// Panics if K is not in range [1, 64]
+    pub(crate) fn with_database_unbuilt(database: Arc<Database>, k: usize) -> Self {
+        assert!(
+            k >= 1 && k <= 64,
+            "GhostDAG K must be between 1 and 64, got {}",
+            k
+        );
+        let config = storage::DagStorageConfig {
+            hot_cache_size: 1000,
+            finalized_depth: 500,
+        };
         Self {
             max_parents: k,
-            storage,
-            dag,
+            storage: storage::HybridDagStorage::with_database(database, config),
+            dag: CanonicalDag::default(),
         }
     }
 
