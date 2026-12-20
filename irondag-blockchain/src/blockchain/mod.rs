@@ -732,8 +732,9 @@ impl Blockchain {
         slim_depth: u64,
         full_slim_limit: usize,
     ) -> crate::error::BlockchainResult<Self> {
-        // Create GhostDAG with database for hybrid storage
-        let ghostdag = Some(Arc::new(RwLock::new(GhostDAG::with_database_and_k(
+        // GhostDAG with database storage. Its DAG is built in `load_from_storage`
+        // from the same read of the stored blocks, so startup reads each block once.
+        let ghostdag = Some(Arc::new(RwLock::new(GhostDAG::with_database_unbuilt(
             database.clone(),
             ghostdag_k,
         ))));
@@ -944,10 +945,9 @@ impl Blockchain {
 
                 // The canonical order's view of the DAG, and the order the stored
                 // state was built in (D3b-3). Only transactions that applied are
-                // indexed, from each applied block's undo record. GhostDAG built
-                // the DAG from the same database; if it holds other blocks (it
-                // could not read them, or uses another database), the DAG is
-                // built here from the chain's blocks.
+                // indexed, from each applied block's undo record. GhostDAG starts
+                // with an empty DAG (`open`), so the DAG is built here from the
+                // blocks just read rather than from a second read of the store.
                 let stored = blocks_data.blocks.len();
                 if self.with_dag(|dag| dag.len()) != stored {
                     let dag = crate::consensus::order::CanonicalDag::new(
@@ -956,6 +956,7 @@ impl Blockchain {
                             .iter()
                             .map(crate::consensus::order::DagNode::of),
                     );
+                    info!("Built the DAG from {} stored blocks", dag.len());
                     self.with_ghostdag_write(|g| g.set_dag(dag))
                         .expect("every chain has a GhostDAG");
                 }

@@ -3444,10 +3444,21 @@ mod tests {
             assert_eq!(applied, vec![genesis.hash, a1.hash]);
 
             let db = reopen(dir.path());
-            let mut chain = Blockchain::with_storage(db).unwrap();
+            let mut chain = Blockchain::with_storage(db.clone()).unwrap();
             chain.set_allow_classical_signatures(true);
             chain.exempt_from_state_root_checks([a1.hash, side.hash]);
             assert_eq!(chain.applied_blocks(), &applied[..]);
+            // The chain builds its DAG from its own read of the blocks; it matches
+            // the DAG GhostDAG builds when it reads the store itself.
+            let read = crate::consensus::GhostDAG::with_database(db);
+            chain.with_dag(|dag| {
+                assert_eq!(dag.len(), 3);
+                assert_eq!(dag.len(), read.dag().len());
+                assert_eq!(dag.ranked_tips(4), read.dag().ranked_tips(4));
+                for hash in [genesis.hash, a1.hash, side.hash] {
+                    assert_eq!(dag.work(&hash), read.dag().work(&hash));
+                }
+            });
             // Nothing is cached yet: the accounts come from the database.
             assert_eq!(chain.get_all_accounts(), accounts);
             assert_eq!(chain.get_total_fees_burned(), burned);
