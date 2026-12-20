@@ -1701,12 +1701,19 @@ async fn start_rpc_server(
             // Extract Content-Length from headers
             // Header names are case-insensitive (RFC 7230 section 3.2). Reject
             // conflicting duplicates and unparsable values instead of guessing:
-            // ambiguous framing is a request-smuggling primitive.
+            // ambiguous framing is a request-smuggling primitive. Bodies are read
+            // by Content-Length only, so a request with Transfer-Encoding (a
+            // chunked body) is refused rather than read as the wrong bytes.
             let mut content_length: Option<usize> = None;
             for line in header_str.lines() {
                 let Some((name, value)) = line.split_once(':') else {
                     continue;
                 };
+                if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+                    warn!("Transfer-Encoding header from {}", peer_addr);
+                    send_reply(&mut stream, b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
                 if !name.eq_ignore_ascii_case("content-length") {
                     continue;
                 }
@@ -2574,6 +2581,16 @@ mod rpc_exposure_tests {
         )
         .await;
         assert!(reply.starts_with("HTTP/1.1 413"), "{}", reply);
+
+        // The server reads a body by Content-Length only. A chunked one is refused,
+        // whatever the header's case or spacing, with or without a Content-Length.
+        for request in [
+            &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"[..],
+            b"POST / HTTP/1.1\r\ntransfer-encoding : chunked\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let reply = exchange(port, request).await;
+            assert!(reply.starts_with("HTTP/1.1 501"), "{}", reply);
+        }
 
         let body = br#"{"jsonrpc":"2.0","method":"eth_chainId","id":7}"#;
         let mut request = format!(
