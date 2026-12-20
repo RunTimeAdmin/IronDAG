@@ -105,8 +105,21 @@ pub(super) async fn handle_peer(
 
         // Protocol v2: Read frame byte + payload
         // total_len includes the frame byte, so payload_len = total_len - 1
+        // An empty frame or an unknown frame byte counts as a malformed message, like
+        // bytes that do not decode: otherwise neither the rate limit nor the
+        // peer's score would ever see it.
         if len < 1 {
             warn!("Message from {} too short for frame byte", addr);
+            if penalize_and_disconnect_if_banned(
+                &ctx,
+                addr,
+                conn_id,
+                PenaltyReason::MalformedMessage,
+            )
+            .await
+            {
+                break;
+            }
             continue;
         }
         let payload_len = len - 1;
@@ -178,8 +191,20 @@ pub(super) async fn handle_peer(
                 let message_bytes = match frame_byte {
                     MSG_FRAME_PLAINTEXT => &buffer[..payload_len],
                     unknown => {
+                        // Nodes send only plaintext frames, so no honest peer sends
+                        // another kind.
                         warn!("Unknown message frame byte 0x{:02x} from {}", unknown, addr);
-                        continue; // Skip unknown frame types for forward compatibility
+                        if penalize_and_disconnect_if_banned(
+                            &ctx,
+                            addr,
+                            conn_id,
+                            PenaltyReason::MalformedMessage,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        continue;
                     }
                 };
 
