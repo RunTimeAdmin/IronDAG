@@ -38,7 +38,6 @@
 #![allow(clippy::bool_comparison)]
 
 pub mod blockchain;
-pub mod config;
 pub mod consensus;
 pub mod error;
 pub mod evm;
