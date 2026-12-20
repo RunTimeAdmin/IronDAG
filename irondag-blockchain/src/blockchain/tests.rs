@@ -5470,6 +5470,76 @@ mod tests {
             assert_served_in_full(&chain, &blocks);
         }
 
+        /// A restart reads the slim block index and loads the same chain, block for
+        /// block, as a restart that reads the full blocks. An index missing a
+        /// stored block (one an older binary wrote) is not trusted: the restart
+        /// reads the full blocks and writes the missing record.
+        #[test]
+        fn test_restart_from_the_slim_index_matches_a_full_read() {
+            use crate::storage::{slim_block_key, SLIM_INDEX_KEY};
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let blocks = slim_test_blocks(&account);
+            let before = chain_summary(&slim_test_chain(dir.path(), &blocks, account.address()));
+            let held = |chain: &Blockchain| -> Vec<Vec<u8>> {
+                chain.blocks_read().blocks.iter().map(block_bytes).collect()
+            };
+
+            // The first start marked the empty index built, so this one reads it.
+            let db = reopen(dir.path());
+            assert!(db.get_raw(SLIM_INDEX_KEY).unwrap().is_some());
+            let chain = slim_test_open(db);
+            assert_eq!(chain_summary(&chain), before);
+            assert_served_in_full(&chain, &blocks);
+            let from_index = held(&chain);
+            drop(chain);
+
+            // Without the mark it reads the full blocks, and marks the index again.
+            let db = reopen(dir.path());
+            db.remove_raw(SLIM_INDEX_KEY).unwrap();
+            let chain = slim_test_open(db.clone());
+            assert_eq!(chain_summary(&chain), before);
+            assert_eq!(held(&chain), from_index);
+            assert!(db.get_raw(SLIM_INDEX_KEY).unwrap().is_some());
+            drop(chain);
+
+            // A block with no slim record.
+            let key = slim_block_key(4, &blocks[4].hash);
+            assert!(db.remove_raw(&key).unwrap());
+            drop(db);
+            let db = reopen(dir.path());
+            let chain = slim_test_open(db.clone());
+            assert_eq!(chain_summary(&chain), before);
+            assert_eq!(held(&chain), from_index);
+            assert_served_in_full(&chain, &blocks);
+            assert!(db.get_raw(&key).unwrap().is_some());
+        }
+
+        /// What makes the slim index untrusted at startup: an applied block it does
+        /// not hold, or a parent it does not hold whose full block is stored. A
+        /// parent that is not stored at all (below a restored snapshot) is not.
+        #[test]
+        fn test_slim_index_gap() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path().join("db")).unwrap();
+            let store = crate::storage::BlockStore::new(&db);
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let blocks = slim_test_blocks(&account);
+            let gap = |loaded: &[Block], applied: &[Hash]| {
+                Blockchain::slim_index_gap(loaded, applied, &store).unwrap()
+            };
+
+            // Blocks 2 to 8 are loaded and applied. Block 1 is not stored.
+            let loaded = &blocks[2..];
+            let applied: Vec<Hash> = loaded.iter().map(|b| b.hash).collect();
+            assert_eq!(gap(loaded, &applied), None);
+
+            store.put(&blocks[1]).unwrap();
+            assert_eq!(gap(loaded, &applied), Some(blocks[1].hash));
+            assert_eq!(gap(&blocks[1..], &applied), None);
+            assert_eq!(gap(&blocks[3..], &applied), Some(blocks[2].hash));
+        }
+
         /// Blocks far inside `SLIM_DEPTH` are slimmed, oldest first, once the full
         /// ones hold more signature bytes than the limit, so memory does not follow
         /// the transaction rate. A restart keeps to the same limit, and readers
