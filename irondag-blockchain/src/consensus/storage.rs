@@ -274,20 +274,6 @@ impl HybridDagStorage {
         &self.hot_blocks
     }
 
-    /// Get all blocks from storage (hot cache + disk)
-    /// Used for recovery when checkpoint ordering is too short for finalization.
-    pub fn get_all_blocks(&self) -> crate::error::BlockchainResult<Vec<Block>> {
-        // If no database, just return hot blocks
-        let Some(ref db) = self.database else {
-            return Ok(self.hot_blocks.values().cloned().collect());
-        };
-
-        // Use BlockStore to get all blocks from disk
-        use crate::storage::BlockStore;
-        let block_store = BlockStore::new(db);
-        block_store.get_all_blocks()
-    }
-
     /// Check if block is finalized (on disk only)
     pub fn is_finalized(&self, hash: &Hash) -> bool {
         self.finalized_blocks.contains(hash)
