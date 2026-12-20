@@ -370,7 +370,6 @@ Peer-to-peer networking over QUIC (TLS 1.3 on `aws-lc-rs`, ML-KEM-1024 key excha
 |--------|----------|---------|
 | `types` | `src/types.rs` | Common type definitions (chain ID 11569) |
 | `error` | `src/error.rs` | Error types |
-| `config` | `src/config.rs` | Configuration loading |
 | `node` | `src/node/` | Node startup and wiring (`Node`, `NodeConfig`) |
 | `metrics` | `src/metrics.rs` | Prometheus metrics |
 | `quic_transport` | `src/quic_transport.rs` | QUIC endpoint and TLS certificates |
