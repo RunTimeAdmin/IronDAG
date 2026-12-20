@@ -5,7 +5,7 @@ import { HashBadge } from '@/components/HashBadge'
 import { TxRow } from '@/components/TxRow'
 import { LoadError } from '@/components/ui/EmptyState'
 import { hexToDecimal, isHash, timeAgo, formatTimestamp, streamLabel, streamClass } from '@/lib/utils'
-import type { RpcTransaction } from '@/lib/types'
+import type { HexString } from '@/lib/types'
 
 export function BlockDetailPage() {
   const { id } = useParams<{ id: string }>()
@@ -36,7 +36,9 @@ export function BlockDetailPage() {
   const gasUsed = hexToDecimal(block.gasUsed)
   const gasLimit = hexToDecimal(block.gasLimit)
   const stream = block.streamType ?? block.stream
-  const txs = (block.transactions ?? []) as RpcTransaction[]
+  // The node always lists a block's transactions as hashes (RPC_API_REFERENCE.md), whatever
+  // fullTxs asks for. Full objects are still shown if a node ever sends them.
+  const txs = block.transactions ?? []
 
   const rows: [string, React.ReactNode][] = [
     ['Block Height', <span className="text-white font-semibold">#{num}</span>],
@@ -77,10 +79,22 @@ export function BlockDetailPage() {
           <h2 className="font-semibold text-white mb-3">
             Transactions <span className="text-brand-muted font-normal">({txs.length})</span>
           </h2>
-          <ul>{txs.map(tx => <TxRow key={tx.hash} tx={tx} />)}</ul>
+          <ul>
+            {txs.map(tx => typeof tx === 'string'
+              ? <TxHashRow key={tx} hash={tx} />
+              : <TxRow key={tx.hash} tx={tx} />)}
+          </ul>
         </div>
       )}
     </div>
+  )
+}
+
+function TxHashRow({ hash }: { hash: HexString }) {
+  return (
+    <li className="flex items-center gap-3 min-h-9 py-1.5 px-2 rounded-md border-b border-brand-border/60 last:border-0 hover:bg-white/[0.025] transition-colors">
+      <HashBadge hash={hash} type="tx" chars={8} className="!text-xs" />
+    </li>
   )
 }
 
