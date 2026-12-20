@@ -881,13 +881,17 @@ fn get_node_processes(manager: State<'_, Arc<Mutex<NodeProcessManager>>>) -> Res
 }
 
 /// Command line for `irondagd`, run from the repository root. Every value follows its own
-/// flag: the node ignores bare port numbers, and refuses an absolute data directory.
+/// flag: the node ignores bare port numbers, and refuses an absolute data directory. A
+/// mining node pays the loaded wallet's address; without one it would mine to the node's
+/// placeholder address, so starting it is refused.
+#[allow(clippy::too_many_arguments)]
 fn node_args(
     p2p_port: u16,
     rpc_port: u16,
     http_port: Option<u16>,
     data_dir: Option<&str>,
     enable_mining: bool,
+    miner_address: Option<[u8; 20]>,
     no_test_txs: bool,
     peers: &[String],
 ) -> Result<Vec<String>, String> {
@@ -907,6 +911,14 @@ fn node_args(
     // Mining is enabled by default in the node; only add flag to disable
     if !enable_mining {
         args.push("--disable-mining".to_string());
+    } else if let Some(address) = miner_address {
+        args.extend(["--miner-address".to_string(), format!("0x{}", hex::encode(address))]);
+    } else {
+        return Err(
+            "Load or create a wallet before starting a mining node, so its rewards go to your \
+             address. Or turn mining off."
+                .to_string(),
+        );
     }
     if no_test_txs {
         args.push("--no-test-txs".to_string());
@@ -922,6 +934,7 @@ fn node_args(
 fn start_node(
     manager: State<'_, Arc<Mutex<NodeProcessManager>>>,
     rpc_config: State<'_, RpcConfig>,
+    keystore: State<'_, Arc<Mutex<KeyStore>>>,
     node_id: String,
     p2p_port: u16,
     rpc_port: u16,
@@ -934,6 +947,12 @@ fn start_node(
 ) -> Result<NodeProcessInfo, String> {
     let repo_root = find_repo_root()?;
     let binary = resolve_node_binary(&repo_root)?;
+    let miner_address = keystore
+        .lock()
+        .map_err(|e| e.to_string())?
+        .secret_key
+        .as_ref()
+        .map(|key| key.address());
 
     let mut manager = manager.lock().map_err(|e| e.to_string())?;
     if let Some(existing) = manager.processes.get_mut(&node_id) {
@@ -957,6 +976,7 @@ fn start_node(
             http_port,
             data_dir.as_deref(),
             enable_mining,
+            miner_address,
             no_test_txs.unwrap_or(false),
             &peer_list,
         )?)
@@ -2215,7 +2235,8 @@ mod input_tests {
     fn every_node_setting_follows_its_flag() {
         let peers = ["127.0.0.1:8082".to_string()];
         let args =
-            node_args(8080, 9090, Some(8081), Some("data-node1"), false, true, &peers).unwrap();
+            node_args(8080, 9090, Some(8081), Some("data-node1"), false, None, true, &peers)
+                .unwrap();
         let dir = PathBuf::from("irondag-blockchain").join("data-node1");
         assert_eq!(
             args,
@@ -2225,8 +2246,27 @@ mod input_tests {
                 "127.0.0.1:8082",
             ]
         );
-        assert!(node_args(1, 2, None, Some("../x"), true, false, &[]).is_err());
-        assert!(node_args(1, 2, None, None, true, false, &["--rpc-no-auth".to_string()]).is_err());
+        let wallet = Some([0xab; 20]);
+        assert!(node_args(1, 2, None, Some("../x"), true, wallet, false, &[]).is_err());
+        assert!(node_args(1, 2, None, None, true, wallet, false, &["--rpc-no-auth".to_string()])
+            .is_err());
+    }
+
+    /// A mining node pays the loaded wallet. With no wallet it isn't started, because the
+    /// node would mine to its placeholder address.
+    #[test]
+    fn a_mining_node_pays_the_loaded_wallet() {
+        let args = node_args(1, 2, None, None, true, Some([0xab; 20]), false, &[]).unwrap();
+        let at = args.iter().position(|a| a == "--miner-address").expect("no --miner-address");
+        assert_eq!(args[at + 1], format!("0x{}", "ab".repeat(20)));
+        assert!(!args.contains(&"--disable-mining".to_string()));
+
+        let err = node_args(1, 2, None, None, true, None, false, &[]).unwrap_err();
+        assert!(err.contains("wallet"), "{}", err);
+
+        let args = node_args(1, 2, None, None, false, None, false, &[]).unwrap();
+        assert!(args.contains(&"--disable-mining".to_string()));
+        assert!(!args.contains(&"--miner-address".to_string()));
     }
 }
 
