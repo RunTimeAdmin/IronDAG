@@ -1905,7 +1905,9 @@ fn tx_to_json(tx: &Transaction, block_number: u64) -> Value {
         "to": format!("0x{}", hex::encode(tx.to)),
         "value": format!("0x{:x}", tx.value),
         "gas": format!("0x{:x}", tx.gas_limit),
-        "gasPrice": format!("0x{:x}", tx.fee),
+        // A transaction stores its total fee; gasPrice is per unit of gas, worked out
+        // the same way as the receipt's effectiveGasPrice when no receipt is stored.
+        "gasPrice": format!("0x{:x}", tx.fee / u128::from(tx.gas_limit.max(1))),
         "nonce": format!("0x{:x}", tx.nonce),
         "blockNumber": format!("0x{:x}", block_number),
         "input": format!("0x{}", hex::encode(&tx.data)),
