@@ -1,3 +1,5 @@
+import type { RpcBlock } from './types'
+
 const IDAG = 10n ** 18n
 
 export function formatIdag(attoIdag: bigint, decimals = 4): string {
@@ -66,4 +68,20 @@ export function streamClass(stream: string | undefined): string {
 
 export function copyToClipboard(text: string): void {
   navigator.clipboard.writeText(text).catch(() => undefined)
+}
+
+/**
+ * The newest transaction hashes in these blocks (newest block first), at most `max`, each
+ * once. The node lists a block's transactions as hashes; a full object gives its hash.
+ */
+export function recentTxHashes(blocks: RpcBlock[], max: number): string[] {
+  const seen = new Set<string>()
+  for (const block of blocks) {
+    for (const tx of block.transactions ?? []) {
+      const hash = typeof tx === 'string' ? tx : tx?.hash
+      if (hash) seen.add(hash)
+      if (seen.size >= max) return [...seen]
+    }
+  }
+  return [...seen]
 }
