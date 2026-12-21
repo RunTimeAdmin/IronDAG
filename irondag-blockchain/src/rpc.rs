@@ -82,9 +82,6 @@ const HEX_ADDRESS_LEN: usize = 42;
 /// Used for Ethereum hash validation: 2 (0x prefix) + 32 bytes * 2 (hex) = 66
 const HEX_HASH_LEN: usize = 66;
 
-/// Blocks per hour multiplier for hashrate estimation
-/// Based on 100-block sample: 3600 seconds/hour / 100 seconds per sample block = 36
-const BLOCKS_PER_HOUR_MULTIPLIER: f64 = 36.0;
 /// Slow request threshold for logging (5 seconds)
 const RPC_SLOW_REQUEST_THRESHOLD_SECS: u64 = 5;
 /// Info-level logging threshold (1 second)

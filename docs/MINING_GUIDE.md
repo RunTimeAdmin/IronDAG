@@ -252,17 +252,10 @@ Response:
 ```bash
 curl -X POST http://localhost:8546 \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","method":"irondag_getMiningDashboard","params":[3600],"id":1}'
+  -d '{"jsonrpc":"2.0","method":"irondag_getMiningDashboard","params":[],"id":1}'
 ```
 
-Parameters:
-- `durationSeconds`: Time window for statistics (default: 3600 = 1 hour)
-
-Response includes:
-- Blocks mined per stream
-- Hash rates
-- Rewards earned
-- Efficiency metrics
+It takes no parameters and looks at the last 100 blocks. For each stream it gives the blocks in that sample (`blocks_in_sample`), the rate they came at per hour, the block time, the current block reward, and how many of the blocks paid this node's miner address (`blocks_mined`) with their reward (`earnings`). A block that ends up red pays nothing, and `earnings` does not include fee shares, so your balance is the exact figure.
 
 ### Node Logs
 

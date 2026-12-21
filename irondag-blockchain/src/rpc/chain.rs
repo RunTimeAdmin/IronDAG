@@ -293,79 +293,108 @@ impl RpcServer {
         }
     }
 
-    /// Get detailed mining dashboard statistics including hashrate and earnings
+    /// Mining statistics over the last `DASHBOARD_SAMPLE` blocks, per stream: how many
+    /// blocks there were, the rate they came at, and how many of them paid this node's
+    /// miner address. `earnings` is the block reward of those blocks at the current
+    /// halving; a block that ends up red pays nothing, and fee shares are not counted.
+    /// Parameters are ignored.
     pub(super) async fn irondag_get_mining_dashboard(
         &self,
         _params: Option<Value>,
     ) -> Result<Value, JsonRpcError> {
+        use crate::types::StreamType;
+        const DASHBOARD_SAMPLE: usize = 100;
+
+        #[derive(Default)]
+        struct Stream {
+            in_sample: u64,
+            mined: u64,
+            earnings: u128,
+            fees: u128,
+        }
+
         let blockchain = self.acquire_blockchain_read().await?;
         let total_blocks = blockchain.get_block_count() as u64;
+        let tail = blockchain.get_blocks_tail(DASHBOARD_SAMPLE);
+        drop(blockchain);
 
-        let mut stream_a_blocks = 0u64;
-        let mut stream_b_blocks = 0u64;
-        let mut stream_c_blocks = 0u64;
-        let mut stream_a_earnings = 0u128;
-        let mut stream_b_earnings = 0u128;
-        let mut stream_c_earnings = 0u128;
-        let mut total_fees_collected = 0u128;
-
-        let tail = blockchain.get_blocks_tail(100);
-        for block in tail.iter().rev() {
-            match block.header.stream_type {
-                crate::types::StreamType::StreamA => {
-                    stream_a_blocks += 1;
-                    stream_a_earnings += crate::mining::STREAM_A_REWARD;
-                }
-                crate::types::StreamType::StreamB => {
-                    stream_b_blocks += 1;
-                    stream_b_earnings += crate::mining::STREAM_B_REWARD;
-                }
-                crate::types::StreamType::StreamC => {
-                    stream_c_blocks += 1;
-                    let block_fees: u128 = block.transactions.iter().map(|tx| tx.fee).sum();
-                    stream_c_earnings += block_fees;
-                    total_fees_collected += block_fees;
+        // A node that does not mine has the zero address, which no block pays.
+        let mine = (!self.miner_address.is_zero()).then_some(self.miner_address);
+        let (mut a, mut b, mut c) = (Stream::default(), Stream::default(), Stream::default());
+        for block in &tail {
+            let header = &block.header;
+            let stream = match header.stream_type {
+                StreamType::StreamA => &mut a,
+                StreamType::StreamB => &mut b,
+                StreamType::StreamC => &mut c,
+            };
+            stream.in_sample += 1;
+            if Some(header.coinbase) == mine {
+                stream.mined += 1;
+                stream.earnings +=
+                    crate::mining::get_block_reward(header.block_number, header.stream_type);
+                if header.stream_type == StreamType::StreamC {
+                    stream.fees += block.transactions.iter().map(|tx| tx.fee).sum::<u128>();
                 }
             }
         }
 
-        let total_earnings = stream_a_earnings + stream_b_earnings + stream_c_earnings;
-
-        // Calculate hashrate estimates (blocks per hour from 100 block sample)
-        let stream_a_hashrate = stream_a_blocks as f64 * BLOCKS_PER_HOUR_MULTIPLIER;
-        let stream_b_hashrate = stream_b_blocks as f64 * BLOCKS_PER_HOUR_MULTIPLIER;
-        let stream_c_hashrate = stream_c_blocks as f64 * BLOCKS_PER_HOUR_MULTIPLIER;
-
-        drop(blockchain);
+        // Blocks per hour, from the time the sample spans. Under a second (or one
+        // block) gives no rate.
+        let first = tail.iter().map(|block| block.header.timestamp).min();
+        let last = tail.iter().map(|block| block.header.timestamp).max();
+        let span_secs = match (first, last) {
+            (Some(first), Some(last)) => last.saturating_sub(first),
+            _ => 0,
+        };
+        let per_hour = |count: u64| {
+            if span_secs == 0 {
+                0.0
+            } else {
+                count as f64 * 3600.0 / span_secs as f64
+            }
+        };
+        let block_time = |time: std::time::Duration| time.as_secs_f64();
+        let stream_json = |s: &Stream, time: std::time::Duration, reward: u128| {
+            json!({
+                "blocks_in_sample": s.in_sample,
+                "blocks_mined": s.mined,
+                "earnings": format!("0x{:x}", s.earnings),
+                "hashrate_estimate_blocks_per_hour": per_hour(s.in_sample),
+                "block_time_seconds": block_time(time),
+                "reward_per_block": format!("0x{:x}", reward),
+            })
+        };
+        let height = tail
+            .iter()
+            .map(|block| block.header.block_number)
+            .max()
+            .unwrap_or(0);
+        let reward = |stream| crate::mining::get_block_reward(height, stream);
+        let mut stream_c = stream_json(&c, crate::mining::STREAM_C_BLOCK_TIME, 0);
+        stream_c["earnings"] = json!(format!("0x{:x}", c.fees));
+        stream_c["fees_collected"] = json!(format!("0x{:x}", c.fees));
 
         Ok(json!({
             "total_blocks": total_blocks,
-            "recent_sample_size": 100,
+            "recent_sample_size": tail.len(),
+            "sample_span_seconds": span_secs,
+            "miner_address": mine.map(|address| format!("0x{}", hex::encode(address))),
             "streams": {
-                "stream_a": {
-                    "blocks_mined": stream_a_blocks,
-                    "earnings": format!("0x{:x}", stream_a_earnings),
-                    "hashrate_estimate_blocks_per_hour": stream_a_hashrate,
-                    "block_time_seconds": 10,
-                    "reward_per_block": format!("0x{:x}", crate::mining::STREAM_A_REWARD),
-                },
-                "stream_b": {
-                    "blocks_mined": stream_b_blocks,
-                    "earnings": format!("0x{:x}", stream_b_earnings),
-                    "hashrate_estimate_blocks_per_hour": stream_b_hashrate,
-                    "block_time_seconds": 1,
-                    "reward_per_block": format!("0x{:x}", crate::mining::STREAM_B_REWARD),
-                },
-                "stream_c": {
-                    "blocks_mined": stream_c_blocks,
-                    "earnings": format!("0x{:x}", stream_c_earnings),
-                    "hashrate_estimate_blocks_per_hour": stream_c_hashrate,
-                    "block_time_seconds": 0.1,
-                    "fees_collected": format!("0x{:x}", total_fees_collected),
-                },
+                "stream_a": stream_json(
+                    &a,
+                    crate::mining::STREAM_A_BLOCK_TIME,
+                    reward(StreamType::StreamA),
+                ),
+                "stream_b": stream_json(
+                    &b,
+                    crate::mining::STREAM_B_BLOCK_TIME,
+                    reward(StreamType::StreamB),
+                ),
+                "stream_c": stream_c,
             },
-            "total_earnings_recent": format!("0x{:x}", total_earnings),
-            "fees_collected": format!("0x{:x}", total_fees_collected),
+            "total_earnings_recent": format!("0x{:x}", a.earnings + b.earnings + c.fees),
+            "fees_collected": format!("0x{:x}", c.fees),
         }))
     }
 
