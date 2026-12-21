@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { NodeStatus, MiningStatus, NodeProcessInfo } from "../types";
 import { useRpc } from "../hooks/useRpc";
 import type { ToastType } from "./common/Toast";
+import { NodeLogs } from "./NodeLogs";
 
 interface DashboardProps {
   nodeStatus: NodeStatus | null;
@@ -25,15 +26,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [nodeProcesses, setNodeProcesses] = useState<NodeProcessInfo[]>([]);
   const [nodeId, setNodeId] = useState<string>("node1");
   const [p2pPort, setP2pPort] = useState<string>("8080");
-  const [rpcPort, setRpcPort] = useState<string>("9090");
-  const [httpPort, setHttpPort] = useState<string>("8081");
+  const [rpcPort, setRpcPort] = useState<string>("8546");
+  // Empty: the node derives its HTTP API port from the P2P port.
+  const [httpPort, setHttpPort] = useState<string>("");
   const [dataDir, setDataDir] = useState<string>("data-node1");
   const [enableMining, setEnableMining] = useState<boolean>(true);
   const [noTestTxs, setNoTestTxs] = useState<boolean>(true);
-  const [peerList, setPeerList] = useState<string>("127.0.0.1:8081,127.0.0.1:8082");
+  // Peers are other nodes' P2P addresses (their --port), none by default.
+  const [peerList, setPeerList] = useState<string>("");
   const [logStreamingEnabled, setLogStreamingEnabled] = useState<boolean>(true);
   const [resettingDataDir, setResettingDataDir] = useState<boolean>(false);
-  const [rpcUrl, setRpcUrl] = useState<string>("http://127.0.0.1:8082");
+  const [rpcUrl, setRpcUrl] = useState<string>("");
   const [loading, setLoading] = useState(false);
 
   const { execute: startMining } = useRpc("start_mining");
@@ -283,7 +286,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   type="text"
                   value={rpcUrl}
                   onChange={(e) => setRpcUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:8082"
+                  placeholder="http://127.0.0.1:8546"
                   aria-label="RPC endpoint URL"
                   style={{
                     flex: 1,
@@ -327,7 +330,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </div>
             </div>
             <p style={{ color: "#64748b", fontSize: "0.85rem" }}>
-              Default: http://127.0.0.1:8082 — or start a node below
+              Default: http://127.0.0.1:8546, or start a node below
             </p>
           </div>
         )}
@@ -451,17 +454,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 <span style={{ color: "#94a3b8" }}> {miningStatus.streams.streamB.max_txs} tx / {miningStatus.streams.streamB.block_time_ms} ms</span>
                 <span style={{ color: "#fbbf24", marginLeft: "0.5rem" }}>💰 {miningStatus.streams.streamB.reward}</span>
               </li>
-              <li style={{
-                marginBottom: "0.5rem",
-                padding: "0.75rem",
-                background: "rgba(236, 72, 153, 0.1)",
-                borderRadius: 8,
-                border: "1px solid rgba(236, 72, 153, 0.2)"
-              }}>
-                <strong style={{ color: "#ec4899" }}>Stream C</strong>:
-                <span style={{ color: "#94a3b8" }}> {miningStatus.streams.streamC.max_txs} tx / {miningStatus.streams.streamC.block_time_ms} ms</span>
-                <span style={{ color: "#fbbf24", marginLeft: "0.5rem" }}>💰 {miningStatus.streams.streamC.reward}</span>
-              </li>
             </ul>
           </>
         )}
@@ -522,7 +514,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <input
               value={rpcPort}
               onChange={(e) => setRpcPort(e.target.value)}
-              placeholder="9090"
+              placeholder="8546"
               aria-label="RPC port number"
               style={{
                 width: "100%",
@@ -539,7 +531,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <input
               value={httpPort}
               onChange={(e) => setHttpPort(e.target.value)}
-              placeholder="8081"
+              placeholder="from P2P port"
               aria-label="HTTP port number"
               style={{
                 width: "100%",
@@ -599,7 +591,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
             <input
               value={peerList}
               onChange={(e) => setPeerList(e.target.value)}
-              placeholder="127.0.0.1:8081,127.0.0.1:8082"
+              placeholder="127.0.0.1:8080"
               aria-label="Peer list comma separated"
               style={{
                 width: "100%",
@@ -763,6 +755,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
           )}
         </div>
       </section>
+
+      <NodeLogs setError={setError} />
     </>
   );
 };

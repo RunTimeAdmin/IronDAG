@@ -166,10 +166,16 @@ export const Layout: React.FC = () => {
     }
   }, [isRefreshing, nodeStatus, addToast, showReconnectBanner]);
 
-  // Initial refresh and polling
+  // Initial refresh and polling. The interval calls the latest `refresh` through a ref:
+  // the first render's copy would keep reading the first render's state, so it would
+  // never see the node connect, drop or come back.
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
   useEffect(() => {
-    refresh().catch(() => {});
-    const interval = setInterval(refresh, 10000);
+    refreshRef.current().catch(() => {});
+    const interval = setInterval(() => {
+      refreshRef.current().catch(() => {});
+    }, 10000);
     return () => clearInterval(interval);
   }, []);
 

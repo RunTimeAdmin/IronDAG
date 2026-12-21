@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { DagStats, MiningDashboard } from "../types";
 import { LoadingSkeleton } from "./common";
 
 interface MetricsProps {
@@ -9,22 +8,14 @@ interface MetricsProps {
 
 export const Metrics: React.FC<MetricsProps> = ({ setError }) => {
   const [tps, setTps] = useState<string | null>(null);
-  const [, setDagStats] = useState<DagStats | null>(null);
-  const [, setMiningDashboard] = useState<MiningDashboard | null>(null);
   const [loading, setLoading] = useState(false);
 
   const refreshMetrics = async () => {
     setLoading(true);
     setError(null);
     try {
-      const [tpsData, dagData, miningData] = await Promise.all([
-        invoke<any>("get_tps"),
-        invoke<DagStats>("get_dag_stats"),
-        invoke<MiningDashboard>("get_mining_dashboard"),
-      ]);
-      setTps(tpsData);
-      setDagStats(dagData);
-      setMiningDashboard(miningData);
+      // The DAG statistics are on the Explorer tab; this tab shows the rate only.
+      setTps(await invoke<any>("get_tps"));
     } catch (e: any) {
       setError(e?.toString?.() ?? "Failed to fetch metrics");
     } finally {

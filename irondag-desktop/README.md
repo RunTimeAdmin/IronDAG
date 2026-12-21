@@ -2,18 +2,9 @@
 
 **All-in-One Blockchain Experience** — Node control, wallet, mining, explorer, and metrics in one desktop application.
 
-## ✨ Latest Update: Phase 2 Complete (January 2026)
+## Status
 
-**Performance Improvements:**
-- ✅ **Zero Timeout Issues**: RPC calls now respond in <100ms (previously 30+ seconds)
-- ✅ **Responsive UI**: No more freezing while mining is active
-- ✅ **Concurrent Operations**: Mining, RPC, and UI all work simultaneously
-- ✅ **Production Ready**: Tested with 1700+ blocks mined
-
-**Backend Architecture:**
-- Fine-grained locking eliminates UI blocking
-- Lock-free account operations
-- Safe async/sync mixing with tokio::task::block_in_place
+Testnet software, still being worked on. Use it with the IronDAG testnet or a private chain, not with funds that matter.
 
 ---
 
