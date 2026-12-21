@@ -612,15 +612,7 @@ Restores from a snapshot.
 ### Test Methods (test builds only)
 
 #### irondag_faucet
-Requests testnet tokens.
-
-**Parameters**:
-- `address`: String
-- `amount`: String (optional)
-
-**Returns**: `Object` - Transaction hash
-
-**Note**: Only available in test builds
+Disabled in every build. It returns error `-32601`: there is no faucet, and testnet IDAG comes from mining. The old faucet wrote balances directly, minting coins that other nodes never saw.
 
 #### irondag_addTestBlock
 Adds a test block.

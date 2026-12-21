@@ -233,8 +233,12 @@ fn print_help() {
     println!("    --genesis-file <PATH>            Genesis file (JSON or TOML) with signed PQ allocations");
     println!("    --genesis-hash <HEX>             Expected genesis block hash; refuse to start on any other");
     println!("    --miner-address <HEX>            Miner reward address (40 hex chars, optional 0x prefix)");
-    println!("    --tls-cert <PATH>                TLS certificate file for HTTPS RPC");
-    println!("    --tls-key <PATH>                 TLS private key file for HTTPS RPC");
+    println!(
+        "    --tls-cert <PATH>                TLS certificate file for HTTPS RPC (relative path)"
+    );
+    println!(
+        "    --tls-key <PATH>                 TLS private key file for HTTPS RPC (relative path)"
+    );
     println!("    --disable-tls-warning            Disable TLS warning for non-localhost RPC (use behind reverse proxy)");
     println!("    --cors-origin <ORIGIN>           CORS origin for RPC (e.g., \"*\", \"http://localhost:3000\")");
     println!("    --disable-mining, --no-mining    Disable mining (RPC-only mode)");

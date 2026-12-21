@@ -167,8 +167,9 @@ impl RpcServer {
     ) -> Result<Value, JsonRpcError> {
         Err(JsonRpcError {
             code: -32601,
-            message: "Faucet minting is disabled: request testnet IDAG from the faucet service,                       which sends signed transfers"
-                .to_string(),
+            message:
+                "Faucet minting is disabled. There is no faucet: testnet IDAG comes from mining"
+                    .to_string(),
             data: None,
         })
     }
