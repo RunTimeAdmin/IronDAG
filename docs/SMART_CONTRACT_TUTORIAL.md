@@ -53,7 +53,7 @@ The public testnet uses chain ID **11569** (0x2d31), the node's default. `--chai
 | Currency Decimals | 18 |
 | Block Time | Stream A 10 s, Stream B 5 s (BraidCore) |
 | Gas Limit | 30,000,000 per block |
-| Default Gas Price | 20 gwei |
+| Gas Price | `eth_gasPrice`: the base fee plus 0.1 gwei |
 
 ---
 

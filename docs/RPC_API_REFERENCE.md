@@ -205,7 +205,7 @@ Returns the current gas price.
 
 **Parameters**: None
 
-**Returns**: `String` - Hex gas price in wei (default: 20 gwei = 0x4a817c800)
+**Returns**: `String` - Hex gas price in wei: the latest block's base fee plus a 0.1 gwei tip
 
 ### eth_chainId
 Returns the chain ID.
@@ -706,6 +706,7 @@ In addition to JSON-RPC, IronDAG supports gRPC for high-performance binary commu
 - Off unless the node runs with `--enable-grpc-v2`; listens on 127.0.0.1 only
 - When the node has an API key, every v2 call needs it in the `x-api-key` metadata (v2 has no public methods)
 - Amounts (`value`) are big-endian, up to 32 bytes
+- `GetGasPrice` gives the same price as `eth_gasPrice`. Block gas used and a receipt's gas, cumulative gas and logs come from the stored receipts
 - `SendRawTransaction` applies the pool's checks (post-quantum signature only) and passes an accepted transaction on to peers
 - `EstimateGas` simulates a call to an address and adds a tenth; a transfer is 21,000, and a deployment gets 21,000 plus 16 per data byte plus 32,000. Every estimate then adds ML-DSA-87's 6,000 signature surcharge, as `eth_estimateGas` does
 

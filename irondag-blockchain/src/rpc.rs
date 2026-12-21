@@ -82,6 +82,16 @@ const HEX_ADDRESS_LEN: usize = 42;
 /// Used for Ethereum hash validation: 2 (0x prefix) + 32 bytes * 2 (hex) = 66
 const HEX_HASH_LEN: usize = 66;
 
+/// The gas price `eth_gasPrice` and gRPC v2 suggest: the latest block's base fee
+/// plus a 0.1 gwei tip, for wallets that send legacy transactions.
+pub(crate) fn suggested_gas_price(blockchain: &Blockchain) -> u128 {
+    let base_fee = blockchain
+        .get_latest_block()
+        .map(|b| b.header.base_fee_per_gas)
+        .unwrap_or(crate::mining::BASE_FEE_INITIAL);
+    base_fee + 100_000_000u128
+}
+
 /// Slow request threshold for logging (5 seconds)
 const RPC_SLOW_REQUEST_THRESHOLD_SECS: u64 = 5;
 /// Info-level logging threshold (1 second)

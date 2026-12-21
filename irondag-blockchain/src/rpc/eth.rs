@@ -770,14 +770,7 @@ impl RpcServer {
     pub(super) async fn eth_gas_price(&self) -> Result<Value, JsonRpcError> {
         // EIP-1559: Return base fee + small priority fee for legacy compatibility
         let blockchain = self.acquire_blockchain_read().await?;
-        let base_fee = blockchain
-            .get_latest_block()
-            .map(|b| b.header.base_fee_per_gas)
-            .unwrap_or(crate::mining::BASE_FEE_INITIAL);
-
-        // Add a small priority fee (0.1 Gwei) for legacy compatibility
-        let gas_price = base_fee + 100_000_000u128;
-
+        let gas_price = super::suggested_gas_price(&blockchain);
         Ok(Value::String(format!("0x{:x}", gas_price)))
     }
 

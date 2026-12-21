@@ -163,8 +163,26 @@ impl BlockchainServiceV2Impl {
         .await
     }
 
+    /// Gas a transaction used: its receipt's figure. A block applied before receipts
+    /// were stored has none, so then it is 21,000 for a plain transfer and the gas
+    /// limit otherwise, as JSON-RPC counts it.
+    fn tx_gas_used(bc: &Blockchain, tx: &BlockchainTx) -> u64 {
+        bc.get_tx_receipt(&tx.hash).map_or(
+            if tx.data.is_empty() {
+                21_000
+            } else {
+                tx.gas_limit
+            },
+            |receipt| receipt.gas_used,
+        )
+    }
+
     /// Convert blockchain Block to proto Block
-    fn block_to_proto(block: &Block, include_transactions: bool) -> proto_v2::Block {
+    fn block_to_proto(
+        bc: &Blockchain,
+        block: &Block,
+        include_transactions: bool,
+    ) -> proto_v2::Block {
         let parent_hash = block
             .header
             .parent_hashes
@@ -203,9 +221,13 @@ impl BlockchainServiceV2Impl {
             transactions_root: transactions_root.to_vec(),
             transactions,
             stream_type,
-            state_root: vec![], // TODO: state_root is not yet implemented in gRPC v2 (experimental)
-            gas_used: block.transactions.iter().map(|tx| tx.gas_limit).sum(),
-            gas_limit: 30_000_000, // Block gas limit
+            state_root: block.header.state_root.to_vec(),
+            gas_used: block
+                .transactions
+                .iter()
+                .map(|tx| Self::tx_gas_used(bc, tx))
+                .sum(),
+            gas_limit: crate::blockchain::MAX_BLOCK_GAS,
         }
     }
 
@@ -274,7 +296,7 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
 
         let proto_block = block
             .as_ref()
-            .map(|b| Self::block_to_proto(b, req.include_transactions));
+            .map(|b| Self::block_to_proto(&bc, b, req.include_transactions));
         Ok(Response::new(GetBlockByNumberResponse {
             block: proto_block,
         }))
@@ -292,7 +314,7 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         let block = bc.get_block_by_hash(&hash);
         let proto_block = block
             .as_ref()
-            .map(|b| Self::block_to_proto(b, req.include_transactions));
+            .map(|b| Self::block_to_proto(&bc, b, req.include_transactions));
         Ok(Response::new(GetBlockByHashResponse { block: proto_block }))
     }
 
@@ -417,7 +439,32 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         if let Some((block, tx, tx_index)) = bc.get_transaction_by_hash(&hash) {
             // None for a block applied before receipts were stored.
             let executed = bc.get_tx_receipt(&hash);
-            let gas_used = executed.as_ref().map_or(tx.gas_limit, |r| r.gas_used);
+            let gas_used = Self::tx_gas_used(&bc, &tx);
+            // This transaction's gas and that of the ones before it in the block.
+            let cumulative_gas_used = block
+                .transactions
+                .iter()
+                .take(tx_index + 1)
+                .map(|earlier| Self::tx_gas_used(&bc, earlier))
+                .sum();
+            let logs = executed
+                .as_ref()
+                .map(|r| r.logs.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .map(|(log_index, log)| Log {
+                    address: log.address.to_vec(),
+                    topics: log.topics.iter().map(|topic| topic.to_vec()).collect(),
+                    data: log.data.clone(),
+                    block_number: block.header.block_number,
+                    block_hash: block.hash.to_vec(),
+                    transaction_hash: tx.hash.to_vec(),
+                    transaction_index: tx_index as u64,
+                    log_index: log_index as u64,
+                    removed: false,
+                })
+                .collect();
             let receipt = TransactionReceipt {
                 transaction_hash: tx.hash.to_vec(),
                 block_number: block.header.block_number,
@@ -426,13 +473,13 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
                 from: tx.from.to_vec(),
                 to: tx.to.to_vec(),
                 gas_used,
-                cumulative_gas_used: gas_used,
+                cumulative_gas_used,
                 contract_address: executed
                     .as_ref()
                     .and_then(|r| r.contract_address)
                     .map(|address| address.to_vec())
                     .unwrap_or_default(),
-                logs: vec![], // TODO: event logs are not yet implemented in gRPC v2 (experimental)
+                logs,
                 success: executed.as_ref().is_none_or(|r| r.success),
                 return_data: vec![],
             };
@@ -483,9 +530,10 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         &self,
         _request: Request<GetGasPriceRequest>,
     ) -> Result<Response<GetGasPriceResponse>, Status> {
-        // Return default gas price (20 gwei)
+        let bc = self.acquire_read().await?;
+        let price = super::suggested_gas_price(&bc);
         Ok(Response::new(GetGasPriceResponse {
-            gas_price: 20_000_000_000,
+            gas_price: u64::try_from(price).unwrap_or(u64::MAX),
         }))
     }
 
@@ -609,7 +657,7 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         // builds check overflow, so such a request panicked the handler.
         for block_num in req.start_block..req.start_block.saturating_add(count) {
             if let Some(block) = bc.get_block_by_number(block_num) {
-                blocks.push(Self::block_to_proto(&block, req.include_transactions));
+                blocks.push(Self::block_to_proto(&bc, &block, req.include_transactions));
             } else {
                 break; // Stop at first missing block
             }
@@ -971,6 +1019,110 @@ mod tests {
         assert_eq!(receipt.gas_used, tx.gas_limit);
     }
 
+    /// Block and receipt gas come from the stored receipts, the receipt carries the
+    /// logs, and the block gives its state root and the chain's block gas limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_gas_logs_and_state_root_come_from_the_chain() {
+        use crate::storage::{key_prefix, make_key};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+        let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+        let genesis = Block::new(
+            crate::blockchain::BlockHeader::new(
+                vec![],
+                0,
+                crate::types::StreamType::StreamA,
+                4,
+                crate::mining::BASE_FEE_INITIAL,
+            ),
+            vec![],
+        );
+        chain.add_block_unchecked(genesis.clone()).await.unwrap();
+        let (alice, bob) = (
+            crate::pqc::PqAccount::new_dilithium3(),
+            crate::pqc::PqAccount::new_dilithium3(),
+        );
+        let fee = 100_000 * crate::mining::BASE_FEE_INITIAL;
+        let signed = |account: &crate::pqc::PqAccount| {
+            BlockchainTx::new(account.address(), [9u8; 20], 1, fee, 0)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign_pq(account)
+                .unwrap()
+        };
+        let (first, second) = (signed(&alice), signed(&bob));
+        chain.set_balance(alice.address(), 1 + fee).unwrap();
+        chain.set_balance(bob.address(), 1 + fee).unwrap();
+        let mut header = crate::blockchain::BlockHeader::new(
+            vec![genesis.hash],
+            1,
+            crate::types::StreamType::StreamA,
+            4,
+            crate::mining::BASE_FEE_INITIAL,
+        );
+        header.state_root = Hash([0x5a; 32]);
+        header.cumulative_work = chain
+            .expected_cumulative_work(&header.parent_hashes, header.stream_type, 4)
+            .unwrap();
+        let block = Block::new(header, vec![first.clone(), second.clone()]);
+        chain.add_block_unchecked(block.clone()).await.unwrap();
+
+        // Receipts with known figures, the second with one log.
+        let log = crate::evm::EvmLog {
+            address: Address([7u8; 20]),
+            topics: vec![[1u8; 32], [2u8; 32]],
+            data: vec![0xde, 0xad],
+        };
+        for (tx, gas_used, logs) in [(&first, 30_000, vec![]), (&second, 45_000, vec![log])] {
+            let receipt = crate::blockchain::TxReceipt {
+                success: true,
+                gas_used,
+                effective_gas_price: crate::mining::BASE_FEE_INITIAL,
+                logs,
+                contract_address: None,
+            };
+            db.insert_raw(
+                make_key(key_prefix::RECEIPT, &tx.hash.0),
+                bincode::serialize(&receipt).unwrap(),
+            )
+            .unwrap();
+        }
+        let service = BlockchainServiceV2Impl::new(Arc::new(RwLock::new(chain)));
+
+        let got = service
+            .get_block_by_hash(Request::new(GetBlockByHashRequest {
+                hash: block.hash.to_vec(),
+                include_transactions: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .block
+            .expect("block");
+        assert_eq!(got.gas_used, 75_000);
+        assert_eq!(got.gas_limit, crate::blockchain::MAX_BLOCK_GAS);
+        assert_eq!(got.state_root, vec![0x5a; 32]);
+
+        let receipt = service
+            .get_transaction_receipt(Request::new(GetTransactionReceiptRequest {
+                hash: second.hash.to_vec(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .receipt
+            .expect("receipt");
+        assert_eq!(receipt.gas_used, 45_000);
+        assert_eq!(receipt.cumulative_gas_used, 75_000);
+        assert_eq!(receipt.logs.len(), 1);
+        let got_log = &receipt.logs[0];
+        assert_eq!(got_log.address, vec![7u8; 20]);
+        assert_eq!(got_log.topics, vec![vec![1u8; 32], vec![2u8; 32]]);
+        assert_eq!(got_log.data, vec![0xde, 0xad]);
+        assert_eq!(got_log.transaction_index, 1);
+        assert_eq!(got_log.log_index, 0);
+        assert_eq!(got_log.block_hash, block.hash.to_vec());
+    }
+
     /// Addresses must be 20 bytes and hashes 32: anything else is InvalidArgument.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_wrong_length_addresses_and_hashes_are_refused() {
@@ -1203,6 +1355,10 @@ mod tests {
             .get_gas_price(Request::new(GetGasPriceRequest {}))
             .await
             .unwrap();
-        assert_eq!(price.into_inner().gas_price, 20_000_000_000);
+        // As eth_gasPrice: the base fee with a 0.1 gwei tip.
+        assert_eq!(
+            u128::from(price.into_inner().gas_price),
+            crate::mining::BASE_FEE_INITIAL + 100_000_000
+        );
     }
 }
