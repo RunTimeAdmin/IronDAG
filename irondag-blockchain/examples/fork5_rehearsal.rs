@@ -258,29 +258,37 @@ impl Inside {
     /// Mine a Stream A block with these transactions on the current tips. Every
     /// header field follows the rules, so only the transactions can make it invalid.
     async fn mine(&self, txs: &[Transaction]) -> Res<Block> {
-        self.mine_on(None, txs, |_| {}).await
+        self.mine_on(None, txs, None).await
     }
 
-    /// Mine a Stream A block on `parents`, or on the current tips, after `edit` has
-    /// changed its header.
+    /// Mine a Stream A block on `parents`, or on the current tips. With
+    /// `wrong_root`, the block pays that address and declares a wrong state root,
+    /// so it needs no root from its selected parent. Given parents that can't take
+    /// a block now, it gives up at once; the caller picks parents again.
     async fn mine_on(
         &self,
         parents: Option<&[Hash]>,
         txs: &[Transaction],
-        edit: impl Fn(&mut BlockHeader),
+        wrong_root: Option<Address>,
     ) -> Res<Block> {
         let root = pow::transactions_commitment(txs);
         let start = Instant::now();
         while start.elapsed() < SHORT {
             let header = match parents {
-                Some(parents) => self.header_on(parents.to_vec()).await,
-                None => self.header().await,
+                Some(parents) => self.header_on(parents.to_vec(), wrong_root.is_some()).await,
+                None => self.header(wrong_root.is_some()).await,
             };
             let Some(mut header) = header else {
+                if parents.is_some() {
+                    return Err("no block can be built on those parents now".to_string());
+                }
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             };
-            edit(&mut header);
+            if let Some(coinbase) = wrong_root {
+                header.coinbase = coinbase;
+                header.state_root = Hash([0xee; 32]);
+            }
             let template = header.clone();
             // A short round, so the block names recent tips (as the miner does).
             let found = tokio::task::spawn_blocking(move || {
@@ -302,9 +310,9 @@ impl Inside {
 
     /// The header the rules require of a block on the current tips. `None` while the
     /// node is moving to another tip.
-    async fn header(&self) -> Option<BlockHeader> {
+    async fn header(&self, any_root: bool) -> Option<BlockHeader> {
         let parents = self.tips().await;
-        self.header_on(parents).await
+        self.header_on(parents, any_root).await
     }
 
     /// The parents a miner would name now.
@@ -314,8 +322,24 @@ impl Inside {
         chain.mergeable_parents(&chain.ranked_tips(4))
     }
 
-    /// The header the rules require of a block on these parents.
-    async fn header_on(&self, parents: Vec<Hash>) -> Option<BlockHeader> {
+    /// The newest block on the applied tip's selected chain at least `back`
+    /// numbers below the tip: a block a side branch can start from.
+    async fn chain_block_back(&self, back: u64) -> Option<Hash> {
+        let chain = self.node.blockchain();
+        let chain = chain.read().await;
+        let top = chain.latest_block_number().checked_sub(back)?;
+        chain.applied_blocks().iter().rev().copied().find(|hash| {
+            chain
+                .get_block_by_hash(hash)
+                .is_some_and(|b| b.header.block_number <= top)
+                && chain.expected_state_root(&[*hash]).is_some()
+        })
+    }
+
+    /// The header the rules require of a block on these parents. Its state root
+    /// is known only while the selected parent is on the applied tip's selected
+    /// chain; with `any_root` the header is made without it.
+    async fn header_on(&self, parents: Vec<Hash>, any_root: bool) -> Option<BlockHeader> {
         let stream = StreamType::StreamA;
         let chain = self.node.blockchain();
         let chain = chain.read().await;
@@ -327,7 +351,11 @@ impl Inside {
         let base_fee = chain.expected_base_fee(&parents, stream)?;
         let mut header = BlockHeader::new(parents.clone(), number, stream, difficulty, base_fee);
         header.cumulative_work = chain.expected_cumulative_work(&parents, stream, difficulty)?;
-        header.state_root = chain.expected_state_root(&parents)?;
+        match chain.expected_state_root(&parents) {
+            Some(root) => header.state_root = root,
+            None if any_root => {}
+            None => return None,
+        }
         header.hash_version = chain.forks().rules_version(number);
         header.coinbase = self.miner;
         header.miner_key_hash = BlockHeader::miner_key_hash_for(self.key.public_key());
@@ -369,12 +397,7 @@ impl Inside {
         coinbase: Address,
         txs: &[Transaction],
     ) -> Res<Block> {
-        let block = self
-            .mine_on(parents, txs, |header| {
-                header.coinbase = coinbase;
-                header.state_root = Hash([0xee; 32]);
-            })
-            .await?;
+        let block = self.mine_on(parents, txs, Some(coinbase)).await?;
         self.add(&block).await?;
         self.broadcast(&block).await?;
         Ok(block)
@@ -389,20 +412,32 @@ impl Inside {
             Ok(self.height().await >= past)
         })
         .await?;
-        let mut parents = self.tips().await;
-        parents.push(merged.hash);
-        let parents = {
-            let chain = self.node.blockchain();
-            let chain = chain.read().await;
-            chain.mergeable_parents(&parents)
+        // The tips can move to another branch while the block is mined: then pick
+        // them again.
+        let mut tries = 0;
+        let block = loop {
+            let mut parents = self.tips().await;
+            parents.push(merged.hash);
+            let parents = {
+                let chain = self.node.blockchain();
+                let chain = chain.read().await;
+                chain.mergeable_parents(&parents)
+            };
+            if !parents.contains(&merged.hash) {
+                return Err(format!(
+                    "block {} can no longer be merged",
+                    hex_of(&merged.hash.0)
+                ));
+            }
+            match self.mine_on(Some(&parents), &[], None).await {
+                Ok(block) => break block,
+                Err(e) if tries == 5 => return Err(e),
+                Err(_) => {
+                    tries += 1;
+                    pause().await;
+                }
+            }
         };
-        if !parents.contains(&merged.hash) {
-            return Err(format!(
-                "block {} can no longer be merged",
-                hex_of(&merged.hash.0)
-            ));
-        }
-        let block = self.mine_on(Some(&parents), &[], |_| {}).await?;
         self.add(&block).await?;
         self.broadcast(&block).await?;
         Ok(block)
@@ -1064,16 +1099,25 @@ async fn wrong_root_case(
     fork: u64,
 ) -> Res<()> {
     let block = if side_branch {
-        // A valid block on tips the chain has since moved four numbers past, then the
+        // A valid block on a chain block four numbers below the tip, then the
         // wrong-root block on it alone. Its root can't be checked on arrival, so it
         // stays a tip that miners name.
-        let old_tips = inside.tips().await;
-        let from = inside.height().await;
-        wait_until(LONG, "the chain four blocks on", || async {
-            Ok(inside.height().await >= from + 4)
-        })
-        .await?;
-        let side = inside.mine_on(Some(&old_tips), &[], |_| {}).await?;
+        let mut tries = 0;
+        let side = loop {
+            let parent = inside.chain_block_back(4).await;
+            let mined = match parent {
+                Some(parent) => inside.mine_on(Some(&[parent]), &[], None).await,
+                None => Err("no chain block four numbers back".to_string()),
+            };
+            match mined {
+                Ok(block) => break block,
+                Err(e) if tries == 5 => return Err(e),
+                Err(_) => {
+                    tries += 1;
+                    pause().await;
+                }
+            }
+        };
         inside.add(&side).await?;
         inside.broadcast(&side).await?;
         let txs = std::slice::from_ref(transfer);
