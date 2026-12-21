@@ -5515,6 +5515,58 @@ mod tests {
             assert!(db.get_raw(&key).unwrap().is_some());
         }
 
+        /// A slim record that does not decode is not dropped with its block, even
+        /// for a block nothing else names (a side block that is not applied): the
+        /// node reads the full blocks instead and writes the record again.
+        #[test]
+        fn test_a_slim_record_that_does_not_decode_is_rewritten() {
+            use crate::storage::slim_block_key;
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let blocks = slim_test_blocks(&account);
+            let mut chain = slim_test_chain(dir.path(), &blocks, account.address());
+            let side = with_header_signature(block_with_work(vec![blocks[0].hash], 1, 2, vec![]));
+            block_on(chain.add_block_unchecked(side.clone())).unwrap();
+            assert!(!chain.is_block_applied(&side.hash));
+            let before = chain_summary(&chain);
+            drop(chain);
+
+            let db = reopen(dir.path());
+            let key = slim_block_key(1, &side.hash);
+            assert!(db.get_raw(&key).unwrap().is_some());
+            let mut batch = db.begin_batch();
+            batch.put_raw(key.clone(), vec![0xff; 7]);
+            db.commit_batch(batch).unwrap();
+            let chain = slim_test_open(db.clone());
+            assert_eq!(chain_summary(&chain), before);
+            assert!(chain.has_block_hash(&side.hash));
+            let record = db.get_raw(&key).unwrap().unwrap();
+            assert!(bincode::deserialize::<Block>(&record).is_ok());
+        }
+
+        /// The block records are gone but the applied-block log is not. The node
+        /// refuses to start a new chain over the old chain's state.
+        #[test]
+        fn test_an_applied_log_without_blocks_is_refused() {
+            use crate::storage::{key_prefix, make_key};
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let blocks = slim_test_blocks(&account);
+            drop(slim_test_chain(dir.path(), &blocks, account.address()));
+
+            let db = reopen(dir.path());
+            for tag in [key_prefix::BLOCK, key_prefix::SLIM_BLOCK] {
+                for (key, _) in db.scan_prefix_collect(&make_key(tag, &[])) {
+                    assert!(db.remove_raw(&key).unwrap());
+                }
+            }
+            let err = match Blockchain::with_storage(db) {
+                Ok(_) => panic!("a chain with an applied-block log and no blocks started"),
+                Err(e) => e,
+            };
+            assert!(err.to_string().contains("holds no blocks"), "{}", err);
+        }
+
         /// What makes the slim index untrusted at startup: an applied block it does
         /// not hold, or a parent it does not hold whose full block is stored. A
         /// parent that is not stored at all (below a restored snapshot) is not.

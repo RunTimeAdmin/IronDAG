@@ -1330,7 +1330,8 @@ impl<'a> BlockStore<'a> {
     /// built (`SLIM_INDEX_KEY`). `None` if it is not: read the full blocks with
     /// `get_all_blocks_slim_indexing`. The caller checks the records against the
     /// rest of the store, since a binary older than the index writes blocks
-    /// without them.
+    /// without them. Also `None` if a record does not decode, so the caller reads
+    /// the full blocks, which writes every record again.
     pub fn get_all_slim_blocks(&self) -> crate::error::BlockchainResult<Option<Vec<Block>>> {
         if self.db.get_raw(SLIM_INDEX_KEY)?.is_none() {
             return Ok(None);
@@ -1338,11 +1339,16 @@ impl<'a> BlockStore<'a> {
         let mut blocks = Vec::new();
         let mut seen_hashes: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
         let prefix = make_prefix(key_prefix::SLIM_BLOCK);
-        for (_, value) in self.db.scan_prefix_bytes(&prefix) {
-            if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                if seen_hashes.insert(block.hash.0) {
-                    blocks.push(block);
-                }
+        for (key, value) in self.db.scan_prefix_bytes(&prefix) {
+            let Ok(block) = bincode::deserialize::<Block>(&value) else {
+                warn!(
+                    key = %hex::encode(&key),
+                    "A slim block record does not decode: reading the full blocks instead"
+                );
+                return Ok(None);
+            };
+            if seen_hashes.insert(block.hash.0) {
+                blocks.push(block);
             }
         }
         Ok(Some(blocks))
@@ -1447,11 +1453,18 @@ impl<'a> BlockStore<'a> {
         let mut seen_hashes: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
 
         let prefix = make_prefix(key_prefix::BLOCK);
-        for (_, value) in self.db.scan_prefix_bytes(&prefix) {
-            if let Ok(block) = bincode::deserialize::<Block>(&value) {
-                if seen_hashes.insert(block.hash.0) {
-                    mapped.push(map(block));
-                }
+        for (key, value) in self.db.scan_prefix_bytes(&prefix) {
+            // Startup goes on without it: an applied block that is missing stops
+            // the node later, and any other block can be fetched from a peer again.
+            let Ok(block) = bincode::deserialize::<Block>(&value) else {
+                warn!(
+                    key = %hex::encode(&key),
+                    "A stored block does not decode: leaving it out"
+                );
+                continue;
+            };
+            if seen_hashes.insert(block.hash.0) {
+                mapped.push(map(block));
             }
         }
 
