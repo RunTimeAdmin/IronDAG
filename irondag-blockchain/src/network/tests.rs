@@ -1388,6 +1388,32 @@ async fn test_start_loads_the_local_tip_height() {
     assert_eq!(network.local_tip_height.load(Ordering::Relaxed), 1);
 }
 
+/// A block this node mined moves the tip height, so the next block from a peer is
+/// not compared with the last peer block. A relayed block leaves it to the receive
+/// path, and an older own block does not lower it.
+#[tokio::test]
+async fn test_an_own_block_moves_the_local_tip_height() {
+    use crate::blockchain::BlockHeader;
+    use crate::types::StreamType;
+    let network = NetworkManager::new(
+        Arc::new(RwLock::new(Blockchain::new())),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    let block_at = |number: u64| {
+        let mut header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
+        header.block_number = number;
+        Block::new(header, vec![])
+    };
+    let tip = || network.local_tip_height.load(Ordering::Relaxed);
+
+    network.broadcast_block(&block_at(7), false).await.unwrap();
+    assert_eq!(tip(), 0);
+    network.broadcast_block(&block_at(12), true).await.unwrap();
+    assert_eq!(tip(), 12);
+    network.broadcast_block(&block_at(9), true).await.unwrap();
+    assert_eq!(tip(), 12);
+}
+
 // Tests for slot calculation (eclipse attack prevention)
 #[test]
 fn test_slot_calculation() {
