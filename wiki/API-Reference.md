@@ -787,6 +787,8 @@ Returns a node summary.
 
 ### irondag_getRiskScore
 
+> **Experimental.** The node builds these services but feeds them no chain data yet. The risk scorer and the forensic index start empty and stay empty, so scores come back at their defaults and traces find nothing. Their RPC replies carry `"experimental": true`. This covers the risk, forensics and security policy methods.
+
 Returns a risk score for an address.
 
 **Parameters:**

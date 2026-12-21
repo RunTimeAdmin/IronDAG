@@ -416,6 +416,8 @@ Submits a transaction signed with a post-quantum key (ML-DSA-87, ML-DSA-65, SLH-
 
 ### Security & Risk Methods
 
+> **Experimental.** The node builds these services but feeds them no chain data yet. The risk scorer and the forensic index start empty and stay empty, so scores come back at their defaults and traces find nothing. Their RPC replies carry `"experimental": true`. This covers the risk and forensics methods below.
+
 #### irondag_getRiskScore
 Returns risk score for an address.
 
@@ -520,6 +522,8 @@ Returns PQ account type.
 **Returns**: `String` - Account type or null
 
 ### Security Policy Methods
+
+> **Experimental.** Policies are kept in the node's memory and lost on restart. The node checks a transaction against them only when `irondag_evaluateTransactionPolicy` asks, and never refuses a transaction because of one. Replies carry `"experimental": true`.
 
 #### irondag_addSecurityPolicy
 Adds a security policy.
