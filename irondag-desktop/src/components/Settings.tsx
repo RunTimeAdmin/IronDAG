@@ -23,7 +23,7 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
   const [loading, setLoading] = useState(false);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [apiKey, setApiKey] = useState("");
-  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [, setSettings] = useState<AppSettings | null>(null);
   const [dataDir] = useState<string>("");
 
   const keystore = useKeystore();
@@ -80,16 +80,6 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
       alert(apiKey.trim() ? `API key set for ${rpcUrl} until the app closes.` : "API key cleared.");
     } catch (e: any) {
       setError(e?.toString?.() ?? "Failed to set the API key");
-    }
-  };
-
-  const handleSettingChange = async (key: string, value: string) => {
-    try {
-      const updated = await invoke<AppSettings>("update_setting", { key, value });
-      setSettings(updated);
-      setError(null);
-    } catch (e: any) {
-      setError(e?.toString?.() ?? `Failed to update ${key}`);
     }
   };
 
@@ -260,83 +250,6 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
         </p>
       </div>
 
-      {/* Startup Section */}
-      <div
-        style={{
-          marginBottom: "1.5rem",
-          padding: "1rem",
-          borderRadius: 12,
-          background: "rgba(2, 6, 23, 0.4)",
-        }}
-      >
-        <h3
-          style={{
-            fontSize: "1.1rem",
-            marginBottom: "0.75rem",
-            color: "#e2e8f0",
-          }}
-        >
-          🚀 Startup
-        </h3>
-        
-        <div style={{ marginBottom: "1rem" }}>
-          <label
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "0.75rem",
-              cursor: "pointer",
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={settings?.auto_start_node ?? false}
-              onChange={(e) =>
-                handleSettingChange("auto_start_node", String(e.target.checked))
-              }
-              aria-label="Auto-start node on app launch"
-              style={{ width: 18, height: 18, cursor: "pointer" }}
-            />
-            <span style={{ color: "#e2e8f0" }}>
-              Auto-start node on app launch
-            </span>
-          </label>
-        </div>
-
-        <div>
-          <label
-            style={{
-              display: "block",
-              marginBottom: "0.5rem",
-              color: "#94a3b8",
-              fontWeight: "500",
-            }}
-          >
-            Log Level
-          </label>
-          <select
-            value={settings?.log_level ?? "info"}
-            onChange={(e) => handleSettingChange("log_level", e.target.value)}
-            aria-label="Log level"
-            style={{
-              padding: "0.6rem 0.8rem",
-              borderRadius: 8,
-              border: "1px solid rgba(99, 102, 241, 0.3)",
-              background: "rgba(2, 6, 23, 0.6)",
-              color: "#e5e7eb",
-              fontSize: "0.95rem",
-              minWidth: "150px",
-              cursor: "pointer",
-            }}
-          >
-            <option value="debug">Debug</option>
-            <option value="info">Info</option>
-            <option value="warn">Warn</option>
-            <option value="error">Error</option>
-          </select>
-        </div>
-      </div>
-
       {/* Appearance Section */}
       <div
         style={{
@@ -460,11 +373,6 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
           >
             {dataDir || "%APPDATA%\\irondag"}
           </code>
-        </div>
-
-        <div style={{ marginBottom: "0.5rem", color: "#94a3b8", fontSize: "0.9rem" }}>
-          <strong>Window Size:</strong>{" "}
-          {settings?.window_width ?? 1200} × {settings?.window_height ?? 800}
         </div>
 
         <button

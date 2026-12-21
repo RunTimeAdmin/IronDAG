@@ -39,6 +39,19 @@ export const Explorer: React.FC<ExplorerProps> = ({ setError }) => {
     return () => clearInterval(interval);
   }, []);
 
+  // Where a block sits in the DAG view: a column per height from the lowest shown, and a
+  // row per block at that height.
+  const lowestShown = blocks.length > 0
+    ? Math.min(...blocks.map((b) => parseInt(b.number, 16)))
+    : 0;
+  const dagPosition = (block: Block) => {
+    const height = parseInt(block.number, 16);
+    const row = blocks
+      .filter((b) => parseInt(b.number, 16) === height)
+      .findIndex((b) => b.hash === block.hash);
+    return { x: 100 + (height - lowestShown) * 120, y: 80 + Math.max(row, 0) * 100 };
+  };
+
   const streamColors: Record<string, { bg: string; border: string; text: string }> = {
     A: { bg: "rgba(16, 185, 129, 0.1)", border: "rgba(16, 185, 129, 0.3)", text: "#10b981" },
     B: { bg: "rgba(139, 92, 246, 0.1)", border: "rgba(139, 92, 246, 0.3)", text: "#8b5cf6" },
@@ -288,19 +301,18 @@ export const Explorer: React.FC<ExplorerProps> = ({ setError }) => {
                   </linearGradient>
                 </defs>
                 <g transform={`translate(${dagPan.x}, ${dagPan.y}) scale(${dagZoom})`}>
+                  {/* Laid out from the oldest block shown, so the view starts at the
+                      blocks whatever the chain height: one column per height, parallel
+                      blocks at the same height stacked below each other. */}
                   {/* Draw edges */}
                   {blocks.map((block) => {
-                    const blockNum = parseInt(block.number, 16);
-                    const x = 100 + (blockNum % 10) * 120;
-                    const y = 80 + Math.floor(blockNum / 10) * 100;
+                    const { x, y } = dagPosition(block);
                     const parentHashes = block.parentHashes || (block.parentHash ? [block.parentHash] : []);
 
                     return parentHashes.map((parentHash, pIdx) => {
                       const parentBlock = blocks.find(b => b.hash === parentHash);
                       if (!parentBlock) return null;
-                      const parentNum = parseInt(parentBlock.number, 16);
-                      const px = 100 + (parentNum % 10) * 120;
-                      const py = 80 + Math.floor(parentNum / 10) * 100;
+                      const { x: px, y: py } = dagPosition(parentBlock);
 
                       return (
                         <line
@@ -321,8 +333,7 @@ export const Explorer: React.FC<ExplorerProps> = ({ setError }) => {
                   {/* Draw block nodes */}
                   {blocks.map((block) => {
                     const blockNum = parseInt(block.number, 16);
-                    const x = 100 + (blockNum % 10) * 120;
-                    const y = 80 + Math.floor(blockNum / 10) * 100;
+                    const { x, y } = dagPosition(block);
                     const stream = block.streamType || block.stream_type || "A";
                     const isSelected = selectedBlock?.hash === block.hash;
 
