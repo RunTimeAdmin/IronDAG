@@ -2492,3 +2492,53 @@ fn test_era_constants_move_together() {
         );
     }
 }
+
+/// A peer frame that claims a huge length for a list, a byte string or a text
+/// field is refused as too short. Nothing is reserved for the claimed length:
+/// a reservation that size would abort this test.
+#[test]
+fn a_frame_claiming_a_huge_length_is_refused_without_a_huge_allocation() {
+    let hashes = NetworkMessage::RequestMissingParents {
+        hashes: vec![Hash([0xAB; 32])],
+    };
+    let mut tx = Transaction::new([1u8; 20], [2u8; 20], 1, 1, 0);
+    tx.data = vec![0xCD; 24];
+    let header = crate::blockchain::BlockHeader::new(
+        vec![],
+        0,
+        crate::types::StreamType::StreamA,
+        4,
+        1_000_000_000,
+    );
+    let block = NetworkMessage::NewBlock {
+        block: Block::new(header, vec![tx]),
+    };
+    let marker = "listen-address-marker";
+    let handshake = NetworkMessage::Handshake {
+        listen_addr: marker.to_string(),
+        capabilities: 0,
+    };
+
+    // Each case: the message, bytes that follow the length field, and that length.
+    let cases = [
+        (hashes, vec![0xAB; 32], 1u64),
+        (block, vec![0xCD; 24], 24),
+        (handshake, marker.as_bytes().to_vec(), marker.len() as u64),
+    ];
+    for (message, follows, length) in cases {
+        let frame = bincode::serialize(&timestamped(message)).expect("serialize");
+        let at = frame
+            .windows(follows.len())
+            .position(|w| w == follows.as_slice())
+            .expect("marker in frame")
+            - 8;
+        assert_eq!(frame[at..at + 8], length.to_le_bytes());
+
+        for claimed in [1u64 << 32, 1 << 40, u64::MAX] {
+            let mut patched = frame.clone();
+            patched[at..at + 8].copy_from_slice(&claimed.to_le_bytes());
+            assert!(bincode::deserialize::<TimestampedMessage>(&patched).is_err());
+            assert!(bincode::deserialize::<TimestampedMessage>(&patched[..at + 8]).is_err());
+        }
+    }
+}
