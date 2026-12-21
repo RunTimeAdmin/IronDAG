@@ -103,12 +103,14 @@ Core Mining Tests: 17/17 passing (100%)
 -   **Node Identity**: Cryptographic node identification
 -   **Longevity Tracking**: Stake-weighted node reputation
 
-### Fraud Detection & Risk Scoring
+### Fraud Detection & Risk Scoring (experimental)
+
+The node builds these services but feeds them no chain data yet, and policies are not enforced.
 
 -   **Fraud Detection**: Rule-based anomaly detection
--   **Forensics**: Comprehensive blockchain forensics tools
--   **Risk Scoring**: Dynamic risk assessment for nodes
--   **Policies**: Enforceable security policies
+-   **Forensics**: Fund tracing and address summaries
+-   **Risk Scoring**: Address and transaction risk scores
+-   **Policies**: Security policies checked on request
 
 * * *
 
@@ -184,14 +186,14 @@ Core Mining Tests: 17/17 passing (100%)
 -   CPU stream for accessibility (GPU mining not implemented)
 -   No single hardware monopoly
 
-### 3. Fraud Detection & Risk Scoring
+### 3. Fraud Detection & Risk Scoring (experimental)
 
-**Built-in rule-based fraud detection**
+**Rule-based fraud detection, not yet fed chain data**
 
--   Real-time fraud detection
--   Automated forensics
--   Dynamic risk scoring
--   Policy enforcement engine
+-   Fraud detection rules
+-   Forensics (fund tracing, anomaly checks)
+-   Risk scoring
+-   Security policies, checked on request and not enforced
 
 ### 4\. Horizontal Sharding
 

@@ -302,6 +302,8 @@ The enum variants keep their old names for wire compatibility: `PqAccountType::D
 
 Rule-based security and fraud detection.
 
+> **Experimental.** The node builds these services but feeds them no chain data yet. The risk scorer and the forensic index start empty and stay empty, so scores come back at their defaults and traces find nothing. Their RPC replies carry `"experimental": true`. Policies live in memory and are checked only on request, never enforced.
+
 #### Components
 
 | Component | Purpose |
@@ -310,7 +312,7 @@ Rule-based security and fraud detection.
 | `RiskScorer` | Address and transaction risk scoring |
 | `ForensicAnalyzer` | Fund tracing and analysis |
 | `SecurityPolicyManager` | Dynamic security policies |
-| `SecurityHardening` | Per-IP rate limits, whitelist/blacklist, auto-ban |
+| `SecurityHardening` | Per-IP rate limits, whitelist/blacklist, auto-ban. Not used: the node never sets it, and RPC rate limits come from `rpc/rate_limit.rs` |
 
 #### Pattern Rules
 

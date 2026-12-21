@@ -164,9 +164,11 @@ IronDAG_setOrderingPolicy --policy "random"
 
 ## 5. Rule-Based Fraud Detection & Forensics
 
+> **Experimental.** The node builds these services but feeds them no chain data yet. The risk scorer and the forensic index start empty and stay empty, so scores come back at their defaults and traces find nothing. Their RPC replies carry `"experimental": true`.
+
 ### Native Fraud Detection
 
-IronDAG has built-in rule-based security monitoring at the protocol level:
+IronDAG has rule-based security monitoring built into the node:
 
 **Risk Scoring:**
 - Real-time transaction risk assessment
@@ -213,7 +215,9 @@ IronDAG_traceFunds --address 0x123... --max-hops 5
 
 ### Opt-In Behavior Gating
 
-Users and smart contracts can enforce security policies:
+> **Experimental.** Policies are kept in the node's memory and lost on restart. The node checks a transaction against them only when `irondag_evaluateTransactionPolicy` asks, and never refuses a transaction because of one. Replies carry `"experimental": true`.
+
+Users can store security policies and check transactions against them:
 
 **Policy Types:**
 - Max risk score thresholds
@@ -834,7 +838,7 @@ The IronDAG Protocol implements a **100% fair launch model**, the fairest in the
 ### Phase 2: Advanced Features ✅
 - Post-quantum crypto ✅
 - MEV protection ✅
-- Security forensics ✅
+- Security forensics (experimental, not fed chain data yet)
 - Block explorer ✅
 - Monitoring (Prometheus/Grafana) ✅
 
@@ -1039,7 +1043,7 @@ curl -X POST http://localhost:8546 \
 IronDAG is a Layer 1 blockchain that integrates:
 
 ✅ **Quantum Resistance** - Future-proof cryptography
-✅ **Rule-Based Security** - Protocol-level fraud detection  
+✅ **Rule-Based Security** - Fraud detection, forensics and policies (experimental)  
 ✅ **BraidCore Mining** - Multi-stream architecture
 ✅ **Fair Transaction Ordering** - MEV protection
 🟡 **EVM** - SputnikVM, Shanghai opcodes, precompiles 0x01 to 0x09; block context not yet Ethereum-equal
@@ -1115,19 +1119,19 @@ All 19 `eth_*` and both `net_*` methods are listed above.
 - `irondag_setOrderingPolicy`, `irondag_getOrderingPolicy`
 - `irondag_getFairnessMetrics`
 
-**Security & Risk:**
+**Security & Risk** (experimental):
 - `irondag_getRiskScore`, `irondag_getRiskLabels`
 - `irondag_getTransactionRisk`
 - `irondag_detectAnomalies`
 
-**Forensics:**
+**Forensics** (experimental):
 - `irondag_traceFunds`, `irondag_getAddressSummary`
 - `irondag_findRelatedAddresses`
 
 **Post-Quantum:**
 - `irondag_getPqAccountType`
 
-**Policies:**
+**Policies** (experimental):
 - `irondag_addSecurityPolicy`, `irondag_removeSecurityPolicy`
 - `irondag_getSecurityPolicies`
 

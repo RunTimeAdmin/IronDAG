@@ -92,6 +92,35 @@ pub(crate) fn suggested_gas_price(blockchain: &Blockchain) -> u128 {
     base_fee + 100_000_000u128
 }
 
+/// Methods of the risk scoring, forensics and security policy services. Nothing feeds
+/// them chain data: the risk scorer and the forensic index start empty and stay empty,
+/// and policies live in memory and are only evaluated when asked, never enforced. Their
+/// replies carry `"experimental": true`.
+const EXPERIMENTAL_METHODS: &[&str] = &[
+    "irondag_getRiskScore",
+    "irondag_getRiskLabels",
+    "irondag_getTransactionRisk",
+    "irondag_traceFunds",
+    "irondag_getAddressSummary",
+    "irondag_detectAnomalies",
+    "irondag_findRelatedAddresses",
+    "irondag_addSecurityPolicy",
+    "irondag_removeSecurityPolicy",
+    "irondag_getSecurityPolicies",
+    "irondag_setPolicyEnabled",
+    "irondag_evaluateTransactionPolicy",
+];
+
+/// Add `"experimental": true` to the reply of a method in `EXPERIMENTAL_METHODS`.
+fn mark_experimental(method: &str, mut value: Value) -> Value {
+    if EXPERIMENTAL_METHODS.contains(&method) {
+        if let Value::Object(fields) = &mut value {
+            fields.insert("experimental".to_string(), Value::Bool(true));
+        }
+    }
+    value
+}
+
 /// Slow request threshold for logging (5 seconds)
 const RPC_SLOW_REQUEST_THRESHOLD_SECS: u64 = 5;
 /// Info-level logging threshold (1 second)
@@ -1460,6 +1489,7 @@ impl RpcServer {
                 data: None,
             }),
         };
+        let result = result.map(|value| mark_experimental(&request.method, value));
 
         let response = match result {
             Ok(value) => JsonRpcResponse {

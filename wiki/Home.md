@@ -56,7 +56,7 @@ irondag-blockchain/
 
 ### Advanced Features
 - **Post-Quantum Cryptography**: ML-DSA-87 (FIPS 204, CNSA 2.0) signatures by default and for block headers, ML-DSA-65 still accepted, SLH-DSA-SHA2-192s (FIPS 205) hash-based signatures, ML-KEM-1024 (FIPS 203) as the P2P TLS key exchange with AES-256-GCM, and ML-DSA-87 peer authentication. ECDSA and Ed25519 transaction signatures are rejected.
-- **Rule-Based Security**: Fraud detection, risk scoring, forensic analysis
+- **Rule-Based Security** (experimental): fraud detection, risk scoring, forensic analysis. The node doesn't feed them chain data yet
 
 ---
 

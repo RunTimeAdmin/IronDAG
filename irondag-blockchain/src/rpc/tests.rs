@@ -1299,6 +1299,25 @@ async fn the_mining_dashboard_counts_this_nodes_blocks() {
     assert_eq!(dashboard["miner_address"], Value::Null);
 }
 
+/// Replies of the risk, forensics and policy services say they are experimental;
+/// other replies don't carry the flag.
+#[tokio::test]
+async fn risk_and_policy_replies_are_marked_experimental() {
+    let mut server = RpcServer::without_auth(create_test_blockchain());
+    server.set_security_scorer(Arc::new(RwLock::new(crate::security::RiskScorer::new())));
+    server.set_policy_manager(Arc::new(RwLock::new(
+        crate::security::SecurityPolicyManager::new(),
+    )));
+    let address = format!("0x{}", "11".repeat(20));
+    let risk = call(&server, "irondag_getRiskScore", json!([address])).await;
+    assert_eq!(risk.result.unwrap()["experimental"], json!(true));
+    let policies = call(&server, "irondag_getSecurityPolicies", json!([])).await;
+    assert_eq!(policies.result.unwrap()["experimental"], json!(true));
+
+    let status = call(&server, "irondag_getMiningDashboard", json!([])).await;
+    assert!(status.result.unwrap().get("experimental").is_none());
+}
+
 async fn call(server: &RpcServer, method: &str, params: Value) -> JsonRpcResponse {
     let request = JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
