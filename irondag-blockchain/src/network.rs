@@ -1782,6 +1782,14 @@ impl NetworkManager {
         block: &Block,
         is_own_block: bool,
     ) -> crate::error::BlockchainResult<()> {
+        // A block this node mined is already in its chain. Without this the tip height
+        // moved only for blocks from peers, so after a run of its own blocks the next
+        // peer block looked many blocks ahead and was logged as a partition.
+        if is_own_block {
+            self.local_tip_height
+                .fetch_max(block.header.block_number, Ordering::Relaxed);
+        }
+
         // Mark block as seen before broadcasting (atomic insert + cleanup)
         {
             let mut block_seen = self.block_seen.write().await;
