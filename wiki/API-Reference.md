@@ -20,7 +20,7 @@ Send JSON-RPC requests as `POST` with `Content-Type: application/json` and a `Co
 |---------|---------|------|
 | JSON-RPC port | 8546 | `--rpc-port <PORT>` |
 | Listen address | `127.0.0.1` | `--rpc-bind <IP>` (or `rpc_bind` in the TOML config) |
-| HTTPS | Off | `--tls-cert <PATH>` and `--tls-key <PATH>` (both required) |
+| HTTPS | Off | `--tls-cert <PATH>` and `--tls-key <PATH>` (both required; relative paths without `..` on the command line, any path as `tls_cert` and `tls_key` in the TOML config) |
 | Allowed CORS origins | `http://localhost:3000`, `http://localhost:8080`, `http://127.0.0.1:3000`, `http://127.0.0.1:8080` | `--cors-origin <ORIGIN>` (repeatable, adds to the defaults; `*` allows any origin) |
 
 The JSON-RPC server listens on localhost only unless `--rpc-bind` names another address. On a non-loopback address without TLS the node logs a warning at startup; `--disable-tls-warning` silences it when the node sits behind a TLS reverse proxy. If port 8546 is already in use, or the TLS files cannot be read, the node does not start and says why in its log and in `node.err`.
@@ -825,7 +825,7 @@ These methods still exist but always return error `-32601`:
 
 | Method | Error message | Reason |
 |--------|---------------|--------|
-| `irondag_faucet` | "Faucet minting is disabled: request testnet IDAG from the faucet service, which sends signed transfers" | The old faucet wrote balances directly, minting coins outside consensus that other nodes never saw |
+| `irondag_faucet` | "Faucet minting is disabled. There is no faucet: testnet IDAG comes from mining" | The old faucet wrote balances directly, minting coins outside consensus that other nodes never saw |
 | `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey`, `irondag_createPqTransaction` | "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction" | The node never holds account secrets. Key generation discarded the secret (funds sent to the address were lost), and signing would have needed user keys on the node |
 | `irondag_addTestBlock`, `irondag_createTestTransaction` | "Method not available in production build" | Test-only |
 

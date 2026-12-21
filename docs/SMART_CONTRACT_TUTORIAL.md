@@ -1,5 +1,9 @@
 # Deploying Smart Contracts on IronDAG
 
+> **Read this first.** Since network era 4 the chain accepts only transactions with a post-quantum signature. MetaMask, ethers.js, Hardhat and Foundry sign with ECDSA, so the node refuses everything they send with error `-32004`, deployments included. The sections below that send or deploy with those tools (Using MetaMask, Send Transaction, Deploy with ethers.js, Hardhat, Foundry) do not work on IronDAG today. They can still read state: balances, blocks, receipts and `eth_call`.
+>
+> No wallet deploys contracts yet; the desktop wallet sends transfers. A deployment is a transaction with an empty `to` and the contract's init code as `data`, signed with a post-quantum key (ML-DSA-87, ML-DSA-65, SLH-DSA or SQIsign) and sent with [`irondag_sendRawTransaction`](RPC_API_REFERENCE.md#irondag_sendrawtransaction). `irondag-blockchain/src/bin/tx_scenario.rs` does this with the node crate's `Transaction` and `PqAccount` types (step 5 deploys a counter contract).
+
 ## Prerequisites
 
 ### Required Tools
@@ -26,35 +30,36 @@ yarn add ethers
 
 ### Chain ID
 
-IronDAG uses **Chain ID 1337** by default (configurable via `--chain-id`).
+The public testnet uses chain ID **11569** (0x2d31), the node's default. `--chain-id` sets another for a private chain.
 
 ### RPC URL
 
 | Environment | URL |
 |-------------|-----|
 | Local node | `http://localhost:8546` |
-| Testnet | `https://rpc.testnet.irondag.io` |
-| With Nginx proxy | `https://rpc.irondag.io` |
+| Testnet (read-only methods, no key) | `https://explorer.irondag.io/rpc` |
 
 ### Block Explorer
 
 - **Local**: Not available (use RPC directly)
-- **Testnet**: `https://explorer.testnet.irondag.io`
+- **Testnet**: `https://explorer.irondag.io`
 
 ### Network Parameters
 
 | Parameter | Value |
 |-----------|-------|
-| Chain ID | 1337 (0x539) |
+| Chain ID | 11569 (0x2d31) |
 | Currency Symbol | IDAG |
 | Currency Decimals | 18 |
-| Block Time | 1-10 seconds (BraidCore) |
+| Block Time | Stream A 10 s, Stream B 5 s (BraidCore) |
 | Gas Limit | 30,000,000 per block |
 | Default Gas Price | 20 gwei |
 
 ---
 
 ## MetaMask Configuration
+
+MetaMask can read balances and call contracts on IronDAG but cannot send (see the note at the top).
 
 ### Add IronDAG Network
 
@@ -67,7 +72,7 @@ IronDAG uses **Chain ID 1337** by default (configurable via `--chain-id`).
 |-------|-------|
 | Network Name | IronDAG Testnet |
 | RPC URL | http://localhost:8546 (or your node) |
-| Chain ID | 1337 |
+| Chain ID | 11569 |
 | Currency Symbol | IDAG |
 | Block Explorer URL | (optional) |
 
@@ -75,24 +80,7 @@ IronDAG uses **Chain ID 1337** by default (configurable via `--chain-id`).
 
 ### Get Testnet Tokens
 
-If running a local node with test mode:
-
-```bash
-# The genesis allocation includes pre-funded addresses
-# Default miner address: 0x0101010101010101010101010101010101010101
-```
-
-Or use the faucet method (test builds only):
-
-```javascript
-const provider = new ethers.JsonRpcProvider('http://localhost:8546');
-
-// Request faucet tokens
-await provider.send('irondag_faucet', [
-  '0xYourAddress',
-  '0x3635C9ADC5DEA00000' // 1000 IDAG
-]);
-```
+There is no faucet (`irondag_faucet` is disabled). Testnet IDAG comes from mining: run a node with `--miner-address` set to your wallet's post-quantum address, and block rewards go there.
 
 ---
 
@@ -369,7 +357,7 @@ module.exports = {
   networks: {
     irondag: {
       url: 'http://localhost:8546',
-      chainId: 1337,
+      chainId: 11569,
       accounts: ['0xPrivateKey1', '0xPrivateKey2'],
       gasPrice: 20000000000, // 20 gwei
     },
@@ -548,7 +536,7 @@ const contract = await factory.deploy({ gasLimit: 500000 });
 
 **Add network again:**
 1. Remove existing IronDAG network
-2. Re-add with correct Chain ID (1337)
+2. Re-add with correct Chain ID (11569)
 
 ### RPC Errors
 

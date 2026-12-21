@@ -190,8 +190,8 @@ MetaMask can show balances and call view functions but cannot send transactions;
 - `--enable-stream-c`: ignored; Stream C had no proof of work and is no longer mined
 
 **Security and TLS:**
-- `--tls-cert <PATH>`: TLS certificate for HTTPS RPC
-- `--tls-key <PATH>`: TLS private key
+- `--tls-cert <PATH>`: TLS certificate for HTTPS RPC (relative paths only, like `--data-dir`; the TOML config's `tls_cert` takes any path)
+- `--tls-key <PATH>`: TLS private key (relative paths only; the TOML config's `tls_key` takes any path)
 - `--rpc-api-key <KEY>`: fixed RPC API key (also `IRONDAG_API_KEY`)
 - `--rpc-no-auth`: disable RPC authentication (development only; the node refuses to start with it on a non-loopback `--rpc-bind`)
 - `--data-dir <PATH>`: blockchain data directory (default: `data`; relative paths only)
@@ -305,7 +305,7 @@ Business Source License 1.1. See [LICENSE](LICENSE).
 
 Converts to Apache License 2.0 on April 1, 2030 (or four years after a version's first public release, if that comes first).
 
-The desktop app in `irondag-desktop/` is under the MIT License ([irondag-desktop/LICENSE](irondag-desktop/LICENSE)). It builds against the node crate, which stays under BUSL 1.1.
+The desktop app in `irondag-desktop/` is under the MIT License ([irondag-desktop/LICENSE](irondag-desktop/LICENSE)). The app runs the node, which stays under BUSL 1.1, as a separate program and does not link the node crate; only its tests build against it, as a dev-dependency.
 
 **Copyright © 2024-2026 IronDAG**
 
