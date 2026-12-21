@@ -1070,6 +1070,14 @@ impl Blockchain {
                     .store(total_tx_count, Ordering::Release);
 
                 info!("Loaded {} blocks from storage", blocks_data.blocks.len());
+            } else if !applied.is_empty() {
+                // The block records are gone but the log of applied blocks is not:
+                // the store is damaged. Starting a new chain here would build on
+                // state that still holds the old chain's balances.
+                return Err(crate::error::BlockchainError::Storage(format!(
+                    "The applied-block log lists {} blocks but the database holds no blocks. Restore the data directory from a backup, or start from an empty one.",
+                    applied.len()
+                )));
             } else {
                 info!("No blocks found in storage (starting fresh)");
             }
