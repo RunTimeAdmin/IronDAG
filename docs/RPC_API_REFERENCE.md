@@ -387,12 +387,11 @@ Stops mining.
 **Returns**: `Object` - Success status
 
 #### irondag_getMiningDashboard
-Returns detailed mining statistics.
+Returns mining statistics over the last 100 blocks.
 
-**Parameters**:
-- `durationSeconds`: Number (optional)
+**Parameters**: None
 
-**Returns**: `Object` with stream stats, rewards, etc.
+**Returns**: `Object` with `total_blocks`, `recent_sample_size`, `sample_span_seconds`, `miner_address` (null when the node does not mine) and, per stream, `blocks_in_sample`, `blocks_mined` (blocks that paid this node's miner address), `earnings` (their block reward; red blocks pay nothing and fee shares are not included), `hashrate_estimate_blocks_per_hour` (blocks per hour over the sample), `block_time_seconds` and `reward_per_block`
 
 ### Node Methods
 

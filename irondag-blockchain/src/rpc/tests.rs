@@ -1229,6 +1229,76 @@ async fn latest_is_the_tip_not_the_block_count() {
     assert_eq!(block.result.unwrap()["hash"], json!(heavy.hash.to_string()));
 }
 
+/// The dashboard counts a stream's blocks in the sample, and as mined only the blocks
+/// that pay this node's address. The rate comes from the time the sample spans, and
+/// the block times are the mining constants.
+#[tokio::test]
+async fn the_mining_dashboard_counts_this_nodes_blocks() {
+    use crate::consensus::order::{CanonicalDag, DagNode};
+    use crate::types::StreamType;
+    let ours = Address([0xaa; 20]);
+    let theirs = Address([0xbb; 20]);
+    let mut dag = CanonicalDag::default();
+    let mut built = |mut block: crate::blockchain::Block| {
+        let (_, node) = DagNode::of(&block);
+        block.header.cumulative_work = dag.work_for(&node);
+        block.hash = block.calculate_hash();
+        dag.insert(block.hash, node);
+        block
+    };
+    let blockchain = create_test_blockchain();
+    {
+        let mut chain = blockchain.write().await;
+        // Ten minutes ago: the chain refuses blocks that are too old.
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 600;
+        let mut genesis = create_test_block(0, vec![]);
+        genesis.header.timestamp = start;
+        let mut parent = built(genesis);
+        chain.add_block_unchecked(parent.clone()).await.unwrap();
+        // Blocks 1 to 6, 60 s apart: A by us, B by us, then A, B, A, B by the other miner.
+        for number in 1..=6u64 {
+            let mut block = create_test_block(number, vec![parent.hash]);
+            block.header.timestamp = start + number * 60;
+            block.header.stream_type = if number % 2 == 1 {
+                StreamType::StreamA
+            } else {
+                StreamType::StreamB
+            };
+            block.header.coinbase = if number <= 2 { ours } else { theirs };
+            parent = built(block);
+            chain.add_block_unchecked(parent.clone()).await.unwrap();
+        }
+    }
+    let mut server = RpcServer::without_auth(blockchain);
+    server.miner_address = ours;
+    let dashboard = call(&server, "irondag_getMiningDashboard", json!([])).await;
+    let dashboard = dashboard.result.unwrap();
+    assert_eq!(dashboard["recent_sample_size"], json!(7));
+    assert_eq!(dashboard["sample_span_seconds"], json!(360));
+    let a = &dashboard["streams"]["stream_a"];
+    let b = &dashboard["streams"]["stream_b"];
+    assert_eq!(a["blocks_in_sample"], json!(4)); // genesis is a Stream A block
+    assert_eq!(a["blocks_mined"], json!(1));
+    assert_eq!(b["blocks_in_sample"], json!(3));
+    assert_eq!(b["blocks_mined"], json!(1));
+    assert_eq!(a["hashrate_estimate_blocks_per_hour"], json!(40.0));
+    assert_eq!(a["block_time_seconds"], json!(10.0));
+    assert_eq!(b["block_time_seconds"], json!(5.0));
+    let reward_b = crate::mining::get_block_reward(2, StreamType::StreamB);
+    assert_eq!(b["earnings"], json!(format!("0x{:x}", reward_b)));
+
+    // A node that does not mine has mined nothing, whatever the blocks pay.
+    server.miner_address = Address::zero();
+    let dashboard = call(&server, "irondag_getMiningDashboard", json!([])).await;
+    let dashboard = dashboard.result.unwrap();
+    assert_eq!(dashboard["streams"]["stream_a"]["blocks_mined"], json!(0));
+    assert_eq!(dashboard["miner_address"], Value::Null);
+}
+
 async fn call(server: &RpcServer, method: &str, params: Value) -> JsonRpcResponse {
     let request = JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
