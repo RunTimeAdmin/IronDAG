@@ -358,6 +358,23 @@ pub(super) async fn check_peer_block(
     }
 }
 
+/// `check_peer_block` for a gossiped block, counting it as novel for its sender
+/// only when it passes. A block refused or dropped unchecked has its hash
+/// forgotten, so counting it first would credit the same block on every resend.
+pub(super) async fn check_gossip_block(
+    block: &Block,
+    forks: &ForkSchedule,
+    from_addr: SocketAddr,
+    block_seen: &RwLock<HashMap<Hash, Instant>>,
+    peer_scores: &RwLock<PeerScores>,
+) -> Option<CheckedBlock> {
+    let checked = check_peer_block(block, forks, from_addr, block_seen, peer_scores).await?;
+    if let Some(score) = peer_scores.write().await.get_mut(&from_addr) {
+        score.novel_blocks = score.novel_blocks.saturating_add(1);
+    }
+    Some(checked)
+}
+
 pub(super) async fn process_message(
     message: NetworkMessage,
     blockchain: &Arc<RwLock<Blockchain>>,
@@ -415,38 +432,29 @@ pub(super) async fn process_message(
             // Peer already in peers (inserted on accept). Connection already stored under from_addr.
         }
         NetworkMessage::NewBlock { block } => {
-            // Check if we've already seen this block (for novelty tracking)
-            let is_novel = {
-                let block_seen_read = block_seen.read().await;
-                !block_seen_read.contains_key(&block.hash)
-            };
-
-            // Update novelty tracking before deduplication check
-            {
-                let mut scores = peer_scores.write().await;
-                if let Some(score) = scores.get_mut(&from_addr) {
-                    if is_novel {
-                        score.novel_blocks = score.novel_blocks.saturating_add(1);
-                    } else {
-                        score.duplicate_blocks = score.duplicate_blocks.saturating_add(1);
-                    }
-                }
-            }
-
-            // Check if we've already seen this block (deduplication)
-            {
+            // Check if we've already seen this block (deduplication). A block seen
+            // before counts as a duplicate for the sender; a new one counts as novel
+            // only once it passes `check_gossip_block` below.
+            let seen_before = {
                 let mut block_seen = block_seen.write().await;
-                if block_seen.contains_key(&block.hash) {
-                    debug!(
-                        "[DEDUP] Block 0x{} already seen, skipping",
-                        hex::encode(&block.hash.0[..8])
-                    );
-                    return Ok(());
+                let seen_before = block_seen.contains_key(&block.hash);
+                if !seen_before {
+                    // Mark as seen before processing (atomic insert + cleanup)
+                    block_seen.insert(block.hash, Instant::now());
+                    // Evict old entries if cache is full
+                    evict_seen_cache(&mut block_seen, 10_000);
                 }
-                // Mark as seen before processing (atomic insert + cleanup)
-                block_seen.insert(block.hash, Instant::now());
-                // Evict old entries if cache is full
-                evict_seen_cache(&mut block_seen, 10_000);
+                seen_before
+            };
+            if seen_before {
+                if let Some(score) = peer_scores.write().await.get_mut(&from_addr) {
+                    score.duplicate_blocks = score.duplicate_blocks.saturating_add(1);
+                }
+                debug!(
+                    "[DEDUP] Block 0x{} already seen, skipping",
+                    hex::encode(&block.hash.0[..8])
+                );
+                return Ok(());
             }
 
             // Partition detection: Check peer divergence (peer ahead of us)
@@ -469,7 +477,7 @@ pub(super) async fn process_message(
 
             // Checked off the chain lock (H-2): an invalid block never takes it.
             let Some(checked) =
-                check_peer_block(&block, forks, from_addr, block_seen, peer_scores).await
+                check_gossip_block(&block, forks, from_addr, block_seen, peer_scores).await
             else {
                 return Ok(());
             };
