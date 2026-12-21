@@ -579,6 +579,14 @@ impl NetworkManager {
         )
     }
 
+    /// Start the tip height the peer handlers compare against at the loaded chain's.
+    /// Left at 0 until the first block arrived, it made the first blocks a peer sent
+    /// after a restart log as a partition as wide as the whole chain.
+    async fn load_local_tip_height(&self) {
+        let tip = self.blockchain.read().await.latest_block_number();
+        self.local_tip_height.store(tip, Ordering::Relaxed);
+    }
+
     /// Sets the public IP for P2P handshake (skips UDP discovery).
     pub fn set_public_ip(&mut self, ip: std::net::IpAddr) {
         self.public_ip = Some(ip);
@@ -723,6 +731,7 @@ impl NetworkManager {
     /// Starts the network layer and begins listening for peer connections using QUIC.
     pub async fn start(&self) -> crate::error::BlockchainResult<()> {
         *self.is_running.write().await = true;
+        self.load_local_tip_height().await;
 
         info!(
             "Starting P2P network on {} (QUIC transport)",
@@ -979,9 +988,9 @@ impl NetworkManager {
 
                                 // Log peer diversity after accepting new peer
                                 {
-                                    let peer_count = peers.read().await.len();
-                                    let subnet_counts = subnet_peer_counts.read().await;
-                                    log_peer_diversity(peer_count, &subnet_counts);
+                                    let connected: Vec<SocketAddr> =
+                                        quic_connections.lock().await.keys().copied().collect();
+                                    log_peer_diversity(&connected);
                                 }
 
                                 info!("Peer {} authenticated as node {}", addr, hex::encode(peer_node_id));
@@ -1552,9 +1561,14 @@ impl NetworkManager {
 
         // Log peer diversity after connecting to new peer
         {
-            let peer_count = self.peers.read().await.len();
-            let subnet_counts = self.subnet_peer_counts.read().await;
-            log_peer_diversity(peer_count, &subnet_counts);
+            let connected: Vec<SocketAddr> = self
+                .peer_quic_connections
+                .lock()
+                .await
+                .keys()
+                .copied()
+                .collect();
+            log_peer_diversity(&connected);
         }
 
         // Open a bidirectional gossip stream

@@ -104,31 +104,33 @@ pub(super) fn peer_exchange_allows(addr: &SocketAddr, via: &SocketAddr) -> bool 
     dialable && (is_public_ip(addr.ip()) || !is_public_ip(via.ip()))
 }
 
-/// Log peer diversity statistics
-/// Called periodically or on peer count changes to monitor subnet diversity
-pub(super) fn log_peer_diversity(peer_count: usize, subnet_counts: &HashMap<[u8; 2], usize>) {
-    let unique_subnets = subnet_counts.len();
+/// The /16 subnet that more than half of the connected peers share, with its share
+/// in percent. None when no subnet holds more than half.
+pub(super) fn dominant_subnet(connected: &[SocketAddr]) -> Option<([u8; 2], f64)> {
+    let mut subnet_counts: HashMap<[u8; 2], usize> = HashMap::new();
+    for prefix in connected.iter().filter_map(subnet_prefix_16) {
+        *subnet_counts.entry(prefix).or_insert(0) += 1;
+    }
+    let (prefix, count) = subnet_counts.into_iter().max_by_key(|(_, count)| *count)?;
+    (count > connected.len() / 2).then(|| (prefix, count as f64 * 100.0 / connected.len() as f64))
+}
+
+/// Log how the connected peers spread over /16 subnets, after a peer connects.
+/// Counted from the connections themselves: the subnet counts kept for the limit also
+/// hold a place for a dial still in progress, so dividing them by the connected peers
+/// gave more than 100% while two nodes dialled each other.
+pub(super) fn log_peer_diversity(connected: &[SocketAddr]) {
+    let subnets: HashSet<[u8; 2]> = connected.iter().filter_map(subnet_prefix_16).collect();
     info!(
         "Peer diversity: {} peers across {} /16 subnets",
-        peer_count, unique_subnets
+        connected.len(),
+        subnets.len()
     );
-
-    if peer_count > 0 && !subnet_counts.is_empty() {
-        // Find the most common subnet
-        let (most_common_prefix, most_common_count) = subnet_counts
-            .iter()
-            .max_by_key(|(_, count)| *count)
-            .map(|(prefix, count)| (*prefix, *count))
-            .unwrap_or(([0, 0], 0));
-
-        let percentage = (most_common_count as f64 / peer_count as f64) * 100.0;
-
-        if most_common_count > peer_count / 2 {
-            warn!(
-                "Low peer diversity: {:.1}% of peers from subnet {}.{}.0.0/16",
-                percentage, most_common_prefix[0], most_common_prefix[1]
-            );
-        }
+    if let Some((prefix, percentage)) = dominant_subnet(connected) {
+        warn!(
+            "Low peer diversity: {:.1}% of peers from subnet {}.{}.0.0/16",
+            percentage, prefix[0], prefix[1]
+        );
     }
 }
 
