@@ -1328,26 +1328,64 @@ fn test_max_peers_per_subnet_constant() {
 
 #[test]
 fn test_log_peer_diversity_stats() {
-    use std::collections::HashMap;
+    let addr = |a: u8, b: u8, c: u8| SocketAddr::from(([a, b, c, 1], 30480));
+    // Diverse peers: no subnet holds more than half.
+    let diverse = [
+        addr(192, 168, 1),
+        addr(192, 168, 2),
+        addr(10, 0, 1),
+        addr(10, 0, 2),
+        addr(172, 16, 1),
+    ];
+    assert_eq!(dominant_subnet(&diverse), None);
+    log_peer_diversity(&diverse);
 
-    // Test with diverse peers
-    let mut subnet_counts = HashMap::new();
-    subnet_counts.insert([192, 168], 2);
-    subnet_counts.insert([10, 0], 2);
-    subnet_counts.insert([172, 16], 1);
+    // All from one subnet.
+    let same: Vec<SocketAddr> = (1..=5).map(|c| addr(192, 168, c)).collect();
+    assert_eq!(dominant_subnet(&same), Some(([192, 168], 100.0)));
+    log_peer_diversity(&same);
 
-    // Should not panic and should log correctly
-    log_peer_diversity(5, &subnet_counts);
+    // No peers.
+    assert_eq!(dominant_subnet(&[]), None);
+    log_peer_diversity(&[]);
+}
 
-    // Test with low diversity (all from same subnet)
-    let mut subnet_counts = HashMap::new();
-    subnet_counts.insert([192, 168], 5);
+/// The share comes from the connected peers only, so it never passes 100%. The
+/// subnet counts kept for the limit also hold a place for a dial in progress, and
+/// dividing those by the connected peers gave 200% while two nodes dialled each other.
+#[test]
+fn test_peer_diversity_share_never_passes_100_percent() {
+    let one = [SocketAddr::from(([203, 0, 113, 7], 30480))];
+    assert_eq!(dominant_subnet(&one), Some(([203, 0], 100.0)));
+    let two = [one[0], SocketAddr::from(([198, 51, 100, 7], 30480))];
+    assert_eq!(dominant_subnet(&two), None);
+}
 
-    log_peer_diversity(5, &subnet_counts);
-
-    // Test with empty subnet counts
-    let subnet_counts: HashMap<[u8; 2], usize> = HashMap::new();
-    log_peer_diversity(0, &subnet_counts);
+/// After start the network compares peers' blocks with the loaded chain's tip, not
+/// with 0, so a restart does not log a partition as wide as the chain.
+#[tokio::test]
+async fn test_start_loads_the_local_tip_height() {
+    use crate::blockchain::BlockHeader;
+    use crate::types::StreamType;
+    let chain = Arc::new(RwLock::new(Blockchain::new()));
+    let header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
+    let genesis = Block::new(header.clone(), vec![]);
+    let mut first = header;
+    first.parent_hashes = vec![genesis.hash];
+    first.block_number = 1;
+    first.cumulative_work = 8;
+    for block in [genesis, Block::new(first, vec![])] {
+        chain
+            .write()
+            .await
+            .add_block_unchecked(block)
+            .await
+            .unwrap();
+    }
+    let network = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap());
+    assert_eq!(network.local_tip_height.load(Ordering::Relaxed), 0);
+    network.load_local_tip_height().await;
+    assert_eq!(network.local_tip_height.load(Ordering::Relaxed), 1);
 }
 
 // Tests for slot calculation (eclipse attack prevention)
