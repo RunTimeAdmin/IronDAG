@@ -4384,6 +4384,48 @@ mod tests {
             chain.with_dag(|dag| assert!(bad.iter().all(|hash| dag.is_disqualified(hash))));
         }
 
+        /// A disqualified block can outweigh the chain the node followed instead, and
+        /// after a restart, which forgets it was disqualified, rank first again. Once
+        /// that chain has grown past `MAX_REORG_UNDO` blocks above it, reaching it would
+        /// undo more than a running node ever does, so the restart skips it.
+        #[test]
+        fn test_resume_skips_a_best_tip_too_deep_to_reach() {
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let (tip, heavy) = {
+                let mut chain = test_chain(Some(dir.path()), &genesis);
+                let root = digest_after(&chain, &genesis);
+                let a1 = block_with_root(vec![genesis.hash], 1, root, COINBASE);
+                add_checked(&mut chain, a1.clone()).unwrap();
+                // Stream B: one block outweighs every block after it.
+                let mut header =
+                    BlockHeader::new(vec![a1.hash], 2, StreamType::StreamB, 4, BASE_FEE);
+                header.coinbase = RECEIVER;
+                header.state_root = Hash([7u8; 32]);
+                let heavy = built(Block::new(header, vec![]));
+                add_checked(&mut chain, heavy.clone()).unwrap();
+                chain.with_dag(|dag| assert!(dag.is_disqualified(&heavy.hash)));
+                let mut tip = a1;
+                for number in 2..=crate::blockchain::MAX_REORG_UNDO as u64 + 5 {
+                    let root = digest_after(&chain, &tip);
+                    let next = block_with_root(vec![tip.hash], number, root, COINBASE);
+                    add_checked(&mut chain, next.clone()).unwrap();
+                    tip = next;
+                }
+                assert_eq!(chain.applied.last(), Some(tip.hash));
+                (tip, heavy)
+            };
+
+            let db = reopen(dir.path());
+            let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+            chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+            chain.with_dag(|dag| assert_eq!(dag.best_tip(), Some(heavy.hash)));
+            block_on(chain.resume()).unwrap();
+            assert!(!chain.needs_resync);
+            assert_eq!(chain.applied.last(), Some(tip.hash));
+            chain.with_dag(|dag| assert!(dag.is_disqualified(&heavy.hash)));
+        }
+
         const SIDE_MINER: Address = Address([0x51; 20]);
         const WRONG_MINER: Address = Address([0x52; 20]);
         const RIGHT_MINER: Address = Address([0x53; 20]);

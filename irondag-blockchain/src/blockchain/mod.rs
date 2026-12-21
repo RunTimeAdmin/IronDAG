@@ -1334,13 +1334,32 @@ impl Blockchain {
         let transition = if self.needs_resync {
             self.with_dag(|dag| dag.resync(&self.applied))
         } else {
-            self.with_dag(|dag| dag.transition(&self.applied, MAX_REORG_UNDO))
-                .map_err(|e| {
-                    crate::error::BlockchainError::Consensus(format!(
-                        "Cannot reach the best tip at startup: {}",
-                        e
-                    ))
-                })?
+            // A running node never stores a block it could only follow by undoing
+            // more than `MAX_REORG_UNDO` blocks, so a best tip that far away is a
+            // block it disqualified (H-2), which is not stored, and that outweighs
+            // the chain it followed instead. Skip it, as the running node did. Each
+            // retry disqualifies another block, so this ends.
+            loop {
+                match self.with_dag(|dag| dag.transition(&self.applied, MAX_REORG_UNDO)) {
+                    Ok(transition) => break transition,
+                    Err(crate::consensus::order::TransitionError::TooDeep { .. }) => {
+                        let Some(tip) = self.with_dag(|dag| dag.best_tip()) else {
+                            break crate::consensus::order::Transition::default();
+                        };
+                        warn!(
+                            block = %tip,
+                            "The best tip is too far from the applied chain to reach at startup; skipping it"
+                        );
+                        self.with_dag_mut(|dag| dag.disqualify(&tip));
+                    }
+                    Err(e) => {
+                        return Err(crate::error::BlockchainError::Consensus(format!(
+                            "Cannot reach the best tip at startup: {}",
+                            e
+                        )))
+                    }
+                }
+            }
         };
         if !transition.is_empty() {
             info!(
