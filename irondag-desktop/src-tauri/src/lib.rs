@@ -576,8 +576,46 @@ fn find_repo_root() -> Result<PathBuf, String> {
     Err("Could not find repo root containing irondag-blockchain".to_string())
 }
 
-/// The node binary built in this repository. The webview cannot choose another executable.
-fn resolve_node_binary(repo_root: &PathBuf) -> Result<PathBuf, String> {
+/// Where the app runs a node from.
+struct NodeHome {
+    /// The node's working directory.
+    cwd: PathBuf,
+    /// The folder, relative to `cwd`, that holds the node data directories.
+    data_root: PathBuf,
+    binary: PathBuf,
+}
+
+/// The repository checkout the app runs in, when there is one and its node is built: the
+/// node runs from the repository root with its data in `irondag-blockchain/`. Otherwise
+/// `irondagd` next to the app's own executable, with its data in the app's data folder, so
+/// the app does not need a checkout. The webview cannot choose another executable.
+fn node_home() -> Result<NodeHome, String> {
+    if let Ok(repo_root) = find_repo_root() {
+        if let Ok(binary) = resolve_node_binary(&repo_root) {
+            return Ok(NodeHome {
+                cwd: repo_root,
+                data_root: PathBuf::from("irondag-blockchain"),
+                binary,
+            });
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app_dir = exe.parent().ok_or("The app's executable has no folder")?;
+    let binary = app_dir.join(if cfg!(windows) { "irondagd.exe" } else { "irondagd" });
+    if !binary.is_file() {
+        return Err(format!(
+            "Node binary not found. Put irondagd next to the app (in {}), or run the app \
+             from an IronDAG repository checkout with irondag-blockchain built.",
+            app_dir.display()
+        ));
+    }
+    let cwd = get_data_dir()?.join("nodes");
+    fs::create_dir_all(&cwd).map_err(|e| format!("Failed to create {}: {}", cwd.display(), e))?;
+    Ok(NodeHome { cwd, data_root: PathBuf::new(), binary })
+}
+
+/// The node binary built in this repository.
+fn resolve_node_binary(repo_root: &Path) -> Result<PathBuf, String> {
     // Cargo builds the node as `irondagd` (see irondag-blockchain/Cargo.toml [[bin]]).
     let release = if cfg!(windows) {
         repo_root.join("irondag-blockchain").join("target").join("release").join("irondagd.exe")
@@ -600,11 +638,11 @@ fn resolve_node_binary(repo_root: &PathBuf) -> Result<PathBuf, String> {
     Err("Node binary not found. Build irondag-blockchain first.".to_string())
 }
 
-/// Resolve a node data directory. Only a single folder name inside `irondag-blockchain/`
-/// that starts with `data-` and holds only letters, digits, `-` and `_` is allowed: this
-/// path is later passed to `remove_dir_all`, so the webview must not be able to point it at
-/// source, build output or any other directory.
-fn resolve_data_dir(repo_root: &PathBuf, data_dir: &str) -> Result<PathBuf, String> {
+/// Resolve a node data directory inside `data_root` (see `NodeHome`). Only a single folder
+/// name that starts with `data-` and holds only letters, digits, `-` and `_` is allowed:
+/// this path is later passed to `remove_dir_all`, so the webview must not be able to point
+/// it at source, build output or any other directory.
+fn resolve_data_dir(data_root: &Path, data_dir: &str) -> Result<PathBuf, String> {
     let allowed = data_dir.len() <= 64
         && data_dir
             .strip_prefix("data-")
@@ -618,13 +656,13 @@ fn resolve_data_dir(repo_root: &PathBuf, data_dir: &str) -> Result<PathBuf, Stri
             data_dir
         ));
     }
-    Ok(repo_root.join("irondag-blockchain").join(data_dir))
+    Ok(data_root.join(data_dir))
 }
 
 #[tauri::command]
 fn reset_data_dir(data_dir: String) -> Result<(), String> {
-    let repo_root = find_repo_root()?;
-    let resolved = resolve_data_dir(&repo_root, &data_dir)?;
+    let home = node_home()?;
+    let resolved = home.cwd.join(resolve_data_dir(&home.data_root, &data_dir)?);
     if resolved.exists() {
         fs::remove_dir_all(&resolved).map_err(|e| format!("Failed to remove data dir: {}", e))?;
     }
@@ -669,6 +707,30 @@ struct RpcFailure {
     maybe_done: bool,
 }
 
+/// The HTTP client for a node URL, built once and then reused, so calls share its
+/// connection pool. One client for `http://` URLs, which skips any system proxy (a node on
+/// this machine: a proxy would see the API key), and one for `https://` URLs. Neither
+/// follows redirects, which would carry the API key to another server.
+fn http_client(url: &str) -> Result<&'static reqwest::Client, String> {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    static DIRECT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    static PROXIED: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let direct = url.starts_with("http://");
+    let cell = if direct { &DIRECT } else { &PROXIED };
+    cell.get_or_init(|| {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none());
+        if direct {
+            builder = builder.no_proxy();
+        }
+        builder.build().map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
 async fn call_rpc(
     cfg: &RpcConfig,
     method: &str,
@@ -690,18 +752,8 @@ async fn post_rpc(
     let RpcEndpoint { url, api_key } =
         cfg.endpoint.lock().map_err(|e| not_sent(e.to_string()))?.clone();
     
-    // Create client with timeout to prevent hanging
-    let mut client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(2))
-        // A redirect would carry the API key to another server
-        .redirect(reqwest::redirect::Policy::none());
-    if url.starts_with("http://") {
-        // A node on this machine: a system proxy would see the API key
-        client = client.no_proxy();
-    }
-    let client = client.build().map_err(|e| not_sent(e.to_string()))?;
-    
+    let client = http_client(&url).map_err(not_sent)?;
+
     let req = JsonRpcRequest {
         jsonrpc: "2.0",
         method,
@@ -709,7 +761,11 @@ async fn post_rpc(
         id: 1,
     };
 
-    let mut http_req = client.post(&url).json(&req);
+    // The timeout covers the whole call, so a node that stops answering can't hang it.
+    let mut http_req = client
+        .post(&url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .json(&req);
     if let Some(key) = api_key {
         http_req = http_req.header("X-API-Key", key);
     }
@@ -731,6 +787,44 @@ async fn post_rpc(
     }
 
     Ok(body.result.unwrap_or(Value::Null))
+}
+
+/// Send a JSON-RPC batch and return the replies, in whatever order the node sent them.
+async fn post_rpc_batch(
+    cfg: &RpcConfig,
+    calls: &[Value],
+    timeout_secs: u64,
+) -> Result<Vec<JsonRpcResponse>, String> {
+    use std::time::Duration;
+
+    let RpcEndpoint { url, api_key } = cfg.endpoint.lock().map_err(|e| e.to_string())?.clone();
+    let client = http_client(&url)?;
+    let mut http_req = client
+        .post(&url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .json(calls);
+    if let Some(key) = api_key {
+        http_req = http_req.header("X-API-Key", key);
+    }
+    let resp = http_req.send().await.map_err(|e| {
+        if e.is_connect() {
+            "Cannot connect to node - ensure it's running".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    resp.json().await.map_err(|e| e.to_string())
+}
+
+/// The blocks in a batch of `eth_getBlockByNumber` replies (each call's id is its block
+/// number), newest first. Errors and heights without a block are left out.
+fn newest_blocks_first(mut replies: Vec<JsonRpcResponse>) -> Vec<Value> {
+    replies.sort_by_key(|reply| std::cmp::Reverse(reply.id.as_u64().unwrap_or(0)));
+    replies
+        .into_iter()
+        .filter(|reply| reply.error.is_none())
+        .filter_map(|reply| reply.result.filter(|block| !block.is_null()))
+        .collect()
 }
 
 // ----------------------------------------------------------------------------
@@ -889,6 +983,7 @@ fn node_args(
     p2p_port: u16,
     rpc_port: u16,
     http_port: Option<u16>,
+    data_root: &Path,
     data_dir: Option<&str>,
     enable_mining: bool,
     miner_address: Option<[u8; 20]>,
@@ -905,7 +1000,7 @@ fn node_args(
         args.extend(["--http-api-port".to_string(), port.to_string()]);
     }
     if let Some(dir) = data_dir {
-        let relative = resolve_data_dir(&PathBuf::new(), dir)?;
+        let relative = resolve_data_dir(data_root, dir)?;
         args.extend(["--data-dir".to_string(), relative.to_string_lossy().into_owned()]);
     }
     // Mining is enabled by default in the node; only add flag to disable
@@ -945,8 +1040,7 @@ fn start_node(
     log_streaming: bool,
     no_test_txs: Option<bool>,
 ) -> Result<NodeProcessInfo, String> {
-    let repo_root = find_repo_root()?;
-    let binary = resolve_node_binary(&repo_root)?;
+    let home = node_home()?;
     let miner_address = keystore
         .lock()
         .map_err(|e| e.to_string())?
@@ -968,12 +1062,13 @@ fn start_node(
         .map(|peer| peer.trim().to_string())
         .filter(|peer| !peer.is_empty())
         .collect();
-    let mut command = Command::new(binary);
+    let mut command = Command::new(&home.binary);
     command
         .args(node_args(
             p2p_port,
             rpc_port,
             http_port,
+            &home.data_root,
             data_dir.as_deref(),
             enable_mining,
             miner_address,
@@ -984,7 +1079,7 @@ fn start_node(
         .env("IRONDAG_API_KEY", &rpc_config.node_key);
 
     command
-        .current_dir(&repo_root)
+        .current_dir(&home.cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -1157,17 +1252,23 @@ async fn get_latest_blocks(state: State<'_, RpcConfig>, count: u64) -> Result<Va
     let height = u64::from_str_radix(height_str.trim_start_matches("0x"), 16)
         .map_err(|e| format!("Invalid height: {}", e))?;
 
-    let mut blocks = Vec::new();
-    let start = if height >= count { height - count + 1 } else { 0 };
-
-    for block_num in (start..=height).rev().take(count as usize) {
-        let params = Some(serde_json::json!([format!("0x{:x}", block_num), true]));
-        if let Ok(block) = call_rpc(&state, "eth_getBlockByNumber", params).await {
-            blocks.push(block);
-        }
-    }
-
-    Ok(serde_json::json!(blocks))
+    // One batch request for all of them (the node takes up to 100 calls in a batch). A
+    // height the node has no block for is left out.
+    let count = count.min(100);
+    let start = (height + 1).saturating_sub(count);
+    let calls: Vec<Value> = (start..=height)
+        .rev()
+        .map(|number| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "eth_getBlockByNumber",
+                "params": [format!("0x{:x}", number), true],
+                "id": number,
+            })
+        })
+        .collect();
+    let replies = post_rpc_batch(&state, &calls, 10).await?;
+    Ok(serde_json::json!(newest_blocks_first(replies)))
 }
 
 #[tauri::command]
@@ -2231,13 +2332,41 @@ mod input_tests {
         }
     }
 
+    /// A batch's replies come back in any order. The blocks are returned newest first,
+    /// without errors or heights the node has no block for.
+    #[test]
+    fn batch_replies_become_blocks_newest_first() {
+        let replies: Vec<JsonRpcResponse> = serde_json::from_value(serde_json::json!([
+            {"jsonrpc": "2.0", "id": 7, "result": {"number": "0x7"}},
+            {"jsonrpc": "2.0", "id": 9, "result": {"number": "0x9"}},
+            {"jsonrpc": "2.0", "id": 8, "result": null},
+            {"jsonrpc": "2.0", "id": 6, "error": {"code": -32000, "message": "x"}},
+            {"jsonrpc": "2.0", "id": 5, "result": {"number": "0x5"}},
+        ]))
+        .unwrap();
+        let numbers: Vec<Value> =
+            newest_blocks_first(replies).into_iter().map(|b| b["number"].clone()).collect();
+        assert_eq!(numbers, ["0x9", "0x7", "0x5"]);
+    }
+
+    /// Calls to the same kind of URL share one client.
+    #[test]
+    fn rpc_calls_reuse_one_client() {
+        let a = http_client("http://127.0.0.1:8546").unwrap();
+        let b = http_client("http://127.0.0.1:9999").unwrap();
+        let c = http_client("https://node.example.com").unwrap();
+        assert!(std::ptr::eq(a, b));
+        assert!(!std::ptr::eq(a, c));
+    }
+
     #[test]
     fn every_node_setting_follows_its_flag() {
         let peers = ["127.0.0.1:8082".to_string()];
+        let root = Path::new("irondag-blockchain");
         let args =
-            node_args(8080, 9090, Some(8081), Some("data-node1"), false, None, true, &peers)
+            node_args(8080, 9090, Some(8081), root, Some("data-node1"), false, None, true, &peers)
                 .unwrap();
-        let dir = PathBuf::from("irondag-blockchain").join("data-node1");
+        let dir = root.join("data-node1");
         assert_eq!(
             args,
             [
@@ -2247,24 +2376,26 @@ mod input_tests {
             ]
         );
         let wallet = Some([0xab; 20]);
-        assert!(node_args(1, 2, None, Some("../x"), true, wallet, false, &[]).is_err());
-        assert!(node_args(1, 2, None, None, true, wallet, false, &["--rpc-no-auth".to_string()])
-            .is_err());
+        let here = Path::new("");
+        assert!(node_args(1, 2, None, here, Some("../x"), true, wallet, false, &[]).is_err());
+        let no_auth = ["--rpc-no-auth".to_string()];
+        assert!(node_args(1, 2, None, here, None, true, wallet, false, &no_auth).is_err());
     }
 
     /// A mining node pays the loaded wallet. With no wallet it isn't started, because the
     /// node would mine to its placeholder address.
     #[test]
     fn a_mining_node_pays_the_loaded_wallet() {
-        let args = node_args(1, 2, None, None, true, Some([0xab; 20]), false, &[]).unwrap();
+        let here = Path::new("");
+        let args = node_args(1, 2, None, here, None, true, Some([0xab; 20]), false, &[]).unwrap();
         let at = args.iter().position(|a| a == "--miner-address").expect("no --miner-address");
         assert_eq!(args[at + 1], format!("0x{}", "ab".repeat(20)));
         assert!(!args.contains(&"--disable-mining".to_string()));
 
-        let err = node_args(1, 2, None, None, true, None, false, &[]).unwrap_err();
+        let err = node_args(1, 2, None, here, None, true, None, false, &[]).unwrap_err();
         assert!(err.contains("wallet"), "{}", err);
 
-        let args = node_args(1, 2, None, None, false, None, false, &[]).unwrap();
+        let args = node_args(1, 2, None, here, None, false, None, false, &[]).unwrap();
         assert!(args.contains(&"--disable-mining".to_string()));
         assert!(!args.contains(&"--miner-address".to_string()));
     }
