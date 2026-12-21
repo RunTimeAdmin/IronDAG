@@ -964,3 +964,63 @@ fn addresses_in_one_ipv6_64_share_bans_and_budgets() {
     assert!(!scores.spend_verify_budget(&at("2001:db8:5:6::2"), now));
     assert!(scores.spend_verify_budget(&at("2001:db8:5:7::1"), now));
 }
+
+/// A gossiped block counts as novel for its sender only once it passes the check.
+/// A refused block earns nothing, and neither does a Stream B block dropped
+/// unchecked because the sender's verify budget is spent, however often it is
+/// resent. (A refused block is sent once: `MAX_INVALID_BLOCKS` of them ban.)
+#[tokio::test]
+async fn only_a_block_that_passes_counts_as_novel() {
+    let block_seen = RwLock::new(HashMap::new());
+    let peer_scores = RwLock::new(PeerScores::default());
+    let from = SocketAddr::from(([10, 0, 2, 1], 9000));
+    peer_scores.write().await.entry(from).or_default();
+
+    let oversized = bad_block(1, StreamType::StreamA, 0);
+    assert!(check_gossip_block(
+        &oversized,
+        &Default::default(),
+        from,
+        &block_seen,
+        &peer_scores
+    )
+    .await
+    .is_none());
+    assert_eq!(peer_scores.read().await[&from].novel_blocks, 0);
+
+    let unchecked = bad_block(2, StreamType::StreamB, 1);
+    {
+        let mut scores = peer_scores.write().await;
+        let now = Instant::now();
+        let mut spent = 0;
+        while scores.spend_verify_budget(&from, now) {
+            spent += 1;
+            assert!(spent < 10_000, "the verify budget never ran out");
+        }
+    }
+    for _ in 0..20 {
+        assert!(check_gossip_block(
+            &unchecked,
+            &Default::default(),
+            from,
+            &block_seen,
+            &peer_scores
+        )
+        .await
+        .is_none());
+    }
+    {
+        let scores = peer_scores.read().await;
+        assert_eq!(scores[&from].novel_blocks, 0);
+        assert!(!is_peer_banned(&scores, &from));
+    }
+
+    let miner = crate::pqc::PqAccount::new_ml_dsa_87();
+    let good = mined_block(&miner, StreamType::StreamA, 3);
+    assert!(
+        check_gossip_block(&good, &Default::default(), from, &block_seen, &peer_scores)
+            .await
+            .is_some()
+    );
+    assert_eq!(peer_scores.read().await[&from].novel_blocks, 1);
+}
