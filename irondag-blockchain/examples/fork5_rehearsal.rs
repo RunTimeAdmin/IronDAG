@@ -10,9 +10,10 @@
 //! all on this machine and on a chain ID of their own. A fifth node runs inside this
 //! program: it mines Stream B and builds blocks by hand, because no mempool passes on
 //! some of the transactions the fork is about. The run uses every rule of the fork on
-//! both sides of the height, stops Stream B across it, and then updates the outdated
-//! nodes with their data kept. The result of each check goes to the screen and to
-//! report.md in the folder, beside every node's data and log.
+//! both sides of the height, merges blocks that declare a wrong state root, stops
+//! Stream B across the height, updates the outdated nodes with their data kept, and
+//! restarts an updated node after the height. The result of each check goes to the
+//! screen and to report.md in the folder, beside every node's data and log.
 //!
 //! It takes about an hour and keeps four CPU cores busy. Start it at low priority:
 //! the nodes inherit that. Ports 56401 to 58441 on loopback must be free.
@@ -21,7 +22,7 @@ use irondag::blockchain::{signature_surcharge, Block, BlockHeader, Transaction};
 use irondag::node::{Node, NodeConfig};
 use irondag::pow;
 use irondag::pqc::{PqAccount, SignaturePurpose};
-use irondag::types::{Address, StreamType};
+use irondag::types::{Address, Hash, StreamType};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -257,13 +258,37 @@ impl Inside {
     /// Mine a Stream A block with these transactions on the current tips. Every
     /// header field follows the rules, so only the transactions can make it invalid.
     async fn mine(&self, txs: &[Transaction]) -> Res<Block> {
+        self.mine_on(None, txs, None).await
+    }
+
+    /// Mine a Stream A block on `parents`, or on the current tips. With
+    /// `wrong_root`, the block pays that address and declares a wrong state root,
+    /// so it needs no root from its selected parent. Given parents that can't take
+    /// a block now, it gives up at once; the caller picks parents again.
+    async fn mine_on(
+        &self,
+        parents: Option<&[Hash]>,
+        txs: &[Transaction],
+        wrong_root: Option<Address>,
+    ) -> Res<Block> {
         let root = pow::transactions_commitment(txs);
         let start = Instant::now();
         while start.elapsed() < SHORT {
-            let Some(header) = self.header().await else {
+            let header = match parents {
+                Some(parents) => self.header_on(parents.to_vec(), wrong_root.is_some()).await,
+                None => self.header(wrong_root.is_some()).await,
+            };
+            let Some(mut header) = header else {
+                if parents.is_some() {
+                    return Err("no block can be built on those parents now".to_string());
+                }
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             };
+            if let Some(coinbase) = wrong_root {
+                header.coinbase = coinbase;
+                header.state_root = Hash([0xee; 32]);
+            }
             let template = header.clone();
             // A short round, so the block names recent tips (as the miner does).
             let found = tokio::task::spawn_blocking(move || {
@@ -273,7 +298,6 @@ impl Inside {
             .await
             .map_err(|e| e.to_string())?;
             let Some((nonce, hash)) = found else { continue };
-            let mut header = header;
             header.nonce = nonce;
             let signed = header.calculate_signing_hash();
             header.pq_signature = Some(self.key.sign(SignaturePurpose::BlockHeader, &signed)?);
@@ -286,11 +310,39 @@ impl Inside {
 
     /// The header the rules require of a block on the current tips. `None` while the
     /// node is moving to another tip.
-    async fn header(&self) -> Option<BlockHeader> {
+    async fn header(&self, any_root: bool) -> Option<BlockHeader> {
+        let parents = self.tips().await;
+        self.header_on(parents, any_root).await
+    }
+
+    /// The parents a miner would name now.
+    async fn tips(&self) -> Vec<Hash> {
+        let chain = self.node.blockchain();
+        let chain = chain.read().await;
+        chain.mergeable_parents(&chain.ranked_tips(4))
+    }
+
+    /// The newest block on the applied tip's selected chain at least `back`
+    /// numbers below the tip: a block a side branch can start from.
+    async fn chain_block_back(&self, back: u64) -> Option<Hash> {
+        let chain = self.node.blockchain();
+        let chain = chain.read().await;
+        let top = chain.latest_block_number().checked_sub(back)?;
+        chain.applied_blocks().iter().rev().copied().find(|hash| {
+            chain
+                .get_block_by_hash(hash)
+                .is_some_and(|b| b.header.block_number <= top)
+                && chain.expected_state_root(&[*hash]).is_some()
+        })
+    }
+
+    /// The header the rules require of a block on these parents. Its state root
+    /// is known only while the selected parent is on the applied tip's selected
+    /// chain; with `any_root` the header is made without it.
+    async fn header_on(&self, parents: Vec<Hash>, any_root: bool) -> Option<BlockHeader> {
         let stream = StreamType::StreamA;
         let chain = self.node.blockchain();
         let chain = chain.read().await;
-        let parents = chain.mergeable_parents(&chain.ranked_tips(4));
         if parents.is_empty() {
             return None;
         }
@@ -299,7 +351,11 @@ impl Inside {
         let base_fee = chain.expected_base_fee(&parents, stream)?;
         let mut header = BlockHeader::new(parents.clone(), number, stream, difficulty, base_fee);
         header.cumulative_work = chain.expected_cumulative_work(&parents, stream, difficulty)?;
-        header.state_root = chain.expected_state_root(&parents)?;
+        match chain.expected_state_root(&parents) {
+            Some(root) => header.state_root = root,
+            None if any_root => {}
+            None => return None,
+        }
         header.hash_version = chain.forks().rules_version(number);
         header.coinbase = self.miner;
         header.miner_key_hash = BlockHeader::miner_key_hash_for(self.key.public_key());
@@ -327,6 +383,61 @@ impl Inside {
     /// Mine a valid block with these transactions and send it to the peers.
     async fn publish(&self, txs: &[Transaction]) -> Res<Block> {
         let block = self.mine(txs).await?;
+        self.add(&block).await?;
+        self.broadcast(&block).await?;
+        Ok(block)
+    }
+
+    /// Mine a block on `parents`, or on the current tips, that pays `coinbase` and
+    /// declares a wrong state root, and send it to the peers. Every node stores it
+    /// and never builds on it.
+    async fn publish_wrong_root(
+        &self,
+        parents: Option<&[Hash]>,
+        coinbase: Address,
+        txs: &[Transaction],
+    ) -> Res<Block> {
+        let block = self.mine_on(parents, txs, Some(coinbase)).await?;
+        self.add(&block).await?;
+        self.broadcast(&block).await?;
+        Ok(block)
+    }
+
+    /// Mine and send a block that merges `merged`, which no miner names because its
+    /// wrong root showed on arrival. Wait first until the chain is two numbers past
+    /// it, so that a chain tip and not `merged` is the new block's selected parent.
+    async fn merge(&self, merged: &Block) -> Res<Block> {
+        let past = number_of(merged) + 2;
+        wait_until(LONG, "the chain two blocks past it", || async {
+            Ok(self.height().await >= past)
+        })
+        .await?;
+        // The tips can move to another branch while the block is mined: then pick
+        // them again.
+        let mut tries = 0;
+        let block = loop {
+            let mut parents = self.tips().await;
+            parents.push(merged.hash);
+            let parents = {
+                let chain = self.node.blockchain();
+                let chain = chain.read().await;
+                chain.mergeable_parents(&parents)
+            };
+            if !parents.contains(&merged.hash) {
+                return Err(format!(
+                    "block {} can no longer be merged",
+                    hex_of(&merged.hash.0)
+                ));
+            }
+            match self.mine_on(Some(&parents), &[], None).await {
+                Ok(block) => break block,
+                Err(e) if tries == 5 => return Err(e),
+                Err(_) => {
+                    tries += 1;
+                    pause().await;
+                }
+            }
+        };
         self.add(&block).await?;
         self.broadcast(&block).await?;
         Ok(block)
@@ -468,6 +579,7 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
     let alice = PqAccount::new_dilithium3();
     let dave = PqAccount::new_dilithium3();
     let carol = PqAccount::new_ml_dsa_87();
+    let erin = PqAccount::new_ml_dsa_87();
 
     // --- Start ---------------------------------------------------------------
     let mut new_1 = Proc::new("new-1", 0, &args.dir);
@@ -585,6 +697,7 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
             pay(&bank, dave.address(), 100 * IDAG, 1, vec![], 27_000)?,
             pay(&bank, carol.address(), 100 * IDAG, 2, vec![], 27_000)?,
             deploy.clone(),
+            pay(&bank, erin.address(), 100 * IDAG, 4, vec![], 27_000)?,
         ])
         .await?;
     report.note(&format!("accounts funded in block {}", number_of(&block)));
@@ -660,6 +773,26 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
         receipt.number < fork && seen == call.fee / without_surcharge && seen > receipt.price,
         format!("seen {seen}, paid {}", receipt.price),
     );
+    // Merged blocks with a wrong state root: Erin's transfer in each shows when it
+    // has been merged, and its coinbase what it minted.
+    let wrong_root = |index: u8| -> Res<(Transaction, Address)> {
+        let to = Address([0xe1 + index; 20]);
+        let transfer = pay(&erin, to, IDAG, u64::from(index), vec![], 27_000)?;
+        Ok((transfer, Address([0xc1 + index; 20])))
+    };
+    for (index, side_branch) in [(0, false), (1, true)] {
+        let (transfer, coinbase) = wrong_root(index)?;
+        wrong_root_case(
+            report,
+            &inside,
+            &[&new_1, &new_2, &old_mining, &old_idle],
+            side_branch,
+            &transfer,
+            coinbase,
+            fork,
+        )
+        .await?;
+    }
     agree(
         report,
         "Below the height",
@@ -816,6 +949,50 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
         true,
         first.2.clone(),
     );
+    for (index, side_branch) in [(2, false), (3, true)] {
+        let (transfer, coinbase) = wrong_root(index)?;
+        wrong_root_case(
+            report,
+            &inside,
+            &[&new_1, &new_2, &old_mining, &old_idle],
+            side_branch,
+            &transfer,
+            coinbase,
+            fork,
+        )
+        .await?;
+    }
+
+    // --- A restart after the height, data kept -----------------------------------
+    // The node loads its blocks through the slim block index and comes back on the
+    // same chain. The log says whether it had to rebuild the index instead.
+    let logged = std::fs::metadata(new_2.log_path()).map_or(0, |m| m.len()) as usize;
+    new_2.stop();
+    new_2.start(&args.new_node, &updated(1, &[0]))?;
+    let number = new_1.height().await? + 3;
+    wait_height(&new_1, number).await?;
+    let target = new_1.hash_at(number).await?.ok_or("no block to reach")?;
+    wait_until(SHORT, "new-2 is back on the chain", || async {
+        new_2.has_block(&target).await
+    })
+    .await?;
+    let log = std::fs::read(new_2.log_path()).map_err(|e| e.to_string())?;
+    let since = String::from_utf8_lossy(log.get(logged..).unwrap_or_default());
+    let rebuilt = since.contains("rebuilding it from the full blocks")
+        || since.contains("Built the slim block index");
+    let health = new_2.health().await?;
+    report.check(
+        "new-2 restarts after the height with its data kept and rejoins the chain",
+        health["peers_banned"] == 0 && health["forks"][0]["active"] == true,
+        format!(
+            "holds block {number}; {}",
+            if rebuilt {
+                "rebuilt the slim block index"
+            } else {
+                "loaded through the slim block index"
+            }
+        ),
+    );
 
     // --- The end ---------------------------------------------------------------
     wait_height(&new_1, fork + args.after).await?;
@@ -902,6 +1079,89 @@ async fn agree(
         &format!("{when}: every node has the same chain and state"),
         true,
         format!("{} nodes at block {number}, {hash}", nodes.len()),
+    );
+    Ok(())
+}
+
+/// A block that declares a wrong state root, merged as blue by a chain block. Below
+/// the height it mints as any blue block does; from the height on its transactions
+/// apply and it mints nothing. In case 1 its selected parent is on the merging
+/// block's selected chain. In case 2 it sits on a side branch, so a node moves its
+/// state to that branch to find the root the block should have declared. Its
+/// `transfer` shows when a chain block has merged it.
+async fn wrong_root_case(
+    report: &mut Report,
+    inside: &Inside,
+    nodes: &[&Proc],
+    side_branch: bool,
+    transfer: &Transaction,
+    coinbase: Address,
+    fork: u64,
+) -> Res<()> {
+    let block = if side_branch {
+        // A valid block on a chain block four numbers below the tip, then the
+        // wrong-root block on it alone. Its root can't be checked on arrival, so it
+        // stays a tip that miners name.
+        let mut tries = 0;
+        let side = loop {
+            let parent = inside.chain_block_back(4).await;
+            let mined = match parent {
+                Some(parent) => inside.mine_on(Some(&[parent]), &[], None).await,
+                None => Err("no chain block four numbers back".to_string()),
+            };
+            match mined {
+                Ok(block) => break block,
+                Err(e) if tries == 5 => return Err(e),
+                Err(_) => {
+                    tries += 1;
+                    pause().await;
+                }
+            }
+        };
+        inside.add(&side).await?;
+        inside.broadcast(&side).await?;
+        let txs = std::slice::from_ref(transfer);
+        inside
+            .publish_wrong_root(Some(&[side.hash]), coinbase, txs)
+            .await?
+    } else {
+        let block = inside
+            .publish_wrong_root(None, coinbase, std::slice::from_ref(transfer))
+            .await?;
+        inside.merge(&block).await?;
+        block
+    };
+    for node in nodes {
+        let what = format!("{} applies the transfer in the wrong-root block", node.name);
+        wait_until(SHORT, &what, || async {
+            Ok(node.balance(transfer.to).await? == transfer.value)
+        })
+        .await?;
+    }
+    let mut minted = Vec::new();
+    for node in nodes {
+        minted.push(node.balance(coinbase).await?);
+    }
+    let above = number_of(&block) >= fork;
+    let same = minted.windows(2).all(|pair| pair[0] == pair[1]);
+    let what = format!(
+        "A merged block with a wrong state root, case {}, {}: {}",
+        if side_branch { 2 } else { 1 },
+        if above {
+            "above the height"
+        } else {
+            "below the height"
+        },
+        if above {
+            "its transactions apply and it mints nothing"
+        } else {
+            "it mints as before"
+        }
+    );
+    report.check(
+        &what,
+        same && (minted[0] == 0) == above,
+        format!("block {}, minted {:?}", number_of(&block), minted),
     );
     Ok(())
 }
