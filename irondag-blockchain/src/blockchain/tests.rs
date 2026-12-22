@@ -4742,11 +4742,13 @@ mod tests {
         /// Fork 5: whether a merged block's parent is too far from the chain is
         /// found against the applied order each time, even when that parent's
         /// digest is already known. A block judged right under a short chain is
-        /// wrong once the chain has grown past `MAX_REORG_UNDO` above the parent's
-        /// branch, and the check leaves the applied order as it found it.
+        /// wrong once the chain has grown past `MAX_MERGED_ROOT_UNDO` above the
+        /// parent's branch, and the check leaves the applied order as it found it.
+        /// The chain stays well inside `MAX_REORG_UNDO`, so the lower cap is the one
+        /// that decides.
         #[test]
         fn test_too_deep_is_found_against_the_applied_order() {
-            use crate::blockchain::MAX_REORG_UNDO;
+            use crate::blockchain::{MAX_MERGED_ROOT_UNDO, MAX_REORG_UNDO};
             use crate::consensus::forks::ForkSchedule;
             let genesis = genesis_block();
             let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
@@ -4780,7 +4782,8 @@ mod tests {
             assert_eq!(chain.merged_parent_digests.len(), 1);
             assert_eq!(chain.applied_blocks(), before);
 
-            grow(&mut chain, 4..=MAX_REORG_UNDO as u64 + 1);
+            grow(&mut chain, 4..=MAX_MERGED_ROOT_UNDO as u64 + 1);
+            assert!(chain.applied_blocks().len() < MAX_REORG_UNDO);
             let before = chain.applied_blocks().to_vec();
             let wrong = block_on(chain.wrong_merged_roots(&[&b])).unwrap();
             assert_eq!(wrong, std::collections::HashSet::from([b.hash]));
