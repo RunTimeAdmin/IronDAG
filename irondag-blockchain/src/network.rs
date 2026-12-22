@@ -999,7 +999,14 @@ impl NetworkManager {
                                 }
 
                                 info!("Peer {} authenticated as node {}", addr, hex::encode(peer_node_id));
-                                peer_identities.write().await.insert(addr, peer_node_id);
+                                // Entries of peers since gone are dropped here, so the map
+                                // does not grow by one for every connection ever made.
+                                {
+                                    let connected = peers.read().await;
+                                    let mut identities = peer_identities.write().await;
+                                    identities.retain(|a, _| connected.contains(a));
+                                    identities.insert(addr, peer_node_id);
+                                }
 
                                 // Spawn the connection stream handler immediately
                                 // This handler accepts ALL streams (gossip, sync) in a single loop
@@ -1560,10 +1567,12 @@ impl NetworkManager {
             addr,
             hex::encode(peer_node_id)
         );
-        self.peer_identities
-            .write()
-            .await
-            .insert(addr, peer_node_id);
+        {
+            let connected = self.peers.read().await;
+            let mut identities = self.peer_identities.write().await;
+            identities.retain(|a, _| connected.contains(a));
+            identities.insert(addr, peer_node_id);
+        }
 
         // Log peer diversity after connecting to new peer
         {
@@ -2119,6 +2128,20 @@ impl NetworkManager {
     /// Returns the list of connected peer addresses.
     pub async fn get_peers(&self) -> Vec<SocketAddr> {
         self.peers.read().await.iter().copied().collect()
+    }
+
+    /// The peers to save for the next start: every peer but those that dialled this
+    /// node. An inbound peer dials again itself, and its address may be a NAT port
+    /// that will not answer.
+    pub async fn peers_to_save(&self) -> Vec<SocketAddr> {
+        let types = self.connection_types.read().await;
+        self.peers
+            .read()
+            .await
+            .iter()
+            .filter(|a| types.get(a) != Some(&ConnectionType::Inbound))
+            .copied()
+            .collect()
     }
 
     /// Ask the node's sync task to sync from this peer soon (D3b-5).
