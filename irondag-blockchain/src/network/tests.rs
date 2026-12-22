@@ -450,6 +450,54 @@ async fn test_a_failed_dial_gives_back_its_outbound_place() {
     assert!(dialed.close_reason().is_some());
 }
 
+/// A peer whose connection closes before it opens a gossip stream leaves no peer
+/// state behind. Its entries used to stay until a restart, each holding an inbound
+/// place, so a handful of such connections kept every new peer out.
+#[tokio::test]
+async fn test_a_connection_closed_before_gossip_leaves_no_peer_state() {
+    let (dialed, accepted, _endpoints) = connected_pair().await;
+    let peer = accepted.remote_address();
+    let ctx = node_with_peer(peer, &accepted).await;
+    ctx.connection_types
+        .write()
+        .await
+        .insert(peer, ConnectionType::Inbound);
+    let handler = tokio::spawn(handle_connection_streams(accepted, peer, ctx.clone()));
+
+    dialed.close(0u32.into(), b"bye");
+    tokio::time::timeout(std::time::Duration::from_secs(5), handler)
+        .await
+        .expect("the handler ends with the connection")
+        .unwrap();
+    assert!(!ctx.peers.read().await.contains(&peer));
+    assert_eq!(ctx.peer_count_atomic.load(Ordering::Relaxed), 0);
+    assert!(!ctx.connection_types.read().await.contains_key(&peer));
+    assert!(!ctx.quic_connections.lock().await.contains_key(&peer));
+}
+
+/// Peers that dialled this node are not saved for the next start, as the changelog
+/// says; peers it dialled and saved peers not yet connected are.
+#[tokio::test]
+async fn test_inbound_peers_are_not_saved() {
+    let chain = Arc::new(RwLock::new(Blockchain::new()));
+    let network = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap());
+    let dialled: SocketAddr = "198.51.100.1:30481".parse().unwrap();
+    let inbound: SocketAddr = "198.51.100.2:51234".parse().unwrap();
+    let saved: SocketAddr = "198.51.100.3:30481".parse().unwrap();
+    network
+        .peers
+        .write()
+        .await
+        .extend([dialled, inbound, saved]);
+    let mut types = network.connection_types.write().await;
+    types.insert(dialled, ConnectionType::Outbound);
+    types.insert(inbound, ConnectionType::Inbound);
+    drop(types);
+    let mut kept = network.peers_to_save().await;
+    kept.sort();
+    assert_eq!(kept, vec![dialled, saved]);
+}
+
 /// A banned peer's sync request is refused and its connection closed.
 #[tokio::test]
 async fn test_a_banned_peer_cannot_sync() {

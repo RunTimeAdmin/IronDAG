@@ -554,6 +554,14 @@ pub(super) async fn handle_connection_streams(
         }
     }
 
+    // `handle_peer` clears the state of a peer that finished the gossip handshake
+    // when it disconnects. One that never did, such as a peer that authenticated and
+    // closed, would otherwise keep its entries, and an inbound place, until a
+    // restart. A newer connection to the same address keeps its own (`drop_peer`).
+    if !gossip_handshake_done.load(Ordering::Relaxed) {
+        drop_peer(&ctx, peer_addr, conn_id).await;
+    }
+
     debug!("Connection stream handler exiting for {}", peer_addr);
 }
 

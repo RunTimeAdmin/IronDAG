@@ -2252,7 +2252,7 @@ async fn load_peers(
 
 /// Save peer list to data_dir/peers.json (peer persistence).
 async fn save_peers(network: &Arc<NetworkManager>, data_dir: &str) -> Result<(), String> {
-    let peers = network.get_peers().await;
+    let peers = network.peers_to_save().await;
     if peers.is_empty() {
         return Ok(());
     }
