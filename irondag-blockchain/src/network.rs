@@ -859,6 +859,7 @@ impl NetworkManager {
 
         // Settles which connection to keep when a peer is connected twice.
         let own_id = self.node_id();
+        let pinned_peers = self.pinned_peers.clone();
         // Inbound connections arrive here only after the peer proved its node identity.
         let mut authenticated =
             crate::quic_transport::spawn_acceptor(endpoint.clone(), self.identity.clone());
@@ -879,6 +880,26 @@ impl NetworkManager {
                                         // Connection will be dropped when it goes out of scope
                                         continue;
                                     }
+                                }
+
+                                // Before the connection is recorded, so a refused one never
+                                // replaces a connection that is kept: this node reached by
+                                // another address, a pinned peer (D5-4) proving another
+                                // node ID, or one address past its connection limit.
+                                let pinned = pinned_peers.read().await.get(&addr).copied();
+                                let refusal = if peer_node_id == own_id {
+                                    Some((SELF_CONNECTION_CLOSE, "it proved this node's own node ID"))
+                                } else if pinned.is_some_and(|pinned| pinned != peer_node_id) {
+                                    Some((PIN_MISMATCH_CLOSE, "its node ID does not match the pin"))
+                                } else if ip_is_full(addr, quic_connections.lock().await.keys().copied()) {
+                                    Some((IP_FULL_CLOSE, "its IP address has the most connections allowed"))
+                                } else {
+                                    None
+                                };
+                                if let Some((code, reason)) = refusal {
+                                    warn!("Rejecting connection from {} (node {}): {}", addr, hex::encode(peer_node_id.0), reason);
+                                    connection.close(code.into(), reason.as_bytes());
+                                    continue;
                                 }
 
                                 // Check global peer limit (memory budgeting)
@@ -1336,6 +1357,19 @@ impl NetworkManager {
                 addr
             )));
         }
+        // Nor is this node's own configured address, which peer exchange hands back.
+        // A dial that reaches this node any other way is refused once it proves this
+        // node's ID (`try_connect_peer`).
+        let own_public = self
+            .public_ip
+            .map(|ip| SocketAddr::new(ip, self.listen_addr.port()));
+        let own_advertised = self.advertise_addr.as_deref().and_then(|a| a.parse().ok());
+        if own_public == Some(addr) || own_advertised == Some(addr) {
+            return Err(crate::error::BlockchainError::Network(format!(
+                "Not dialling {}: it is this node's own address",
+                addr
+            )));
+        }
         let result = self.try_connect_peer(addr).await;
         if result.is_err() {
             self.forget_saved_peer(addr).await;
@@ -1526,32 +1560,42 @@ impl NetworkManager {
         };
 
         // Peer pinning (D5-4): a pinned peer that proves another node ID is dropped
-        // here, before the handshake, so nothing it sends is read.
-        if let Some(pinned) = self.pinned_node_id(addr).await {
-            if pinned != peer_node_id {
-                warn!(
-                    "Peer {} proved node {} but is pinned to node {}; dropping it",
-                    addr,
-                    hex::encode(peer_node_id.0),
-                    hex::encode(pinned.0)
-                );
-                connection.close(PIN_MISMATCH_CLOSE.into(), b"node ID does not match the pin");
-                if let Some(prefix) = subnet_prefix_16(&addr) {
-                    let mut subnet_counts = self.subnet_peer_counts.write().await;
-                    if let Some(count) = subnet_counts.get_mut(&prefix) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            subnet_counts.remove(&prefix);
-                        }
+        // here, before the handshake, so nothing it sends is read. So is a peer that
+        // proves this node's own ID: this node, reached at another address.
+        let refusal = if peer_node_id == self.node_id() {
+            Some((
+                SELF_CONNECTION_CLOSE,
+                &b"connected to itself"[..],
+                format!("{} proved this node's own node ID", addr),
+            ))
+        } else {
+            match self.pinned_node_id(addr).await {
+                Some(pinned) if pinned != peer_node_id => Some((
+                    PIN_MISMATCH_CLOSE,
+                    &b"node ID does not match the pin"[..],
+                    format!(
+                        "{} proved node {}, not the pinned node {}",
+                        addr,
+                        hex::encode(peer_node_id.0),
+                        hex::encode(pinned.0)
+                    ),
+                )),
+                _ => None,
+            }
+        };
+        if let Some((code, reason, message)) = refusal {
+            warn!("Dropping {}: {}", addr, message);
+            connection.close(code.into(), reason);
+            if let Some(prefix) = subnet_prefix_16(&addr) {
+                let mut subnet_counts = self.subnet_peer_counts.write().await;
+                if let Some(count) = subnet_counts.get_mut(&prefix) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        subnet_counts.remove(&prefix);
                     }
                 }
-                return Err(crate::error::BlockchainError::Network(format!(
-                    "{} proved node {}, not the pinned node {}",
-                    addr,
-                    hex::encode(peer_node_id.0),
-                    hex::encode(pinned.0)
-                )));
             }
+            return Err(crate::error::BlockchainError::Network(message));
         }
 
         // One connection per peer (`register_connection`). The peer may have dialled

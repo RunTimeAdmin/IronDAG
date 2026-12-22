@@ -313,6 +313,29 @@ async fn test_empty_and_unknown_frames_drop_the_peer() {
     }
 }
 
+/// One IPv4 address holds at most `MAX_CONNECTIONS_PER_IP` connections. A
+/// connection to the same address and port replaces its own and is not counted;
+/// loopback and IPv6 are not limited.
+#[test]
+fn test_connections_per_ip_are_limited() {
+    let at = |ip: &str, port: u16| SocketAddr::new(ip.parse().unwrap(), port);
+    let open: Vec<SocketAddr> = (0..MAX_CONNECTIONS_PER_IP as u16)
+        .map(|i| at("198.51.100.9", 30_000 + i))
+        .collect();
+    assert!(ip_is_full(at("198.51.100.9", 40_000), open.clone()));
+    assert!(!ip_is_full(at("198.51.100.9", 30_000), open.clone()));
+    assert!(!ip_is_full(at("198.51.100.10", 40_000), open.clone()));
+    assert!(!ip_is_full(
+        at("198.51.100.9", 40_000),
+        open[1..].iter().copied()
+    ));
+
+    let local: Vec<SocketAddr> = (0..10).map(|i| at("127.0.0.1", 30_000 + i)).collect();
+    assert!(!ip_is_full(at("127.0.0.1", 40_000), local));
+    let v6: Vec<SocketAddr> = (0..10).map(|i| at("2001:db8::1", 30_000 + i)).collect();
+    assert!(!ip_is_full(at("2001:db8::1", 40_000), v6));
+}
+
 /// A peer list is read only as the answer to this node's own `RequestPeers`, and
 /// only once. One sent unasked used to be read in full: a peer could keep the
 /// dial queue full of addresses that never answer.

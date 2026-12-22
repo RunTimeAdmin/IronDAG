@@ -22,6 +22,8 @@ Other limits that were already in place:
 - 10 MiB per gossip or sync message (`network::MAX_MESSAGE_SIZE`).
 - Per-IP bans, offense counts and verification budgets, with IPv6 grouped by /64
   (N-4, D-3), so a fresh node identity does not reset them; peer pinning (D5-4).
+- At most 4 connections per IPv4 address, inbound and outbound together
+  (`MAX_CONNECTIONS_PER_IP`; loopback exempt), and 10 per /16.
 
 ## What one peer can make a node hold
 

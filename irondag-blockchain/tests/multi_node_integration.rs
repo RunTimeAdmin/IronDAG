@@ -549,6 +549,70 @@ async fn test_pinned_peer_must_prove_its_node_id() {
     let _ = target.shutdown().await;
 }
 
+/// Peer pinning (D5-4) holds for a connection the pinned peer opens too: one from
+/// the pinned address that proves another node ID is closed before it is recorded,
+/// so it can't take the place of the pinned peer's connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_an_inbound_peer_must_prove_its_pinned_node_id() {
+    let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let dialler_id = {
+        let identity =
+            irondag::network::load_or_generate_node_identity(dirs[0].path().to_str().unwrap())
+                .unwrap();
+        irondag::quic_transport::node_id(identity.public_key())
+    };
+    let dialler = Node::new(restart_test_config(52461, dirs[0].path(), 51)).await;
+    let target = Node::new(restart_test_config(52471, dirs[1].path(), 52)).await;
+    dialler.start().await.expect("dialler starts");
+    target.start().await.expect("target starts");
+    let dialler_addr: SocketAddr = "127.0.0.1:52461".parse().unwrap();
+    let target_addr: SocketAddr = "127.0.0.1:52471".parse().unwrap();
+    let network = target.network_manager();
+
+    let mut wrong = dialler_id;
+    wrong.0[0] ^= 0xff;
+    network.pin_peer(dialler_addr, wrong).await;
+    let _ = dialler.connect_peer(target_addr).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(network.open_connection_count().await, 0);
+    assert_eq!(network.peer_node_id(dialler_addr).await, None);
+
+    network.pin_peer(dialler_addr, dialler_id).await;
+    dialler
+        .connect_peer(target_addr)
+        .await
+        .expect("the dialler proves its pinned node ID");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while network.peer_node_id(dialler_addr).await != Some(dialler_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pinned dialler never connected"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = dialler.shutdown().await;
+    let _ = target.shutdown().await;
+}
+
+/// A node that dials itself, by any address, is refused once the other end proves
+/// its own node ID, in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_node_does_not_connect_to_itself() {
+    let dir = TempDir::new().unwrap();
+    let node = Node::new(restart_test_config(52481, dir.path(), 53)).await;
+    node.start().await.expect("node starts");
+    let own: SocketAddr = "127.0.0.1:52481".parse().unwrap();
+
+    assert!(node.connect_peer(own).await.is_err());
+    sleep(Duration::from_millis(500)).await;
+    let network = node.network_manager();
+    assert_eq!(network.open_connection_count().await, 0);
+    assert_eq!(network.peer_count(), 0);
+
+    let _ = node.shutdown().await;
+}
+
 /// A node that crashes leaves its peer holding the old connection, which looks
 /// open until the 30 s idle timeout. When the peer has the lower node ID and
 /// dialled, it keeps that connection over the restarted node's dial

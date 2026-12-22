@@ -719,6 +719,13 @@ pub(super) const GOSSIP_LOST_CLOSE: u32 = 6;
 /// handshake, or after an error on its gossip stream.
 pub(super) const PEER_DROPPED_CLOSE: u32 = 7;
 
+/// QUIC close code for a connection whose peer proved this node's own node ID.
+pub(super) const SELF_CONNECTION_CLOSE: u32 = 8;
+
+/// QUIC close code for an inbound connection from an address that already has
+/// `MAX_CONNECTIONS_PER_IP` connections.
+pub(super) const IP_FULL_CLOSE: u32 = 9;
+
 /// Of two live connections to one peer, whether to keep the new one. Both nodes
 /// must keep the same connection, or each closes the one the other kept and both
 /// are lost.
