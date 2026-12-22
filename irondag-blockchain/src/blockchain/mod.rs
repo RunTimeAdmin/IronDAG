@@ -180,6 +180,19 @@ pub const MAX_REORG_UNDO: usize = 200;
 /// the era-4 testnet chain undid 20 chain blocks.
 pub const MAX_MERGED_ROOT_UNDO: usize = 80;
 
+/// How many block numbers below the applied tip the highest parent of a peer block
+/// may be. Such a block can still be applied here in two ways. Its branch can become
+/// best, which needs its selected chain to meet the applied one at most
+/// `MAX_REORG_UNDO` blocks back. Or a block on such a branch can merge it, which
+/// needs its parents within `MERGE_DEPTH` of that block's selected parent. A path
+/// from the fork to the tip runs only through blocks applied after the fork, so
+/// either way its parents are at most `MAX_REORG_UNDO + MERGE_DEPTH` numbers below
+/// the tip. A block further down is refused before anything else is checked, so a
+/// peer cannot make a node store blocks it can never use, as on genesis at the
+/// lowest difficulty. The margin covers a branch switch that lowers the tip.
+pub const STALE_BRANCH_DEPTH: u64 = 1_000;
+const _: () = assert!(STALE_BRANCH_DEPTH > MAX_REORG_UNDO as u64 + MERGE_DEPTH);
+
 /// A chain with a database keeps a block in memory as a slim copy (`Block::slim`:
 /// no signature, public key or transaction data bytes) once it is this many block numbers below the
 /// highest number held, or earlier past `FULL_BLOCK_SLIM_BYTES`. The full
@@ -2441,6 +2454,16 @@ impl Blockchain {
         // Arc<RwLock<Blockchain>>, allowing multiple threads to acquire write locks concurrently.
         let _processing_guard = BLOCK_PROCESSING_LOCK.lock().await;
 
+        // Before the full validation, so a block this node can never apply costs
+        // little. A block already held falls through to the duplicate check below.
+        if !self.blocks_read().block_hashes.contains(&block.hash) {
+            if let Err(e) = self.check_not_stale_branch(&block) {
+                crate::metrics::PEER_BLOCK_COUNTERS
+                    .refused(crate::metrics::BlockRefusal::from_chain_error(&e));
+                return Err(e);
+            }
+        }
+
         // ENHANCED VALIDATION for P2P-received blocks
         // Run all security checks before accepting the block
         if let Err(validation_err) = self.validate_peer_block(&block, prechecked) {
@@ -2479,6 +2502,37 @@ impl Blockchain {
             .fetch_add(1, Ordering::Relaxed);
 
         Ok(true)
+    }
+
+    /// Refuse a peer block whose parents are all more than `STALE_BRANCH_DEPTH`
+    /// numbers below the applied tip: this node can never apply it. It is refused as
+    /// a deep reorg is, without penalty, since a peer that fell far behind sends such
+    /// blocks honestly. A block with a parent this node lacks is left to the checks
+    /// that follow.
+    fn check_not_stale_branch(&self, block: &Block) -> crate::error::BlockchainResult<()> {
+        let Some(tip) = self.applied.last() else {
+            return Ok(());
+        };
+        let scores = self.with_dag(|dag| {
+            let parents: Option<Vec<u64>> = block
+                .header
+                .parent_hashes
+                .iter()
+                .map(|p| dag.score(p))
+                .collect();
+            Some((dag.score(&tip)?, parents?.into_iter().max()?))
+        });
+        match scores {
+            Some((tip_score, highest))
+                if highest.saturating_add(STALE_BRANCH_DEPTH) < tip_score =>
+            {
+                Err(crate::error::BlockchainError::ReorgRefused(format!(
+                    "block {}: its parents are more than {} numbers below the applied tip",
+                    block.hash, STALE_BRANCH_DEPTH
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Validate block structure for sync - skips median timestamp check
