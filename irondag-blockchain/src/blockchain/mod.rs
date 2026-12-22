@@ -2964,56 +2964,87 @@ impl Blockchain {
     }
 
     /// The checks a block from a peer must pass before it touches the chain or the
-    /// orphan pool (H-1, H-2). None of them needs the block's parents: limits, a
-    /// known stream, a difficulty at or above the stream's floor, the declared hash
-    /// meeting the declared difficulty, the miner's signature, each transaction's
+    /// orphan pool (H-1, H-2). None of them needs the block's parents: the header
+    /// checks (`precheck_header`), limits, the miner's signature, each transaction's
     /// hash recomputed from its body, and the block hash recomputed. Cheapest first. Recomputing a Stream B (Argon2d) hash takes about 30 ms on one core of a testnet node, so
     /// callers run this on a blocking thread, not while holding the chain.
     pub fn precheck_block(
         block: &Block,
         forks: &crate::consensus::forks::ForkSchedule,
     ) -> Result<(), BlockValidationError> {
+        Self::check_header_fields(&block.header, forks)?;
+        Self::validate_block_limits(block)?;
+        Self::check_header_work(&block.header, &block.hash)?;
+        Self::validate_pq_signature(block)?;
+        Self::verify_tx_root(block)
+    }
+
+    /// The checks of `precheck_block` that need only the header and the hash it
+    /// declares: parents, number, a known stream, the rules version, a difficulty at
+    /// or above the stream's floor, and the declared hash meeting the declared
+    /// difficulty. A compact block runs these before its transactions are looked up
+    /// in the pool.
+    pub fn precheck_header(
+        header: &BlockHeader,
+        hash: &crate::types::Hash,
+        forks: &crate::consensus::forks::ForkSchedule,
+    ) -> Result<(), BlockValidationError> {
+        Self::check_header_fields(header, forks)?;
+        Self::check_header_work(header, hash)
+    }
+
+    /// Parents, number, stream and rules version (`precheck_header`).
+    fn check_header_fields(
+        header: &BlockHeader,
+        forks: &crate::consensus::forks::ForkSchedule,
+    ) -> Result<(), BlockValidationError> {
         // Peers never send genesis: each node builds its own, and sync starts after it.
-        if block.header.parent_hashes.is_empty() {
+        if header.parent_hashes.is_empty() {
             return Err(BlockValidationError::NoParents);
         }
         // Number 0 is genesis, which the checks below let pass unsigned.
-        if block.header.block_number == 0 {
+        if header.block_number == 0 {
             return Err(BlockValidationError::InvalidBlockNumber {
                 block_number: 0,
                 expected: 1,
             });
         }
-        if block.header.parent_hashes.len() > MAX_PARENT_HASHES {
+        if header.parent_hashes.len() > MAX_PARENT_HASHES {
             return Err(BlockValidationError::TooManyParentHashes {
-                count: block.header.parent_hashes.len(),
+                count: header.parent_hashes.len(),
                 max: MAX_PARENT_HASHES,
             });
         }
-        if block.header.stream_type == StreamType::StreamC {
+        if header.stream_type == StreamType::StreamC {
             return Err(BlockValidationError::UnsupportedStream);
         }
         // Made under the rules its number requires. The number is the block's own
         // claim until its parents are known (`validate_block_number`).
-        forks.check_rules_version(&block.header)?;
-        Self::validate_block_limits(block)?;
+        forks.check_rules_version(header)
+    }
+
+    /// The difficulty floor and the declared hash against the declared difficulty
+    /// (`precheck_header`).
+    fn check_header_work(
+        header: &BlockHeader,
+        hash: &crate::types::Hash,
+    ) -> Result<(), BlockValidationError> {
         // The consensus difficulty is never below the floor, whatever the ancestry.
-        let floor = crate::pow::initial_difficulty(block.header.stream_type);
-        if block.header.difficulty < floor {
+        let floor = crate::pow::initial_difficulty(header.stream_type);
+        if header.difficulty < floor {
             return Err(BlockValidationError::UnexpectedDifficulty {
-                declared: block.header.difficulty,
+                declared: header.difficulty,
                 expected: floor,
             });
         }
-        // Cheapest first: compare the declared hash to the target, then check the
-        // signature, and only then recompute the hash (memory-hard on Stream B, H-2).
-        if !crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
+        // The declared hash against the target. The signature and the recomputed
+        // hash (memory-hard on Stream B, H-2) are checked by `precheck_block`.
+        if !crate::pow::meets_difficulty(hash, header.difficulty) {
             return Err(BlockValidationError::InsufficientProofOfWork {
-                difficulty: block.header.difficulty,
+                difficulty: header.difficulty,
             });
         }
-        Self::validate_pq_signature(block)?;
-        Self::verify_tx_root(block)
+        Ok(())
     }
 
     /// `precheck_block`, keeping the block as a `CheckedBlock` if it passes.

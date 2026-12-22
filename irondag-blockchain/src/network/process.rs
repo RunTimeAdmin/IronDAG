@@ -392,22 +392,44 @@ pub(super) async fn check_peer_block(
     match checked {
         Ok(checked) => Some(checked),
         Err(e) => {
-            warn!(
-                "Block #{} from {} refused: {}",
-                block.header.block_number, from_addr, e
-            );
-            crate::metrics::PEER_BLOCK_COUNTERS.refused(
-                crate::metrics::BlockRefusal::from_validation(&e, block.header.stream_type),
-            );
-            block_seen.write().await.remove(&block.hash);
-            let mut scores = peer_scores.write().await;
-            if is_wrong_rules(&e) {
-                scores.entry(from_addr).or_default().wrong_rules = true;
-            } else {
-                penalize_peer(&mut scores, &from_addr, block_penalty(&e));
-            }
+            refuse_peer_block(
+                &e,
+                &block.header,
+                &block.hash,
+                from_addr,
+                block_seen,
+                peer_scores,
+            )
+            .await;
             None
         }
+    }
+}
+
+/// A peer block failed a check that needs no parents: count it, forget its declared
+/// hash, and penalize the sender (or mark it `wrong_rules`, see `is_wrong_rules`).
+async fn refuse_peer_block(
+    e: &crate::error::BlockValidationError,
+    header: &crate::blockchain::BlockHeader,
+    hash: &Hash,
+    from_addr: SocketAddr,
+    block_seen: &RwLock<HashMap<Hash, Instant>>,
+    peer_scores: &RwLock<PeerScores>,
+) {
+    warn!(
+        "Block #{} from {} refused: {}",
+        header.block_number, from_addr, e
+    );
+    crate::metrics::PEER_BLOCK_COUNTERS.refused(crate::metrics::BlockRefusal::from_validation(
+        e,
+        header.stream_type,
+    ));
+    block_seen.write().await.remove(hash);
+    let mut scores = peer_scores.write().await;
+    if is_wrong_rules(e) {
+        scores.entry(from_addr).or_default().wrong_rules = true;
+    } else {
+        penalize_peer(&mut scores, &from_addr, block_penalty(e));
     }
 }
 
@@ -699,6 +721,21 @@ pub(super) async fn process_message(
                 );
             }
 
+            // The header first: a compact block that fails the checks needing only its
+            // header is refused before its transactions are looked up in the pool.
+            if let Err(e) = Blockchain::precheck_header(&compact_block.header, &block_hash, forks) {
+                refuse_peer_block(
+                    &e,
+                    &compact_block.header,
+                    &block_hash,
+                    from_addr,
+                    block_seen,
+                    peer_scores,
+                )
+                .await;
+                return Ok(());
+            }
+
             let mut rebuilt = false;
             let mut reconstructed_block: Option<Block> = None;
 
@@ -772,7 +809,21 @@ pub(super) async fn process_message(
                                     .await;
                             }
                             Ok(false) => { /* duplicate, already had block */ }
-                            Err(e) => warn!("Failed to add reconstructed block: {}", e),
+                            Err(crate::error::BlockchainError::ReorgRefused(reason)) => {
+                                // No penalty, as for a full block (D3b-5).
+                                warn!(
+                                    "Block #{} from {} refused: {}",
+                                    block.header.block_number, from_addr, reason
+                                );
+                            }
+                            Err(e) => {
+                                warn!("Failed to add reconstructed block: {}", e);
+                                // As for a full block: forget the declared hash and
+                                // penalize the sender.
+                                block_seen.write().await.remove(&block.hash);
+                                let mut scores = peer_scores.write().await;
+                                penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidBlock);
+                            }
                         }
                     }
                 }
@@ -1038,9 +1089,25 @@ pub(super) async fn process_message(
                             blocks_orphaned += 1;
                         }
                     }
+                    Err(crate::error::BlockchainError::ReorgRefused(reason)) => {
+                        // No penalty, as for a gossiped block (D3b-5).
+                        warn!(
+                            "Block #{} from {} refused: {}",
+                            block.header.block_number, from_addr, reason
+                        );
+                        blocks_failed += 1;
+                    }
                     Err(e) => {
                         warn!("Failed to add block #{}: {}", block.header.block_number, e);
                         blocks_failed += 1;
+                        // As for a gossiped block: forget the declared hash and
+                        // penalize the sender.
+                        block_seen.write().await.remove(&block.hash);
+                        let mut scores = peer_scores.write().await;
+                        penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidBlock);
+                        if is_peer_banned(&scores, &from_addr) {
+                            break;
+                        }
                     }
                 }
 

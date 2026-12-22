@@ -767,6 +767,148 @@ async fn test_a_reply_with_blocks_stops_at_its_size_limit() {
     assert_eq!(blocks_for_reply(&chain, &[hash; 10], 4 * size - 1).len(), 3);
 }
 
+/// Handle one message from `peer` as the receive loop would, on a node with no
+/// mining manager.
+async fn handle_from(
+    ctx: &NetworkContext,
+    stream: &Arc<Mutex<quinn::SendStream>>,
+    peer: SocketAddr,
+    message: NetworkMessage,
+) {
+    process_message_with_arc(
+        message,
+        &ctx.blockchain,
+        &ctx.peers,
+        stream,
+        peer,
+        &ctx.orphan_pool,
+        None,
+        &ctx.gossip_streams,
+        None,
+        ctx.listen_addr,
+        None,
+        &ctx.tx_seen,
+        &ctx.block_seen,
+        &ctx.peer_scores,
+        &ctx.partition_detected,
+        &ctx.partition_start,
+        &ctx.last_block_received,
+        &ctx.local_tip_height,
+        &ctx.peer_advertised_addrs,
+        &ctx.peer_request_peers_time,
+        &ctx.peer_exchange_lists,
+        &ctx.peers_asked,
+        &ctx.sync_wanted,
+        &ctx.tx_relay,
+        &ctx.forks,
+    )
+    .await
+    .unwrap();
+}
+
+/// A compact block whose header fails the checks that need only the header is
+/// refused before its transactions are looked up, and its sender is penalized.
+/// It used to be passed on to a full-block request with no penalty.
+#[tokio::test]
+async fn test_a_compact_block_with_a_bad_header_is_penalized() {
+    use crate::blockchain::BlockHeader;
+    use crate::types::StreamType;
+    let (streams, peer, _accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+    let stream = streams.lock().await[&peer].clone();
+    let ctx = NetworkManager::new(
+        Arc::new(RwLock::new(Blockchain::new())),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .ctx
+    .clone();
+
+    // Declared far above the floor and not mined, so its hash cannot meet it.
+    let header = BlockHeader::new(vec![Hash([7; 32])], 5, StreamType::StreamA, 1 << 40, 1);
+    let block = Block::new(header, vec![]);
+    let compact_block = sync::CompactBlock::from_block(&block, &HashSet::new());
+    handle_from(
+        &ctx,
+        &stream,
+        peer,
+        NetworkMessage::NewCompactBlock { compact_block },
+    )
+    .await;
+
+    let scores = ctx.peer_scores.read().await;
+    assert!(scores.get(&peer).is_some_and(|s| s.invalid_blocks > 0));
+    assert!(!ctx.block_seen.read().await.contains_key(&block.hash));
+}
+
+/// A block in a sync reply that passes the checks without parents but is refused
+/// when added (here, a wrong number) penalizes its sender, as a gossiped one does.
+#[tokio::test]
+async fn test_a_synced_block_refused_when_added_is_penalized() {
+    use crate::blockchain::BlockHeader;
+    use crate::types::StreamType;
+    let (streams, peer, _accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+    let stream = streams.lock().await[&peer].clone();
+    let chain = Arc::new(RwLock::new(Blockchain::new()));
+    let floor = crate::pow::initial_difficulty(StreamType::StreamA);
+    let genesis = Block::new(
+        BlockHeader::new(vec![], 0, StreamType::StreamA, floor, 1_000_000_000),
+        vec![],
+    );
+    let genesis_hash = genesis.hash;
+    chain
+        .write()
+        .await
+        .add_block_unchecked(genesis)
+        .await
+        .unwrap();
+    let ctx = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap())
+        .ctx
+        .clone();
+
+    // A child of genesis claiming number 5: mined and signed, so it passes
+    // `precheck_block`, but its number does not follow from its parent.
+    let mut header = BlockHeader::new(
+        vec![genesis_hash],
+        5,
+        StreamType::StreamA,
+        floor,
+        1_000_000_000,
+    );
+    let miner = crate::pqc::PqAccount::new_ml_dsa_87();
+    header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
+    let mut block = Block::new(header, vec![]);
+    while !crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
+        block.header.nonce += 1;
+        block.hash = block.calculate_hash();
+    }
+    let signature = miner
+        .sign(
+            crate::pqc::SignaturePurpose::BlockHeader,
+            &block.header.calculate_signing_hash(),
+        )
+        .unwrap();
+    block.header.pq_signature = Some(signature);
+    assert_eq!(Blockchain::precheck_block(&block, &ctx.forks), Ok(()));
+
+    handle_from(
+        &ctx,
+        &stream,
+        peer,
+        NetworkMessage::Blocks {
+            blocks: vec![block.clone()],
+        },
+    )
+    .await;
+
+    assert!(ctx
+        .blockchain
+        .read()
+        .await
+        .get_block_by_hash(&block.hash)
+        .is_none());
+    let scores = ctx.peer_scores.read().await;
+    assert!(scores.get(&peer).is_some_and(|s| s.invalid_blocks > 0));
+}
+
 /// A compact block that cannot be rebuilt does not hide the real block: anyone can
 /// send one with a real block's hash and made-up short IDs.
 #[tokio::test]
