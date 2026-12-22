@@ -1320,6 +1320,14 @@ impl NetworkManager {
     /// # Arguments
     /// * `addr` - The socket address of the peer to connect to
     pub async fn connect_peer(&self, addr: SocketAddr) -> crate::error::BlockchainResult<()> {
+        // A banned address is not dialled: peer exchange could otherwise bring it
+        // straight back, and its messages would be refused anyway.
+        if is_peer_banned(&*self.peer_scores.read().await, &addr) {
+            return Err(crate::error::BlockchainError::Network(format!(
+                "Not dialling {}: it is banned",
+                addr
+            )));
+        }
         let result = self.try_connect_peer(addr).await;
         if result.is_err() {
             self.forget_saved_peer(addr).await;
@@ -1348,6 +1356,42 @@ impl NetworkManager {
         remove_persisted_peer(&self.blockchain, &addr).await;
         *self.cached_fanout_peers.write().await = None;
         info!("Dropped saved peer {}: it could not be dialled", addr);
+    }
+
+    /// Undo what `try_connect_peer` recorded for a dialled peer whose gossip stream
+    /// could not be set up, and close the connection. Left behind, the peer kept an
+    /// outbound place, which eviction never frees, and its counts until a restart.
+    async fn undo_outbound_peer(&self, addr: SocketAddr, connection: &quinn::Connection) {
+        // Clean up peer state
+        let was_present = self.peers.write().await.remove(&addr);
+        self.peer_scores.write().await.remove(&addr);
+        unregister_connection(
+            &self.peer_quic_connections,
+            &self.connection_types,
+            addr,
+            &connection,
+        )
+        .await;
+        // Remove from persisted peers
+        remove_persisted_peer(&self.blockchain, &addr).await;
+        // Invalidate fanout cache since peer list changed
+        *self.cached_fanout_peers.write().await = None;
+        if was_present {
+            let prev = self.peer_count_atomic.load(Ordering::Relaxed);
+            if prev > 0 {
+                self.peer_count_atomic.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        if let Some(prefix) = subnet_prefix_16(&addr) {
+            let mut subnet_counts = self.subnet_peer_counts.write().await;
+            if let Some(count) = subnet_counts.get_mut(&prefix) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    subnet_counts.remove(&prefix);
+                }
+            }
+        }
+        connection.close(PEER_DROPPED_CLOSE.into(), b"dropped");
     }
 
     async fn try_connect_peer(&self, addr: SocketAddr) -> crate::error::BlockchainResult<()> {
@@ -1595,35 +1639,7 @@ impl NetworkManager {
                     return Ok(());
                 }
                 warn!("Failed to open gossip stream to {}: {}", addr, e);
-                // Clean up peer state
-                let was_present = self.peers.write().await.remove(&addr);
-                self.peer_scores.write().await.remove(&addr);
-                unregister_connection(
-                    &self.peer_quic_connections,
-                    &self.connection_types,
-                    addr,
-                    &connection,
-                )
-                .await;
-                // Remove from persisted peers
-                remove_persisted_peer(&self.blockchain, &addr).await;
-                // Invalidate fanout cache since peer list changed
-                *self.cached_fanout_peers.write().await = None;
-                if was_present {
-                    let prev = self.peer_count_atomic.load(Ordering::Relaxed);
-                    if prev > 0 {
-                        self.peer_count_atomic.fetch_sub(1, Ordering::Relaxed);
-                    }
-                }
-                if let Some(prefix) = subnet_prefix_16(&addr) {
-                    let mut subnet_counts = self.subnet_peer_counts.write().await;
-                    if let Some(count) = subnet_counts.get_mut(&prefix) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            subnet_counts.remove(&prefix);
-                        }
-                    }
-                }
+                self.undo_outbound_peer(addr, &connection).await;
                 return Err(crate::error::BlockchainError::Network(format!(
                     "Failed to open gossip stream to {}: {}",
                     addr, e
@@ -1638,35 +1654,7 @@ impl NetworkManager {
                 return Ok(());
             }
             warn!("Failed to write stream type byte to {}: {}", addr, e);
-            // Clean up peer state
-            let was_present = self.peers.write().await.remove(&addr);
-            self.peer_scores.write().await.remove(&addr);
-            unregister_connection(
-                &self.peer_quic_connections,
-                &self.connection_types,
-                addr,
-                &connection,
-            )
-            .await;
-            // Remove from persisted peers
-            remove_persisted_peer(&self.blockchain, &addr).await;
-            // Invalidate fanout cache since peer list changed
-            *self.cached_fanout_peers.write().await = None;
-            if was_present {
-                let prev = self.peer_count_atomic.load(Ordering::Relaxed);
-                if prev > 0 {
-                    self.peer_count_atomic.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            if let Some(prefix) = subnet_prefix_16(&addr) {
-                let mut subnet_counts = self.subnet_peer_counts.write().await;
-                if let Some(count) = subnet_counts.get_mut(&prefix) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        subnet_counts.remove(&prefix);
-                    }
-                }
-            }
+            self.undo_outbound_peer(addr, &connection).await;
             return Err(crate::error::BlockchainError::Network(format!(
                 "Failed to write stream type byte to {}: {}",
                 addr, e
@@ -1730,6 +1718,8 @@ impl NetworkManager {
                 debug!("Connection to {} was replaced by the peer's own dial", addr);
                 return Ok(());
             }
+            warn!("{}", msg);
+            self.undo_outbound_peer(addr, &connection).await;
             return Err(crate::error::BlockchainError::Network(msg));
         }
 
