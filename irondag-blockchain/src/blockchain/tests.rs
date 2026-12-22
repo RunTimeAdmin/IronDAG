@@ -3098,6 +3098,40 @@ mod tests {
             assert!(chain.is_block_applied(&next.hash));
         }
 
+        /// A peer block whose parents are all more than `STALE_BRANCH_DEPTH` numbers
+        /// below the applied tip can never be applied here, so it is refused and not
+        /// stored. A block on genesis at the lowest difficulty used to be stored for
+        /// good. One just inside the bound is still stored.
+        #[test]
+        fn test_peer_block_far_below_the_applied_tip_is_refused() {
+            let depth = crate::blockchain::STALE_BRANCH_DEPTH;
+            let genesis = genesis_block();
+            let sealer = test_chain(None, &genesis);
+            let mut chain = test_chain(None, &genesis);
+            let mut parent = genesis.hash;
+            for number in 1..=depth {
+                let block = block_with_work(vec![parent], number, 10, vec![]);
+                parent = block.hash;
+                block_on(chain.add_block_unchecked(block)).unwrap();
+            }
+
+            let inside = seal(&sealer, block_on_top(genesis.hash, 1, vec![]));
+            assert!(block_on(chain.add_block_for_sync(inside.clone())).unwrap());
+            assert!(chain.has_block_hash(&inside.hash));
+
+            let tip = block_with_work(vec![parent], depth + 1, 10, vec![]);
+            block_on(chain.add_block_unchecked(tip)).unwrap();
+            let applied = chain.applied_blocks().to_vec();
+
+            let stale = seal(&sealer, block_on_top(genesis.hash, 1, vec![]));
+            let err = block_on(chain.add_block_for_sync(stale.clone())).unwrap_err();
+            // The kind the network layer does not penalise: a peer that fell far
+            // behind sends these honestly.
+            assert!(matches!(err, BlockchainError::ReorgRefused(_)), "{:?}", err);
+            assert!(!chain.has_block_hash(&stale.hash));
+            assert_eq!(chain.applied_blocks(), &applied[..]);
+        }
+
         /// L-3: the finalized block is `MAX_REORG_UNDO` blocks below the newest in
         /// the applied order, so a branch switch, which undoes at most that many, never
         /// undoes it. It used to be the 101st block by fork-choice rank, which a
