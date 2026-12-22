@@ -235,6 +235,9 @@ pub struct NetworkContext {
     /// Peers to sync from soon: they sent a block whose parents this node lacks
     /// (D3b-5). The node's sync task drains it (`NetworkManager::take_sync_wanted`).
     pub sync_wanted: Arc<Mutex<HashSet<SocketAddr>>>,
+    /// Block replies this node may hold at once, over all peers
+    /// (`process::SYNC_REPLIES_TOTAL`).
+    sync_reply_slots: Arc<tokio::sync::Semaphore>,
     /// Sends transactions received from a peer on to the others
     tx_relay: Arc<tx_relay::TxRelay>,
     /// Which rules apply to a block, by its number
@@ -495,6 +498,7 @@ impl NetworkManager {
             quic_connections: peer_quic_connections.clone(),
             cached_fanout_peers: cached_fanout_peers.clone(),
             sync_wanted: sync_wanted.clone(),
+            sync_reply_slots: Arc::new(tokio::sync::Semaphore::new(process::SYNC_REPLIES_TOTAL)),
             tx_relay: Arc::new(tx_relay::TxRelay::new(peer_gossip_streams.clone())),
             forks: ForkSchedule::default(),
         });
@@ -843,6 +847,7 @@ impl NetworkManager {
         let cached_fanout_peers = self.cached_fanout_peers.clone();
         let sync_wanted = self.sync_wanted.clone();
         let tx_relay = self.ctx.tx_relay.clone();
+        let sync_reply_slots = self.ctx.sync_reply_slots.clone();
         let forks = self.ctx.forks;
         // Shutdown signal for graceful shutdown
         let mut shutdown_rx = self.shutdown_rx.clone();
@@ -1028,6 +1033,7 @@ impl NetworkManager {
                                     quic_connections: quic_connections.clone(),
                                     cached_fanout_peers: cached_fanout_peers.clone(),
                                     sync_wanted: sync_wanted.clone(),
+                                    sync_reply_slots: sync_reply_slots.clone(),
                                     tx_relay: tx_relay.clone(),
                                     forks,
                                 });

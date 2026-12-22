@@ -16,6 +16,29 @@ pub(super) fn release_large_buffer(buffer: &mut Vec<u8>) {
     }
 }
 
+/// A message body is read in steps of this size.
+pub(super) const READ_BUF_STEP: usize = 64 * 1024;
+
+/// Read the next `len` bytes into the front of `buffer`. The buffer grows only as the
+/// bytes arrive, so a peer that announces a large message and then stops sending holds
+/// about what it sent, not the size it announced.
+pub(super) async fn read_body<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    len: usize,
+) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < len {
+        let end = len.min(filled + READ_BUF_STEP);
+        if buffer.len() < end {
+            buffer.resize(end, 0);
+        }
+        reader.read_exact(&mut buffer[filled..end]).await?;
+        filled = end;
+    }
+    Ok(())
+}
+
 /// Handle a peer connection over QUIC
 pub(super) async fn handle_peer(
     send_stream: Arc<Mutex<quinn::SendStream>>,
@@ -124,17 +147,11 @@ pub(super) async fn handle_peer(
         }
         let payload_len = len - 1;
 
-        // Resize buffer if needed
-        if payload_len > buffer.len() {
-            buffer.resize(payload_len, 0);
-        }
-
         // The peer announced the frame, so the rest of it must follow: a peer that stops
         // part way would keep the buffer.
         let body = async {
             let frame = recv_stream.read_u8().await.map_err(|e| e.to_string())?;
-            recv_stream
-                .read_exact(&mut buffer[..payload_len])
+            read_body(&mut recv_stream, &mut buffer, payload_len)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(frame)
@@ -396,6 +413,8 @@ pub(super) async fn handle_connection_streams(
 
     // Track whether we've completed the gossip handshake
     let gossip_handshake_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Block replies this connection may have in flight (`sync_reply_slot`).
+    let sync_reply_slots = Arc::new(tokio::sync::Semaphore::new(SYNC_REPLIES_PER_PEER));
 
     loop {
         // Accept incoming bidirectional streams
@@ -484,6 +503,8 @@ pub(super) async fn handle_connection_streams(
                                 // Handle sync request in a spawned task
                                 let blockchain_clone = ctx.blockchain.clone();
                                 let peer_addr_clone = peer_addr;
+                                let connection_slots = sync_reply_slots.clone();
+                                let node_slots = ctx.sync_reply_slots.clone();
                                 tokio::spawn(async move {
                                     let served = tokio::time::timeout(
                                         SYNC_SERVE_TIMEOUT,
@@ -492,6 +513,8 @@ pub(super) async fn handle_connection_streams(
                                             &mut recv_stream,
                                             peer_addr_clone,
                                             blockchain_clone,
+                                            &connection_slots,
+                                            &node_slots,
                                         ),
                                     )
                                     .await;

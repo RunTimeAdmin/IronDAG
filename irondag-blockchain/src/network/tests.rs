@@ -402,6 +402,61 @@ async fn test_a_banned_peer_cannot_sync() {
     assert!(!ctx.peers.read().await.contains(&peer));
 }
 
+/// A block request waits while the node's reply slots are all taken, and is answered
+/// once one frees.
+#[tokio::test]
+async fn test_a_block_request_waits_for_a_free_reply_slot() {
+    let (dialed, accepted, _endpoints) = connected_pair().await;
+    let peer = accepted.remote_address();
+    let ctx = node_with_peer(peer, &accepted).await;
+    let held = ctx
+        .sync_reply_slots
+        .acquire_many(SYNC_REPLIES_TOTAL as u32)
+        .await
+        .unwrap();
+    tokio::spawn(handle_connection_streams(accepted, peer, ctx.clone()));
+
+    let (mut send, mut recv) = dialed.open_bi().await.unwrap();
+    let mut request = vec![STREAM_TYPE_SYNC];
+    request.extend_from_slice(sync::SYNC_MAGIC);
+    request.push(sync::SYNC_VERSION);
+    request.push(sync::SyncRequestType::GetBlocksAfter as u8);
+    request.extend_from_slice(&sync::encode_blocks_after(&[Hash([0; 32])], 0, 10));
+    send.write_all(&request).await.unwrap();
+
+    let mut len = [0u8; 4];
+    let early = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        recv.read_exact(&mut len),
+    )
+    .await;
+    assert!(early.is_err(), "no reply while every slot is taken");
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_exact(&mut len))
+        .await
+        .expect("a reply once a slot frees")
+        .unwrap();
+}
+
+/// A connection gets `SYNC_REPLIES_PER_PEER` block replies at once. The next is refused
+/// without taking one of the node's slots.
+#[tokio::test]
+async fn test_a_connection_cannot_take_more_reply_slots() {
+    let connection = tokio::sync::Semaphore::new(SYNC_REPLIES_PER_PEER);
+    let node = tokio::sync::Semaphore::new(SYNC_REPLIES_TOTAL);
+    let mut held = Vec::new();
+    for _ in 0..SYNC_REPLIES_PER_PEER {
+        held.push(sync_reply_slot(&connection, &node).await.expect("a slot"));
+    }
+    assert!(sync_reply_slot(&connection, &node).await.is_none());
+    assert_eq!(
+        node.available_permits(),
+        SYNC_REPLIES_TOTAL - SYNC_REPLIES_PER_PEER
+    );
+    held.pop();
+    assert!(sync_reply_slot(&connection, &node).await.is_some());
+}
+
 /// The network state of a node with an empty chain.
 fn test_context() -> Arc<NetworkContext> {
     let chain = Arc::new(RwLock::new(Blockchain::new()));

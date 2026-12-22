@@ -8,12 +8,39 @@ use super::*;
 pub(super) const SYNC_SERVE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(2 * sync::SYNC_TIMEOUT_SECS);
 
+/// Block replies one connection may have in flight. An honest node asks a peer for one
+/// page at a time.
+pub(super) const SYNC_REPLIES_PER_PEER: usize = 2;
+
+/// Block replies this node holds at once over all peers. A reply is up to
+/// `MAX_SYNC_RESPONSE_SIZE` and a peer that stops reading keeps it until
+/// `SYNC_SERVE_TIMEOUT`, so this caps that memory at about 160 MB.
+pub(super) const SYNC_REPLIES_TOTAL: usize = 32;
+
+/// A slot to build and send one block reply. None if the connection already has
+/// `SYNC_REPLIES_PER_PEER` in flight; otherwise waits for one of the node's
+/// `SYNC_REPLIES_TOTAL`.
+pub(super) async fn sync_reply_slot<'a>(
+    connection_slots: &'a tokio::sync::Semaphore,
+    node_slots: &'a tokio::sync::Semaphore,
+) -> Option<(
+    tokio::sync::SemaphorePermit<'a>,
+    tokio::sync::SemaphorePermit<'a>,
+)> {
+    let connection = connection_slots.try_acquire().ok()?;
+    let node = node_slots.acquire().await.ok()?;
+    Some((connection, node))
+}
+
 /// Handle a sync protocol stream
 pub(super) async fn handle_sync_stream(
     send_stream: &mut quinn::SendStream,
     recv_stream: &mut quinn::RecvStream,
     peer_addr: SocketAddr,
     blockchain: Arc<RwLock<Blockchain>>,
+    // The connection's and the node's block reply slots (`sync_reply_slot`).
+    connection_slots: &tokio::sync::Semaphore,
+    node_slots: &tokio::sync::Semaphore,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use crate::network::sync::{
         MAX_BLOCKS_PER_REQUEST, SYNC_MAGIC, SYNC_TIMEOUT_SECS, SYNC_VERSION,
@@ -89,20 +116,30 @@ pub(super) async fn handle_sync_stream(
             let offset = usize::try_from(offset).unwrap_or(usize::MAX);
             // Keeps the reply under the client's response limit, with some room spare.
             const BUDGET: usize = crate::network::sync::MAX_SYNC_RESPONSE_SIZE as usize - 64 * 1024;
-            let blocks = blockchain
-                .read()
-                .await
-                .blocks_after(&locator, offset, max, BUDGET);
-            info!(
-                "Sending {} blocks after the fork point (offset {}) to {}",
-                blocks.len(),
-                offset,
-                peer_addr
-            );
-
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
-            payload.extend_from_slice(&bincode::serialize(&blocks)?);
+            let Some(_slots) = sync_reply_slot(connection_slots, node_slots).await else {
+                warn!(
+                    "{} has {} block requests open already, refused",
+                    peer_addr, SYNC_REPLIES_PER_PEER
+                );
+                return Ok(());
+            };
+            // Only the encoded reply is kept while the peer reads it.
+            let payload = {
+                let blocks = blockchain
+                    .read()
+                    .await
+                    .blocks_after(&locator, offset, max, BUDGET);
+                info!(
+                    "Sending {} blocks after the fork point (offset {}) to {}",
+                    blocks.len(),
+                    offset,
+                    peer_addr
+                );
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+                bincode::serialize_into(&mut payload, &blocks)?;
+                payload
+            };
             send_stream
                 .write_all(&(payload.len() as u32).to_le_bytes())
                 .await?;
