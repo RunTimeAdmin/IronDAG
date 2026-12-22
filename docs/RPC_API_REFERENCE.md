@@ -412,6 +412,8 @@ Submits a transaction signed with a post-quantum key (ML-DSA-87, ML-DSA-65, SLH-
 
 `nonce` must equal the sender's confirmed nonce (`eth_getTransactionCount`), so an account has one transaction per block.
 
+`gas_limit` must cover the transaction's intrinsic gas, by the Shanghai schedule (21,000, 4 per zero byte and 16 per non-zero byte of `data`, and 32,000 plus 2 per 32-byte word of init code for a contract creation), plus its signature scheme's surcharge. With EIP-1559 fields, `max_priority_fee_per_gas` may not exceed `max_fee_per_gas`. The mempool refuses a transaction that breaks either rule; blocks from other nodes are not held to them.
+
 **Rate limit**: 100 transactions/minute per IP
 
 ### Security & Risk Methods

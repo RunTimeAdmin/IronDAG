@@ -150,6 +150,26 @@ pub fn signature_surcharge(tx: &Transaction) -> u64 {
     })
 }
 
+/// Gas the EVM charges a transaction before running it, by the Shanghai schedule:
+/// 21,000, 4 per zero byte and 16 per non-zero byte of data, and for a contract
+/// creation (`to` is the zero address) 32,000 plus 2 per 32-byte word of init code.
+/// The pool refuses a transaction whose gas limit is below this plus its
+/// `signature_surcharge`; blocks are not held to it.
+pub fn intrinsic_gas(tx: &Transaction) -> u64 {
+    let zeros = tx.data.iter().filter(|&&b| b == 0).count() as u64;
+    let non_zeros = tx.data.len() as u64 - zeros;
+    let mut gas = NATIVE_TRANSFER_GAS
+        .saturating_add(zeros.saturating_mul(4))
+        .saturating_add(non_zeros.saturating_mul(16));
+    if tx.to == Address::zero() && !tx.data.is_empty() {
+        let words = (tx.data.len() as u64).div_ceil(32);
+        gas = gas
+            .saturating_add(32_000)
+            .saturating_add(words.saturating_mul(2));
+    }
+    gas
+}
+
 /// The signature surcharge gas estimates add (`eth_estimateGas`, gRPC v2
 /// `EstimateGas`): ML-DSA-87's, the desktop wallet's default scheme. Gas is charged
 /// for what a transaction uses, so an ML-DSA-65 sender, who owes no surcharge,

@@ -14,8 +14,8 @@ pub mod fairness;
 pub mod ordering;
 
 use crate::blockchain::{
-    covers_base_fee, Block, BlockHeader, Blockchain, Transaction, MAX_BLOCK_GAS, MAX_BLOCK_SIZE,
-    MIN_BASE_FEE_PER_GAS,
+    covers_base_fee, intrinsic_gas, signature_surcharge, Block, BlockHeader, Blockchain,
+    Transaction, MAX_BLOCK_GAS, MAX_BLOCK_SIZE, MIN_BASE_FEE_PER_GAS, NATIVE_TRANSFER_GAS,
 };
 use crate::consensus::GhostDAG;
 use crate::pow;
@@ -76,6 +76,16 @@ pub fn effective_gas_price(tx: &Transaction, base_fee_per_gas: u128) -> u128 {
         }
         None => cap,
     }
+}
+
+/// How a transaction ranks for inclusion, highest first: the tip it pays per unit
+/// of gas over `MIN_BASE_FEE_PER_GAS` (`effective_gas_price` at that base fee, so
+/// capped by `tx.fee / gas_limit` and `max_fee_per_gas`), then its total fee. A
+/// priority fee larger than the transaction can pay buys nothing. The base fee of
+/// the block being built is not known when the pool is drawn; the floor stands in.
+pub(crate) fn inclusion_rank(tx: &Transaction) -> (u128, u128) {
+    let tip = effective_gas_price(tx, MIN_BASE_FEE_PER_GAS).saturating_sub(MIN_BASE_FEE_PER_GAS);
+    (tip, tx.fee)
 }
 
 /// Split a transaction's charged fee between the block's coinbase and burning (D2).
@@ -377,9 +387,9 @@ struct PooledTransaction {
     submitted_at: Instant,
 }
 
-/// Sort a pool so that `pop()` returns the highest fee first.
-fn sort_highest_fee_last(pool: &mut [PooledTransaction]) {
-    pool.sort_unstable_by_key(|p| p.tx.fee);
+/// Sort a pool so that `pop()` returns the highest `inclusion_rank` first.
+fn sort_highest_rank_last(pool: &mut [PooledTransaction]) {
+    pool.sort_unstable_by_key(|p| inclusion_rank(&p.tx));
 }
 
 impl PooledTransaction {
@@ -1586,6 +1596,29 @@ impl MiningManager {
                 tx.fee, MIN_BASE_FEE_PER_GAS, tx.gas_limit
             )));
         }
+        // Pool policy, not a block rule: a transaction declares at least the gas its
+        // data and signature cost, so the gas a block declares, which sets the next
+        // base fee, follows the bytes it carries. A peer on older code relays such
+        // transactions in good faith, so this costs it nothing.
+        // One below the gas its signature scheme needs breaks a block rule, and the
+        // signature check below refuses it as invalid.
+        let surcharge = signature_surcharge(&tx);
+        let needed = intrinsic_gas(&tx).saturating_add(surcharge);
+        let below_block_rule =
+            surcharge > 0 && tx.gas_limit < NATIVE_TRANSFER_GAS.saturating_add(surcharge);
+        if tx.gas_limit < needed && !below_block_rule {
+            return Err(crate::error::BlockchainError::PoolRejected(format!(
+                "gas limit {} is below the {} this transaction's data and signature need",
+                tx.gas_limit, needed
+            )));
+        }
+        if let (Some(max_fee), Some(tip)) = (tx.max_fee_per_gas, tx.max_priority_fee_per_gas) {
+            if tip > max_fee {
+                return Err(crate::error::BlockchainError::PoolRejected(format!(
+                    "max priority fee per gas {tip} is above max fee per gas {max_fee}"
+                )));
+            }
+        }
         if self.pool_tx_hashes.read().await.contains(&tx.hash) {
             return Err(crate::error::BlockchainError::PoolRejected(
                 "duplicate transaction".to_string(),
@@ -2167,10 +2200,10 @@ impl MiningManager {
                 {
                     let mut pool = self.stream_a_pool.write().await;
 
-                    // BPR-005: highest fee first. `pop()` takes from the end in O(1)
+                    // BPR-005: highest rank first. `pop()` takes from the end in O(1)
                     // and keeps the order (`swap_remove(0)` moved the lowest fee
                     // to the front, so every pick after the first was the cheapest).
-                    sort_highest_fee_last(&mut pool.txs);
+                    sort_highest_rank_last(&mut pool.txs);
 
                     let mut drained = 0;
                     while drained < count {
@@ -2545,10 +2578,10 @@ impl MiningManager {
                 {
                     let mut pool = self.stream_b_pool.write().await;
 
-                    // BPR-005: highest fee first. `pop()` takes from the end in O(1)
+                    // BPR-005: highest rank first. `pop()` takes from the end in O(1)
                     // and keeps the order (`swap_remove(0)` moved the lowest fee
                     // to the front, so every pick after the first was the cheapest).
-                    sort_highest_fee_last(&mut pool.txs);
+                    sort_highest_rank_last(&mut pool.txs);
 
                     let mut drained = 0;
                     while drained < count {
@@ -4561,6 +4594,110 @@ mod block_processor_tests {
         assert_eq!(futures.bytes, 0);
         assert!(futures.queues.is_empty());
     }
+
+    /// A transaction declares at least the gas its data and signature cost. One with
+    /// 128 KiB of data and little more than a transfer's gas is refused, saying what
+    /// it needs; with that gas it is taken.
+    #[tokio::test]
+    async fn test_pool_refuses_gas_below_what_the_data_costs() {
+        let sender = PqAccount::new_dilithium3();
+        let data = vec![1u8; crate::blockchain::MAX_TX_DATA_SIZE];
+        let needed = 21_000 + 16 * data.len() as u64;
+        let fee = u128::from(needed) * MIN_BASE_FEE_PER_GAS;
+        let (blockchain, _) = funded_chain(&[(&sender, 2 * fee)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let with_gas = |gas_limit: u64| {
+            let mut tx = Transaction::new(sender.address(), RECEIVER, 0, fee, 0);
+            tx.data = data.clone();
+            tx.gas_limit = gas_limit;
+            tx.with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign_pq(&sender)
+                .unwrap()
+        };
+
+        let refused = manager.add_transaction(with_gas(27_000)).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::error::BlockchainError::PoolRejected(reason))
+                    if reason.contains(&needed.to_string())
+            ),
+            "{refused:?}"
+        );
+        manager.add_transaction(with_gas(needed)).await.unwrap();
+        assert_eq!(stream_a_pool_len(&manager).await, 1);
+    }
+
+    /// The intrinsic gas of a contract creation adds 32,000 and 2 per word of init
+    /// code; zero bytes cost 4.
+    #[test]
+    fn test_intrinsic_gas() {
+        let mut tx = Transaction::new(Address([1; 20]), RECEIVER, 0, FEE, 0);
+        assert_eq!(intrinsic_gas(&tx), 21_000);
+        tx.data = vec![0, 0, 1];
+        assert_eq!(intrinsic_gas(&tx), 21_000 + 4 + 4 + 16);
+        tx.to = Address::zero();
+        tx.data = vec![1; 33];
+        assert_eq!(intrinsic_gas(&tx), 21_000 + 33 * 16 + 32_000 + 2 * 2);
+    }
+
+    /// EIP-1559: the priority fee is part of the most a sender pays per gas, so one
+    /// above `max_fee_per_gas` is refused.
+    #[tokio::test]
+    async fn test_pool_refuses_a_priority_fee_above_the_max_fee() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, _) = funded_chain(&[(&sender, FUNDS)]).await;
+        let manager = single_stream_manager(&blockchain);
+        let mut tx = Transaction::new(sender.address(), RECEIVER, 1_000, FEE, 0);
+        tx.max_fee_per_gas = Some(MIN_BASE_FEE_PER_GAS);
+        tx.max_priority_fee_per_gas = Some(MIN_BASE_FEE_PER_GAS + 1);
+        let tx = tx
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(&sender)
+            .unwrap();
+        let refused = manager.add_transaction(tx).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::error::BlockchainError::PoolRejected(reason))
+                    if reason.contains("priority")
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(stream_a_pool_len(&manager).await, 0);
+    }
+
+    /// Transactions are taken by what they pay per gas. A large total fee spread
+    /// over a large gas limit, or a priority fee above what the fee covers, does not
+    /// put a transaction ahead of one that pays more per gas.
+    #[test]
+    fn test_inclusion_goes_by_what_a_transaction_pays_per_gas() {
+        let paying = Transaction::new(Address([1; 20]), RECEIVER, 0, 2 * FEE, 0);
+        let mut bulky = Transaction::new(Address([3; 20]), RECEIVER, 0, 10 * FEE, 0);
+        bulky.gas_limit = 210_000;
+        let mut inflated = Transaction::new(Address([4; 20]), RECEIVER, 0, FEE, 0);
+        inflated.max_fee_per_gas = Some(u128::MAX);
+        inflated.max_priority_fee_per_gas = Some(u128::MAX / 2);
+
+        let mut pool: Vec<PooledTransaction> = [&bulky, &inflated, &paying]
+            .into_iter()
+            .map(|tx| PooledTransaction::new(tx.clone()))
+            .collect();
+        sort_highest_rank_last(&mut pool);
+        assert_eq!(pool.pop().unwrap().tx.hash, paying.hash);
+
+        for policy in [
+            ordering::OrderingPolicy::FeeBased,
+            ordering::OrderingPolicy::TimeWeighted,
+        ] {
+            let ordered = ordering::order_transactions(
+                vec![bulky.clone(), inflated.clone(), paying.clone()],
+                policy,
+                &mut ordering::OrderingContext::new(),
+            );
+            assert_eq!(ordered[0].hash, paying.hash, "{}", policy.name());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4700,7 +4837,7 @@ mod fee_order_tests {
             })
             .collect();
 
-        sort_highest_fee_last(&mut pool);
+        sort_highest_rank_last(&mut pool);
         let picked: Vec<u128> = (0..3).map(|_| pool.pop().unwrap().tx.fee).collect();
 
         assert_eq!(picked, vec![9, 7, 5]);
