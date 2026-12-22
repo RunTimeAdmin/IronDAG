@@ -3,6 +3,7 @@
 //! Provides configurable ordering strategies for transaction inclusion in blocks
 //! to support MEV-aware and fairness-oriented block production
 
+use super::inclusion_rank;
 use crate::blockchain::Transaction;
 use crate::types::Hash;
 use std::collections::HashMap;
@@ -120,18 +121,11 @@ pub fn order_transactions(
         }
         OrderingPolicy::FeeBased => {
             let mut txs = transactions;
-            // EIP-1559: Sort by effective priority fee (descending), then by value (descending)
-            // For now, we use the legacy fee field as a proxy for effective priority fee
-            // since base_fee is not available in this context
+            // By the tip the transaction can pay (`inclusion_rank`), then by value.
             txs.sort_by(|a, b| {
-                // For EIP-1559 transactions, use max_priority_fee_per_gas if available
-                // Otherwise fall back to legacy fee calculation
-                let fee_a = a.max_priority_fee_per_gas.unwrap_or(a.fee);
-                let fee_b = b.max_priority_fee_per_gas.unwrap_or(b.fee);
-                match fee_b.cmp(&fee_a) {
-                    std::cmp::Ordering::Equal => b.value.cmp(&a.value),
-                    other => other,
-                }
+                inclusion_rank(b)
+                    .cmp(&inclusion_rank(a))
+                    .then(b.value.cmp(&a.value))
             });
             txs
         }
@@ -140,10 +134,10 @@ pub fn order_transactions(
             // EIP-1559: Sort by: priority fee score (weighted) + age bonus
             // High priority fee transactions get priority, but old transactions get a boost
 
-            // Use max_priority_fee_per_gas if available, otherwise fall back to fee
+            // The tip each can pay per gas (`inclusion_rank`).
             let max_fee = txs
                 .iter()
-                .map(|t| t.max_priority_fee_per_gas.unwrap_or(t.fee))
+                .map(|t| inclusion_rank(t).0)
                 .max()
                 .unwrap_or(1)
                 // All-zero tips would make every fee score 0 / 0, which is NaN and
@@ -155,8 +149,8 @@ pub fn order_transactions(
                 let age_b = context.get_age(&b.hash) as f64;
 
                 // Priority fee score (normalized to 0-1)
-                let fee_a = a.max_priority_fee_per_gas.unwrap_or(a.fee) as f64;
-                let fee_b = b.max_priority_fee_per_gas.unwrap_or(b.fee) as f64;
+                let fee_a = inclusion_rank(a).0 as f64;
+                let fee_b = inclusion_rank(b).0 as f64;
                 let fee_score_a = (fee_a / max_fee) * 0.7;
                 let fee_score_b = (fee_b / max_fee) * 0.7;
 
@@ -183,11 +177,10 @@ pub fn order_transactions(
                 let age_a = context.get_age(&a.hash) / 5;
                 let age_b = context.get_age(&b.hash) / 5;
 
-                // Use max_priority_fee_per_gas if available, otherwise fall back to fee
-                let fee_a = a.max_priority_fee_per_gas.unwrap_or(a.fee);
-                let fee_b = b.max_priority_fee_per_gas.unwrap_or(b.fee);
-
-                age_b.cmp(&age_a).then(fee_b.cmp(&fee_a))
+                // Then by the tip each can pay (`inclusion_rank`).
+                age_b
+                    .cmp(&age_a)
+                    .then(inclusion_rank(b).cmp(&inclusion_rank(a)))
             });
             txs
         }
