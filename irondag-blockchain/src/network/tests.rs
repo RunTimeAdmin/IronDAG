@@ -313,6 +313,78 @@ async fn test_empty_and_unknown_frames_drop_the_peer() {
     }
 }
 
+/// A peer list is read only as the answer to this node's own `RequestPeers`, and
+/// only once. One sent unasked used to be read in full: a peer could keep the
+/// dial queue full of addresses that never answer.
+#[tokio::test]
+async fn test_a_peer_list_sent_unasked_is_ignored() {
+    let (streams, peer, _accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+    let stream = streams.lock().await[&peer].clone();
+    let chain = Arc::new(RwLock::new(Blockchain::new()));
+    let ctx = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap())
+        .ctx
+        .clone();
+    let list = |last: u8| NetworkMessage::Peers {
+        addresses: vec![format!("8.8.8.{}:30481", last)],
+    };
+    let read = |message: NetworkMessage| {
+        let (ctx, stream) = (ctx.clone(), stream.clone());
+        async move {
+            process_message_with_arc(
+                message,
+                &ctx.blockchain,
+                &ctx.peers,
+                &stream,
+                peer,
+                &ctx.orphan_pool,
+                None,
+                &ctx.gossip_streams,
+                None,
+                ctx.listen_addr,
+                None,
+                &ctx.tx_seen,
+                &ctx.block_seen,
+                &ctx.peer_scores,
+                &ctx.partition_detected,
+                &ctx.partition_start,
+                &ctx.last_block_received,
+                &ctx.local_tip_height,
+                &ctx.peer_advertised_addrs,
+                &ctx.peer_request_peers_time,
+                &ctx.peer_exchange_lists,
+                &ctx.peers_asked,
+                &ctx.sync_wanted,
+                &ctx.tx_relay,
+                &ctx.forks,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let stored = || async {
+        ctx.peer_exchange_lists
+            .read()
+            .await
+            .get(&peer)
+            .map(|l| l.iter().copied().collect::<Vec<_>>())
+    };
+    let answer: SocketAddr = "8.8.8.2:30481".parse().unwrap();
+
+    read(list(1)).await;
+    assert_eq!(stored().await, None, "a list sent unasked is not read");
+
+    ctx.peers_asked.write().await.insert(peer);
+    read(list(2)).await;
+    assert_eq!(stored().await, Some(vec![answer]));
+
+    read(list(3)).await;
+    assert_eq!(
+        stored().await,
+        Some(vec![answer]),
+        "the answer used up the request"
+    );
+}
+
 /// No more addresses are read from a peer list than a node sends in one. Two peers
 /// with the same list keep their scores: either may have copied the other's.
 #[tokio::test]
@@ -334,6 +406,7 @@ async fn test_a_long_or_copied_peer_list() {
         .await
         .insert(honest, listed.clone());
 
+    ctx.peers_asked.write().await.insert(peer);
     let list = timestamped(NetworkMessage::Peers { addresses });
     write_framed(&mut send, &bincode::serialize(&list).unwrap())
         .await
@@ -733,6 +806,7 @@ async fn test_a_compact_block_not_rebuilt_is_not_seen() {
         &ctx.peer_advertised_addrs,
         &ctx.peer_request_peers_time,
         &ctx.peer_exchange_lists,
+        &ctx.peers_asked,
         &ctx.sync_wanted,
         &ctx.tx_relay,
         &ctx.forks,

@@ -202,6 +202,7 @@ pub(super) async fn process_message_with_arc(
     peer_request_peers_time: &Arc<RwLock<HashMap<SocketAddr, Instant>>>,
     // Jaccard Sybil detection
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
+    peers_asked: &RwLock<HashSet<SocketAddr>>,
     // Peers to sync from soon (D3b-5)
     sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
     tx_relay: &Arc<tx_relay::TxRelay>,
@@ -229,11 +230,26 @@ pub(super) async fn process_message_with_arc(
         peer_advertised_addrs,
         peer_request_peers_time,
         peer_exchange_lists,
+        peers_asked,
         sync_wanted,
         tx_relay,
         forks,
     )
     .await
+}
+
+/// Record that this node is sending `peer` a `RequestPeers`, so its one `Peers`
+/// answer is read. Called before the request goes out, so an answer cannot
+/// arrive first. Peers no longer connected are dropped from the set here.
+pub(super) async fn note_peers_asked(
+    peers_asked: &RwLock<HashSet<SocketAddr>>,
+    peers: &RwLock<HashSet<SocketAddr>>,
+    peer: SocketAddr,
+) {
+    let connected = peers.read().await;
+    let mut asked = peers_asked.write().await;
+    asked.retain(|a| connected.contains(a));
+    asked.insert(peer);
 }
 
 /// Store a checked block whose parents are missing in the orphan pool. Orphans it
@@ -438,6 +454,7 @@ pub(super) async fn process_message(
     peer_request_peers_time: &Arc<RwLock<HashMap<SocketAddr, Instant>>>,
     // Jaccard Sybil detection
     peer_exchange_lists: &Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
+    peers_asked: &RwLock<HashSet<SocketAddr>>,
     // Peers to sync from soon (D3b-5)
     sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
     tx_relay: &Arc<tx_relay::TxRelay>,
@@ -1266,6 +1283,13 @@ pub(super) async fn process_message(
             }
         }
         NetworkMessage::Peers { addresses } => {
+            // Only the answer to this node's own `RequestPeers`, once. A peer sending
+            // lists unasked could keep the dial queue full of addresses that never
+            // answer, each holding a dial for the whole connect timeout.
+            if !peers_asked.write().await.remove(&from_addr) {
+                debug!("Ignoring a peer list {} sent unasked", from_addr);
+                return Ok(());
+            }
             // Get our advertise address to filter self-connections
             let self_advertise = peer_advertised_addrs
                 .read()
