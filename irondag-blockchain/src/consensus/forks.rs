@@ -13,8 +13,9 @@ use crate::blockchain::BlockHeader;
 use crate::error::BlockValidationError;
 use crate::types::DEFAULT_CHAIN_ID;
 
-/// The height of Fork 5 on the public chain, `DEFAULT_CHAIN_ID`. Not set yet.
-const FORK5_HEIGHT: Option<u64> = None;
+/// The height of Fork 5 on the public chain, `DEFAULT_CHAIN_ID`. Set on 22 December
+/// 2026 with the tip near 219,500: about 14 days' notice at 21,600 numbers a day.
+const FORK5_HEIGHT: Option<u64> = Some(525_000);
 
 /// `hash_version` of a block under Fork 5. Blocks before it declare
 /// `HASH_VERSION_BLAKE3`. The hash algorithms are the same; the byte marks the
