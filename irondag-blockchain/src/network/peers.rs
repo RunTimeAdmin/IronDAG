@@ -47,6 +47,25 @@ pub(super) fn subnet_prefix_16(addr: &SocketAddr) -> Option<[u8; 2]> {
     }
 }
 
+/// Most connections this node keeps with one IPv4 address, inbound and outbound
+/// together. Loopback is exempt, as for the /16 limit.
+pub(super) const MAX_CONNECTIONS_PER_IP: usize = 4;
+
+/// Whether `addr`'s IPv4 address already has `MAX_CONNECTIONS_PER_IP` connections
+/// among `open`, not counting one to `addr` itself, which a new connection replaces.
+pub(super) fn ip_is_full(addr: SocketAddr, open: impl IntoIterator<Item = SocketAddr>) -> bool {
+    let IpAddr::V4(ip) = addr.ip() else {
+        return false;
+    };
+    if ip.is_loopback() {
+        return false;
+    }
+    open.into_iter()
+        .filter(|a| *a != addr && a.ip() == addr.ip())
+        .count()
+        >= MAX_CONNECTIONS_PER_IP
+}
+
 /// Whether `ip` can be reached across the internet: not loopback, private, link-local,
 /// carrier-grade NAT (100.64.0.0/10), unspecified, broadcast or documentation space.
 pub(super) fn is_public_ip(ip: IpAddr) -> bool {

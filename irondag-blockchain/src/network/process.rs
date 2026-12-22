@@ -1357,21 +1357,12 @@ pub(super) async fn process_message(
                 debug!("Ignoring a peer list {} sent unasked", from_addr);
                 return Ok(());
             }
-            // Get our advertise address to filter self-connections
-            let self_advertise = peer_advertised_addrs
-                .read()
-                .await
-                .get(&listen_addr)
-                .cloned()
-                .unwrap_or_else(|| listen_addr.to_string());
-
             // Parse and filter addresses
             let mut received_peers: Vec<SocketAddr> = addresses
                 .iter()
                 .take(MAX_PEERS_SHARED)
                 .filter_map(|s| s.parse::<SocketAddr>().ok())
                 .filter(|&a| a != listen_addr) // Filter listen_addr
-                .filter(|a| a.to_string() != self_advertise) // Filter self-advertise address
                 .filter(|a| peer_exchange_allows(a, &from_addr)) // No private addresses from public peers
                 .collect();
 
