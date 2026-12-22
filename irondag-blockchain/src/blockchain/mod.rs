@@ -174,6 +174,12 @@ pub fn covers_base_fee(tx: &Transaction, base_fee: u128) -> bool {
 /// acceptance would need more is refused (D3b-3).
 pub const MAX_REORG_UNDO: usize = 200;
 
+/// Most applied blocks the Fork 5 check of a merged block's state root moves state
+/// back to reach the block's selected parent. A parent further than that counts as
+/// wrong, so the block mints nothing. Real merges stay far below it: the deepest on
+/// the era-4 testnet chain undid 20 chain blocks.
+pub const MAX_MERGED_ROOT_UNDO: usize = 80;
+
 /// A chain with a database keeps a block in memory as a slim copy (`Block::slim`:
 /// no signature, public key or transaction data bytes) once it is this many block numbers below the
 /// highest number held, or earlier past `FULL_BLOCK_SLIM_BYTES`. The full
@@ -1599,10 +1605,10 @@ impl Blockchain {
     ///
     /// When a block's selected parent is on that chain, the parent's undo record
     /// holds the digest. Otherwise state moves to the parent's order. A parent
-    /// further from that chain than a branch switch may undo (`MAX_REORG_UNDO`
-    /// applied blocks) counts as wrong: that bounds each move, and every node finds
-    /// the same. All the moves go in one pass, from one parent's order straight to
-    /// the next and back once, and blocks with the same parent share its move.
+    /// further from that chain than `MAX_MERGED_ROOT_UNDO` applied blocks counts as
+    /// wrong: that bounds each move, and every node finds the same. All the moves go
+    /// in one pass, from one parent's order straight to the next and back once, and
+    /// blocks with the same parent share its move.
     async fn wrong_merged_roots(
         &mut self,
         blocks: &[&Block],
@@ -1653,7 +1659,9 @@ impl Blockchain {
         // Parents to move to, with the applied position their branch leaves from.
         let mut visits: Vec<(usize, Hash)> = Vec::new();
         for &parent in by_parent.keys() {
-            match self.with_dag(|dag| dag.transition_to(parent, &self.applied, MAX_REORG_UNDO)) {
+            match self
+                .with_dag(|dag| dag.transition_to(parent, &self.applied, MAX_MERGED_ROOT_UNDO))
+            {
                 Ok(there) => match self.merged_parent_digests.get(&parent) {
                     Some(&digest) => {
                         digests.insert(parent, digest);
