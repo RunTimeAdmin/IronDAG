@@ -553,7 +553,7 @@ pub(super) async fn process_message(
                 match bc.add_checked_block(checked).await {
                     Ok(true) => {
                         // Update local tip height
-                        local_tip_height.store(block.header.block_number, Ordering::Relaxed);
+                        local_tip_height.fetch_max(block.header.block_number, Ordering::Relaxed);
 
                         // Partition recovery: Check if we were in a partition
                         let was_partitioned = partition_detected.swap(false, Ordering::Relaxed);
@@ -732,7 +732,7 @@ pub(super) async fn process_message(
 
                                 // Update local tip height
                                 local_tip_height
-                                    .store(block.header.block_number, Ordering::Relaxed);
+                                    .fetch_max(block.header.block_number, Ordering::Relaxed);
 
                                 // Partition recovery: Check if we were in a partition
                                 let was_partitioned =
@@ -1034,7 +1034,7 @@ pub(super) async fn process_message(
             // Partition recovery: Update state after batch processing
             if let Some(highest) = highest_added {
                 // Update local tip height
-                local_tip_height.store(highest, Ordering::Relaxed);
+                local_tip_height.fetch_max(highest, Ordering::Relaxed);
 
                 // Check if we were in a partition
                 let was_partitioned = partition_detected.swap(false, Ordering::Relaxed);
