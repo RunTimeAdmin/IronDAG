@@ -382,6 +382,74 @@ async fn test_start_does_not_wait_for_saved_peers() {
     network.stop().await;
 }
 
+/// A banned address is not dialled, so peer exchange cannot bring it straight back.
+#[tokio::test]
+async fn test_a_banned_address_is_not_dialled() {
+    let chain = Arc::new(RwLock::new(Blockchain::new()));
+    let network = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap());
+    let addr: SocketAddr = "198.51.100.7:30481".parse().unwrap();
+    network
+        .peer_scores
+        .write()
+        .await
+        .ban(&addr, "test".to_string(), Instant::now());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        network.connect_peer(addr),
+    )
+    .await
+    .expect("refused at once");
+    let err = result.expect_err("a banned address is refused");
+    assert!(err.to_string().contains("banned"), "{}", err);
+}
+
+/// A dialled peer whose gossip stream cannot be set up gives back everything
+/// `try_connect_peer` recorded for it, and its connection is closed. When writing
+/// the handshake failed, its outbound place stayed taken until a restart.
+#[tokio::test]
+async fn test_a_failed_dial_gives_back_its_outbound_place() {
+    let (dialed, _accepted, _endpoints) = connected_pair().await;
+    let chain = Arc::new(RwLock::new(Blockchain::new()));
+    let network = NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap());
+    let addr: SocketAddr = "198.51.100.8:30481".parse().unwrap();
+    let subnet = subnet_prefix_16(&addr).expect("counted by subnet");
+    // As `try_connect_peer` leaves them before it opens the gossip stream.
+    network.peers.write().await.insert(addr);
+    network.peer_count_atomic.store(1, Ordering::Relaxed);
+    network
+        .peer_scores
+        .write()
+        .await
+        .insert(addr, PeerScore::default());
+    network
+        .peer_quic_connections
+        .lock()
+        .await
+        .insert(addr, dialed.clone());
+    network
+        .connection_types
+        .write()
+        .await
+        .insert(addr, ConnectionType::Outbound);
+    network.subnet_peer_counts.write().await.insert(subnet, 1);
+    persist_peer(&chain, &addr, &crate::types::Hash([7; 32])).await;
+
+    network.undo_outbound_peer(addr, &dialed).await;
+
+    assert!(network.peers.read().await.is_empty());
+    assert_eq!(network.peer_count_atomic.load(Ordering::Relaxed), 0);
+    assert!(network.peer_scores.read().await.get(&addr).is_none());
+    assert!(network.peer_quic_connections.lock().await.is_empty());
+    assert!(network.connection_types.read().await.is_empty());
+    assert!(!network
+        .subnet_peer_counts
+        .read()
+        .await
+        .contains_key(&subnet));
+    assert!(load_persisted_peers(&chain).await.is_empty());
+    assert!(dialed.close_reason().is_some());
+}
+
 /// A banned peer's sync request is refused and its connection closed.
 #[tokio::test]
 async fn test_a_banned_peer_cannot_sync() {

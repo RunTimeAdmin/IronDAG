@@ -380,10 +380,21 @@ impl Node {
         let network_manager = Arc::new(network_manager);
         let nm_for_peer = network_manager.clone();
         tokio::spawn(async move {
+            // A few dials at once: one at a time, an address that never answers held
+            // up every dial behind it for the whole connect timeout, about 90 s each.
+            // Each dial runs to its end, so none is cancelled half recorded.
+            let dial_slots = Arc::new(tokio::sync::Semaphore::new(PEER_DIALS_AT_ONCE));
             while let Some(addr) = peer_connect_rx.recv().await {
-                if let Err(e) = nm_for_peer.connect_peer(addr).await {
-                    warn!("  Peer exchange connect to {}: {}", addr, e);
-                }
+                let Ok(slot) = dial_slots.clone().acquire_owned().await else {
+                    break;
+                };
+                let network = nm_for_peer.clone();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    if let Err(e) = network.connect_peer(addr).await {
+                        warn!("  Peer exchange connect to {}: {}", addr, e);
+                    }
+                });
             }
         });
 
@@ -1175,6 +1186,9 @@ impl Node {
         Ok(())
     }
 }
+
+/// Peer-exchange dials run at once (`connect_peer`).
+const PEER_DIALS_AT_ONCE: usize = 4;
 
 /// Raw transaction submissions allowed per IP per minute by default, and the
 /// smallest burst allowance.
