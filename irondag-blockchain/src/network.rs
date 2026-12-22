@@ -228,6 +228,9 @@ pub struct NetworkContext {
     pub connection_types: Arc<RwLock<HashMap<SocketAddr, ConnectionType>>>,
     /// Jaccard Sybil detection
     pub peer_exchange_lists: Arc<RwLock<HashMap<SocketAddr, HashSet<SocketAddr>>>>,
+    /// Peers this node sent `RequestPeers` and has no `Peers` answer from yet. A
+    /// peer list is read only from one of these (`note_peers_asked`).
+    pub peers_asked: Arc<RwLock<HashSet<SocketAddr>>>,
     /// QUIC connections map
     pub quic_connections: Arc<Mutex<HashMap<SocketAddr, quinn::Connection>>>,
     /// Cached sorted peer list for fanout (timestamp, peer list)
@@ -495,6 +498,7 @@ impl NetworkManager {
             subnet_peer_counts: subnet_peer_counts.clone(),
             connection_types: connection_types.clone(),
             peer_exchange_lists: peer_exchange_lists.clone(),
+            peers_asked: Arc::new(RwLock::new(HashSet::new())),
             quic_connections: peer_quic_connections.clone(),
             cached_fanout_peers: cached_fanout_peers.clone(),
             sync_wanted: sync_wanted.clone(),
@@ -848,6 +852,7 @@ impl NetworkManager {
         let sync_wanted = self.sync_wanted.clone();
         let tx_relay = self.ctx.tx_relay.clone();
         let sync_reply_slots = self.ctx.sync_reply_slots.clone();
+        let peers_asked = self.ctx.peers_asked.clone();
         let forks = self.ctx.forks;
         // Shutdown signal for graceful shutdown
         let mut shutdown_rx = self.shutdown_rx.clone();
@@ -1037,6 +1042,7 @@ impl NetworkManager {
                                     subnet_peer_counts: subnet_peer_counts.clone(),
                                     connection_types: connection_types.clone(),
                                     peer_exchange_lists: peer_exchange_lists.clone(),
+                                    peers_asked: peers_asked.clone(),
                                     quic_connections: quic_connections.clone(),
                                     cached_fanout_peers: cached_fanout_peers.clone(),
                                     sync_wanted: sync_wanted.clone(),
@@ -1100,6 +1106,7 @@ impl NetworkManager {
         let peer_gossip_streams = self.peer_gossip_streams.clone();
         let peer_scores = self.peer_scores.clone();
         let recent_request_peers = self.recent_request_peers.clone();
+        let peers_asked = self.ctx.peers_asked.clone();
         let is_running = self.is_running.clone();
 
         tokio::spawn(async move {
@@ -1252,6 +1259,7 @@ impl NetworkManager {
 
                 if let Some(peer_addr) = target_peer {
                     // Send RequestPeers to the selected peer
+                    note_peers_asked(&peers_asked, &peers, peer_addr).await;
                     let request = NetworkMessage::RequestPeers;
 
                     let authenticated = timestamped(request);
@@ -1736,6 +1744,7 @@ impl NetworkManager {
         debug!("Sent handshake to {}", addr);
 
         // Send RequestPeers to discover more peers from this new connection
+        note_peers_asked(&self.ctx.peers_asked, &self.peers, addr).await;
         let request_peers_msg = NetworkMessage::RequestPeers;
         if let Ok(data) = bincode::serialize(&timestamped(request_peers_msg)) {
             // Protocol v2: Send with frame byte (0x00 = plaintext)
@@ -2369,6 +2378,7 @@ impl NetworkManager {
         &self,
         peer_addr: SocketAddr,
     ) -> crate::error::BlockchainResult<()> {
+        note_peers_asked(&self.ctx.peers_asked, &self.peers, peer_addr).await;
         let request = NetworkMessage::RequestPeers;
         let authenticated = timestamped(request);
         let data = bincode::serialize(&authenticated)

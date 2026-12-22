@@ -334,6 +334,7 @@ pub(super) async fn handle_peer(
                         &ctx.peer_advertised_addrs,
                         &ctx.peer_request_peers_time,
                         &ctx.peer_exchange_lists,
+                        &ctx.peers_asked,
                         &ctx.sync_wanted,
                         &ctx.tx_relay,
                         &ctx.forks,
