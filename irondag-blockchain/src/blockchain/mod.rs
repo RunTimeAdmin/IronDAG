@@ -132,6 +132,20 @@ fn gas_below_floor(gas_limit: u64) -> String {
     format!("gas limit {gas_limit} is below the minimum of {NATIVE_TRANSFER_GAS}")
 }
 
+/// The gas a transaction must declare for its data and signature: `intrinsic_gas`
+/// plus `signature_surcharge`. Blocks are held to it from Fork 6 on (TX-15), the
+/// pool at any height.
+pub fn data_and_signature_gas(tx: &Transaction) -> u64 {
+    intrinsic_gas(tx).saturating_add(signature_surcharge(tx))
+}
+
+/// Why a transaction that declares less than `data_and_signature_gas` is refused.
+fn gas_below_data_and_signature(gas_limit: u64, needed: u64) -> String {
+    format!(
+        "gas limit {gas_limit} is below the {needed} this transaction's data and signature need"
+    )
+}
+
 /// Gas a transaction pays for its signature check on top of the 21,000 base, which
 /// already includes one ML-DSA-65 verification (`pqc::SIGNATURE_GAS_IN_BASE`): the
 /// scheme's `PqAccountType::verification_gas` above that. Zero for ML-DSA-65 and for
@@ -154,7 +168,7 @@ pub fn signature_surcharge(tx: &Transaction) -> u64 {
 /// 21,000, 4 per zero byte and 16 per non-zero byte of data, and for a contract
 /// creation (`to` is the zero address) 32,000 plus 2 per 32-byte word of init code.
 /// The pool refuses a transaction whose gas limit is below this plus its
-/// `signature_surcharge`; blocks are not held to it.
+/// `signature_surcharge`, and from Fork 6 on so do blocks (TX-15).
 pub fn intrinsic_gas(tx: &Transaction) -> u64 {
     let zeros = tx.data.iter().filter(|&&b| b == 0).count() as u64;
     let non_zeros = tx.data.len() as u64 - zeros;
@@ -3614,6 +3628,7 @@ impl Blockchain {
         let timestamp = block.header.timestamp;
         let base_fee = block.header.base_fee_per_gas;
         let fork5 = self.forks.is_fork5(number);
+        let fork6 = self.forks.is_fork6(number);
         // SEC-01: bound the block's work before verifying or running anything.
         let declared_gas = block
             .transactions
@@ -3642,6 +3657,12 @@ impl Blockchain {
                 } else if fork5 && tx.gas_limit < NATIVE_TRANSFER_GAS {
                     Err(crate::error::BlockchainError::InvalidTransaction(
                         gas_below_floor(tx.gas_limit),
+                    ))
+                } else if fork6 && tx.gas_limit < data_and_signature_gas(tx) {
+                    // TX-15: the gas a block declares, which sets the next base fee,
+                    // follows the bytes it carries.
+                    Err(crate::error::BlockchainError::InvalidTransaction(
+                        gas_below_data_and_signature(tx.gas_limit, data_and_signature_gas(tx)),
                     ))
                 } else if !tx.is_ready_to_execute(number, timestamp) {
                     Err(crate::error::BlockchainError::InvalidTransaction(format!(
