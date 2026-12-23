@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useKeystore } from "../hooks/useKeystore";
-import { formatIdag } from "../format";
+import { csvField, formatIdag } from "../format";
 import type { Transaction } from "../types";
 
 interface TransactionHistoryProps {
@@ -30,7 +30,9 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
           const timestamp = parseInt(tx.timestamp, 16);
           const date = new Date(timestamp * 1000).toISOString();
           const valueIDAG = formatIdag(BigInt(tx.value));
-          return `${tx.hash},${tx.from},${tx.to},${valueIDAG},${parseInt(tx.block_number, 16)},${date},${tx.direction || ''}`;
+          return [tx.hash, tx.from, tx.to, valueIDAG, parseInt(tx.block_number, 16), date, tx.direction || '']
+            .map(csvField)
+            .join(',');
         }).join('\n');
         content = headers + rows;
         filename = `irondag-transactions-${Date.now()}.csv`;
