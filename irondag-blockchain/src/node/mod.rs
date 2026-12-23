@@ -1209,6 +1209,112 @@ const RPC_BODY_DEADLINE_SECS: u64 = 30;
 const RPC_REPLY_DEADLINE_SECS: u64 = 60;
 /// Open RPC connections at once; further connections are closed on accept.
 const RPC_MAX_CONNECTIONS: usize = 256;
+/// Open RPC connections from one address, where an IPv6 /64 counts as one address.
+/// Loopback is not counted: a reverse proxy on this machine connects from it.
+const RPC_MAX_CONNECTIONS_PER_IP: usize = 16;
+/// Body limit and deadline for a request without the API key. Such a caller can only
+/// use the public read methods, and a full batch of those is about 13 KB.
+const RPC_PUBLIC_MAX_BODY_BYTES: usize = 64 * 1024;
+const RPC_PUBLIC_BODY_DEADLINE_SECS: u64 = 10;
+
+/// Open RPC connections per client address, for `RPC_MAX_CONNECTIONS_PER_IP`.
+#[derive(Default)]
+struct RpcIpSlots {
+    open: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+/// One connection's place in `RpcIpSlots`, given back when it is dropped.
+struct RpcIpSlot {
+    slots: Arc<RpcIpSlots>,
+    key: std::net::IpAddr,
+}
+
+impl RpcIpSlots {
+    /// The address a connection counts against: IPv4 as it is (also when mapped into
+    /// IPv6), IPv6 by its /64. None for loopback, which is not counted.
+    fn key(ip: std::net::IpAddr) -> Option<std::net::IpAddr> {
+        let ip = ip.to_canonical();
+        if ip.is_loopback() {
+            return None;
+        }
+        Some(match ip {
+            std::net::IpAddr::V6(v6) => {
+                let s = v6.segments();
+                std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
+            }
+            v4 => v4,
+        })
+    }
+
+    /// A place for one more connection from `ip`: `Ok(None)` when the address is not
+    /// counted, `Err(())` when it already has `RPC_MAX_CONNECTIONS_PER_IP` open.
+    fn take(self: &Arc<Self>, ip: std::net::IpAddr) -> Result<Option<RpcIpSlot>, ()> {
+        let Some(key) = Self::key(ip) else {
+            return Ok(None);
+        };
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let count = open.entry(key).or_insert(0);
+        if *count >= RPC_MAX_CONNECTIONS_PER_IP {
+            return Err(());
+        }
+        *count += 1;
+        Ok(Some(RpcIpSlot {
+            slots: self.clone(),
+            key,
+        }))
+    }
+}
+
+impl Drop for RpcIpSlot {
+    fn drop(&mut self) {
+        let mut open = self.slots.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = open.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Whether a Host header value names this machine: `localhost` or a loopback address,
+/// with or without a port. A server bound to loopback answers only these, so a web page
+/// cannot reach it through a DNS name that resolves to 127.0.0.1.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((addr, port)) if port.is_empty() || port.starts_with(':') => addr,
+            _ => return false,
+        }
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The values of every header called `wanted` (any case) in a request's header block.
+fn header_values<'a>(headers: &'a str, wanted: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    headers.lines().skip(1).filter_map(move |line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case(wanted).then_some(value)
+    })
+}
+
+/// Whether a Content-Type header value is JSON, with or without parameters such as
+/// `charset`.
+fn is_json_content_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
 
 /// Where the headers end: just after the first blank line. A later blank line is
 /// part of the body.
@@ -1532,6 +1638,11 @@ async fn start_rpc_server(
     // Clone CORS allowed origins for use in request handler
     let cors_allowed_origins_clone = cors_allowed_origins.clone();
     let connection_slots = Arc::new(tokio::sync::Semaphore::new(RPC_MAX_CONNECTIONS));
+    let ip_slots = Arc::new(RpcIpSlots::default());
+    // On loopback, only requests naming this machine in Host are answered.
+    let loopback_only = listener
+        .local_addr()
+        .is_ok_and(|addr| addr.ip().is_loopback());
 
     loop {
         // Accept TCP connection
@@ -1544,7 +1655,19 @@ async fn start_rpc_server(
             }
         };
 
-        // Cap open connections so slow or idle clients cannot exhaust memory and sockets.
+        // Cap open connections per address, and in all, so slow or idle clients cannot
+        // exhaust memory and sockets.
+        let ip_slot = match ip_slots.take(peer_addr.ip()) {
+            Ok(slot) => slot,
+            Err(()) => {
+                warn!(
+                    "RPC connection limit per address ({}) reached, dropping connection from {}",
+                    RPC_MAX_CONNECTIONS_PER_IP, peer_addr
+                );
+                drop(tcp_stream);
+                continue;
+            }
+        };
         let connection_slot = match connection_slots.clone().try_acquire_owned() {
             Ok(slot) => slot,
             Err(_) => {
@@ -1569,8 +1692,9 @@ async fn start_rpc_server(
         let blockchain_clone = blockchain.clone();
 
         tokio::spawn(async move {
-            // Held until this connection's task ends, then the slot is released.
+            // Held until this connection's task ends, then the slots are released.
             let _connection_slot = connection_slot;
+            let _ip_slot = ip_slot;
             // Wrap with TLS if enabled, otherwise use plain TCP
             use std::pin::Pin;
             use std::task::{Context, Poll};
@@ -1648,7 +1772,8 @@ async fn start_rpc_server(
                 Stream::Plain(tcp_stream)
             };
 
-            // Body buffer, sized once the request length is known (at most RPC_MAX_BODY_BYTES)
+            // Body buffer. It grows as the body arrives, so a large Content-Length
+            // costs nothing until the bytes come.
             let mut buffer: Vec<u8> = Vec::new();
 
             // Read HTTP headers efficiently (read in chunks, not byte-by-byte).
@@ -1747,12 +1872,49 @@ async fn start_rpc_server(
                 }
             }
 
+            let method = header_str.split(' ').next().unwrap_or("");
+
+            // A server bound to loopback answers only requests that name this machine.
+            // A browser always sends Host, so a page using a DNS name that points here
+            // is refused; a client that sends no Host at all is not a browser.
+            if loopback_only && !header_values(&header_str, "host").all(is_loopback_host) {
+                warn!("RPC request from {} names another host", peer_addr);
+                send_reply(
+                    &mut stream,
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                return;
+            }
+
+            // JSON-RPC is a POST with a JSON body. A browser sends a cross-site POST
+            // without asking first only when it is form or plain text, so those are
+            // refused before the body is read.
+            if method == "POST"
+                && !header_values(&header_str, "content-type").any(is_json_content_type)
+            {
+                send_reply(&mut stream, b"HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                return;
+            }
+            if !matches!(method, "POST" | "GET" | "OPTIONS") {
+                send_reply(&mut stream, b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, GET, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                return;
+            }
+
             // Extract X-API-Key header if present
             let api_key = header_str.lines().find_map(|line| {
                 let (name, value) = line.split_once(':')?;
                 name.eq_ignore_ascii_case("x-api-key")
                     .then(|| value.trim().to_string())
             });
+            // Without the API key, only the small public reads are possible, so the
+            // body limit and its deadline are smaller.
+            let (max_body, body_deadline) = if rpc_server_clone.api_key_matches(api_key.as_deref())
+            {
+                (RPC_MAX_BODY_BYTES, RPC_BODY_DEADLINE_SECS)
+            } else {
+                (RPC_PUBLIC_MAX_BODY_BYTES, RPC_PUBLIC_BODY_DEADLINE_SECS)
+            };
 
             // Extract Origin header for CORS validation
             let request_origin = header_str.lines().find_map(|line| {
@@ -1786,83 +1948,72 @@ async fn start_rpc_server(
                 .as_ref()
                 .and_then(|origin| check_cors_origin(origin, &cors_allowed_origins_inner));
 
-            // Read body based on Content-Length (more efficient than reading until newline)
-            let body = if let Some(len) = content_length {
-                if len > RPC_MAX_BODY_BYTES {
+            // Read the body by Content-Length. OPTIONS and GET are answered without one.
+            let body: &[u8] = if method != "POST" {
+                &[]
+            } else if let Some(len) = content_length {
+                if len > max_body {
                     warn!(
                         "Content-Length {} exceeds limit {} from {}",
-                        len, RPC_MAX_BODY_BYTES, peer_addr
+                        len, max_body, peer_addr
                     );
                     send_reply(&mut stream, b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
                 }
-                buffer.resize(len, 0);
 
-                // Check if we already have body bytes in the header buffer
-                // total_read contains the total bytes read into header_buffer
-                // header_end is where headers end
-                // So body bytes are from header_end to total_read
-                let body_in_headers = total_read.saturating_sub(header_end);
-                let body_already_read = body_in_headers.min(len);
+                // Body bytes that came in with the headers.
+                let body_in_headers = total_read.saturating_sub(header_end).min(len);
+                buffer.extend_from_slice(&header_buffer[header_end..header_end + body_in_headers]);
 
-                // Copy already-read body bytes to buffer
-                if body_already_read > 0 {
-                    buffer[..body_already_read].copy_from_slice(
-                        &header_buffer[header_end..header_end + body_already_read],
-                    );
-                }
-
-                // Read remaining body bytes if needed
-                // Use timeout to prevent hanging on slow/stalled connections
-                if body_already_read < len {
+                // Read the rest as it arrives, within one deadline, so a slow or
+                // stalled client cannot hold the connection.
+                if buffer.len() < len {
                     let read_future = async {
-                        let mut bytes_read = body_already_read;
-                        while bytes_read < len {
-                            match stream.read(&mut buffer[bytes_read..len]).await {
+                        let mut chunk = [0u8; 8192];
+                        while buffer.len() < len {
+                            let want = (len - buffer.len()).min(chunk.len());
+                            match stream.read(&mut chunk[..want]).await {
                                 Ok(0) => {
-                                    // Connection closed before receiving all data
                                     warn!(
                                         "Connection closed early: expected {} bytes, got {}",
-                                        len, bytes_read
+                                        len,
+                                        buffer.len()
                                     );
                                     return Err("Connection closed early");
                                 }
-                                Ok(n) => {
-                                    bytes_read += n;
-                                }
+                                Ok(n) => buffer.extend_from_slice(&chunk[..n]),
                                 Err(e) => {
                                     warn!("Error reading request body: {}", e);
                                     return Err("Read error");
                                 }
                             }
                         }
-                        Ok(bytes_read)
+                        Ok(())
                     };
-
-                    // Generous deadline for large contract deployments
                     match tokio::time::timeout(
-                        std::time::Duration::from_secs(RPC_BODY_DEADLINE_SECS),
+                        std::time::Duration::from_secs(body_deadline),
                         read_future,
                     )
                     .await
                     {
-                        Ok(Ok(_)) => &buffer[..len],
+                        Ok(Ok(())) => {}
                         Ok(Err(_)) => {
                             warn!("Failed to read complete request body");
                             return;
                         }
                         Err(_) => {
-                            warn!("Timeout reading request body (30s limit exceeded)");
+                            warn!(
+                                "Timeout reading request body ({}s limit exceeded)",
+                                body_deadline
+                            );
                             return;
                         }
                     }
-                } else {
-                    &buffer[..len]
                 }
+                &buffer
             } else {
                 // No Content-Length: per HTTP/1.1 the request has no body beyond what
-                // arrived with the headers (GET /health, /ready, /metrics). Waiting for
-                // more would stall until the client gave up.
+                // arrived with the headers.
                 &header_buffer[header_end..total_read]
             };
 
@@ -1876,7 +2027,7 @@ async fn start_rpc_server(
             };
 
             // Handle OPTIONS preflight requests (CORS)
-            if header_str.starts_with("OPTIONS") {
+            if method == "OPTIONS" {
                 debug!("[HTTP] Handling OPTIONS preflight request");
                 if let Some(cors_header) = cors_allow_origin {
                     let http_response = format!(
@@ -2101,6 +2252,16 @@ async fn start_rpc_server(
                         send_reply(&mut stream, http_response.as_bytes()).await;
                     }
                 }
+                return;
+            }
+
+            // Everything else is JSON-RPC, which is a POST.
+            if method != "POST" {
+                send_reply(
+                    &mut stream,
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
                 return;
             }
 
@@ -2427,12 +2588,21 @@ mod rpc_exposure_tests {
 
     /// A node's RPC server with these allowed origins and TLS files, and its port.
     async fn serve(origins: &[&str], tls: Option<(String, String)>) -> u16 {
+        let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+        serve_with(RpcServer::without_auth(blockchain), origins, tls).await
+    }
+
+    /// `serve` with a given RPC server.
+    async fn serve_with(
+        rpc_server: RpcServer,
+        origins: &[&str],
+        tls: Option<(String, String)>,
+    ) -> u16 {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let blockchain = Arc::new(RwLock::new(Blockchain::new()));
         let (cert, key) = tls.unzip();
         let (listener, tls) = bind_rpc(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -2445,7 +2615,7 @@ mod rpc_exposure_tests {
         tokio::spawn(start_rpc_server(
             listener,
             tls,
-            Arc::new(RpcServer::without_auth(blockchain)),
+            Arc::new(rpc_server),
             None,
             Arc::new(RwLock::new(true)),
             origins.iter().map(|o| o.to_string()).collect(),
@@ -2466,7 +2636,7 @@ mod rpc_exposure_tests {
         let valid = "{\"jsonrpc\":\"2.0\",\r\n\r\n\n\n\"method\":\"eth_chainId\",\"id\":7}";
         let post = |body: &str| {
             format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
                 body
             )
@@ -2492,7 +2662,7 @@ mod rpc_exposure_tests {
             ("https://a\rX-Added: 1", false),
         ] {
             let request = format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nOrigin: {}\r\nContent-Length: {}\r\n\r\n{}",
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: {}\r\nContent-Length: {}\r\n\r\n{}",
                 origin,
                 body.len(),
                 body
@@ -2509,7 +2679,7 @@ mod rpc_exposure_tests {
         }
         let reply = exchange(
             port,
-            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n\"x\"",
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n\"x\"",
         )
         .await;
         let json = reply.split_once("\r\n\r\n").unwrap().1;
@@ -2591,7 +2761,7 @@ mod rpc_exposure_tests {
 
         let reply = exchange(
             port,
-            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\n\r\n",
         )
         .await;
         assert!(reply.starts_with("HTTP/1.1 413"), "{}", reply);
@@ -2621,6 +2791,153 @@ mod rpc_exposure_tests {
             reply
         );
     }
+    /// One address may hold `RPC_MAX_CONNECTIONS_PER_IP` RPC connections; others still get
+    /// in, a closed connection frees its place, and loopback is not counted.
+    #[test]
+    fn rpc_connections_per_address_are_limited() {
+        let slots = Arc::new(RpcIpSlots::default());
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut held: Vec<_> = (0..RPC_MAX_CONNECTIONS_PER_IP)
+            .map(|_| slots.take(ip("203.0.113.5")).unwrap().unwrap())
+            .collect();
+        assert!(slots.take(ip("203.0.113.5")).is_err());
+        // The same address mapped into IPv6 is the same address.
+        assert!(slots.take(ip("::ffff:203.0.113.5")).is_err());
+        assert!(slots.take(ip("198.51.100.7")).unwrap().is_some());
+        held.pop();
+        assert!(slots.take(ip("203.0.113.5")).unwrap().is_some());
+
+        // An IPv6 /64 counts as one address.
+        let _v6: Vec<_> = (0..RPC_MAX_CONNECTIONS_PER_IP)
+            .map(|i| {
+                slots
+                    .take(ip(&format!("2001:db8:1:2::{:x}", i + 1)))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        assert!(slots.take(ip("2001:db8:1:2:ffff::1")).is_err());
+        assert!(slots.take(ip("2001:db8:1:3::1")).unwrap().is_some());
+
+        for _ in 0..RPC_MAX_CONNECTIONS_PER_IP * 2 {
+            assert!(slots.take(ip("127.0.0.1")).unwrap().is_none());
+            assert!(slots.take(ip("::1")).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn host_and_content_type_checks() {
+        for host in [
+            "localhost",
+            "LOCALHOST:8546",
+            "127.0.0.1",
+            "127.0.0.1:28546",
+            "[::1]",
+            "[::1]:8546",
+            "::1",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:8546",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example",
+            "[::1",
+            "[2001:db8::1]:80",
+            "10.0.0.1",
+        ] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+        assert!(is_json_content_type(" Application/JSON; charset=utf-8"));
+        assert!(!is_json_content_type("text/plain"));
+        assert!(!is_json_content_type("application/x-www-form-urlencoded"));
+    }
+
+    /// JSON-RPC needs a POST with a JSON body; a loopback node answers only a Host that
+    /// names this machine; OPTIONS and GET do not wait for a body.
+    #[tokio::test]
+    async fn rpc_needs_a_json_post_and_a_local_host() {
+        let port = serve(&[], None).await;
+        let body = r#"{"jsonrpc":"2.0","method":"eth_chainId","id":7}"#;
+        let post = |host: &str, content_type: &str| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        for (request, status) in [
+            (post("localhost", "text/plain"), "415"),
+            (
+                post("localhost", "application/x-www-form-urlencoded"),
+                "415",
+            ),
+            (post("evil.example", "application/json"), "403"),
+            (post("evil.example:8546", "application/json"), "403"),
+            (
+                post(
+                    &format!("127.0.0.1:{port}"),
+                    "application/json; charset=utf-8",
+                ),
+                "200",
+            ),
+            (post("[::1]", "application/json"), "200"),
+            (
+                "PUT / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+                "405",
+            ),
+            (
+                "GET /nothing HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+                "404",
+            ),
+            // A Content-Length on these is not waited for.
+            (
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n"
+                    .to_string(),
+                "200",
+            ),
+            (
+                "OPTIONS / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n".to_string(),
+                "204",
+            ),
+        ] {
+            let reply = exchange(port, request.as_bytes()).await;
+            assert!(
+                reply.starts_with(&format!("HTTP/1.1 {status}")),
+                "{request:?} -> {reply}"
+            );
+        }
+    }
+
+    /// A request without the API key gets the smaller body limit; with the key, the
+    /// full one.
+    #[tokio::test]
+    async fn a_request_without_the_api_key_gets_the_smaller_body_limit() {
+        let mut rpc_server = RpcServer::without_auth(Arc::new(RwLock::new(Blockchain::new())));
+        rpc_server.set_api_key("test-key-for-body-limits".to_string());
+        let port = serve_with(rpc_server, &[], None).await;
+        let pad = "x".repeat(RPC_PUBLIC_MAX_BODY_BYTES);
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"eth_chainId","id":7,"pad":"{pad}"}}"#);
+        // The limit is decided from Content-Length, so the refused requests send only
+        // their headers: closing on an unread body resets the connection on Windows.
+        let headers = |key: &str| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{key}Content-Length: {}\r\n\r\n",
+                body.len()
+            )
+        };
+        let reply = exchange(port, headers("").as_bytes()).await;
+        assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+        let reply = exchange(port, headers("X-API-Key: wrong\r\n").as_bytes()).await;
+        assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+        let request = headers("X-API-Key: test-key-for-body-limits\r\n") + &body;
+        let reply = exchange(port, request.as_bytes()).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 200") && reply.contains(r#""id":7"#),
+            "{reply}"
+        );
+    }
+
     /// A chain with no new block for `STALL_AFTER` is reported stalled, and a new
     /// block starts the clock again.
     #[test]

@@ -14,7 +14,7 @@ There is no public RPC endpoint while the testnet is being relaunched. All examp
 http://localhost:8546
 ```
 
-Send JSON-RPC requests as `POST` with `Content-Type: application/json` and a `Content-Length` header. A JSON array of up to 100 requests is accepted as a batch; larger batches get a single `-32600` error.
+Send JSON-RPC requests as `POST` with `Content-Type: application/json` and a `Content-Length` header. Any other content type gets HTTP 415, a method other than `POST`, `GET` and `OPTIONS` gets 405, and a `GET` to a path not listed below gets 404. A node listening on a loopback address answers only requests whose `Host` is `localhost` or a loopback address (403 otherwise), so a web page cannot reach it through a DNS name that points to this machine. A JSON array of up to 100 requests is accepted as a batch; larger batches get a single `-32600` error.
 
 | Setting | Default | Flag |
 |---------|---------|------|
@@ -29,10 +29,10 @@ Request limits:
 
 | Limit | Value |
 |-------|-------|
-| Request body | 1 MiB (larger `Content-Length` gets HTTP 413) |
-| Time to send headers / body, and to take the reply | 10 s / 30 s, 60 s |
+| Request body | 1 MiB with the API key, 64 KiB without it (larger `Content-Length` gets HTTP 413) |
+| Time to send headers / body, and to take the reply | 10 s / 30 s (10 s without the API key), 60 s |
 | TLS handshake | 10 s |
-| Open connections | 256 (more are closed on accept) |
+| Open connections | 256 in all, 16 per address (an IPv6 /64 counts as one address; loopback is not counted); more are closed on accept |
 | Requests per IP | 1000 per minute, burst 50 (`--rpc-rate-limit`, `--rpc-burst-size`) |
 | `eth_sendRawTransaction` and `irondag_sendRawTransaction` per IP | 100 per minute, burst 20 or one second's worth if more (`--rpc-tx-submit-limit`) |
 | Processing time per request | 15 s for reads, 30 s for other methods |
