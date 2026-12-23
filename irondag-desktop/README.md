@@ -169,7 +169,7 @@ Output: `src-tauri/target/release/bundle/appimage/irondag-desktop_0.1.0_amd64.Ap
 - **Keystore**: the key is encrypted with AES-256-GCM under a key derived from your password with Argon2id (64 MiB, 3 passes). There is no way to recover a forgotten password, so keep a backup of the key. Keystores from before this format still open; changing the password rewrites them.
 - **Contacts and accounts** are encrypted with a key kept in the keystore, and cannot be read or changed while it is locked. Before that, and after you delete the keystore, they are plain JSON.
 - **Sending** asks for the keystore password each time, and only signs for chain 11569.
-- **Node connection**: `https://`, or `http://` to this machine. The node's API key (Settings) is kept in memory only and cleared when the endpoint changes. A node started from the app gets a random key of its own, and stops when the app closes.
+- **Node connection**: `https://`, or `http://` to this machine. The node's API key (Settings) is kept in memory only and cleared when the endpoint changes. Nodes started from the app share one random key, made when the app starts, and stop when the app closes.
 - If the node does not answer a send, the wallet shows the transaction hash and says it may have been sent. Check the hash before sending again.
 - An unlocked key is in this program's memory until you lock it or close the app. Hardware wallets are not supported.
 
