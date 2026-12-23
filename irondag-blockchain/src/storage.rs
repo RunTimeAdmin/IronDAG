@@ -1838,6 +1838,8 @@ const SNAPSHOT_MAGIC: &[u8; 4] = b"MDSN";
 /// A file that decompresses or decodes past it is refused, not loaded into memory.
 /// shortcut: fixed; derive it from the block count and accounts if snapshots grow.
 const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+/// Most bytes a snapshot's metadata decodes from: a few numbers and ten accounts.
+const MAX_SNAPSHOT_METADATA_BYTES: u64 = 64 * 1024;
 
 /// bincode as `bincode::serialize` writes it (fixed-size integers, trailing
 /// bytes allowed), refusing to decode more than `limit` bytes.
@@ -1982,6 +1984,46 @@ impl BlockchainSnapshot {
             })?;
             snapshot_decoding(limit)
                 .deserialize_from(BufReader::new(file))
+                .map_err(deserialize_error)
+        }
+    }
+
+    /// Read only a snapshot file's metadata, the first field written. The rest of
+    /// the file is neither decompressed nor decoded.
+    pub fn load_metadata<P: AsRef<Path>>(
+        path: P,
+    ) -> crate::error::BlockchainResult<SnapshotMetadata> {
+        use bincode::Options;
+        use std::io::Read;
+        let file = fs::File::open(&path).map_err(|e| {
+            crate::error::BlockchainError::Storage(format!("Failed to open snapshot file: {}", e))
+        })?;
+        let mut reader = BufReader::new(file);
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic).map_err(|e| {
+            crate::error::BlockchainError::Storage(format!("Failed to read snapshot header: {}", e))
+        })?;
+        let deserialize_error = |e: bincode::Error| {
+            crate::error::BlockchainError::Serialization(format!(
+                "Failed to deserialize snapshot metadata: {}",
+                e
+            ))
+        };
+        if &magic == SNAPSHOT_MAGIC {
+            let decoder = zstd::stream::read::Decoder::with_buffer(reader).map_err(|e| {
+                crate::error::BlockchainError::Storage(format!(
+                    "Failed to decompress snapshot: {}",
+                    e
+                ))
+            })?;
+            snapshot_decoding(MAX_SNAPSHOT_METADATA_BYTES)
+                .deserialize_from(decoder)
+                .map_err(deserialize_error)
+        } else {
+            // Legacy uncompressed format: the four bytes read are part of it.
+            let reader = std::io::Cursor::new(magic).chain(reader);
+            snapshot_decoding(MAX_SNAPSHOT_METADATA_BYTES)
+                .deserialize_from(reader)
                 .map_err(deserialize_error)
         }
     }
@@ -2134,12 +2176,12 @@ impl<'a> SnapshotManager<'a> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map(|e| e == "snapshot").unwrap_or(false) {
-                if let Ok(snapshot) = BlockchainSnapshot::load_from_file(&path) {
+                if let Ok(metadata) = BlockchainSnapshot::load_metadata(&path) {
                     let filename = path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    snapshots.push((filename, snapshot.metadata));
+                    snapshots.push((filename, metadata));
                 }
             }
         }
@@ -2432,6 +2474,50 @@ mod tests {
         assert_eq!(snapshot.metadata.version, SNAPSHOT_VERSION);
         assert_eq!(snapshot.metadata.block_number, 500);
         assert_eq!(snapshot.metadata.block_hash, block_hash);
+    }
+
+    /// Listing snapshots reads only their metadata: a file cut short after it is
+    /// still listed, in the zstd format and the legacy plain one, and the
+    /// metadata matches what was written.
+    #[test]
+    fn listing_snapshots_reads_only_their_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snapshot = BlockchainSnapshot::new(9, Hash([3u8; 32]));
+        snapshot.metadata.account_count = 20_000;
+        snapshot.accounts = (0..20_000u32)
+            .map(|n| AccountSnapshot {
+                // Unlike addresses, so the file does not compress to one block.
+                address: Address(
+                    blake3::hash(&n.to_be_bytes()).as_bytes()[..20]
+                        .try_into()
+                        .unwrap(),
+                ),
+                balance: u128::from(n),
+                nonce: 0,
+                code: None,
+            })
+            .collect();
+        let compressed = dir.path().join("a.snapshot");
+        snapshot.save_to_file(&compressed).unwrap();
+        let bytes = fs::read(&compressed).unwrap();
+        fs::write(&compressed, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(BlockchainSnapshot::load_from_file(&compressed).is_err());
+        let mut legacy = bincode::serialize(&snapshot).unwrap();
+        legacy.truncate(legacy.len() / 2);
+        fs::write(dir.path().join("b.snapshot"), legacy).unwrap();
+        let mut other = BlockchainSnapshot::new(4, Hash([5u8; 32]));
+        other.metadata.account_count = 1;
+        other.save_to_file(dir.path().join("c.snapshot")).unwrap();
+
+        let listed = SnapshotManager::list_snapshots(dir.path()).unwrap();
+        let seen: Vec<_> = listed
+            .iter()
+            .map(|(name, m)| (name.as_str(), m.block_number, m.block_hash, m.account_count))
+            .collect();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(seen.contains(&("a.snapshot", 9, Hash([3u8; 32]), 20_000)));
+        assert!(seen.contains(&("b.snapshot", 9, Hash([3u8; 32]), 20_000)));
+        assert_eq!(seen[2], ("c.snapshot", 4, Hash([5u8; 32]), 1));
     }
 
     #[test]

@@ -543,14 +543,19 @@ impl RpcServer {
 
         let address = parse_address(address_str)?;
 
-        // Optional limit parameter (default 50)
-        let limit = params_array.get(1).and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+        // Optional limit parameter (default 50, at most MAX_ADDRESS_TRANSACTIONS)
+        let limit = params_array
+            .get(1)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(50)
+            .min(MAX_ADDRESS_TRANSACTIONS as u64) as usize;
 
         let blockchain = self.acquire_blockchain_read().await?;
         let mut transactions = Vec::new();
 
         // Iterate through last 1000 blocks in reverse to get most recent first
         let mut blocks = blockchain.get_blocks_tail(1000);
+        drop(blockchain);
         blocks.reverse();
 
         for block in blocks {

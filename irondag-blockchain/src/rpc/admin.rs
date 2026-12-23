@@ -87,8 +87,8 @@ impl RpcServer {
         }
 
         // Get nonce and balance
-        let nonce = self.account_state(from).await.nonce;
-        let balance = self.account_state(from).await.balance;
+        let nonce = self.account_state(from).await?.nonce;
+        let balance = self.account_state(from).await?.balance;
 
         // Check balance
         let total_cost = value.checked_add(fee).ok_or_else(|| JsonRpcError {
@@ -451,7 +451,9 @@ impl RpcServer {
         }))
     }
 
-    /// irondag_getTimeLockedTransactions - Get pending time-locked transactions
+    /// irondag_getTimeLockedTransactions - Get pending time-locked transactions.
+    /// Looks through the last `TIME_LOCK_SCAN_BLOCKS` blocks held in memory and
+    /// returns at most `MAX_TIME_LOCKED_RESULTS`, oldest first.
     pub(super) async fn irondag_get_time_locked_transactions(
         &self,
         _params: Option<Value>,
@@ -465,8 +467,12 @@ impl RpcServer {
 
         let mut time_locked = Vec::new();
         blockchain.with_blocks(|all_blocks| {
-            for block in all_blocks {
+            let start = all_blocks.len().saturating_sub(TIME_LOCK_SCAN_BLOCKS);
+            for block in &all_blocks[start..] {
                 for tx in &block.transactions {
+                    if time_locked.len() >= MAX_TIME_LOCKED_RESULTS {
+                        return;
+                    }
                     if tx.execute_at_block.is_some() || tx.execute_at_timestamp.is_some() {
                         let is_ready = tx.is_ready_to_execute(current_block, current_timestamp);
                         time_locked.push(json!({
@@ -517,6 +523,8 @@ impl RpcServer {
         // Get recent blocks (last 100 or all if fewer)
         let mut recent_blocks = blockchain.get_blocks_tail(100);
         recent_blocks.reverse();
+        // Compressing and writing the file need no chain lock.
+        drop(blockchain);
 
         // Create snapshot
         let snapshot = crate::storage::BlockchainSnapshot {

@@ -729,7 +729,7 @@ Returns the most recent blocks of one stream, newest first, in the `eth_getBlock
 
 **Parameters:**
 1. `stream` - `"A"`, `"B"` or `"C"` (default `"A"`)
-2. `count` - Number of blocks, at most 100 (default 10)
+2. `count` - Number of blocks, at most 25 (default 10)
 
 ---
 

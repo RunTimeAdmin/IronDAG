@@ -70,6 +70,15 @@ const RPC_MAX_BATCH_SIZE: usize = 100;
 /// Calls of one batch that run at once. The rest wait, so one request cannot put
 /// a hundred heavy calls on the chain lock together.
 const RPC_BATCH_CONCURRENCY: usize = 4;
+/// Most blocks one `irondag_getBlocksByStream` call returns. It is public, and a
+/// block older than `SLIM_DEPTH` is read back from the store.
+const MAX_STREAM_BLOCKS: usize = 25;
+/// Most recent blocks `irondag_getTimeLockedTransactions` looks through, and the
+/// most transactions it returns.
+const TIME_LOCK_SCAN_BLOCKS: usize = 10_000;
+const MAX_TIME_LOCKED_RESULTS: usize = 1_000;
+/// Most transactions one `irondag_getAddressTransactions` call returns.
+const MAX_ADDRESS_TRANSACTIONS: usize = 500;
 
 /// Reply for the removed key-handling methods. The node never holds account secrets.
 const CLIENT_SIDE_KEYS_MESSAGE: &str = "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction";
@@ -1723,6 +1732,10 @@ pub(crate) enum SimulateError {
 /// Reads then go to the live database, so a block applied meanwhile could show
 /// the call part of the old state and part of the new. The database's state write
 /// count catches that: if it moved, the call runs again, three runs at most.
+///
+/// The call runs with this node's chain ID (what `CHAINID` returns), and its slot
+/// in `evm_call_slots` is held by the blocking thread, so a caller that gives up
+/// does not free the slot while the run goes on.
 pub(crate) async fn simulate_off_lock(
     chain: &RwLock<Blockchain>,
     lock_timeout: Duration,
@@ -1743,15 +1756,17 @@ pub(crate) async fn simulate_off_lock(
                     .map_or(0, |d| d.as_secs());
                 crate::evm::BlockEnv::at(bc.latest_block_number(), now)
             });
-            let tx = build(&executor);
+            let mut tx = build(&executor);
+            tx.chain_id = Some(bc.chain_id());
             let before = executor.state_writes();
             (executor, env, bc.next_block_is_fork5(), tx, before)
         };
-        let _slot = evm_call_slots()
+        let slot = evm_call_slots()
             .acquire()
             .await
             .expect("the EVM call semaphore is never closed");
         let run = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let result = executor.execute_readonly(&tx, &env, fork5);
             (result, executor.state_writes())
         })
