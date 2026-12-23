@@ -291,6 +291,31 @@ impl CheckedBlock {
     }
 }
 
+/// The newest `locator` block on the selected chain that ends at `tip`, walking
+/// back from `tip` (`score` and `selected_parent` read this node's DAG). Scores
+/// fall along a selected chain, so the walk stops below the lowest score of a
+/// locator block this node holds instead of going on to genesis, and does not
+/// start if it holds none of them.
+fn newest_shared_block(
+    tip: crate::types::Hash,
+    locator: &[crate::types::Hash],
+    score: impl Fn(&crate::types::Hash) -> Option<u64>,
+    selected_parent: impl Fn(&crate::types::Hash) -> Option<crate::types::Hash>,
+) -> Option<crate::types::Hash> {
+    let floor = locator.iter().filter_map(&score).min()?;
+    let wanted: HashSet<&crate::types::Hash> = locator.iter().collect();
+    let mut cursor = tip;
+    loop {
+        if wanted.contains(&cursor) {
+            return Some(cursor);
+        }
+        if score(&cursor)? <= floor {
+            return None;
+        }
+        cursor = selected_parent(&cursor)?;
+    }
+}
+
 /// The chain settings a transaction's admission check depends on
 /// (`Blockchain::admission_rules`).
 #[derive(Clone, Copy, Debug)]
@@ -2227,22 +2252,20 @@ impl Blockchain {
         max: usize,
         max_bytes: usize,
     ) -> Vec<Block> {
-        let wanted: HashSet<&crate::types::Hash> = locator.iter().collect();
-        let Some(mut cursor) = self.applied.last() else {
+        let Some(tip) = self.applied.last() else {
             return Vec::new();
         };
-        let on_chain = self.with_dag(|dag| {
-            while !wanted.contains(&cursor) {
-                match dag.selected_parent(&cursor) {
-                    Some(parent) => cursor = parent,
-                    None => return false,
-                }
-            }
-            true
+        let shared = self.with_dag(|dag| {
+            newest_shared_block(
+                tip,
+                locator,
+                |hash| dag.score(hash),
+                |hash| dag.selected_parent(hash),
+            )
         });
-        if !on_chain {
+        let Some(cursor) = shared else {
             return Vec::new();
-        }
+        };
         let Some(fork) = self.applied.position(&cursor) else {
             return Vec::new();
         };
