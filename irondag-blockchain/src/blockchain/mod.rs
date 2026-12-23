@@ -3546,7 +3546,8 @@ impl Blockchain {
         Ok(())
     }
 
-    /// Validate the miner's ML-DSA-87 signature on the header.
+    /// Validate the miner's ML-DSA-87 signature on the header, over
+    /// `Block::miner_signed_message`.
     ///
     /// Mandatory for every non-genesis block. The signature must be ML-DSA-87, it must
     /// verify, and its key must hash to the `miner_key_hash` the header commits to.
@@ -3569,12 +3570,8 @@ impl Blockchain {
                 "signature key does not match miner_key_hash".to_string(),
             ));
         }
-        let signing_hash = block.header.calculate_signing_hash();
-        if !crate::pqc::PqAccount::verify_signature(
-            crate::pqc::SignaturePurpose::BlockHeader,
-            &signing_hash,
-            pq_sig,
-        ) {
+        let (purpose, message) = block.miner_signed_message();
+        if !crate::pqc::PqAccount::verify_signature(purpose, &message, pq_sig) {
             return Err(BlockValidationError::InvalidMinerSignature(
                 "signature does not verify".to_string(),
             ));

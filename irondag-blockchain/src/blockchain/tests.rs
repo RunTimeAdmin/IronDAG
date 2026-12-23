@@ -74,12 +74,8 @@ mod tests {
             }
             block.header.nonce += 1;
         }
-        let sig = miner
-            .sign(
-                crate::pqc::SignaturePurpose::BlockHeader,
-                &block.header.calculate_signing_hash(),
-            )
-            .expect("ML-DSA signing");
+        let (purpose, message) = block.miner_signed_message();
+        let sig = miner.sign(purpose, &message).expect("ML-DSA signing");
         block.header.pq_signature = Some(sig);
         block
     }
@@ -1455,6 +1451,93 @@ mod tests {
                 "signature key does not match miner_key_hash".to_string()
             ))
         );
+    }
+
+    /// HDR-4: from Fork 6 on the miner signs the block hash, so the signature covers
+    /// the transactions. Below it the signature leaves them out, so a body swapped
+    /// under the same header still carries a valid signature (the proof of work is
+    /// what refuses it). A block signed under the other block's rule is refused.
+    #[test]
+    fn test_header_signature_covers_the_block_from_fork6() {
+        use crate::consensus::forks::ForkSchedule;
+        let forks = ForkSchedule::for_chain(1, Some(1), Some(2)).unwrap();
+        let mut chain = Blockchain::new();
+        chain.set_forks(forks);
+        let genesis = Block::new(
+            BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000),
+            vec![],
+        );
+        let mut parent = genesis.hash;
+        futures::executor::block_on(chain.add_block_unchecked(genesis)).unwrap();
+
+        let account = crate::pqc::PqAccount::new_dilithium3();
+        let other_body = vec![sqisign_transfer(&account, [2u8; 20], 1, 21_000, 0)];
+        let miner = crate::pqc::PqAccount::new_ml_dsa_87();
+        // Mined by `miner`, signed for `purpose` over `message(block)`.
+        let make = |chain: &Blockchain,
+                    parent,
+                    number,
+                    purpose,
+                    message: fn(&Block) -> crate::types::Hash| {
+            let mut header =
+                BlockHeader::new(vec![parent], number, StreamType::StreamA, 4, 1_000_000_000);
+            header.hash_version = forks.rules_version(number);
+            header.miner_key_hash = BlockHeader::miner_key_hash_for(miner.public_key());
+            header.difficulty = chain
+                .expected_difficulty(&header.parent_hashes, header.stream_type)
+                .expect("parents known");
+            if let Some(root) = chain.expected_state_root(&header.parent_hashes) {
+                header.state_root = root;
+            }
+            let mut block = with_work(chain, Block::new(header, vec![]));
+            loop {
+                block.hash = block.calculate_hash();
+                if crate::pow::meets_difficulty(&block.hash, block.header.difficulty) {
+                    break;
+                }
+                block.header.nonce += 1;
+            }
+            block.header.pq_signature = Some(miner.sign(purpose, &message(&block)).unwrap());
+            block
+        };
+        let v1 = crate::pqc::SignaturePurpose::BlockHeader;
+        let v2 = crate::pqc::SignaturePurpose::BlockHashV2;
+        let signing_hash: fn(&Block) -> crate::types::Hash = |b| b.header.calculate_signing_hash();
+        let block_hash: fn(&Block) -> crate::types::Hash = |b| b.hash;
+        let refused =
+            || BlockValidationError::InvalidMinerSignature("signature does not verify".to_string());
+
+        // (number, purpose, message, valid)
+        let cases = [
+            (1, v2, block_hash, false),
+            (1, v1, signing_hash, true),
+            (2, v1, signing_hash, false),
+            (2, v2, signing_hash, false),
+            (2, v2, block_hash, true),
+        ];
+        for (number, purpose, message, valid) in cases {
+            let block = make(&chain, parent, number, purpose, message);
+            let checked = Blockchain::check_block(block.clone(), &forks);
+            if !valid {
+                assert_eq!(checked.err(), Some(refused()), "{number}");
+                continue;
+            }
+            // A body swapped under the same header: the signature still verifies
+            // below Fork 6, and no longer from it on.
+            let mut swapped = block.clone();
+            swapped.transactions = other_body.clone();
+            swapped.hash = swapped.calculate_hash();
+            assert_eq!(
+                Blockchain::validate_pq_signature(&swapped).is_ok(),
+                number < 2,
+                "{number}"
+            );
+
+            let checked = checked.unwrap();
+            assert!(futures::executor::block_on(chain.add_checked_block(checked)).unwrap());
+            parent = block.hash;
+        }
+        assert_eq!(chain.latest_block_number(), 2);
     }
 
     #[test]

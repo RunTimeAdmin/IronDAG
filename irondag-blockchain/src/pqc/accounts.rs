@@ -33,8 +33,10 @@ use zeroize::Zeroize;
 pub enum SignaturePurpose {
     /// A transaction's PQ signature over its hash.
     Transaction,
-    /// A miner's signature over a block header's signing hash.
+    /// A miner's signature over a block header's signing hash, below Fork 6.
     BlockHeader,
+    /// A miner's signature over the block hash, from Fork 6 on (HDR-4).
+    BlockHashV2,
     /// A node's proof of its identity key in the QUIC peer handshake.
     PeerAuth,
     /// A genesis allocation owner's proof of the key behind its address.
@@ -42,9 +44,10 @@ pub enum SignaturePurpose {
 }
 
 impl SignaturePurpose {
-    pub const ALL: [SignaturePurpose; 4] = [
+    pub const ALL: [SignaturePurpose; 5] = [
         SignaturePurpose::Transaction,
         SignaturePurpose::BlockHeader,
+        SignaturePurpose::BlockHashV2,
         SignaturePurpose::PeerAuth,
         SignaturePurpose::GenesisAllocation,
     ];
@@ -54,6 +57,7 @@ impl SignaturePurpose {
         match self {
             SignaturePurpose::Transaction => b"IronDAG-tx-v1",
             SignaturePurpose::BlockHeader => b"IronDAG-block-v1",
+            SignaturePurpose::BlockHashV2 => b"IronDAG-block-v2",
             SignaturePurpose::PeerAuth => b"IronDAG-peer-v1",
             SignaturePurpose::GenesisAllocation => b"IronDAG-genesis-v1",
         }

@@ -62,7 +62,7 @@ pub struct BlockHeader {
     /// proof-of-work hash and the signed header.
     #[serde(default)]
     pub cumulative_work: u128,
-    /// The miner's ML-DSA-87 signature over `calculate_signing_hash`. It carries the
+    /// The miner's ML-DSA-87 signature over `Block::miner_signed_message`. It carries the
     /// public key, whose hash must equal `miner_key_hash`. Required in every
     /// non-genesis block.
     #[serde(default)]
@@ -1637,6 +1637,24 @@ pub struct Block {
 }
 
 impl Block {
+    /// What the miner signs, and for which purpose (HDR-4). From Fork 6 on, the block
+    /// hash, which commits every header field but the signature and, through the
+    /// transactions commitment, the body. Before it, the header's signing hash.
+    ///
+    /// Chosen by `hash_version`, which every node checks against the block number
+    /// (HDR-2) before the signature. The block hash is the declared one: whoever
+    /// verifies the signature also recomputes the hash.
+    pub fn miner_signed_message(&self) -> (crate::pqc::SignaturePurpose, Hash) {
+        if self.header.hash_version == crate::consensus::forks::RULES_VERSION_FORK6 {
+            (crate::pqc::SignaturePurpose::BlockHashV2, self.hash)
+        } else {
+            (
+                crate::pqc::SignaturePurpose::BlockHeader,
+                self.header.calculate_signing_hash(),
+            )
+        }
+    }
+
     /// Bytes of the block as it travels and is stored, which `MAX_BLOCK_SIZE` limits.
     pub fn encoded_size(&self) -> usize {
         bincode::serialized_size(self).map_or(0, |size| size as usize)
