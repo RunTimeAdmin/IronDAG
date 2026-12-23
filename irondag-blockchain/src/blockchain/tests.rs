@@ -3878,9 +3878,9 @@ mod tests {
             assert_eq!(chain.get_balance(RECEIVER), 100);
         }
 
-        /// EVM-6 (SPEC.md): the EVM runs only for a transaction with data. Value sent
-        /// to a contract with no data is a native transfer: the contract's code does
-        /// not run and the sender pays 21,000 gas.
+        /// EVM-6 (SPEC.md): below Fork 6 the EVM runs only for a transaction with
+        /// data. Value sent to a contract with no data is a native transfer: the
+        /// contract's code does not run and the sender pays 21,000 gas.
         #[test]
         fn test_value_sent_to_a_contract_without_data_does_not_run_its_code() {
             let genesis = genesis_block();
@@ -3912,6 +3912,65 @@ mod tests {
             let call = evm_transaction(&ALICE, contract, 0, 2, vec![0u8; 4]);
             let block3 = block_on_top(block2.hash, 3, vec![call]);
             block_on(chain.add_block_unchecked(block3)).unwrap();
+            assert_eq!(slot_0(&chain, contract), Some(word(1)));
+        }
+
+        /// EVM-6 (SPEC.md): from Fork 6 on, value sent to a contract without data runs
+        /// its code, as on Ethereum. With only a plain transfer's gas the code runs out
+        /// of it: the transfer fails, pays its gas, and the value stays with the sender.
+        #[test]
+        fn test_value_sent_to_a_contract_runs_its_code_from_fork6() {
+            use crate::consensus::forks::ForkSchedule;
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            chain.set_forks(
+                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(1), Some(3))
+                    .unwrap(),
+            );
+            let alice = address_of(&ALICE);
+            chain.set_balance(alice, 10 * FEE).unwrap();
+            let deploy = evm_transaction(&ALICE, Address::zero(), 0, 0, creation_code(&COUNTER));
+            let block1 = block_on_top(genesis.hash, 1, vec![deploy.clone()]);
+            block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+            let contract = Address(
+                chain
+                    .get_tx_receipt(&deploy.hash)
+                    .unwrap()
+                    .contract_address
+                    .unwrap(),
+            );
+            assert!(!chain.transfer_runs_code(contract, 2));
+            assert!(chain.transfer_runs_code(contract, 3));
+            assert!(!chain.transfer_runs_code(Address([0x77; 20]), 3));
+
+            // Block 2 is below Fork 6: a native transfer, the counter does not run.
+            let below = transfer(&ALICE, contract, 5, 1);
+            let block2 = block_on_top(block1.hash, 2, vec![below.clone()]);
+            block_on(chain.add_block_unchecked(block2.clone())).unwrap();
+            assert_eq!(chain.get_tx_receipt(&below.hash).unwrap().gas_used, 21_000);
+            assert_eq!(chain.get_balance(contract), 5);
+            assert_eq!(slot_0(&chain, contract), None);
+
+            // Block 3 is under Fork 6: the counter runs and needs more than 21,000.
+            let short = transfer(&ALICE, contract, 5, 2);
+            let block3 = block_on_top(block2.hash, 3, vec![short.clone()]);
+            block_on(chain.add_block_unchecked(block3.clone())).unwrap();
+            let receipt = chain.get_tx_receipt(&short.hash).unwrap();
+            assert!(!receipt.success);
+            assert_eq!(receipt.gas_used, 21_000);
+            assert_eq!(chain.get_balance(contract), 5);
+            assert_eq!(slot_0(&chain, contract), None);
+            assert_eq!(chain.get_nonce(alice), 3);
+
+            // With gas for the code: the value moves and the counter counts.
+            let paid_for = evm_transaction(&ALICE, contract, 5, 3, vec![]);
+            let block4 = block_on_top(block3.hash, 4, vec![paid_for.clone()]);
+            block_on(chain.add_block_unchecked(block4)).unwrap();
+            let receipt = chain.get_tx_receipt(&paid_for.hash).unwrap();
+            assert!(receipt.success);
+            assert!(receipt.gas_used > 21_000);
+            assert_eq!(chain.get_balance(contract), 10);
             assert_eq!(slot_0(&chain, contract), Some(word(1)));
         }
 

@@ -867,15 +867,31 @@ impl RpcServer {
         let surcharge = crate::blockchain::estimate_signature_surcharge();
         let call_data = call_obj.and_then(call_data_param);
 
-        // Simple ETH transfer: no EVM needed
+        // A plain transfer needs no EVM, unless from Fork 6 on it goes to a contract,
+        // whose code then runs (EVM-6).
         let has_data = call_data
             .map(|s| s != "0x" && !s.is_empty())
             .unwrap_or(false);
         if !has_data {
-            return Ok(Value::String(format!(
-                "0x{:x}",
-                crate::blockchain::NATIVE_TRANSFER_GAS + surcharge
-            )));
+            let to = call_obj
+                .and_then(|o| o.get("to"))
+                .and_then(|v| v.as_str())
+                .map(parse_address)
+                .transpose()?;
+            let runs_code = match to {
+                Some(to) => {
+                    let bc = self.acquire_blockchain_read().await?;
+                    bc.evm_enabled
+                        && bc.transfer_runs_code(to, bc.latest_block_number().saturating_add(1))
+                }
+                None => false,
+            };
+            if !runs_code {
+                return Ok(Value::String(format!(
+                    "0x{:x}",
+                    crate::blockchain::NATIVE_TRANSFER_GAS + surcharge
+                )));
+            }
         }
 
         // Contract call or deployment: simulate via EVM read-only execution
