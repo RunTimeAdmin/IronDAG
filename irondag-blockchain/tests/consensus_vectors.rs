@@ -148,6 +148,17 @@ fn vectors_header_pow_and_hashes() {
         Block::new(a.clone(), vec![]).hash,
         irondag::pow::hash_blake3(&a, &commitment)
     );
+    // HDR-4: below Fork 6 the miner signs the signing hash with context
+    // IronDAG-block-v1; from it on (hash_version 0x03), the block hash with
+    // IronDAG-block-v2.
+    let (purpose, message) = Block::new(a.clone(), vec![]).miner_signed_message();
+    assert_eq!(purpose.context(), b"IronDAG-block-v1");
+    expect("header.signing_hash", &h["signing_hash"], &message.0);
+    let mut fork6 = a.clone();
+    fork6.hash_version = irondag::consensus::forks::RULES_VERSION_FORK6;
+    let (purpose, message) = Block::new(fork6.clone(), vec![]).miner_signed_message();
+    assert_eq!(purpose.context(), b"IronDAG-block-v2");
+    assert_eq!(message, irondag::pow::hash_blake3(&fork6, &commitment));
 
     let b = vector_header(h, StreamType::StreamB);
     expect(

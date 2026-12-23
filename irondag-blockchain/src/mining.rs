@@ -2530,10 +2530,8 @@ impl MiningManager {
 
                     // PQ Signature: sign the block header with the ML-DSA-87 key
                     if let Some(ref dilithium_keypair) = self.dilithium_keypair {
-                        let signing_hash = block.header.calculate_signing_hash();
-                        match dilithium_keypair
-                            .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
-                        {
+                        let (purpose, message) = block.miner_signed_message();
+                        match dilithium_keypair.sign(purpose, &message) {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
                                 debug!("Stream A: Block {} signed with ML-DSA-87", block_number);
@@ -2884,10 +2882,8 @@ impl MiningManager {
 
                     // PQ Signature: sign the block header with the ML-DSA-87 key
                     if let Some(ref dilithium_keypair) = self.dilithium_keypair {
-                        let signing_hash = block.header.calculate_signing_hash();
-                        match dilithium_keypair
-                            .sign(crate::pqc::SignaturePurpose::BlockHeader, &signing_hash)
-                        {
+                        let (purpose, message) = block.miner_signed_message();
+                        match dilithium_keypair.sign(purpose, &message) {
                             Ok(pq_sig) => {
                                 block.header.pq_signature = Some(pq_sig);
                                 debug!("Stream B: Block {} signed with ML-DSA-87", block_number);
