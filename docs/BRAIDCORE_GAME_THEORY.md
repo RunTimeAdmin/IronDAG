@@ -457,7 +457,7 @@ pub fn adjust_difficulty(current: u64, target_time: u64, actual_time: u64) -> u6
 
 **Analysis:**
 
-Stream A produces ~17% of blocks (by emission analysis in `BRAIDCORE_MINING_ANALYSIS.md`). If Stream A halts:
+Stream A produces ~17% of blocks. If Stream A halts:
 
 1. **Block numbers continue:** Stream B and C can still reserve and commit blocks
 2. **GhostDAG continues:** No dependency on Stream A blocks for consensus

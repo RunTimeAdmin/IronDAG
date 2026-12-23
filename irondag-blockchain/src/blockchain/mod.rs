@@ -363,7 +363,7 @@ pub struct Blockchain {
     /// Which rules apply to a block, by its number.
     forks: crate::consensus::forks::ForkSchedule,
 
-    /// Total fees burned (50% of transaction fees are burned per TOKENOMICS.md)
+    /// Total fees burned
     /// This tracks the cumulative amount of IDAG removed from circulation via fee burning.
     total_fees_burned: Arc<tokio::sync::RwLock<u128>>,
 

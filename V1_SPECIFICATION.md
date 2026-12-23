@@ -490,7 +490,7 @@ transactions_processed_total 1000000
 
 ---
 
-## 🪙 Genesis & Tokenomics
+## 🪙 Genesis
 
 ### **Genesis Block**
 
@@ -501,21 +501,6 @@ struct GenesisBlock {
     alloc: HashMap<Address, u128>, // Initial allocations
 }
 ```
-
-### **Initial Allocations**
-
-- **Development Team**: 10% (1,000,000,000 IronDAG)
-- **Community Fund**: 5% (500,000,000 IronDAG)
-- **Testnet Faucet**: 1% (100,000,000 IronDAG)
-- **Reserved**: 84% (8,400,000,000 IronDAG)
-
-### **Emission Schedule**
-
-- **Stream A**: 432,000 tokens/day (about 8,640 blocks)
-- **Stream B**: 432,000 tokens/day (about 17,280 blocks)
-- **Total**: 864,000 tokens/day before fees, shared by all miners in proportion to hashrate
-- **Annual**: ~315,360,000 tokens/year
-- **Halving**: every 12,614,400 blocks
 
 ---
 
