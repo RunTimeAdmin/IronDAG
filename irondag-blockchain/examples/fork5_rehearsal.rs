@@ -1,8 +1,12 @@
-//! Rehearse Fork 5 on a private chain with real nodes.
+//! Rehearse Fork 5, or Fork 6, on a private chain with real nodes.
 //!
 //! Usage:
 //!   fork5_rehearsal --new-node <path> --old-node <path> --dir <new folder>
-//!                   [--height 300] [--after 300]
+//!                   [--height 300] [--after 300] [--fork6-height <number>]
+//!
+//! With `--fork6-height` it rehearses Fork 6 instead: every node knows Fork 5 at
+//! `--height`, the outdated nodes run a release from before Fork 6, and the chain
+//! splits at the Fork 6 height (`run_fork6`).
 //!
 //! Give the node programs by absolute path: each runs in a folder of its own.
 //!
@@ -299,10 +303,11 @@ impl Inside {
             .map_err(|e| e.to_string())?;
             let Some((nonce, hash)) = found else { continue };
             header.nonce = nonce;
-            let signed = header.calculate_signing_hash();
-            header.pq_signature = Some(self.key.sign(SignaturePurpose::BlockHeader, &signed)?);
             let mut block = Block::new(header, txs.to_vec());
             block.hash = hash;
+            // What the miner signs depends on the block's rules (HDR-4).
+            let (purpose, message) = block.miner_signed_message();
+            block.header.pq_signature = Some(self.key.sign(purpose, &message)?);
             return Ok(block);
         }
         Err("no block mined by hand in time".to_string())
@@ -484,12 +489,22 @@ impl Report {
     }
 
     fn markdown(&self, args: &Args, stopped: Option<&str>) -> String {
-        let mut out = String::from("# Fork 5 rehearsal\n\n");
+        let (title, heights) = match args.fork6 {
+            Some(fork6) => (
+                "# Fork 6 rehearsal\n\n",
+                format!("Fork 5 at block {}, Fork 6 at block {fork6}", args.height),
+            ),
+            None => (
+                "# Fork 5 rehearsal\n\n",
+                format!("fork at block {}", args.height),
+            ),
+        };
+        let mut out = String::from(title);
         let _ = writeln!(
             out,
-            "Chain {}, fork at block {}, run for {} minutes. {} checks, {} failed.\n",
+            "Chain {}, {}, run for {} minutes. {} checks, {} failed.\n",
             CHAIN_ID,
-            args.height,
+            heights,
             self.start.elapsed().as_secs() / 60,
             self.rows.len(),
             self.failed()
@@ -513,6 +528,8 @@ struct Args {
     dir: PathBuf,
     height: u64,
     after: u64,
+    /// Rehearse Fork 6 at this height, with Fork 5 at `height`.
+    fork6: Option<u64>,
 }
 
 fn parse_args() -> Res<Args> {
@@ -531,7 +548,18 @@ fn parse_args() -> Res<Args> {
         dir: flag("--dir").ok_or("--dir is required")?.into(),
         height: number("--height", 300)?,
         after: number("--after", 300)?,
+        fork6: flag("--fork6-height")
+            .map(|text| {
+                text.parse()
+                    .map_err(|_| format!("bad --fork6-height: {text}"))
+            })
+            .transpose()?,
     };
+    if let Some(fork6) = args.fork6 {
+        if fork6 < args.height + 200 {
+            return Err("--fork6-height must be at least 200 above --height".to_string());
+        }
+    }
     if args.height < 200 || args.after < 2 * QUIET_AFTER {
         return Err(format!(
             "--height must be at least 200 and --after at least {}",
@@ -556,7 +584,10 @@ async fn main() {
         start: Instant::now(),
         rows: Vec::new(),
     };
-    let stopped = run(&args, &mut report).await.err();
+    let stopped = match args.fork6 {
+        Some(fork6) => run_fork6(&args, &mut report, fork6).await.err(),
+        None => run(&args, &mut report).await.err(),
+    };
     if let Some(reason) = &stopped {
         report.note(&format!("STOPPED {reason}"));
     }
@@ -1047,6 +1078,425 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
                     "{what}, above the height: {} refuses it from a peer",
                     node.name
                 ),
+                counted.is_ok() && !held,
+                format!("counted {}, stored {held}", counted.is_ok()),
+            );
+        }
+    }
+    inside.node.shutdown().await
+}
+
+/// The Fork 6 rehearsal. Every node knows Fork 5 at `--height`. The updated nodes
+/// and the one inside this program also know Fork 6; the outdated ones run a release
+/// from before it. All five follow one chain past Fork 5, then split at Fork 6, and
+/// the outdated nodes rejoin after their update. Each Fork 6 rule is used on both
+/// sides of its height: the gas a transaction's data and signature need (TX-15), the
+/// miner's signature over the block hash (HDR-4) and value sent to a contract
+/// running its code (EVM-6).
+async fn run_fork6(args: &Args, report: &mut Report, fork6: u64) -> Res<()> {
+    let fork5 = args.height;
+    let bank = PqAccount::new_ml_dsa_87();
+    let carol = PqAccount::new_ml_dsa_87();
+    let dave = PqAccount::new_ml_dsa_87();
+
+    // --- Start ---------------------------------------------------------------
+    let mut new_1 = Proc::new("new-1", 0, &args.dir);
+    let mut new_2 = Proc::new("new-2", 1, &args.dir);
+    let mut old_mining = Proc::new("old-mining", 2, &args.dir);
+    let mut old_idle = Proc::new("old-idle", 3, &args.dir);
+    let fork5_flag = ["--fork5-height".to_string(), fork5.to_string()];
+    let updated = |index: u16, peers: &[u16]| {
+        let mut flags = fork5_flag.to_vec();
+        flags.extend([
+            "--fork6-height".to_string(),
+            fork6.to_string(),
+            "--miner-address".to_string(),
+            hex_of(&bank.address().0),
+        ]);
+        flags.extend(address_flags(p2p_port(index), peers));
+        flags
+    };
+    // As in the Fork 5 run, the outdated nodes advertise a dead port.
+    let outdated = |index: u16| {
+        let mut flags = fork5_flag.to_vec();
+        flags.extend(address_flags(p2p_port(index) + 5, &[0, 1]));
+        flags.extend(["--miner-address".to_string(), hex_of(&[0x0d; 20])]);
+        flags
+    };
+    let no_mining = |mut flags: Vec<String>| {
+        flags.push("--no-mining".to_string());
+        flags
+    };
+    new_1.start(&args.new_node, &updated(0, &[1]))?;
+    new_2.start(&args.new_node, &updated(1, &[0]))?;
+    old_mining.start(&args.old_node, &outdated(2))?;
+    old_idle.start(&args.old_node, &no_mining(outdated(3)))?;
+
+    let inside = Inside {
+        node: Node::new(NodeConfig {
+            port: p2p_port(4),
+            rpc_port: p2p_port(4) + 1000,
+            http_api_port: p2p_port(4) + 2000,
+            miner_address: bank.address(),
+            data_dir: args.dir.join("inside").display().to_string(),
+            chain_id: CHAIN_ID,
+            fork5_height: Some(fork5),
+            fork6_height: Some(fork6),
+            enable_mining: false,
+            stream_b_workers: Some(1),
+            bootstrap_peers: vec![loopback(p2p_port(0)), loopback(p2p_port(1))],
+            advertise_addr: Some(loopback(p2p_port(4))),
+            ..Default::default()
+        })
+        .await,
+        miner: bank.address(),
+        key: PqAccount::new_ml_dsa_87(),
+    };
+    inside.node.start().await?;
+    for node in [&new_1, &new_2, &old_mining, &old_idle] {
+        wait_until(SHORT, &format!("{} answers", node.name), || async {
+            Ok(node.height().await.is_ok())
+        })
+        .await?;
+    }
+    let genesis = new_1.hash_at(0).await?;
+    let mut same = genesis.is_some();
+    for node in [&new_2, &old_mining, &old_idle] {
+        same &= node.hash_at(0).await? == genesis;
+    }
+    report.check(
+        "Old and new software start from the same genesis block",
+        same,
+        genesis.unwrap_or_default(),
+    );
+    inside
+        .node
+        .mining_manager()
+        .start_mining_streams(false, true)
+        .await;
+
+    let health = new_1.health().await?;
+    report.check(
+        "An updated node shows both forks, Fork 6 still to come",
+        health["forks"][0]["height"] == fork5
+            && health["forks"][1]["height"] == fork6
+            && health["forks"][1]["active"] == false,
+        health["forks"].to_string(),
+    );
+    wait_until(
+        SHORT,
+        "new-1 counts two peers that are not ready",
+        || async { Ok(new_1.health().await?["peers_not_ready"] == 2) },
+    )
+    .await?;
+    report.check(
+        "An updated node counts the peers without Fork 6 as not ready",
+        true,
+        "2 of 2 outdated peers",
+    );
+    wait_until(
+        SHORT,
+        "old-idle counts the updated peers as newer",
+        || async { Ok(old_idle.health().await?["peers_on_newer_rules"].as_u64() >= Some(2)) },
+    )
+    .await?;
+    report.check(
+        "An outdated node warns that its updated peers run newer rules",
+        true,
+        "both updated peers",
+    );
+
+    // --- Funds, then past Fork 5 ---------------------------------------------
+    wait_until(LONG, "the bank holds 300 IDAG", || async {
+        Ok(new_1.balance(bank.address()).await? >= 300 * IDAG
+            && inside.balance(bank.address()).await >= 300 * IDAG)
+    })
+    .await?;
+    let price = 4 * quantity(&new_1.call("eth_gasPrice", json!([])).await?)?;
+    let pay = |from: &PqAccount, to: Address, value: u128, nonce: u64, data: Vec<u8>, gas: u64| {
+        let fee = price * u128::from(gas);
+        Transaction::with_data(from.address(), to, value, fee, nonce, data, gas)
+            .with_chain_id(CHAIN_ID)
+            .sign_pq(from)
+    };
+    let init = hex::decode(GASPRICE_INIT).map_err(|e| e.to_string())?;
+    let deploy = pay(&bank, Address::zero(), 0, 2, init, 200_000)?;
+    let block = inside
+        .publish(&[
+            pay(&bank, carol.address(), 100 * IDAG, 0, vec![], 27_000)?,
+            pay(&bank, dave.address(), 100 * IDAG, 1, vec![], 27_000)?,
+            deploy.clone(),
+        ])
+        .await?;
+    report.note(&format!("accounts funded in block {}", number_of(&block)));
+    let contract = new_1
+        .receipt(&deploy)
+        .await?
+        .contract
+        .ok_or("the deployment made no contract")?;
+    let contract = address(&contract)?;
+    let accounts = [carol.address(), dave.address(), contract];
+    wait_height(&new_1, fork5 + 2).await?;
+    agree(
+        report,
+        "Past Fork 5",
+        &[&new_1, &new_2, &old_mining, &old_idle],
+        &accounts,
+        contract,
+    )
+    .await?;
+
+    // --- Below Fork 6 --------------------------------------------------------
+    // TX-15. Four bytes of data need 64 gas on top of 21,000 and the 6,000 for an
+    // ML-DSA-87 signature, so 27,000 is short. Every mempool refuses it, so it goes
+    // in a block built by hand.
+    let short_data = pay(&carol, Address([0xd1; 20]), IDAG, 0, vec![1; 4], 27_000)?;
+    let answer = new_1.send(&short_data).await;
+    report.check(
+        "Gas below what data and signature need: an updated node's mempool refuses it",
+        answer
+            .as_ref()
+            .is_err_and(|e| e.contains("data and signature need")),
+        format!("{answer:?}"),
+    );
+    // EVM-6. Value sent to the contract without data runs no code below Fork 6.
+    let to_contract = pay(&dave, contract, IDAG, 0, vec![], 27_000)?;
+    inside
+        .publish(&[short_data.clone(), to_contract.clone()])
+        .await?;
+    let receipt = new_1.receipt(&short_data).await?;
+    report.check(
+        "Gas below what data and signature need, below Fork 6: valid in a block",
+        receipt.number < fork6,
+        format!("block {}, success {}", receipt.number, receipt.success),
+    );
+    let receipt = new_1.receipt(&to_contract).await?;
+    report.check(
+        "Value sent to a contract without data, below Fork 6: its code does not run",
+        receipt.number < fork6
+            && receipt.success
+            && new_1.balance(contract).await? == IDAG
+            && new_1.slot_0(contract).await? == 0,
+        format!("block {}, {} gas", receipt.number, receipt.gas_used),
+    );
+    if inside.height().await + 5 >= fork6 {
+        return Err(format!(
+            "the checks below Fork 6 ended at block {}; use a larger --fork6-height",
+            inside.height().await
+        ));
+    }
+    agree(
+        report,
+        "Below Fork 6",
+        &[&new_1, &new_2, &old_mining, &old_idle],
+        &accounts,
+        contract,
+    )
+    .await?;
+
+    // --- Across Fork 6 ---------------------------------------------------------
+    for node in [&new_1, &new_2] {
+        wait_height(node, fork6 + 2).await?;
+    }
+    wait_height(&old_mining, fork6 + 1).await?;
+    let old_block = old_mining.hash_at(fork6).await?.ok_or("no old block")?;
+    let new_block = new_1.hash_at(fork6).await?.ok_or("no new block")?;
+    report.check(
+        "The chain splits at Fork 6: neither side takes the other's block",
+        !new_1.has_block(&old_block).await?
+            && !new_2.has_block(&old_block).await?
+            && !old_mining.has_block(&new_block).await?
+            && !old_idle.has_block(&new_block).await?,
+        format!("old {old_block}, new {new_block}"),
+    );
+    let last = new_1.hash_at(fork6 - 1).await?.ok_or("no block before")?;
+    let mut versions = Vec::new();
+    for hash in [&last, &new_block] {
+        let hash = irondag::types::Hash::from_hex(hash).map_err(|e| e.to_string())?;
+        let chain = inside.node.blockchain();
+        let block = chain.read().await.get_block_by_hash(&hash);
+        versions.push(block.map(|b| (b.header.hash_version, b.miner_signed_message().0)));
+    }
+    report.check(
+        "From Fork 6 blocks carry version byte 3 and sign the block hash",
+        versions
+            == [
+                Some((2, SignaturePurpose::BlockHeader)),
+                Some((3, SignaturePurpose::BlockHashV2)),
+            ],
+        format!("{versions:?} at {} and {fork6}", fork6 - 1),
+    );
+    let stuck = old_idle.height().await?;
+    let at = old_idle.hash_at(stuck).await?.unwrap_or_default();
+    report.check(
+        "The outdated node that does not mine stops at the last block before Fork 6",
+        stuck < fork6 && stuck + 3 >= fork6 && new_1.has_block(&at).await?,
+        format!("block {stuck}"),
+    );
+    for node in [&new_1, &new_2] {
+        let health = node.health().await?;
+        report.check(
+            &format!("{} banned nobody", node.name),
+            health["peers_banned"] == 0,
+            format!("refused blocks {}", health["blocks_refused"]),
+        );
+        report.check(
+            &format!("{} shows Fork 6 as active", node.name),
+            health["forks"][1]["active"] == true,
+            health["forks"].to_string(),
+        );
+    }
+
+    // --- Update the outdated nodes, data kept ----------------------------------
+    old_mining.stop();
+    old_idle.stop();
+    old_mining.start(&args.new_node, &updated(2, &[0, 1]))?;
+    old_idle.start(&args.new_node, &no_mining(updated(3, &[0, 1])))?;
+    let target = new_1.hash_at(fork6 + 2).await?.ok_or("no block to reach")?;
+    for node in [&old_mining, &old_idle] {
+        let mined = node.name == old_mining.name;
+        wait_until(SHORT, &format!("{} rejoins", node.name), || async {
+            Ok(node.has_block(&target).await.unwrap_or(false))
+        })
+        .await?;
+        let log = std::fs::read_to_string(node.log_path()).map_err(|e| e.to_string())?;
+        let removed = log
+            .lines()
+            .find(|l| l.contains("blocks made under other rules"));
+        report.check(
+            &format!("{} rejoins after its update, with its data kept", node.name),
+            removed.is_some() == mined && !node.has_block(&old_block).await?,
+            match removed {
+                Some(line) => line.split("Removed").last().unwrap_or(line).to_string(),
+                None => "nothing had to be removed".to_string(),
+            },
+        );
+    }
+
+    // --- Above Fork 6 ----------------------------------------------------------
+    // EVM-6. With a plain transfer's gas the contract's code runs out of it: the
+    // transfer fails, pays its gas, and the value stays. With enough gas it runs.
+    let before = new_1.balance(dave.address()).await?;
+    let short = pay(&dave, contract, IDAG, 1, vec![], 27_000)?;
+    let paid_for = pay(&dave, contract, IDAG, 2, vec![], 100_000)?;
+    inside.publish(&[short.clone(), paid_for.clone()]).await?;
+    let receipt = new_1.receipt(&short).await?;
+    let short_cost = receipt.gas_used * receipt.price;
+    report.check(
+        "Value sent to a contract with a plain transfer's gas, above Fork 6: fails and pays its gas",
+        receipt.number >= fork6 && !receipt.success && short_cost > 0,
+        format!("block {}, {} gas", receipt.number, receipt.gas_used),
+    );
+    let receipt = new_1.receipt(&paid_for).await?;
+    let spent = before.saturating_sub(new_1.balance(dave.address()).await?);
+    let seen = new_1.slot_0(contract).await?;
+    report.check(
+        "Value sent to a contract with gas for its code, above Fork 6: the code runs",
+        receipt.number >= fork6
+            && receipt.success
+            && seen == receipt.price
+            && new_1.balance(contract).await? == 2 * IDAG
+            && spent == IDAG + short_cost + receipt.gas_used * receipt.price,
+        format!(
+            "block {}, {} gas, GASPRICE {seen}",
+            receipt.number, receipt.gas_used
+        ),
+    );
+
+    // --- A restart after Fork 6, data kept ----------------------------------------
+    let logged = std::fs::metadata(new_2.log_path()).map_or(0, |m| m.len()) as usize;
+    new_2.stop();
+    new_2.start(&args.new_node, &updated(1, &[0]))?;
+    let number = new_1.height().await? + 3;
+    wait_height(&new_1, number).await?;
+    let target = new_1.hash_at(number).await?.ok_or("no block to reach")?;
+    wait_until(SHORT, "new-2 is back on the chain", || async {
+        new_2.has_block(&target).await
+    })
+    .await?;
+    let log = std::fs::read(new_2.log_path()).map_err(|e| e.to_string())?;
+    let since = String::from_utf8_lossy(log.get(logged..).unwrap_or_default());
+    let rebuilt = since.contains("rebuilding it from the full blocks")
+        || since.contains("Built the slim block index");
+    let health = new_2.health().await?;
+    report.check(
+        "new-2 restarts after Fork 6 with its data kept and rejoins the chain",
+        health["peers_banned"] == 0 && health["forks"][1]["active"] == true,
+        format!(
+            "holds block {number}; {}",
+            if rebuilt {
+                "rebuilt the slim block index"
+            } else {
+                "loaded through the slim block index"
+            }
+        ),
+    );
+
+    // --- The end ---------------------------------------------------------------
+    wait_height(&new_1, fork6 + args.after).await?;
+    agree(
+        report,
+        "At the end",
+        &[&new_1, &new_2, &old_mining, &old_idle],
+        &accounts,
+        contract,
+    )
+    .await?;
+    for node in [&new_1, &new_2, &old_mining, &old_idle] {
+        let health = node.health().await?;
+        report.check(
+            &format!("{} banned nobody to the end", node.name),
+            health["peers_banned"] == 0,
+            format!("peers {}", health["peers_connected"]),
+        );
+    }
+
+    // Last, because the nodes hold an invalid block against its sender. Two each is
+    // one short of a ban.
+    let short_data = pay(&carol, Address([0xd2; 20]), IDAG, 1, vec![1; 4], 27_000)?;
+    let tx15 = inside.mine(&[short_data]).await?;
+    // A block whose miner signed the header the way blocks below Fork 6 do.
+    let mut old_signature = inside.mine(&[]).await?;
+    let message = old_signature.header.calculate_signing_hash();
+    old_signature.header.pq_signature =
+        Some(inside.key.sign(SignaturePurpose::BlockHeader, &message)?);
+    for (what, block, reason) in [
+        (
+            "Gas below what data and signature need",
+            tx15,
+            "data and signature need",
+        ),
+        (
+            "A header signed the old way",
+            old_signature,
+            "signature does not verify",
+        ),
+    ] {
+        let answer = inside.add(&block).await;
+        report.check(
+            &format!("{what}, above Fork 6: the block is invalid"),
+            answer.as_ref().is_err_and(|e| e.contains(reason)),
+            format!("block {}: {answer:?}", number_of(&block)),
+        );
+        let refused = |health: &Value| {
+            health["blocks_refused"].as_object().map_or(0, |counts| {
+                counts.values().filter_map(Value::as_u64).sum::<u64>()
+            })
+        };
+        let nodes = [&new_1, &new_2];
+        let mut before = Vec::new();
+        for node in nodes {
+            before.push(refused(&node.health().await?));
+        }
+        inside.broadcast(&block).await?;
+        for (node, before) in nodes.into_iter().zip(before) {
+            let counted = wait_until(Duration::from_secs(60), "the refusal", || async {
+                Ok(refused(&node.health().await?) > before)
+            })
+            .await;
+            let held = node.has_block(&hex_of(&block.hash.0)).await?;
+            report.check(
+                &format!("{what}, above Fork 6: {} refuses it from a peer", node.name),
                 counted.is_ok() && !held,
                 format!("counted {}, stored {held}", counted.is_ok()),
             );
