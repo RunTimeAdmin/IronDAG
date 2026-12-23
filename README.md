@@ -51,7 +51,7 @@ cd IronDAG/irondag-blockchain && cargo run --release --bin irondagd   # needs pr
 | **Signatures** | Post-quantum only: ML-DSA-87 (FIPS 204, CNSA 2.0, default from era 4), ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard; testnet only, see below) |
 | **P2P** | QUIC over TLS 1.3 with ML-KEM-1024 key exchange and AES-256-GCM only; peers authenticated with ML-DSA-87 node keys |
 | **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); BLOCKHASH and PREVRANDAO read the selected-parent chain, so they differ from Ethereum |
-| **Supply** | $IDAG, planned cap 10,000,000,000, not enforced by the node yet; see [Tokenomics](#tokenomics) |
+| **Supply** | $IDAG, planned cap 10,000,000,000, not enforced by the node yet; see [Supply](#supply) |
 
 ---
 
@@ -264,16 +264,15 @@ IronDAG/
 | [PQ Threat Model](docs/POST_QUANTUM_THREAT_MODEL.md) | Post-quantum coverage and open design items |
 | [Fork choice review](docs/D3C_FORK_CHOICE_REVIEW.md) | Fork 1 and Fork 3 design and measurements |
 | [QUIC sync operations](docs/QUIC_SYNC_OPERATIONS.md) | P2P transport and sync for node operators |
-| [Tokenomics](TOKENOMICS.md) | Supply, allocations, emission and fee burn |
 | [Reproducible builds](REPRODUCIBLE_BUILDS.md) | Rebuilding a release and checking its signature |
 | [Security Policy](SECURITY.md) | Reporting vulnerabilities |
 | [Wiki](wiki/Home.md) | Full documentation |
 
 ---
 
-## Tokenomics
+## Supply
 
-$IDAG has a planned cap of 10,000,000,000. The node does not enforce it yet ([SPEC.md](SPEC.md), section 16). The planned split is 70% mining and 30% genesis allocations (vested). Today it exists only as a testnet block reward. The current node halves block rewards every 12,614,400 block numbers; [TOKENOMICS.md](TOKENOMICS.md) describes the smooth decay planned for mainnet, the allocations and vesting.
+$IDAG has a planned cap of 10,000,000,000. The node does not enforce it yet ([SPEC.md](SPEC.md), section 16).
 
 ---
 
