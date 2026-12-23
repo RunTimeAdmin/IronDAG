@@ -571,7 +571,8 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
 
     /// Estimate gas - native u64. A call to an address is simulated, as
     /// eth_estimateGas does, and the estimate is the gas it used plus a tenth, at
-    /// least 21,000. A plain transfer is 21,000. A deployment, or a call the EVM
+    /// least 21,000. A plain transfer is 21,000, unless from Fork 6 on it goes to a
+    /// contract, whose code then runs (EVM-6) and is simulated. A deployment, or a call the EVM
     /// refuses, gets the byte-count guess: 21,000, 16 per data byte, and 32,000 for
     /// a deployment. Every estimate then adds ML-DSA-87's signature surcharge
     /// (`blockchain::estimate_signature_surcharge`).
@@ -589,9 +590,17 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
             }));
         }
         if call.data.is_empty() {
-            return Ok(Response::new(EstimateGasResponse {
-                gas_estimate: 21_000 + surcharge,
-            }));
+            let to = Self::parse_address(&call.to)?;
+            let runs_code = {
+                let bc = self.acquire_read().await?;
+                bc.evm_enabled
+                    && bc.transfer_runs_code(to, bc.latest_block_number().saturating_add(1))
+            };
+            if !runs_code {
+                return Ok(Response::new(EstimateGasResponse {
+                    gas_estimate: 21_000 + surcharge,
+                }));
+            }
         }
         let tx = Self::call_transaction(&call)?;
         let gas_estimate = match self.simulate(&tx).await {

@@ -4096,8 +4096,11 @@ impl Blockchain {
         // Replay protection is the nonce: a transaction applies only at its sender's
         // current nonce, which then advances, and its hash commits to the chain ID.
 
-        // Handle EVM transactions (deployments + calls)
-        if !tx.data.is_empty() && self.evm_enabled {
+        // Handle EVM transactions (deployments + calls), and from Fork 6 on value
+        // sent to a contract without data (EVM-6).
+        if self.evm_enabled
+            && (!tx.data.is_empty() || self.transfer_runs_code(tx.to, block.header.block_number))
+        {
             if let Some(ref executor) = self.evm_executor {
                 debug!("EVM data detected - executing transaction");
                 // The EVM reads and writes state through the block overlay, so it sees
@@ -4392,6 +4395,22 @@ impl Blockchain {
     pub fn next_block_is_fork5(&self) -> bool {
         self.forks
             .is_fork5(self.latest_block_number().saturating_add(1))
+    }
+
+    /// Whether a transaction without data to `to` runs the EVM in a block with this
+    /// number: from Fork 6 on, when `to` has code (EVM-6). Before it, and for an
+    /// address without code, it is a native transfer. Reads code written earlier in
+    /// the block being applied, if any.
+    pub fn transfer_runs_code(&self, to: Address, block_number: u64) -> bool {
+        if !self.forks.is_fork6(block_number) || to.is_zero() {
+            return false;
+        }
+        let Some(executor) = self.evm_executor.as_ref() else {
+            return false;
+        };
+        self.overlay_read(|o| o.code.get(&to).cloned())
+            .or_else(|| executor.get_contract_code(to))
+            .is_some_and(|code| !code.is_empty())
     }
 
     pub fn forks(&self) -> crate::consensus::forks::ForkSchedule {
