@@ -359,7 +359,7 @@ Returns blocks filtered by stream type.
 
 **Parameters**:
 - `streamType`: String ("A", "B", or "C")
-- `count`: Number (max 100)
+- `count`: Number (max 25)
 
 **Returns**: `Array` - Block objects
 
@@ -466,7 +466,9 @@ Returns transactions for an address.
 
 **Parameters**:
 - `address`: String
-- `limit`: Number (optional)
+- `limit`: Number (optional, default 50, at most 500)
+
+Looks through the last 1,000 blocks.
 
 **Returns**: `Array` - Transaction objects
 
@@ -532,6 +534,8 @@ Adds a security policy.
 
 **Parameters**:
 - `policy`: Object with `type`, `condition`, `action`
+
+A node holds at most 1,000 policies; past that, adding one fails until one is removed.
 
 **Returns**: `Object` - Policy ID
 

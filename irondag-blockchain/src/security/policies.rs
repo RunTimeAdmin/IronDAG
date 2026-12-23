@@ -71,6 +71,10 @@ pub struct PolicyEvaluation {
     pub message: String,
 }
 
+/// Most policies one manager holds, global and per owner together. They live in
+/// memory and the RPC can add them.
+pub const MAX_POLICIES: usize = 1_000;
+
 /// Security policy manager
 pub struct SecurityPolicyManager {
     /// Active policies (indexed by owner)
@@ -95,6 +99,11 @@ impl SecurityPolicyManager {
     pub fn add_policy(&mut self, policy: SecurityPolicy) -> Result<String, String> {
         // Validate policy
         self.validate_policy(&policy)?;
+        let held = self.global_policies.len()
+            + self.policies_by_owner.values().map(Vec::len).sum::<usize>();
+        if held >= MAX_POLICIES {
+            return Err(format!("At most {MAX_POLICIES} policies can be held"));
+        }
 
         let policy_id = policy.id.clone();
 
@@ -316,6 +325,29 @@ mod tests {
 
         assert!(evaluation.triggered);
         assert_eq!(evaluation.policy.as_ref().unwrap().id, "test_1");
+    }
+
+    /// Past `MAX_POLICIES` a new policy is refused; removing one makes room.
+    #[test]
+    fn policies_are_capped() {
+        let mut manager = SecurityPolicyManager::new();
+        let policy = |n: usize| SecurityPolicy {
+            id: format!("p{n}"),
+            name: "Cap".to_string(),
+            owner: Address([(n % 2) as u8; 20]),
+            policy_type: PolicyType::MaxRiskScore { threshold: 0.5 },
+            action: PolicyAction::Reject {
+                reason: "cap".to_string(),
+            },
+            enabled: true,
+            metadata: HashMap::new(),
+        };
+        for n in 0..MAX_POLICIES {
+            manager.add_policy(policy(n)).unwrap();
+        }
+        assert!(manager.add_policy(policy(MAX_POLICIES)).is_err());
+        manager.remove_policy(Address([0u8; 20]), "p0").unwrap();
+        manager.add_policy(policy(MAX_POLICIES)).unwrap();
     }
 
     #[test]

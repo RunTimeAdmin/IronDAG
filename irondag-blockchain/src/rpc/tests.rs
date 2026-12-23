@@ -120,6 +120,44 @@ async fn eth_call_gas_is_capped_at_a_block() {
     assert!(left <= cap && left > cap - 100_000, "{left}");
 }
 
+/// `eth_call` and `eth_estimateGas` run with the node's chain ID, so `CHAINID`
+/// in a call matches `eth_chainId`.
+#[tokio::test]
+async fn a_call_sees_the_node_chain_id() {
+    let mut chain = Blockchain::new();
+    chain.set_chain_id(4242);
+    let executor = crate::evm::EvmTransactionExecutor::new();
+    let contract = Address([7u8; 20]);
+    // CHAINID, then return it as a 32-byte word.
+    executor
+        .state()
+        .store_contract(contract, hex::decode("4660005260206000f3").unwrap());
+    chain.evm_enabled = true;
+    chain.evm_executor = Some(executor);
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    let call = json!([{ "to": format!("0x{}", hex::encode(contract)), "data": "0x00" }]);
+    let reply = server.eth_call(Some(call)).await.unwrap();
+    let word = reply.as_str().unwrap().trim_start_matches("0x");
+    assert_eq!(
+        u64::from_str_radix(&word[48..], 16).unwrap(),
+        4242,
+        "{word}"
+    );
+}
+
+/// `irondag_getAddressTransactions` returns at most `MAX_ADDRESS_TRANSACTIONS`,
+/// whatever limit the request asks for.
+#[tokio::test]
+async fn the_address_history_limit_is_capped() {
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(Blockchain::new())));
+    let address = format!("0x{}", hex::encode([1u8; 20]));
+    let reply = server
+        .irondag_get_address_transactions(Some(json!([address, 1_000_000])))
+        .await
+        .unwrap();
+    assert_eq!(reply["limit"], json!(MAX_ADDRESS_TRANSACTIONS));
+}
+
 // =========================================================================
 // parse_block_number() helper tests
 // =========================================================================

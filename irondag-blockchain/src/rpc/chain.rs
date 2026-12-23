@@ -149,7 +149,7 @@ impl RpcServer {
     }
 
     /// irondag_getBlocksByStream - Get blocks filtered by stream type
-    /// Params: [stream_type: "A"|"B"|"C", count: number (max 100)]
+    /// Params: [stream_type: "A"|"B"|"C", count: number (max `MAX_STREAM_BLOCKS`)]
     pub(super) async fn irondag_get_blocks_by_stream(
         &self,
         params: Option<Value>,
@@ -158,7 +158,7 @@ impl RpcServer {
         let (stream_filter, count) = match params.as_ref().and_then(|p| p.as_array()) {
             Some(arr) if arr.len() >= 2 => {
                 let stream_str = arr[0].as_str().unwrap_or("A");
-                let count = arr[1].as_u64().unwrap_or(10).min(100) as usize;
+                let count = arr[1].as_u64().unwrap_or(10).min(MAX_STREAM_BLOCKS as u64) as usize;
                 (stream_str.to_uppercase(), count)
             }
             Some(arr) if arr.len() >= 1 => {
@@ -187,8 +187,8 @@ impl RpcServer {
         drop(blockchain);
 
         let blocks_json: Vec<Value> = filtered
-            .iter()
-            .map(|b| block_to_json(Some(b.clone())))
+            .into_iter()
+            .map(|b| block_to_json(Some(b)))
             .collect();
 
         Ok(Value::Array(blocks_json))
@@ -438,8 +438,8 @@ impl RpcServer {
 
         // Verify nonce and balance
         let from_addr = tx.from;
-        let current_nonce = self.account_state(from_addr).await.nonce;
-        let balance = self.account_state(from_addr).await.balance;
+        let current_nonce = self.account_state(from_addr).await?.nonce;
+        let balance = self.account_state(from_addr).await?.balance;
 
         if tx.nonce != current_nonce {
             return Err(JsonRpcError {

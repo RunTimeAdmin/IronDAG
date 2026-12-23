@@ -8,11 +8,18 @@ impl RpcServer {
     /// account cache, which the chain fills as it reads accounts, so after a
     /// restart it holds only the accounts touched since. On a miss, read the chain,
     /// which loads the account from the database.
-    pub(super) async fn account_state(&self, address: Address) -> crate::blockchain::AccountState {
+    /// The chain read waits at most `RPC_LOCK_TIMEOUT_MS`, like other reads.
+    pub(super) async fn account_state(
+        &self,
+        address: Address,
+    ) -> Result<crate::blockchain::AccountState, JsonRpcError> {
         if let Some(state) = self.accounts_cache.get(&address) {
-            return *state;
+            return Ok(*state);
         }
-        self.blockchain.read().await.committed_account(address)
+        Ok(self
+            .acquire_blockchain_read()
+            .await?
+            .committed_account(address))
     }
 
     pub(super) async fn eth_get_balance(
@@ -22,7 +29,7 @@ impl RpcServer {
         let params = params.ok_or_else(missing_params_error)?;
         let params_arr = params.as_array().ok_or_else(missing_params_error)?;
         let address = extract_address_param(params_arr, 0)?;
-        let balance = self.account_state(address).await.balance;
+        let balance = self.account_state(address).await?.balance;
         Ok(Value::String(format!("0x{:x}", balance)))
     }
 
@@ -34,7 +41,7 @@ impl RpcServer {
         let params = params.ok_or_else(missing_params_error)?;
         let params_arr = params.as_array().ok_or_else(missing_params_error)?;
         let address = extract_address_param(params_arr, 0)?;
-        let nonce = self.account_state(address).await.nonce;
+        let nonce = self.account_state(address).await?.nonce;
         Ok(Value::String(format!("0x{:x}", nonce)))
     }
 
@@ -213,7 +220,7 @@ impl RpcServer {
         let nonce = if let Some(nonce_str) = tx_obj.get("nonce").and_then(|v| v.as_str()) {
             parse_hex_number(nonce_str)? as u64
         } else {
-            self.account_state(from).await.nonce
+            self.account_state(from).await?.nonce
         };
 
         // Create transaction
@@ -236,7 +243,7 @@ impl RpcServer {
         // with pre-signed Ed25519 transactions
 
         // Verify balance first
-        let balance = self.account_state(from).await.balance;
+        let balance = self.account_state(from).await?.balance;
 
         let total_cost = value.checked_add(fee).ok_or_else(|| JsonRpcError {
             code: -32000,
@@ -642,8 +649,8 @@ impl RpcServer {
         }
 
         // Verify balance and nonce
-        let balance = self.account_state(tx.from).await.balance;
-        let current_nonce = self.account_state(tx.from).await.nonce;
+        let balance = self.account_state(tx.from).await?.balance;
+        let current_nonce = self.account_state(tx.from).await?.nonce;
 
         let total_cost = value.checked_add(fee).ok_or_else(|| JsonRpcError {
             code: -32000,
