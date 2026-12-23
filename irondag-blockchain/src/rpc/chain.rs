@@ -24,16 +24,18 @@ impl RpcServer {
             .blockchain_cached_block_number
             .load(std::sync::atomic::Ordering::Relaxed);
         let forks: Vec<Value> = forks
-            .fork5_height()
-            .map(|fork| {
-                serde_json::json!({
-                    "name": "fork5",
-                    "height": fork,
-                    "active": height >= fork,
-                    "blocks_remaining": fork.saturating_sub(height),
+            .heights()
+            .into_iter()
+            .filter_map(|(name, fork)| {
+                fork.map(|fork| {
+                    serde_json::json!({
+                        "name": name,
+                        "height": fork,
+                        "active": height >= fork,
+                        "blocks_remaining": fork.saturating_sub(height),
+                    })
                 })
             })
-            .into_iter()
             .collect();
         Ok(serde_json::json!({
             "node_started_at": crate::metrics::node_started_at(),

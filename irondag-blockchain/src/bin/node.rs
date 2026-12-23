@@ -277,6 +277,7 @@ fn print_help() {
     println!("    --max-peers <N>                  Maximum peer connections (default: 50)");
     println!("    --chain-id <N>                  Chain ID for EIP-155 replay protection (default: 11569)");
     println!("    --fork5-height <N>               Rehearse Fork 5 at block N on a private chain (needs another --chain-id)");
+    println!("    --fork6-height <N>               Rehearse Fork 6 at block N on a private chain (needs --fork5-height at or below N)");
     println!("    --genesis-file <PATH>            Genesis file (JSON or TOML) with signed PQ allocations");
     println!("    --genesis-hash <HEX>             Expected genesis block hash; refuse to start on any other");
     println!("    --miner-address <HEX>            Miner reward address (40 hex chars, optional 0x prefix)");
@@ -785,6 +786,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
+        } else if arg == "--fork6-height" && idx + 1 < args.len() {
+            match args[idx + 1].parse::<u64>() {
+                Ok(height) => config.fork6_height = Some(height),
+                Err(_) => {
+                    eprintln!("Invalid --fork6-height: {}", args[idx + 1]);
+                    std::process::exit(1);
+                }
+            }
+            skip_indices.insert(idx + 1);
+            skip_next = true;
         } else if arg == "--genesis-file" && idx + 1 < args.len() {
             let genesis_path = args[idx + 1].clone();
             match validate_path(&genesis_path, "--genesis-file") {
@@ -1203,6 +1214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "--max-peers",
         "--chain-id",
         "--fork5-height",
+        "--fork6-height",
         "--genesis-file",
         "--genesis-hash",
         "--miner-address",

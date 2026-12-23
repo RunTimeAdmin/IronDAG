@@ -199,6 +199,7 @@ MetaMask can show balances and call view functions but cannot send transactions;
 **Chain configuration:**
 - `--chain-id <ID>`: EIP-155 chain ID (default: 11569). A data directory keeps the chain ID it was first run with, and the node refuses to start on it with another
 - `--fork5-height <N>`: rehearse the next consensus fork at block N on a private chain (refused on chain 11569)
+- `--fork6-height <N>`: rehearse the fork after it at block N, at or above the Fork 5 height (refused on chain 11569)
 - `--genesis-file <PATH>`: genesis file (JSON or TOML) with signed post-quantum allocations; see [Getting Started](wiki/Getting-Started.md#genesis-allocations)
 - `--genesis-hash <HEX>`: expected genesis block hash; the node refuses to start if the genesis it builds or has stored differs (the hash is logged at startup as `GENESIS HASH`)
 - `--config <PATH>`: load settings from a TOML file
