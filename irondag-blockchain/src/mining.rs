@@ -888,6 +888,23 @@ pub struct MiningManager {
     /// ML-DSA-87 key for block header signing (the only scheme headers accept).
     /// Blocks mined by this node carry its signature.
     dilithium_keypair: Option<crate::pqc::PqAccount>,
+    /// Runs on the blocking thread just before the next admission check, so a test
+    /// can hold a check part way through.
+    #[cfg(test)]
+    before_signature_check: SignatureCheckHook,
+}
+
+#[cfg(test)]
+type SignatureCheckHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// How many transaction admission checks run at once; the rest wait for a slot.
+/// shortcut: one per CPU, fixed; make it a node setting if operators need to tune it.
+fn tx_check_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        tokio::sync::Semaphore::new(cpus)
+    })
 }
 
 impl MiningManager {
@@ -1023,6 +1040,8 @@ impl MiningManager {
             // ML-DSA-87 key for block signing. Always present: consensus rejects
             // unsigned blocks.
             dilithium_keypair: Some(crate::pqc::PqAccount::new_ml_dsa_87()),
+            #[cfg(test)]
+            before_signature_check: Default::default(),
         }
     }
 
@@ -1123,6 +1142,8 @@ impl MiningManager {
             future_txs: self.future_txs.clone(),
             // ML-DSA-87 block signing key (shared across all mining streams)
             dilithium_keypair: self.dilithium_keypair.clone(),
+            #[cfg(test)]
+            before_signature_check: self.before_signature_check.clone(),
         }
     }
 
@@ -1579,6 +1600,39 @@ impl MiningManager {
         }
     }
 
+    /// The admission check, on a blocking thread and without the chain lock: a
+    /// post-quantum signature check takes long enough to hold up a block waiting for
+    /// the write lock, and it would stall the async worker it ran on.
+    async fn precheck_off_lock(
+        &self,
+        rules: crate::blockchain::AdmissionRules,
+        tx: Transaction,
+    ) -> crate::error::BlockchainResult<Transaction> {
+        let slot = tx_check_slots().acquire().await.map_err(|_| {
+            crate::error::BlockchainError::Validation("signature checks closed".to_string())
+        })?;
+        #[cfg(test)]
+        let before_check = self
+            .before_signature_check
+            .lock()
+            .ok()
+            .and_then(|mut hook| hook.take());
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            #[cfg(test)]
+            if let Some(hook) = before_check {
+                hook();
+            }
+            Blockchain::precheck_with(rules, &tx).map(|()| tx)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(crate::error::BlockchainError::Validation(format!(
+                "signature check did not finish: {e}"
+            )))
+        })
+    }
+
     /// Add transaction to pool
     pub async fn add_transaction(&self, tx: Transaction) -> crate::error::BlockchainResult<()> {
         // Mempool logging disabled to reduce console noise
@@ -1624,9 +1678,13 @@ impl MiningManager {
                 "duplicate transaction".to_string(),
             ));
         }
-        let (balance, chain_nonce) = {
+        let (balance, chain_nonce, rules) = {
             let chain = self.blockchain.read().await;
-            (chain.get_balance(tx.from), chain.get_nonce(tx.from))
+            (
+                chain.get_balance(tx.from),
+                chain.get_nonce(tx.from),
+                chain.admission_rules(),
+            )
         };
         // A place in the pool takes funds: without them, free keys naming any fee could
         // push paying transactions out of a full pool. This node may not have the block
@@ -1645,7 +1703,7 @@ impl MiningManager {
         // Admission check: signature (post-quantum only), hash, chain ID and bounds.
         // Transactions arrive here from RPC and from gossip; nothing unchecked may be
         // relayed or offered to miners.
-        self.blockchain.read().await.precheck_transaction(&tx)?;
+        let tx = self.precheck_off_lock(rules, tx).await?;
 
         // QUA-003: Check pool-level deduplication before insertion
         let tx_hash = tx.hash;
@@ -3505,6 +3563,43 @@ mod block_processor_tests {
 
     /// A mined block reaches the metrics, with its real size, though the handle is
     /// set after the block processor started.
+    /// The pool checks a transaction's signature without holding the chain lock, so
+    /// a block can take the write lock while a check runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_chain_can_be_written_while_a_signature_is_checked() {
+        let account = PqAccount::new_dilithium3();
+        let (chain, _) = funded_chain(&[(&account, FUNDS)]).await;
+        let manager = Arc::new(single_stream_manager(&chain));
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (resume, wait_resume) = std::sync::mpsc::channel::<()>();
+        *manager.before_signature_check.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+            let _ = wait_resume.recv();
+        }));
+
+        let tx = signed(&account, 0);
+        let tx_hash = tx.hash;
+        let adding = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.add_transaction(tx).await }
+        });
+        tokio::task::spawn_blocking(move || wait_started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let write = tokio::time::timeout(Duration::from_secs(5), chain.write()).await;
+        let written = write.is_ok();
+        drop(write);
+        resume.send(()).unwrap();
+
+        assert!(
+            written,
+            "the chain lock was held during the signature check"
+        );
+        adding.await.unwrap().unwrap();
+        assert!(manager.pool_tx_hashes.read().await.contains(&tx_hash));
+    }
+
     #[tokio::test]
     async fn test_mined_block_is_recorded_in_the_metrics() {
         let (blockchain, genesis) = funded_chain(&[]).await;

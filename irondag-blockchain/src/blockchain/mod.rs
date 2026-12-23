@@ -291,6 +291,15 @@ impl CheckedBlock {
     }
 }
 
+/// The chain settings a transaction's admission check depends on
+/// (`Blockchain::admission_rules`).
+#[derive(Clone, Copy, Debug)]
+pub struct AdmissionRules {
+    chain_id: u64,
+    evm_enabled: bool,
+    allow_classical_signatures: bool,
+}
+
 /// Main blockchain structure with fine-grained locking for high concurrency
 ///
 /// ARCHITECTURE NOTES:
@@ -4277,6 +4286,24 @@ impl Blockchain {
     /// Rejects anything a block containing it would be rejected for, before it is relayed
     /// or offered to miners.
     pub fn precheck_transaction(&self, tx: &Transaction) -> crate::error::BlockchainResult<()> {
+        Self::precheck_with(self.admission_rules(), tx)
+    }
+
+    /// What `precheck_with` needs from the chain, copied out so the check can run
+    /// after the chain lock is released.
+    pub fn admission_rules(&self) -> AdmissionRules {
+        AdmissionRules {
+            chain_id: self.chain_id,
+            evm_enabled: self.evm_enabled,
+            allow_classical_signatures: self.allow_classical_signatures,
+        }
+    }
+
+    /// `precheck_transaction` without the chain: the signature check runs here.
+    pub fn precheck_with(
+        rules: AdmissionRules,
+        tx: &Transaction,
+    ) -> crate::error::BlockchainResult<()> {
         if tx.multisig_signatures.is_some() {
             return Err(multisig_unsupported());
         }
@@ -4298,10 +4325,10 @@ impl Blockchain {
         // Height 1: a mempool transaction is never a genesis system transaction.
         Self::verify_tx_stateless(
             tx,
-            self.chain_id,
-            self.evm_enabled,
+            rules.chain_id,
+            rules.evm_enabled,
             1,
-            self.allow_classical_signatures,
+            rules.allow_classical_signatures,
         )
     }
 

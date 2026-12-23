@@ -311,17 +311,7 @@ impl RpcServer {
             // Set ECDSA signature in transaction
             tx.ecdsa_signature = Some(ecdsa_sig);
 
-            // Verify signature
-            if !tx.verify_signature(1).unwrap_or(false) {
-                // arg is block height (never genesis here), not chain id
-                return Err(JsonRpcError {
-                    code: -32000,
-                    message: "Invalid ECDSA signature".to_string(),
-                    data: None,
-                });
-            }
-
-            // Submit to mining manager
+            // Submit to mining manager, which checks the signature
             if let Some(mining_mgr) = &self.mining_manager {
                 mining_mgr
                     .add_transaction(tx.clone())
@@ -639,16 +629,8 @@ impl RpcServer {
         hash_array.copy_from_slice(&signed_tx_hash);
         tx.hash = Hash(hash_array);
 
-        if !tx.verify_signature(1).unwrap_or(false) {
-            // arg is block height (never genesis here), not chain id
-            return Err(JsonRpcError {
-                code: -32000,
-                message: "Invalid signature: verification failed".to_string(),
-                data: None,
-            });
-        }
-
-        // Verify balance and nonce
+        // Verify balance and nonce. The signature is checked once, by the pool,
+        // after these cheap checks.
         let balance = self.account_state(tx.from).await?.balance;
         let current_nonce = self.account_state(tx.from).await?.nonce;
 

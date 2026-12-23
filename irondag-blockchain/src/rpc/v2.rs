@@ -364,11 +364,8 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         let tx: BlockchainTx = serde_json::from_slice(&raw)
             .map_err(|e| Status::invalid_argument(format!("Invalid transaction JSON: {}", e)))?;
 
+        // The signature is checked once, by the pool, after these cheap checks.
         let bc = self.acquire_read().await?;
-        // The pool's own check: a post-quantum signature (consensus refuses ECDSA and
-        // Ed25519), no multisig, no unused signature fields.
-        bc.precheck_transaction(&tx)
-            .map_err(|e| Status::invalid_argument(format!("Transaction refused: {}", e)))?;
         let current_nonce = bc.get_nonce(tx.from);
         let balance = bc.get_balance(tx.from);
         drop(bc);
@@ -394,9 +391,14 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
             .mining_manager
             .as_ref()
             .ok_or_else(|| Status::unavailable("Mining manager not available"))?;
-        mm.add_transaction(tx.clone())
-            .await
-            .map_err(|e| Status::internal(format!("Failed to add transaction: {}", e)))?;
+        mm.add_transaction(tx.clone()).await.map_err(|e| match e {
+            crate::error::BlockchainError::Validation(_)
+            | crate::error::BlockchainError::InvalidTransaction(_)
+            | crate::error::BlockchainError::PoolRejected(_) => {
+                Status::invalid_argument(format!("Transaction refused: {}", e))
+            }
+            _ => Status::internal(format!("Failed to add transaction: {}", e)),
+        })?;
         // Pass it on, as eth_sendRawTransaction does: otherwise only a block this
         // node mines could include it.
         if let Some(nm) = &self.network_manager {
@@ -821,8 +823,11 @@ mod tests {
         );
         let block = Block::new(header, vec![]);
         chain.add_block_unchecked(block.clone()).await.unwrap();
+        let chain = Arc::new(RwLock::new(chain));
+        // The pool checks signatures, so a send needs one.
+        let pool = crate::mining::MiningManager::new(chain.clone(), Address([0x99; 20]));
         (
-            BlockchainServiceV2Impl::new(Arc::new(RwLock::new(chain))),
+            BlockchainServiceV2Impl::new(chain).with_mining_manager(Arc::new(pool)),
             block,
             funded,
         )
@@ -1254,25 +1259,33 @@ mod tests {
         );
     }
 
-    /// Empty, non-JSON, unsigned and Ed25519-signed transactions are refused
-    /// before the pool: consensus takes only post-quantum signatures.
+    /// Empty, non-JSON, unsigned and Ed25519-signed transactions are refused:
+    /// consensus takes only post-quantum signatures, and the pool checks them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_bad_raw_transactions_are_refused() {
-        let (service, _, funded) = one_block_service().await;
-        let unsigned =
-            serde_json::to_vec(&BlockchainTx::new(funded, Address([0x44; 20]), 1, 1, 0)).unwrap();
+        let (service, _, _) = one_block_service().await;
+        // Funded for a fee the pool takes, so only the signature is wrong.
+        let sender = Address([0x55; 20]);
+        let fee = 21_000 * crate::blockchain::MIN_BASE_FEE_PER_GAS;
+        service
+            .blockchain
+            .write()
+            .await
+            .set_balance(sender, 10 * fee)
+            .unwrap();
+        let transfer = || {
+            BlockchainTx::new(sender, Address([0x44; 20]), 1, fee, 0)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+        };
+        let unsigned = serde_json::to_vec(&transfer()).unwrap();
+        let classical = serde_json::to_vec(&transfer().sign(&[7u8; 32])).unwrap();
 
-        let classical = serde_json::to_vec(
-            &BlockchainTx::new(funded, Address([0x44; 20]), 1, 1, 0).sign(&[7u8; 32]),
-        )
-        .unwrap();
-
-        for raw in [
-            Vec::new(),
-            b"not json".to_vec(),
-            b"{}".to_vec(),
-            unsigned,
-            classical,
+        for (raw, by_signature) in [
+            (Vec::new(), false),
+            (b"not json".to_vec(), false),
+            (b"{}".to_vec(), false),
+            (unsigned, true),
+            (classical, true),
         ] {
             let refused = service
                 .send_raw_transaction(Request::new(SendRawTransactionRequest {
@@ -1286,6 +1299,12 @@ mod tests {
                 "{:?}: {refused:?}",
                 String::from_utf8_lossy(&raw)
             );
+            if by_signature {
+                assert!(
+                    refused.message().to_lowercase().contains("signature"),
+                    "{refused:?}"
+                );
+            }
         }
     }
 
