@@ -156,6 +156,53 @@ fn validate_path_within(
     Ok(canonical_path)
 }
 
+/// Fewest characters a static RPC API key may have: 16 random bytes in hex.
+const MIN_API_KEY_CHARS: usize = 32;
+/// Largest database cache, in MB, a node accepts (64 GiB).
+const MAX_DB_CACHE_MB: u64 = 64 * 1024;
+
+/// Checks on the final config, from the command line and the config file alike,
+/// before the node starts.
+fn validate_config(config: &NodeConfig) -> Result<(), String> {
+    if !config.rpc_no_auth {
+        if let Some(key) = &config.rpc_api_key {
+            if key.trim().chars().count() < MIN_API_KEY_CHARS {
+                return Err(format!(
+                    "The static RPC API key (--rpc-api-key, IRONDAG_API_KEY or rpc_api_key) must have at least {MIN_API_KEY_CHARS} characters"
+                ));
+            }
+        }
+    }
+    let paths = [
+        ("data_dir", Some(&config.data_dir)),
+        ("genesis_file", config.genesis_file.as_ref()),
+        ("tls_cert", config.tls_cert_path.as_ref()),
+        ("tls_key", config.tls_key_path.as_ref()),
+    ];
+    for (name, path) in paths {
+        if path.is_some_and(|p| p.trim().is_empty()) {
+            return Err(format!("{name}: path cannot be empty"));
+        }
+    }
+    if !(1..=MAX_DB_CACHE_MB).contains(&config.db_cache_mb) {
+        return Err(format!(
+            "db_cache_mb must be between 1 and {MAX_DB_CACHE_MB}, got {}",
+            config.db_cache_mb
+        ));
+    }
+    Ok(())
+}
+
+/// The HTTP API port when none is set: the P2P port plus 10 (9090 gives 9100).
+fn derived_http_api_port(p2p_port: u16) -> Result<u16, String> {
+    p2p_port.checked_add(10).ok_or_else(|| {
+        format!(
+            "--port {p2p_port} is too high to derive the HTTP API port (port plus 10); \
+             set --http-api-port"
+        )
+    })
+}
+
 /// Print help text to stdout
 /// Parse an RPC listen address, exiting on a bad value rather than falling back
 /// to a different exposure than the operator asked for.
@@ -251,8 +298,8 @@ fn print_help() {
     println!("    --allow-unsigned-eth-send        Allow unsigned eth_sendTransaction (debug builds only)");
     println!("    --try-stun                       Enable STUN discovery for public IP");
     println!("    --rpc-no-auth                    Disable RPC authentication (dev only, NOT for production)");
-    println!("    --rpc-api-key <KEY>              Set a static RPC API key (persists across restarts; also via IRONDAG_API_KEY env var)");
-    println!("    --db-cache-mb <MB>               Database page cache in MB (default: 256)");
+    println!("    --rpc-api-key <KEY>              Set a static RPC API key, at least 32 characters (persists across restarts; also via IRONDAG_API_KEY env var)");
+    println!("    --db-cache-mb <MB>               Database page cache in MB (default: 256, at most 65536)");
     println!("    --db-flush-ms <MS>               How often writes are made durable, in ms (default: 200)");
     println!("    --ghostdag-k <K>                 Most parents a mined block names (default: 4, range: 1-64); not the consensus k");
     println!("    --rpc-rate-limit <N>             RPC rate limit: requests per minute per IP (default: 1000)");
@@ -1111,12 +1158,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Auto-derive HTTP API port from P2P port if not explicitly set
     if !http_api_port_set && config.port != 8080 {
-        config.http_api_port = config.port + 10; // E.g., P2P 9090 -> HTTP 9100
+        config.http_api_port = or_exit(derived_http_api_port(config.port));
         info!("HTTP API port auto-derived: {}", config.http_api_port);
     }
 
     // Apply QUIC idle timeout from CLI to config
     config.quic_idle_timeout_secs = quic_idle_timeout_secs;
+    or_exit(validate_config(&config));
 
     if mines_to_config_placeholder(config_sets_placeholder_miner, &config) {
         eprintln!(
@@ -1459,6 +1507,107 @@ mod tests {
         for bad in ["", "abc", "65536", "-1", "30480x"] {
             let err = parse_port("--rpc-port", bad).unwrap_err();
             assert!(err.contains("--rpc-port"), "{}", err);
+        }
+    }
+
+    /// The HTTP API port derived from a P2P port near the top of the range is an
+    /// error, not a wrapped or panicking sum.
+    #[test]
+    fn a_derived_http_port_must_fit() {
+        assert_eq!(derived_http_api_port(9090), Ok(9100));
+        assert_eq!(derived_http_api_port(65525), Ok(65535));
+        assert!(derived_http_api_port(65526)
+            .unwrap_err()
+            .contains("--http-api-port"));
+    }
+
+    /// The final config is refused with a short static API key, an empty path or
+    /// a database cache out of range, from the command line and the config file
+    /// alike. Without auth the key is not used, so it is not checked.
+    #[test]
+    fn the_final_config_is_checked() {
+        let good = || NodeConfig {
+            rpc_api_key: Some("ab".repeat(16)),
+            ..NodeConfig::default()
+        };
+        assert_eq!(validate_config(&good()), Ok(()));
+        assert_eq!(
+            validate_config(&NodeConfig {
+                rpc_api_key: None,
+                ..good()
+            }),
+            Ok(())
+        );
+        for key in [
+            "",
+            "   ",
+            &"ab".repeat(15),
+            &format!(" {} ", "a".repeat(31)),
+        ] {
+            let config = NodeConfig {
+                rpc_api_key: Some(key.to_string()),
+                ..good()
+            };
+            let err = validate_config(&config).unwrap_err();
+            assert!(err.contains("at least 32"), "{key:?}: {err}");
+            let no_auth = NodeConfig {
+                rpc_no_auth: true,
+                ..config
+            };
+            assert_eq!(validate_config(&no_auth), Ok(()));
+        }
+        let empty = || Some(" ".to_string());
+        for (name, config) in [
+            (
+                "data_dir",
+                NodeConfig {
+                    data_dir: String::new(),
+                    ..good()
+                },
+            ),
+            (
+                "genesis_file",
+                NodeConfig {
+                    genesis_file: empty(),
+                    ..good()
+                },
+            ),
+            (
+                "tls_cert",
+                NodeConfig {
+                    tls_cert_path: empty(),
+                    ..good()
+                },
+            ),
+            (
+                "tls_key",
+                NodeConfig {
+                    tls_key_path: empty(),
+                    ..good()
+                },
+            ),
+        ] {
+            let err = validate_config(&config).unwrap_err();
+            assert!(err.starts_with(name), "{err}");
+        }
+        // An absolute path from the config file stays allowed.
+        let absolute = NodeConfig {
+            data_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+            ..good()
+        };
+        assert_eq!(validate_config(&absolute), Ok(()));
+        for (cache, ok) in [
+            (0, false),
+            (1, true),
+            (MAX_DB_CACHE_MB, true),
+            (MAX_DB_CACHE_MB + 1, false),
+            (u64::MAX, false),
+        ] {
+            let config = NodeConfig {
+                db_cache_mb: cache,
+                ..good()
+            };
+            assert_eq!(validate_config(&config).is_ok(), ok, "{cache}");
         }
     }
 

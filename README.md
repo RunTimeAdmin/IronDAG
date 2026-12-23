@@ -192,7 +192,7 @@ MetaMask can show balances and call view functions but cannot send transactions;
 **Security and TLS:**
 - `--tls-cert <PATH>`: TLS certificate for HTTPS RPC (relative paths only, like `--data-dir`; the TOML config's `tls_cert` takes any path)
 - `--tls-key <PATH>`: TLS private key (relative paths only; the TOML config's `tls_key` takes any path)
-- `--rpc-api-key <KEY>`: fixed RPC API key (also `IRONDAG_API_KEY`)
+- `--rpc-api-key <KEY>`: fixed RPC API key, at least 32 characters (also `IRONDAG_API_KEY`)
 - `--rpc-no-auth`: disable RPC authentication (development only; the node refuses to start with it on a non-loopback `--rpc-bind`)
 - `--data-dir <PATH>`: blockchain data directory (default: `data`; relative paths only)
 

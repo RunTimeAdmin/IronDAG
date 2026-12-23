@@ -112,7 +112,7 @@ cargo run --release --bin irondagd
 
 Mining is on by default. Pass `--disable-mining` (or `--no-mining`) to run without mining, or `--single-stream` to mine Stream A only.
 
-At startup the node prints an RPC API key. Send it in the `X-API-Key` header for every RPC method except a few public reads such as `eth_chainId` and `eth_blockNumber`. The key changes on every restart unless you set one with `--rpc-api-key <KEY>` or the `IRONDAG_API_KEY` environment variable. `--rpc-no-auth` turns authentication off; use it for local development only.
+At startup the node prints an RPC API key. Send it in the `X-API-Key` header for every RPC method except a few public reads such as `eth_chainId` and `eth_blockNumber`. The key changes on every restart unless you set one of at least 32 characters with `--rpc-api-key <KEY>` or the `IRONDAG_API_KEY` environment variable. `--rpc-no-auth` turns authentication off; use it for local development only.
 
 ### With Configuration
 
@@ -133,7 +133,7 @@ Run with config:
 cargo run --release --bin irondagd -- --config config.toml
 ```
 
-CLI flags override values from the file. Paths for `--config`, `--data-dir` and other file options must be relative and may not contain `..`. Paths in the config file itself are used as written, so an absolute `tls_cert` or `tls_key` goes there.
+CLI flags override values from the file. Paths for `--config`, `--data-dir` and other file options must be relative and may not contain `..`. Paths in the config file itself are used as written, so an absolute `tls_cert` or `tls_key` goes there; an empty one stops the node at start, as does a `db_cache_mb` outside 1 to 65536.
 
 ### Command Line Options
 
@@ -148,7 +148,7 @@ CLI flags override values from the file. Paths for `--config`, `--data-dir` and 
 | `--single-stream` | Mine Stream A only | off |
 | `--miner-address` | Coinbase for mined blocks: every node pays rewards here, so use your wallet's post-quantum address (40 hex chars) | placeholder `0x0101...01`, which no one controls |
 | `--bootstrap-peer` | Peer to connect to at startup (IP:PORT, repeatable) | none |
-| `--rpc-api-key` | Fixed RPC API key | random per start |
+| `--rpc-api-key` | Fixed RPC API key (at least 32 characters) | random per start |
 
 Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG` environment variable (default `irondag=info`).
 

@@ -64,7 +64,7 @@ Authentication is on by default. At startup the node generates a random API key 
 
 | Option | Effect |
 |--------|--------|
-| `--rpc-api-key <KEY>` or `IRONDAG_API_KEY` env var | Use a static API key |
+| `--rpc-api-key <KEY>` or `IRONDAG_API_KEY` env var | Use a static API key of at least 32 characters |
 | `--rpc-no-auth` | Disable authentication (local development only; refused with a non-loopback `--rpc-bind`) |
 
 Send the key in the `X-API-Key` HTTP header. The node matches the header name only as `X-API-Key` or `x-api-key`, and does not accept the key inside `params`.
