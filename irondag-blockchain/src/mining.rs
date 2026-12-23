@@ -14,7 +14,7 @@ pub mod fairness;
 pub mod ordering;
 
 use crate::blockchain::{
-    covers_base_fee, intrinsic_gas, signature_surcharge, Block, BlockHeader, Blockchain,
+    covers_base_fee, data_and_signature_gas, signature_surcharge, Block, BlockHeader, Blockchain,
     Transaction, MAX_BLOCK_GAS, MAX_BLOCK_SIZE, MIN_BASE_FEE_PER_GAS, NATIVE_TRANSFER_GAS,
 };
 use crate::consensus::GhostDAG;
@@ -1650,14 +1650,14 @@ impl MiningManager {
                 tx.fee, MIN_BASE_FEE_PER_GAS, tx.gas_limit
             )));
         }
-        // Pool policy, not a block rule: a transaction declares at least the gas its
-        // data and signature cost, so the gas a block declares, which sets the next
-        // base fee, follows the bytes it carries. A peer on older code relays such
-        // transactions in good faith, so this costs it nothing.
-        // One below the gas its signature scheme needs breaks a block rule, and the
-        // signature check below refuses it as invalid.
+        // A transaction declares at least the gas its data and signature cost, so the
+        // gas a block declares, which sets the next base fee, follows the bytes it
+        // carries. A block rule from Fork 6 on (TX-15), refused here at any height.
+        // A peer on older code relays such transactions in good faith, so this costs
+        // it nothing. One below the gas its signature scheme needs breaks an older
+        // block rule, and the signature check below refuses it as invalid.
         let surcharge = signature_surcharge(&tx);
-        let needed = intrinsic_gas(&tx).saturating_add(surcharge);
+        let needed = data_and_signature_gas(&tx);
         let below_block_rule =
             surcharge > 0 && tx.gas_limit < NATIVE_TRANSFER_GAS.saturating_add(surcharge);
         if tx.gas_limit < needed && !below_block_rule {
@@ -4728,12 +4728,15 @@ mod block_processor_tests {
     #[test]
     fn test_intrinsic_gas() {
         let mut tx = Transaction::new(Address([1; 20]), RECEIVER, 0, FEE, 0);
-        assert_eq!(intrinsic_gas(&tx), 21_000);
+        assert_eq!(crate::blockchain::intrinsic_gas(&tx), 21_000);
         tx.data = vec![0, 0, 1];
-        assert_eq!(intrinsic_gas(&tx), 21_000 + 4 + 4 + 16);
+        assert_eq!(crate::blockchain::intrinsic_gas(&tx), 21_000 + 4 + 4 + 16);
         tx.to = Address::zero();
         tx.data = vec![1; 33];
-        assert_eq!(intrinsic_gas(&tx), 21_000 + 33 * 16 + 32_000 + 2 * 2);
+        assert_eq!(
+            crate::blockchain::intrinsic_gas(&tx),
+            21_000 + 33 * 16 + 32_000 + 2 * 2
+        );
     }
 
     /// EIP-1559: the priority fee is part of the most a sender pays per gas, so one
