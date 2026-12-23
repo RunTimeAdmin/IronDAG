@@ -482,9 +482,14 @@ fn validate_rpc_url(url: &str) -> Result<String, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("The node URL must not hold a user name or password".to_string());
     }
+    // Store the parsed form, so `HTTP://` and `http://` are one URL to every later check.
+    let mut normal = parsed.to_string();
+    if parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+        normal.pop();
+    }
     match parsed.scheme() {
-        "https" => Ok(url.to_string()),
-        "http" if local => Ok(url.to_string()),
+        "https" => Ok(normal),
+        "http" if local => Ok(normal),
         _ => Err(concat!(
             "Use https:// for a node on another machine, ",
             "or http://127.0.0.1:<port> for a local one"
@@ -574,8 +579,13 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
-fn find_repo_root() -> Result<PathBuf, String> {
-    let mut current = std::env::current_dir().map_err(|e| e.to_string())?;
+/// Only a debug build looks for a repository checkout. A release build would otherwise run
+/// whatever `irondag-blockchain/target/*/irondagd` sits in a folder above the one it was
+/// started from.
+const LOOK_FOR_CHECKOUT: bool = cfg!(debug_assertions);
+
+fn find_repo_root(start: &Path) -> Result<PathBuf, String> {
+    let mut current = start.to_path_buf();
     for _ in 0..6 {
         if current.join("irondag-blockchain").exists() {
             return Ok(current);
@@ -596,28 +606,43 @@ struct NodeHome {
     binary: PathBuf,
 }
 
-/// The repository checkout the app runs in, when there is one and its node is built: the
-/// node runs from the repository root with its data in `irondag-blockchain/`. Otherwise
-/// `irondagd` next to the app's own executable, with its data in the app's data folder, so
-/// the app does not need a checkout. The webview cannot choose another executable.
+/// The repository root above `start` and the node built in it, when `look` is set and both
+/// exist.
+fn checkout_node(start: &Path, look: bool) -> Option<(PathBuf, PathBuf)> {
+    if !look {
+        return None;
+    }
+    let repo_root = find_repo_root(start).ok()?;
+    let binary = resolve_node_binary(&repo_root).ok()?;
+    Some((repo_root, binary))
+}
+
+/// In a debug build, the repository checkout the app runs in, when there is one and its node
+/// is built: the node runs from the repository root with its data in `irondag-blockchain/`.
+/// Otherwise, and always in a release build, `irondagd` next to the app's own executable,
+/// with its data in the app's data folder. The webview cannot choose another executable.
 fn node_home() -> Result<NodeHome, String> {
-    if let Ok(repo_root) = find_repo_root() {
-        if let Ok(binary) = resolve_node_binary(&repo_root) {
-            return Ok(NodeHome {
-                cwd: repo_root,
-                data_root: PathBuf::from("irondag-blockchain"),
-                binary,
-            });
-        }
+    let start = std::env::current_dir().map_err(|e| e.to_string())?;
+    if let Some((repo_root, binary)) = checkout_node(&start, LOOK_FOR_CHECKOUT) {
+        return Ok(NodeHome {
+            cwd: repo_root,
+            data_root: PathBuf::from("irondag-blockchain"),
+            binary,
+        });
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let app_dir = exe.parent().ok_or("The app's executable has no folder")?;
     let binary = app_dir.join(if cfg!(windows) { "irondagd.exe" } else { "irondagd" });
     if !binary.is_file() {
+        let checkout = if LOOK_FOR_CHECKOUT {
+            ", or run the app from an IronDAG repository checkout with irondag-blockchain built"
+        } else {
+            ""
+        };
         return Err(format!(
-            "Node binary not found. Put irondagd next to the app (in {}), or run the app \
-             from an IronDAG repository checkout with irondag-blockchain built.",
-            app_dir.display()
+            "Node binary not found. Put irondagd next to the app (in {}){}.",
+            app_dir.display(),
+            checkout
         ));
     }
     let cwd = get_data_dir()?.join("nodes");
@@ -727,7 +752,7 @@ fn http_client(url: &str) -> Result<&'static reqwest::Client, String> {
     use std::time::Duration;
     static DIRECT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     static PROXIED: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    let direct = url.starts_with("http://");
+    let direct = skips_proxy(url);
     let cell = if direct { &DIRECT } else { &PROXIED };
     cell.get_or_init(|| {
         let mut builder = reqwest::Client::builder()
@@ -740,6 +765,11 @@ fn http_client(url: &str) -> Result<&'static reqwest::Client, String> {
     })
     .as_ref()
     .map_err(|e| e.clone())
+}
+
+/// Plain http is only accepted for this machine, so it never goes through a proxy.
+fn skips_proxy(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "http")
 }
 
 async fn call_rpc(
@@ -2384,6 +2414,42 @@ mod input_tests {
         let c = http_client("https://node.example.com").unwrap();
         assert!(std::ptr::eq(a, b));
         assert!(!std::ptr::eq(a, c));
+    }
+
+    /// A URL typed in capitals is stored in its normal form and still skips the proxy.
+    #[test]
+    fn the_rpc_url_is_stored_in_normal_form() {
+        assert_eq!(validate_rpc_url("HTTP://127.0.0.1:8546").unwrap(), "http://127.0.0.1:8546");
+        assert_eq!(validate_rpc_url("http://LOCALHOST:8546/").unwrap(), "http://localhost:8546");
+        assert_eq!(
+            validate_rpc_url("HTTPS://Node.Example.com:443/rpc/").unwrap(),
+            "https://node.example.com/rpc"
+        );
+        assert!(skips_proxy("HTTP://127.0.0.1:8546"));
+        assert!(!skips_proxy("https://node.example.com"));
+        let typed = validate_rpc_url("HTTP://127.0.0.1:8546").unwrap();
+        assert!(std::ptr::eq(
+            http_client(&typed).unwrap(),
+            http_client("http://127.0.0.1:8546").unwrap()
+        ));
+    }
+
+    /// Without the checkout lookup (a release build), a node binary planted in a parent
+    /// folder is not used.
+    #[test]
+    fn a_release_build_ignores_a_node_binary_in_a_parent_folder() {
+        let dir = std::env::temp_dir().join(format!("irondag-planted-node-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("irondag-blockchain").join("target").join("release");
+        fs::create_dir_all(&target).unwrap();
+        let planted = target.join(if cfg!(windows) { "irondagd.exe" } else { "irondagd" });
+        fs::write(&planted, b"not a node").unwrap();
+        let start = dir.join("Downloads").join("wallet");
+        fs::create_dir_all(&start).unwrap();
+
+        assert_eq!(checkout_node(&start, false), None);
+        assert_eq!(checkout_node(&start, true), Some((dir.clone(), planted)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
