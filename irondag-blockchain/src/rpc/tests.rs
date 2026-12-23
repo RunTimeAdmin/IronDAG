@@ -534,7 +534,8 @@ async fn test_network_health_shows_the_fork_schedule() {
     let chain = create_test_blockchain();
     for forks in [
         ForkSchedule::default(),
-        ForkSchedule::for_chain(1, Some(500)).unwrap(),
+        ForkSchedule::for_chain(1, Some(500), None).unwrap(),
+        ForkSchedule::for_chain(1, Some(500), Some(700)).unwrap(),
     ] {
         let mut network =
             crate::network::NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap());
@@ -542,15 +543,23 @@ async fn test_network_health_shows_the_fork_schedule() {
         let mut server = RpcServer::without_auth(chain.clone());
         server.set_network_manager(Arc::new(network));
         let health = server.irondag_get_network_health().await.unwrap();
-        let expected = match forks.fork5_height() {
-            None => serde_json::json!([]),
-            Some(height) => serde_json::json!([{
-                "name": "fork5",
-                "height": height,
-                "active": false,
-                "blocks_remaining": height,
-            }]),
-        };
+        let expected: Vec<serde_json::Value> = [
+            ("fork5", forks.fork5_height()),
+            ("fork6", forks.fork6_height()),
+        ]
+        .into_iter()
+        .filter_map(|(name, fork)| {
+            fork.map(|height| {
+                serde_json::json!({
+                    "name": name,
+                    "height": height,
+                    "active": false,
+                    "blocks_remaining": height,
+                })
+            })
+        })
+        .collect();
+        let expected = serde_json::Value::from(expected);
         assert_eq!(health["forks"], expected);
         assert_eq!(health["peers_not_ready"], 0);
         assert_eq!(health["peers_on_newer_rules"], 0);

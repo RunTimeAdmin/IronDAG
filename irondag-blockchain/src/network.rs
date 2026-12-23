@@ -79,9 +79,11 @@ pub const CAP_NETWORK_ERA_4: u32 = 1 << 9;
 /// (`consensus::forks`). Sent only by a node with the height set, and required of
 /// peers once the chain has reached it.
 pub const CAP_FORK5: u32 = 1 << 10;
+/// The same for Fork 6.
+pub const CAP_FORK6: u32 = 1 << 11;
 
 /// Every bit defined above. A peer that sends another runs newer software.
-const KNOWN_CAPABILITIES: u32 = (CAP_FORK5 << 1) - 1;
+const KNOWN_CAPABILITIES: u32 = (CAP_FORK6 << 1) - 1;
 
 /// Bitmask of capabilities this node advertises. Update when new features ship.
 pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
@@ -102,13 +104,21 @@ pub fn meets_required_capabilities(peer_caps: u32) -> bool {
     peer_caps & REQUIRED_CAPABILITIES == REQUIRED_CAPABILITIES
 }
 
-/// The capabilities a node with this fork schedule advertises.
+/// Each fork's capability bit and its height on this node's schedule.
+fn fork_bits(forks: &ForkSchedule) -> [(u32, Option<u64>); 2] {
+    [
+        (CAP_FORK5, forks.fork5_height()),
+        (CAP_FORK6, forks.fork6_height()),
+    ]
+}
+
+/// The capabilities a node with this fork schedule advertises: a fork's bit once
+/// the node knows its height.
 fn local_capabilities(forks: &ForkSchedule) -> u32 {
-    if forks.fork5_height().is_some() {
-        LOCAL_CAPABILITIES | CAP_FORK5
-    } else {
-        LOCAL_CAPABILITIES
-    }
+    fork_bits(forks)
+        .into_iter()
+        .filter(|(_, height)| height.is_some())
+        .fold(LOCAL_CAPABILITIES, |caps, (bit, _)| caps | bit)
 }
 
 /// Check a peer's handshake and keep its capabilities. A peer of another era is
@@ -125,10 +135,16 @@ async fn admit_handshake(
             capabilities, REQUIRED_CAPABILITIES
         ));
     }
-    if ctx.forks.fork5_height().is_some() && capabilities & CAP_FORK5 == 0 {
+    let missing = fork_bits(&ctx.forks)
+        .into_iter()
+        .filter_map(|(bit, height)| height.filter(|_| capabilities & bit == 0))
+        .min();
+    if let Some(height) = missing {
         let tip = ctx.blockchain.read().await.latest_block_number();
-        if ctx.forks.is_fork5(tip) {
-            return Err("it runs outdated software without the rules of Fork 5".to_string());
+        if tip >= height {
+            return Err(format!(
+                "it runs outdated software without the rules that start at block {height}"
+            ));
         }
     }
     // Only a warning: any peer can claim any bit.
@@ -576,7 +592,7 @@ impl NetworkManager {
     /// How many connected peers do not know a fork this node has a height for, and
     /// how many run newer rules than this node knows.
     pub async fn peer_readiness(&self) -> (usize, usize) {
-        let expected = local_capabilities(&self.ctx.forks) & CAP_FORK5;
+        let expected = local_capabilities(&self.ctx.forks) & (CAP_FORK5 | CAP_FORK6);
         let scores = self.peer_scores.read().await;
         let capabilities = || scores.values().filter_map(|s| s.capabilities);
         (

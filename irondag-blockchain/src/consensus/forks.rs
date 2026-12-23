@@ -17,34 +17,64 @@ use crate::types::DEFAULT_CHAIN_ID;
 /// 2026 with the tip near 219,500: about 14 days' notice at 21,600 numbers a day.
 const FORK5_HEIGHT: Option<u64> = Some(525_000);
 
+/// The height of Fork 6 on the public chain. Not set yet: a release sets it with at
+/// least 14 days' notice, at or above `FORK5_HEIGHT`.
+const FORK6_HEIGHT: Option<u64> = None;
+
 /// `hash_version` of a block under Fork 5. Blocks before it declare
 /// `HASH_VERSION_BLAKE3`. The hash algorithms are the same; the byte marks the
 /// rules, so nodes that don't know them refuse the block at once.
 pub const RULES_VERSION_FORK5: u8 = 0x02;
 
+/// `hash_version` of a block under Fork 6, which also keeps every Fork 5 rule.
+pub const RULES_VERSION_FORK6: u8 = 0x03;
+
 /// Which consensus rules apply to a block, by its number. The default has no forks.
+///
+/// Fork 6 is never below Fork 5, so a block under Fork 6 is under Fork 5 too, and
+/// a Fork 5 rule asks only `is_fork5`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ForkSchedule {
     fork5: Option<u64>,
+    fork6: Option<u64>,
 }
 
 impl ForkSchedule {
-    /// The schedule of `chain_id`. `fork5_height` rehearses a fork on another chain
-    /// than the public one, which refuses it: a node with its own height would
-    /// split from the network.
-    pub fn for_chain(chain_id: u64, fork5_height: Option<u64>) -> Result<Self, String> {
-        match fork5_height {
-            Some(_) if chain_id == DEFAULT_CHAIN_ID => Err(format!(
-                "the fork height of chain {} is fixed in the code; set another --chain-id to rehearse a fork",
-                chain_id
-            )),
-            // Genesis is block 0 and is the same under every schedule.
-            Some(0) => Err("a fork height must be at least 1".to_string()),
-            None if chain_id == DEFAULT_CHAIN_ID => Ok(Self {
+    /// The schedule of `chain_id`. `fork5_height` and `fork6_height` rehearse forks
+    /// on another chain than the public one, which refuses them: a node with its own
+    /// heights would split from the network.
+    pub fn for_chain(
+        chain_id: u64,
+        fork5_height: Option<u64>,
+        fork6_height: Option<u64>,
+    ) -> Result<Self, String> {
+        if chain_id == DEFAULT_CHAIN_ID {
+            if fork5_height.is_some() || fork6_height.is_some() {
+                return Err(format!(
+                    "the fork heights of chain {} are fixed in the code; set another --chain-id to rehearse a fork",
+                    chain_id
+                ));
+            }
+            return Ok(Self {
                 fork5: FORK5_HEIGHT,
-            }),
-            fork5 => Ok(Self { fork5 }),
+                fork6: FORK6_HEIGHT,
+            });
         }
+        // Genesis is block 0 and is the same under every schedule.
+        if fork5_height == Some(0) || fork6_height == Some(0) {
+            return Err("a fork height must be at least 1".to_string());
+        }
+        if let Some(fork6) = fork6_height {
+            if fork5_height.is_none_or(|fork5| fork5 > fork6) {
+                return Err(
+                    "the height of Fork 6 needs a height of Fork 5 at or below it".to_string(),
+                );
+            }
+        }
+        Ok(Self {
+            fork5: fork5_height,
+            fork6: fork6_height,
+        })
     }
 
     /// The first block number under Fork 5, if it is set.
@@ -52,14 +82,32 @@ impl ForkSchedule {
         self.fork5
     }
 
+    /// The first block number under Fork 6, if it is set.
+    pub fn fork6_height(&self) -> Option<u64> {
+        self.fork6
+    }
+
+    /// Each fork's name and height, oldest first, for reports.
+    pub fn heights(&self) -> [(&'static str, Option<u64>); 2] {
+        [("fork5", self.fork5), ("fork6", self.fork6)]
+    }
+
     /// Whether a block with this number is under Fork 5.
     pub fn is_fork5(&self, block_number: u64) -> bool {
         self.fork5.is_some_and(|height| block_number >= height)
     }
 
-    /// The `hash_version` a block with this number must declare.
+    /// Whether a block with this number is under Fork 6.
+    pub fn is_fork6(&self, block_number: u64) -> bool {
+        self.fork6.is_some_and(|height| block_number >= height)
+    }
+
+    /// The `hash_version` a block with this number must declare: that of the newest
+    /// fork it is under.
     pub fn rules_version(&self, block_number: u64) -> u8 {
-        if self.is_fork5(block_number) {
+        if self.is_fork6(block_number) {
+            RULES_VERSION_FORK6
+        } else if self.is_fork5(block_number) {
             RULES_VERSION_FORK5
         } else {
             HASH_VERSION_BLAKE3
@@ -85,30 +133,59 @@ mod tests {
 
     #[test]
     fn a_block_number_picks_the_rules() {
-        let forks = ForkSchedule::for_chain(1, Some(300)).unwrap();
+        let forks = ForkSchedule::for_chain(1, Some(300), None).unwrap();
         assert_eq!(forks.rules_version(0), HASH_VERSION_BLAKE3);
         assert_eq!(forks.rules_version(299), HASH_VERSION_BLAKE3);
         assert_eq!(forks.rules_version(300), RULES_VERSION_FORK5);
         assert_eq!(forks.rules_version(u64::MAX), RULES_VERSION_FORK5);
+        assert!(!forks.is_fork6(u64::MAX));
 
         let none = ForkSchedule::default();
         assert_eq!(none.rules_version(u64::MAX), HASH_VERSION_BLAKE3);
     }
 
     #[test]
-    fn the_public_chain_has_only_the_height_in_the_code() {
-        assert!(ForkSchedule::for_chain(DEFAULT_CHAIN_ID, Some(300)).is_err());
-        assert_eq!(
-            ForkSchedule::for_chain(DEFAULT_CHAIN_ID, None)
-                .unwrap()
-                .fork5_height(),
-            FORK5_HEIGHT
-        );
+    fn fork_6_follows_fork_5() {
+        let forks = ForkSchedule::for_chain(1, Some(300), Some(500)).unwrap();
+        assert_eq!(forks.rules_version(299), HASH_VERSION_BLAKE3);
+        assert_eq!(forks.rules_version(300), RULES_VERSION_FORK5);
+        assert_eq!(forks.rules_version(499), RULES_VERSION_FORK5);
+        assert_eq!(forks.rules_version(500), RULES_VERSION_FORK6);
+        assert_eq!(forks.rules_version(u64::MAX), RULES_VERSION_FORK6);
+        // Every block under Fork 6 keeps the Fork 5 rules.
+        assert!(forks.is_fork5(500) && forks.is_fork6(500));
+        assert!(forks.is_fork5(499) && !forks.is_fork6(499));
+
+        // Both at once, for a new chain that starts with every rule.
+        let both = ForkSchedule::for_chain(1, Some(1), Some(1)).unwrap();
+        assert_eq!(both.rules_version(0), HASH_VERSION_BLAKE3);
+        assert_eq!(both.rules_version(1), RULES_VERSION_FORK6);
+
+        // Fork 6 needs Fork 5 at or below it.
+        assert!(ForkSchedule::for_chain(1, None, Some(500)).is_err());
+        assert!(ForkSchedule::for_chain(1, Some(501), Some(500)).is_err());
+        assert!(ForkSchedule::for_chain(1, Some(1), Some(0)).is_err());
+    }
+
+    #[test]
+    fn the_public_chain_has_only_the_heights_in_the_code() {
+        assert!(ForkSchedule::for_chain(DEFAULT_CHAIN_ID, Some(300), None).is_err());
+        assert!(ForkSchedule::for_chain(DEFAULT_CHAIN_ID, None, Some(300)).is_err());
+        let public = ForkSchedule::for_chain(DEFAULT_CHAIN_ID, None, None).unwrap();
+        assert_eq!(public.fork5_height(), FORK5_HEIGHT);
+        assert_eq!(public.fork6_height(), FORK6_HEIGHT);
         // Another chain has no fork unless it sets one, and never at genesis.
         assert_eq!(
-            ForkSchedule::for_chain(1, None).unwrap(),
+            ForkSchedule::for_chain(1, None, None).unwrap(),
             ForkSchedule::default()
         );
-        assert!(ForkSchedule::for_chain(1, Some(0)).is_err());
+        assert!(ForkSchedule::for_chain(1, Some(0), None).is_err());
+    }
+
+    #[test]
+    fn the_public_heights_keep_fork_6_after_fork_5() {
+        if let Some(fork6) = FORK6_HEIGHT {
+            assert!(FORK5_HEIGHT.is_some_and(|fork5| fork5 <= fork6));
+        }
     }
 }

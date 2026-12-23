@@ -30,7 +30,7 @@ fn bad_block(n: u64, stream: StreamType, kind: u64) -> Block {
 /// disconnection and never banned, however many it sends.
 #[tokio::test]
 async fn blocks_made_under_other_rules_do_not_ban_the_sender() {
-    let forks = ForkSchedule::for_chain(1, Some(1)).unwrap();
+    let forks = ForkSchedule::for_chain(1, Some(1), None).unwrap();
     let block_seen = RwLock::new(HashMap::new());
     let peer_scores = RwLock::new(PeerScores::default());
     let from = SocketAddr::from(([10, 0, 0, 1], 9000));
