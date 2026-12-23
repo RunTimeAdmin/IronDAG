@@ -426,17 +426,8 @@ impl RpcServer {
             data: None,
         })?;
 
-        // Verify signature
-        if !tx.verify_signature(1).unwrap_or(false) {
-            // arg is block height (never genesis here), not chain id
-            return Err(JsonRpcError {
-                code: -32000,
-                message: "Invalid transaction signature".to_string(),
-                data: None,
-            });
-        }
-
-        // Verify nonce and balance
+        // Verify nonce and balance. The signature is checked once, by the pool,
+        // after these cheap checks.
         let from_addr = tx.from;
         let current_nonce = self.account_state(from_addr).await?.nonce;
         let balance = self.account_state(from_addr).await?.balance;

@@ -638,7 +638,7 @@ Test vectors: `irondag-blockchain/src/blockchain/testdata/tx_hash_v2_vectors.jso
 }
 ```
 
-Common errors: `-32000` "Invalid transaction signature", "Invalid nonce: expected N, got M" or "Insufficient balance", and `-32603` "Failed to add transaction: ..." when mempool admission rejects it (wrong chain ID, fee below the base fee, duplicate).
+Common errors: `-32000` "Invalid nonce: expected N, got M" or "Insufficient balance", and `-32603` "Failed to add transaction: ..." when mempool admission rejects it (invalid signature, wrong chain ID, fee below the base fee, duplicate). The signature is checked once, by the mempool, after the nonce and balance.
 
 ---
 
