@@ -1811,6 +1811,47 @@ impl Transaction {
     }
 }
 
+/// Gas a transfer of `value` to `to` must declare. To a plain account it is the
+/// scheme's transfer gas. From Fork 6 on, value sent to a contract runs the
+/// contract's code (SPEC EVM-6), so when `to` has code the node is asked for an
+/// estimate. Below the fork the node's estimate for such a transfer is the plain one.
+async fn transfer_gas_limit(
+    rpc: &RpcConfig,
+    from: [u8; 20],
+    to: [u8; 20],
+    value: u128,
+    scheme: Scheme,
+) -> Result<u64, String> {
+    let to_str = format!("0x{}", hex::encode(to));
+    let code = call_rpc(rpc, "eth_getCode", Some(serde_json::json!([to_str, "latest"]))).await?;
+    let has_code = code
+        .as_str()
+        .is_some_and(|c| !c.trim_start_matches("0x").is_empty());
+    if !has_code {
+        return Ok(scheme.transfer_gas());
+    }
+    let call = serde_json::json!([{
+        "from": format!("0x{}", hex::encode(from)),
+        "to": to_str,
+        "value": format!("0x{:x}", value),
+    }]);
+    let estimate = call_rpc(rpc, "eth_estimateGas", Some(call)).await?;
+    let estimate = parse_hex_quantity(
+        estimate.as_str().ok_or("Unexpected gas estimate format")?,
+        "gas estimate",
+    )?;
+    Ok(gas_for_scheme(estimate, scheme))
+}
+
+/// The node's estimate includes ML-DSA-87's signature surcharge. Swap it for this
+/// scheme's, and never go below a plain transfer's gas.
+fn gas_for_scheme(estimate: u64, scheme: Scheme) -> u64 {
+    estimate
+        .saturating_sub(Scheme::MlDsa87.transfer_gas())
+        .saturating_add(scheme.transfer_gas())
+        .max(scheme.transfer_gas())
+}
+
 /// Parse a 0x-prefixed hex quantity returned by the node.
 fn parse_hex_quantity(s: &str, what: &str) -> Result<u64, String> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16)
@@ -1878,6 +1919,8 @@ async fn send_transaction(
         "chain ID",
     )?)?;
 
+    let gas_limit = transfer_gas_limit(&rpc, from, to, value, key.scheme()).await?;
+
     let tx = Transaction {
         from,
         to,
@@ -1885,7 +1928,7 @@ async fn send_transaction(
         fee,
         nonce,
         data: vec![],
-        gas_limit: key.scheme().transfer_gas(),
+        gas_limit,
         chain_id,
         hash: [0; 32],
         pq_signature: None,
@@ -2166,6 +2209,29 @@ mod node_compat_tests {
 
         let small = signed_transfer(&key, key.address()).to_json().unwrap();
         assert!(small["value"].is_u64() && small["fee"].is_u64());
+    }
+
+    /// A contract's estimate from the node carries ML-DSA-87's surcharge. The wallet
+    /// swaps in its own scheme's, so the code's gas is kept and the signature's is right.
+    #[test]
+    fn contract_estimates_carry_the_wallets_own_surcharge() {
+        assert_eq!(
+            irondag::blockchain::NATIVE_TRANSFER_GAS
+                + irondag::blockchain::estimate_signature_surcharge(),
+            Scheme::MlDsa87.transfer_gas(),
+            "the node's estimate surcharge is ML-DSA-87's"
+        );
+        for scheme in [Scheme::MlDsa87, Scheme::MlDsa65, Scheme::SlhDsaSha2_192s, Scheme::SqiSign3] {
+            // Below Fork 6, or a plain account: the node answers a plain transfer.
+            assert_eq!(gas_for_scheme(Scheme::MlDsa87.transfer_gas(), scheme), scheme.transfer_gas());
+            // Code that used 5,000 gas, plus the node's tenth on top.
+            assert_eq!(
+                gas_for_scheme(Scheme::MlDsa87.transfer_gas() + 5_500, scheme),
+                scheme.transfer_gas() + 5_500
+            );
+            // An estimate below a plain transfer never lowers the gas.
+            assert_eq!(gas_for_scheme(0, scheme), scheme.transfer_gas());
+        }
     }
 
     #[test]
