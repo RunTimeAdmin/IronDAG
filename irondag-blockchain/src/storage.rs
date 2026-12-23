@@ -509,6 +509,14 @@ impl Default for Batch {
 /// Whether the database holds nothing but the version, migration and era markers,
 /// so it belongs to no era yet. Stops at the first other key.
 fn holds_no_chain_data(db: &Database) -> crate::error::BlockchainResult<bool> {
+    only_markers(db.try_scan_prefix_bytes(&[])?)
+}
+
+/// Whether `entries` hold only the markers `holds_no_chain_data` allows. A read
+/// error is returned: a store that cannot be read is not an empty one.
+fn only_markers(
+    entries: impl Iterator<Item = crate::error::BlockchainResult<(Vec<u8>, Vec<u8>)>>,
+) -> crate::error::BlockchainResult<bool> {
     let markers = [
         DB_VERSION_KEY,
         MIGRATION_IN_PROGRESS_KEY,
@@ -516,9 +524,27 @@ fn holds_no_chain_data(db: &Database) -> crate::error::BlockchainResult<bool> {
         STORAGE_FORMAT_KEY,
         CHAIN_ID_KEY,
     ];
-    Ok(db
-        .scan_prefix_bytes(&[])
-        .all(|(key, _)| markers.contains(&key.as_slice())))
+    for entry in entries {
+        let (key, _) = entry?;
+        if !markers.contains(&key.as_slice()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `entries` (stored blocks) hold one that decodes. A read error is
+/// returned: a store that cannot be read is not one without blocks.
+fn any_block(
+    entries: impl Iterator<Item = crate::error::BlockchainResult<(Vec<u8>, Vec<u8>)>>,
+) -> crate::error::BlockchainResult<bool> {
+    for entry in entries {
+        let (_, value) = entry?;
+        if bincode::deserialize::<Block>(&value).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Stamp a fresh database with this build's network era, and refuse a database of
@@ -1166,37 +1192,43 @@ impl Database {
 
     /// Every key and value under a binary prefix, in key order, read from one
     /// snapshot. A read error ends nothing: it is logged and the entry skipped.
+    /// Use `try_scan_prefix_bytes` where a missed entry would change a decision.
     pub fn scan_prefix_bytes(
         &self,
         prefix: &[u8],
     ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
-        let range = (|| -> Result<_, redb::Error> {
-            let tx = self.store().db.begin_read()?;
-            let table = tx.open_table(KV)?;
-            Ok(table.range_owned(prefix..)?)
-        })();
-        let range = match range {
-            Ok(range) => Some(range),
+        let entries = match self.try_scan_prefix_bytes(prefix) {
+            Ok(entries) => Some(entries),
             Err(e) => {
                 warn!("⚠️ scan_prefix_bytes error: {}", e);
                 None
             }
         };
+        entries.into_iter().flatten().filter_map(|entry| {
+            entry
+                .inspect_err(|e| warn!("⚠️ scan_prefix_bytes error: {}", e))
+                .ok()
+        })
+    }
+
+    /// `scan_prefix_bytes`, with read errors returned instead of skipped.
+    pub fn try_scan_prefix_bytes(
+        &self,
+        prefix: &[u8],
+    ) -> crate::error::BlockchainResult<
+        impl Iterator<Item = crate::error::BlockchainResult<(Vec<u8>, Vec<u8>)>> + '_,
+    > {
+        let tx = self.store().db.begin_read().map_err(db_err)?;
+        let table = tx.open_table(KV).map_err(db_err)?;
+        let range = table.range_owned(prefix..).map_err(db_err)?;
         let prefix = prefix.to_vec();
-        range
-            .into_iter()
-            .flatten()
-            .map_while(move |entry| match entry {
-                Ok((key, value)) => key
-                    .value()
-                    .starts_with(&prefix)
-                    .then(|| Some((key.value().to_vec(), value.value().to_vec()))),
-                Err(e) => {
-                    warn!("⚠️ scan_prefix_bytes error: {}", e);
-                    Some(None)
-                }
-            })
-            .flatten()
+        Ok(range.map_while(move |entry| match entry {
+            Ok((key, value)) => key
+                .value()
+                .starts_with(&prefix)
+                .then(|| Ok((key.value().to_vec(), value.value().to_vec()))),
+            Err(e) => Some(Err(db_err(e))),
+        }))
     }
 
     /// Whether the database holds no keys at all.
@@ -1413,10 +1445,7 @@ impl<'a> BlockStore<'a> {
     /// first one.
     pub fn has_any_block(&self) -> crate::error::BlockchainResult<bool> {
         let prefix = make_prefix(key_prefix::BLOCK);
-        Ok(self
-            .db
-            .scan_prefix_bytes(&prefix)
-            .any(|(_, v)| bincode::deserialize::<Block>(&v).is_ok()))
+        any_block(self.db.try_scan_prefix_bytes(&prefix)?)
     }
 
     /// Get all blocks with pagination support using optimized prefix scanning
@@ -2229,6 +2258,24 @@ mod tests {
         assert!(err.contains("holds chain 11569"), "{}", err);
         assert!(!db.check_chain_id(11569).unwrap());
     }
+    /// The checks that decide whether a store is empty, so whether the node creates
+    /// genesis or stamps the database as new, return a read error instead of skipping
+    /// the entry: a store that cannot be read is not an empty one.
+    #[test]
+    fn a_read_error_is_not_an_empty_store() {
+        use crate::error::BlockchainError;
+        let read_error = || Err(BlockchainError::Storage("read failed".to_string()));
+        assert!(only_markers(std::iter::once(read_error())).is_err());
+        assert!(any_block(std::iter::once(read_error())).is_err());
+        // An error after entries that decide nothing yet is still returned.
+        let marker = || Ok((CHAIN_ID_KEY.to_vec(), Vec::new()));
+        assert!(only_markers([marker(), read_error()].into_iter()).is_err());
+        assert!(any_block([marker(), read_error()].into_iter()).is_err());
+        // Without errors the answers are as before.
+        assert!(only_markers(std::iter::empty()).unwrap());
+        assert!(!any_block(std::iter::empty()).unwrap());
+    }
+
     #[test]
     fn test_open_waits_for_a_lock_released_shortly_after() {
         let dir = TempDir::new().unwrap();

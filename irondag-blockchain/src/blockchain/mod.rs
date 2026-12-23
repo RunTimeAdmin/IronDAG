@@ -4596,20 +4596,13 @@ impl Blockchain {
     ///
     /// This is used during genesis creation to prevent recreating genesis
     /// when in-memory blocks are empty but the database still has data.
-    /// Returns true if storage exists and contains at least one block.
-    pub fn has_blocks_in_storage(&self) -> bool {
-        if let Some(db) = &self.database {
-            use crate::storage::BlockStore;
-            let block_store = BlockStore::new(db);
-            match block_store.has_any_block() {
-                Ok(found) => return found,
-                Err(e) => {
-                    error!("Failed to check blocks in storage: {}", e);
-                    return false;
-                }
-            }
+    /// Returns true if storage exists and contains at least one block. A read
+    /// error is returned, not taken as an empty store.
+    pub fn has_blocks_in_storage(&self) -> crate::error::BlockchainResult<bool> {
+        match &self.database {
+            Some(db) => crate::storage::BlockStore::new(db).has_any_block(),
+            None => Ok(false),
         }
-        false
     }
 
     /// Number of transactions applied on the current chain (the same count
@@ -4639,15 +4632,38 @@ impl Blockchain {
         Ok(())
     }
 
+    /// Start a chain: write the genesis allocations, then add the genesis block.
+    ///
+    /// The allocations are checked in full and written in one batch before the block,
+    /// so every crash point repairs itself on the next start: with no block stored the
+    /// node creates genesis again (writing the same balances is harmless), and a block
+    /// stored but not yet applied is applied by `resume`, its allocations already in
+    /// place. Genesis pays nothing and holds no transactions, so the stored state is
+    /// the same as adding the block first.
+    pub async fn add_genesis(
+        &mut self,
+        genesis: Block,
+        allocations: &[crate::types::GenesisAllocation],
+    ) -> Result<(), String> {
+        if !allocations.is_empty() {
+            info!("Applying {} genesis allocation(s)...", allocations.len());
+            self.apply_genesis_allocations(allocations)
+                .map_err(|e| format!("Failed to apply genesis allocations: {}", e))?;
+        }
+        self.add_block(genesis).await.map_err(|e| e.to_string())
+    }
+
     /// Apply genesis allocations from config (only on fresh chain with block height 0)
     /// Each allocation is a hex address and balance in base units
     /// Allocations must be sorted by address for deterministic state hash
+    /// All are checked before any is written, and they are written in one batch.
     pub fn apply_genesis_allocations(
         &mut self,
         allocations: &[crate::types::GenesisAllocation],
     ) -> Result<(), String> {
         // Track total allocation for supply validation
         let mut total_allocation: u128 = 0;
+        let mut balances = Vec::with_capacity(allocations.len());
 
         for alloc in allocations {
             // Use the validation method from GenesisAllocation
@@ -4660,17 +4676,25 @@ impl Blockchain {
                 .address_bytes()
                 .map_err(|e| format!("Failed to parse address '{}': {}", alloc.address, e))?;
 
-            // Balance is already u128, no parsing needed
-            let balance: u128 = alloc.balance;
-
             // Accumulate total allocation
             total_allocation = total_allocation
-                .checked_add(balance)
+                .checked_add(alloc.balance)
                 .ok_or_else(|| "Total allocation overflow".to_string())?;
 
-            // Set the balance using existing method
-            self.set_balance(address, balance)
-                .map_err(|e| format!("Failed to set genesis balance: {}", e))?;
+            balances.push((address, alloc.balance));
+        }
+
+        if let Some(db) = &self.database {
+            let mut batch = db.begin_batch();
+            for (address, balance) in &balances {
+                batch.put_balance(address, *balance);
+            }
+            db.commit_batch(batch)
+                .map_err(|e| format!("Failed to set genesis balances: {}", e))?;
+        }
+        for ((address, balance), alloc) in balances.into_iter().zip(allocations) {
+            // The nonce is kept, as `set_balance` does.
+            self.cache_account(address, Some(balance), None);
 
             // Log with IDAG formatting (18 decimals)
             let idag_balance = balance / 1_000_000_000_000_000_000u128;
