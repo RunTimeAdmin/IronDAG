@@ -1371,8 +1371,8 @@ async fn dial_peer(
 /// download the same pages and check the same blocks, Argon2d included. A peer
 /// with nothing new ends its session at once, and so does every peer after one
 /// that brought this node up to date, since this node then holds their tips.
-/// shortcut: a peer that answers each page just inside the 120 s timeout holds up
-/// the round; hand the round to the next peer on slow progress if that shows up.
+/// A session that adds no block for `SYNC_STALL`, waiting for a page included,
+/// ends, so a slow peer holds up the round for at most that long.
 fn start_sync_round<F, Fut>(
     running: &Arc<std::sync::atomic::AtomicBool>,
     peers: Vec<SocketAddr>,

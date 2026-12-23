@@ -536,6 +536,10 @@ const SYNC_PAUSE_BLOCKS: usize = 24;
 const SYNC_PAUSE: Duration = Duration::from_secs(120);
 /// Maximum blocks per request
 pub const MAX_BLOCKS_PER_REQUEST: u64 = 500;
+/// How long a sync session may go without adding a block, waiting for a page
+/// included. Then it ends, and the round goes on to the next peer. A full page
+/// (`MAX_SYNC_RESPONSE_SIZE`) takes about 40 s at 1 Mbit/s.
+pub const SYNC_STALL: Duration = Duration::from_secs(60);
 
 // =============================================================================
 // TRANSPORT ABSTRACTION FOR SYNC OPERATIONS
@@ -892,13 +896,20 @@ impl SyncClient {
         for _ in 0..MAX_PAGES {
             let mut download =
                 transport.download_blocks_after(&locator, offset, MAX_BLOCKS_PER_REQUEST as u32);
-            // A slow download does not outlast the pause.
+            // A slow download does not outlast the pause, nor `SYNC_STALL`.
             let blocks = loop {
                 let until = guard.until.unwrap_or_else(tokio::time::Instant::now);
                 tokio::select! {
                     blocks = &mut download => break blocks?,
                     _ = tokio::time::sleep_until(until), if guard.until.is_some() => {
                         guard.resume(false);
+                    }
+                    _ = tokio::time::sleep_until(last_added + SYNC_STALL) => {
+                        // Ends normally, as below: a slow peer must not keep this
+                        // node from mining either.
+                        warn!(peer = %peer_desc, added, "Sync stopped: peer is too slow");
+                        guard.failed = false;
+                        return Ok(added);
                     }
                 }
             };
@@ -1003,7 +1014,7 @@ impl SyncClient {
             if blockchain.read().await.has_block_hash(&peer_tip) {
                 break;
             }
-            if last_added.elapsed() > Duration::from_secs(SYNC_TIMEOUT_SECS) {
+            if last_added.elapsed() > SYNC_STALL {
                 warn!(peer = %peer_desc, added, "Sync stopped: peer sends only blocks this node has");
                 break;
             }
@@ -1426,6 +1437,53 @@ mod sync_penalty_tests {
             block.hash = Hash([0xff; 32]);
         }
         block
+    }
+
+    /// A peer that claims a heavier tip and never answers a page.
+    struct Silent;
+
+    #[async_trait]
+    impl SyncTransportOps for Silent {
+        async fn get_peer_tip(
+            &self,
+        ) -> Result<Option<(Hash, u128)>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(Some((Hash([9u8; 32]), u128::MAX)))
+        }
+
+        async fn download_blocks_after(
+            &self,
+            _locator: &[Hash],
+            _offset: u64,
+            _max: u32,
+        ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>> {
+            std::future::pending().await
+        }
+
+        fn peer_description(&self) -> String {
+            "silent peer".to_string()
+        }
+
+        fn peer_ip(&self) -> IpAddr {
+            IpAddr::from([127, 0, 0, 1])
+        }
+    }
+
+    /// A session that adds no block for `SYNC_STALL` ends, waiting for a page
+    /// included, so the round goes on to the next peer.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_sync_peer_is_left_after_the_stall_limit() {
+        let chain = Blockchain::new();
+        chain.set_ready();
+        let chain = Arc::new(RwLock::new(chain));
+        let started = tokio::time::Instant::now();
+        let session = tokio::time::timeout(
+            10 * SYNC_STALL,
+            SyncClient::full_sync_impl(&Silent, chain, None),
+        )
+        .await
+        .expect("the session must end on its own");
+        assert_eq!(session.unwrap(), 0);
+        assert_eq!(started.elapsed(), SYNC_STALL);
     }
 
     async fn sync_page(blocks: Vec<Block>) -> Box<dyn std::error::Error + Send + Sync> {

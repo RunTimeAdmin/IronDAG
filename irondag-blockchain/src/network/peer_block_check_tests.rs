@@ -548,8 +548,9 @@ async fn mining_pauses_for_a_sync_that_adds_blocks() {
     assert_eq!(progress, vec![None, None, Some((start, highest))]);
 }
 
-/// Blocks keep mining paused only while they keep coming: after 24 of them, one a
-/// minute, or a page that takes longer than the pause, does not.
+/// Blocks keep mining paused only while they keep coming: after 24 of them, one
+/// every 50 s does not, and the pause lapses during a download. A page slower than
+/// `SYNC_STALL` ends the session (`a_silent_sync_peer_is_left_after_the_stall_limit`).
 #[tokio::test]
 async fn a_trickle_of_blocks_does_not_keep_mining_paused() {
     let (chain, blocks) = chain_and_next_blocks(26).await;
@@ -559,10 +560,10 @@ async fn a_trickle_of_blocks_does_not_keep_mining_paused() {
         blocks[25..].to_vec(),
     ];
     tokio::time::pause();
-    let (result, paused, held) = sync_from(chain, pages, 70).await;
+    let (result, paused, held) = sync_from(chain, pages, 50).await;
     assert_eq!(result, Ok(26));
-    assert_eq!(paused[..3], [false, true, false]);
-    assert!(!held && !paused[3..].contains(&true));
+    assert_eq!(paused[..4], [false, true, true, false]);
+    assert!(!held && !paused[4..].contains(&true));
 }
 
 /// Blocks on a branch lighter than this node's do not pause mining, however many.

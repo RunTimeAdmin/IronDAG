@@ -6280,4 +6280,51 @@ mod tests {
         assert_eq!(executor.state().get_balance(account), 8);
         assert_eq!(executor.state().get_nonce(account), 1);
     }
+
+    /// A locator walk stops below the lowest score of a locator block this node
+    /// holds, and does not start if it holds none, instead of walking to genesis.
+    #[test]
+    fn a_locator_walk_stops_at_the_locators_depth() {
+        use crate::types::Hash;
+        use std::cell::Cell;
+        // A selected chain of 10,000 blocks: block i has score i + 1.
+        let block = |i: u64| {
+            let mut hash = [0u8; 32];
+            hash[..8].copy_from_slice(&i.to_le_bytes());
+            Hash(hash)
+        };
+        let index = |hash: &Hash| {
+            let i = u64::from_le_bytes(hash.0[..8].try_into().unwrap());
+            (i < 10_000 && hash.0[8..] == [0u8; 24]).then_some(i)
+        };
+        let side = Hash([0xee; 32]); // held, off the selected chain
+        let steps = Cell::new(0u64);
+        let walk = |locator: &[Hash]| {
+            steps.set(0);
+            crate::blockchain::newest_shared_block(
+                block(9_999),
+                locator,
+                |hash| {
+                    if *hash == side {
+                        Some(9_996)
+                    } else {
+                        index(hash).map(|i| i + 1)
+                    }
+                },
+                |hash| {
+                    steps.set(steps.get() + 1);
+                    index(hash).and_then(|i| i.checked_sub(1)).map(block)
+                },
+            )
+        };
+
+        assert_eq!(walk(&[block(9_000), block(0)]), Some(block(9_000)));
+        assert_eq!(steps.get(), 999);
+        // None held: no walk at all.
+        assert_eq!(walk(&[Hash([0xaa; 32]), Hash([0xbb; 32])]), None);
+        assert_eq!(steps.get(), 0);
+        // Only a block off this chain is held: the walk stops at its score.
+        assert_eq!(walk(&[Hash([0xaa; 32]), side]), None);
+        assert_eq!(steps.get(), 4);
+    }
 }
