@@ -48,6 +48,17 @@ impl KeyStore {
         Ok(())
     }
 
+    /// The loaded key, for `create_keystore`. The keystore's own key is refused: a new
+    /// password for it goes through `change_keystore_password`, which needs the current
+    /// one. Otherwise a script in the webview could save an unlocked key under a password
+    /// it chose, and signing and `export_private_key` would then accept that password.
+    fn key_to_save(&self) -> Result<WalletKey, String> {
+        if self.saved {
+            return Err("This key is already saved. Use Change password to set a new password.".to_string());
+        }
+        self.get_key().ok_or_else(|| "No key loaded. Create or import a key first.".to_string())
+    }
+
     /// Load the key of the keystore file, with the data file key stored beside it.
     fn set_saved_key(&mut self, key: WalletKey, encryption_key: FileKey) {
         self.secret_key = Some(key);
@@ -1492,7 +1503,7 @@ fn create_keystore(
 
     let password = Zeroizing::new(password);
     let mut ks = keystore.lock().map_err(|e| e.to_string())?;
-    let key = ks.get_key().ok_or("No key loaded. Create or import a key first.")?;
+    let key = ks.key_to_save()?;
     let data_key = ks
         .get_encryption_key()
         .unwrap_or_else(|| FileKey::new(rand::rngs::OsRng.gen()));
@@ -2006,7 +2017,6 @@ pub fn run() {
     let exit_manager = node_manager.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(RpcConfig {
@@ -2183,6 +2193,23 @@ mod node_compat_tests {
         // An unprefixed backup defaults to ML-DSA-65
         let (scheme, _) = parse_key_backup(&format!("0x{}", hex::encode([5u8; 32])), None).unwrap();
         assert_eq!(scheme, Scheme::MlDsa65);
+    }
+
+    /// The key of the keystore file is not saved again: a script in the webview could
+    /// otherwise put it under a password of its own and then export it. A new or imported
+    /// key can still be saved, replacing the keystore (which is kept as a backup).
+    #[test]
+    fn the_saved_key_is_not_saved_again_under_a_new_password() {
+        let mut ks = KeyStore::new();
+        assert!(ks.key_to_save().is_err(), "no key loaded");
+
+        let saved = WalletKey::from_secret(Scheme::MlDsa87, &[7u8; 32]).unwrap();
+        ks.set_saved_key(saved, FileKey::new([1u8; 32]));
+        assert!(ks.key_to_save().is_err(), "the keystore's own key");
+
+        let new = WalletKey::from_secret(Scheme::MlDsa87, &[8u8; 32]).unwrap();
+        ks.set_new_key(new.clone()).unwrap();
+        assert_eq!(ks.key_to_save().unwrap().address(), new.address());
     }
 
     #[test]
