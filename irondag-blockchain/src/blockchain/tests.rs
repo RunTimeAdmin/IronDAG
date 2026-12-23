@@ -3620,6 +3620,69 @@ mod tests {
             assert_eq!(chain.applied_blocks(), &[genesis.hash, blocks[1].hash]);
         }
 
+        /// A genesis block `add_block` takes, and a chain on a new database in `dir`.
+        fn genesis_and_empty_chain(dir: &std::path::Path) -> (Block, Blockchain) {
+            let mut header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE);
+            header.timestamp = now_secs() - 100;
+            let db = Arc::new(Database::open(dir.join("db")).unwrap());
+            let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+            chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+            (Block::new(header, vec![]), chain)
+        }
+
+        fn allocation(byte: u8, balance: u128) -> crate::types::GenesisAllocation {
+            crate::types::GenesisAllocation {
+                address: hex::encode([byte; 20]),
+                balance,
+                public_key: String::new(),
+                signature: String::new(),
+            }
+        }
+
+        /// Every key and value the chain's database holds.
+        fn stored(chain: &Blockchain) -> Vec<(Vec<u8>, Vec<u8>)> {
+            chain.database().unwrap().scan_prefix_bytes(&[]).collect()
+        }
+
+        /// Genesis allocations are all checked before anything is written: one that
+        /// fails leaves no balance and no block, so the next start creates genesis
+        /// again. They used to go in after the block, one write each, and a failure
+        /// left a stored genesis that later starts never gave its balances.
+        #[test]
+        fn a_failed_genesis_leaves_nothing_stored() {
+            let (dir, clean_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (genesis, mut chain) = genesis_and_empty_chain(dir.path());
+            let (_, clean) = genesis_and_empty_chain(clean_dir.path());
+            let bad = crate::types::GenesisAllocation {
+                address: "not an address".to_string(),
+                ..allocation(1, 5)
+            };
+            assert!(block_on(chain.add_genesis(genesis, &[allocation(1, 5), bad])).is_err());
+            assert!(!chain.has_blocks_in_storage().unwrap());
+            assert_eq!(stored(&chain), stored(&clean));
+        }
+
+        /// Writing the allocations before the genesis block stores exactly what adding
+        /// the block first did: genesis pays nothing and holds no transactions.
+        #[test]
+        fn genesis_allocations_first_store_the_same_state() {
+            let (dir, old_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (genesis, mut chain) = genesis_and_empty_chain(dir.path());
+            let (_, mut old) = genesis_and_empty_chain(old_dir.path());
+            let allocations = [allocation(1, 5), allocation(2, 7)];
+
+            block_on(chain.add_genesis(genesis.clone(), &allocations)).unwrap();
+            block_on(old.add_block(genesis)).unwrap();
+            old.apply_genesis_allocations(&allocations).unwrap();
+
+            assert_eq!(stored(&chain), stored(&old));
+            drop(chain);
+            let chain = Blockchain::with_storage(reopen(dir.path())).unwrap();
+            assert!(chain.has_blocks_in_storage().unwrap());
+            assert_eq!(chain.get_balance(Address([1; 20])), 5);
+            assert_eq!(chain.get_balance(Address([2; 20])), 7);
+        }
+
         /// The transaction count and the stored-blocks check read cheap sources and
         /// still give the right answers, before and after a restart. A transaction
         /// counts once, when applied: the side block's copy of it does not count.
@@ -3635,14 +3698,15 @@ mod tests {
                 let empty = Arc::new(Database::open(dir.path().join("empty")).unwrap());
                 assert!(!Blockchain::with_storage(empty)
                     .unwrap()
-                    .has_blocks_in_storage());
+                    .has_blocks_in_storage()
+                    .unwrap());
             }
             {
                 let mut chain = test_chain(Some(dir.path()), &genesis);
                 chain.set_balance(alice, 10 * FEE).unwrap();
                 block_on(chain.add_block_unchecked(a1.clone())).unwrap();
                 block_on(chain.add_block_unchecked(side.clone())).unwrap();
-                assert!(chain.has_blocks_in_storage());
+                assert!(chain.has_blocks_in_storage().unwrap());
                 assert_eq!(chain.transaction_count(), 1);
                 let db = chain.database().unwrap();
                 let store = BlockStore::new(&db);
@@ -3652,7 +3716,7 @@ mod tests {
             }
 
             let chain = Blockchain::with_storage(reopen(dir.path())).unwrap();
-            assert!(chain.has_blocks_in_storage());
+            assert!(chain.has_blocks_in_storage().unwrap());
             assert_eq!(chain.get_block_count(), 3);
             assert_eq!(chain.transaction_count(), 1);
         }

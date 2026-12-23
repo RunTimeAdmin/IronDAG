@@ -563,15 +563,18 @@ impl Node {
             // This prevents recreating genesis with a different hash when:
             // - Sled has a genesis block but in-memory cache is empty (partial load)
             // - Node was restarted and load_from_storage hasn't run yet
+            // A read error stops the node: taken as an empty store, it would start a
+            // second chain over the stored one.
             let needs_genesis = tokio::task::block_in_place(|| {
                 let in_memory_empty = blockchain.get_block_count() == 0;
                 if !in_memory_empty {
-                    false // In-memory has blocks, no genesis needed
+                    Ok(false) // In-memory has blocks, no genesis needed
                 } else {
                     // In-memory is empty, check database storage
-                    !blockchain.has_blocks_in_storage()
+                    blockchain.has_blocks_in_storage().map(|stored| !stored)
                 }
-            });
+            })
+            .map_err(|e| format!("Could not check the database for a stored chain: {}", e))?;
 
             if needs_genesis {
                 // Load genesis config from file if specified (JSON or TOML; errors stop
@@ -638,22 +641,8 @@ impl Node {
                 // Checked before anything is written, so a wrong pin leaves no data.
                 check_genesis_pin(self.config.genesis_hash, genesis_hash)?;
 
-                // Add genesis block (async operation)
-                blockchain
-                    .add_block(genesis)
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                // Apply genesis allocations from merged config
-                if !all_allocations.is_empty() {
-                    info!(
-                        "Applying {} genesis allocation(s)...",
-                        all_allocations.len()
-                    );
-                    blockchain
-                        .apply_genesis_allocations(&all_allocations)
-                        .map_err(|e| format!("Failed to apply genesis allocations: {}", e))?;
-                }
+                // Allocations first, in one write, then the block (`add_genesis`).
+                blockchain.add_genesis(genesis, &all_allocations).await?;
 
                 info!(
                     "Genesis block created (deterministic) with chain_id: {}",
