@@ -1858,6 +1858,48 @@ fn parse_hex_quantity(s: &str, what: &str) -> Result<u64, String> {
         .map_err(|e| format!("Invalid {} from node: {}", what, e))
 }
 
+/// Most the wallet suggests as a fee, 1 IDAG. The dearest plain transfer (SQIsign) costs
+/// under 0.001 IDAG at the lowest base fee, so a higher answer from the node is not trusted.
+const MAX_SUGGESTED_FEE: u128 = 1_000_000_000_000_000_000;
+
+/// The fee, in base units, for `gas_limit` gas at the node's `gas_price`. A plain transfer
+/// pays its whole fee, so nothing is added on top of the node's own tip.
+fn fee_for_gas(gas_limit: u64, gas_price: u64) -> Result<u128, String> {
+    let fee = u128::from(gas_limit) * u128::from(gas_price);
+    if fee == 0 || fee > MAX_SUGGESTED_FEE {
+        return Err("The node's gas price or gas estimate looks wrong".to_string());
+    }
+    Ok(fee)
+}
+
+/// Fee the send screen fills in for a transfer from the loaded key, in base units as a
+/// decimal string.
+#[tauri::command]
+async fn suggest_fee(
+    rpc: State<'_, RpcConfig>,
+    keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    to_address: String,
+    value: String,
+) -> Result<String, String> {
+    let mut to = [0u8; 20];
+    hex::decode_to_slice(&validate_address(&to_address)?[2..], &mut to)
+        .map_err(|e| format!("Invalid to address: {}", e))?;
+    let value = parse_idag(&value)?;
+    let (from, scheme) = {
+        let ks = keystore.lock().map_err(|e| e.to_string())?;
+        let key = ks.get_key().ok_or("No key loaded")?;
+        (key.address(), key.scheme())
+    };
+
+    let gas_limit = transfer_gas_limit(&rpc, from, to, value, scheme).await?;
+    let gas_price = call_rpc(&rpc, "eth_gasPrice", None).await?;
+    let gas_price = parse_hex_quantity(
+        gas_price.as_str().ok_or("Unexpected gas price format")?,
+        "gas price",
+    )?;
+    Ok(fee_for_gas(gas_limit, gas_price)?.to_string())
+}
+
 #[derive(Serialize)]
 struct SendResult {
     hash: String,
@@ -2136,6 +2178,7 @@ pub fn run() {
             lock_keystore,
             change_keystore_password,
             delete_keystore,
+            suggest_fee,
             send_transaction,
             get_latest_blocks,
             get_dag_stats,
@@ -2232,6 +2275,32 @@ mod node_compat_tests {
             // An estimate below a plain transfer never lowers the gas.
             assert_eq!(gas_for_scheme(0, scheme), scheme.transfer_gas());
         }
+    }
+
+    /// At the node's lowest gas price (the minimum base fee plus its 0.1 gwei tip) the
+    /// suggested fee covers the base fee for all the gas each scheme declares.
+    #[test]
+    fn suggested_fees_cover_the_base_fee() {
+        let floor = irondag::blockchain::MIN_BASE_FEE_PER_GAS;
+        let price = u64::try_from(floor + 100_000_000).unwrap();
+        for scheme in [Scheme::MlDsa87, Scheme::MlDsa65, Scheme::SlhDsaSha2_192s, Scheme::SqiSign3] {
+            let gas = scheme.transfer_gas();
+            let fee = fee_for_gas(gas, price).unwrap();
+            assert_eq!(fee, u128::from(gas) * u128::from(price));
+            assert!(fee >= u128::from(gas) * floor);
+        }
+        // 27,000 gas at 1.1 gwei: 0.0000297 IDAG
+        assert_eq!(fee_for_gas(27_000, 1_100_000_000), Ok(29_700_000_000_000));
+    }
+
+    /// A node can't get the wallet to fill in a huge fee, or none at all.
+    #[test]
+    fn absurd_fees_are_not_suggested() {
+        assert!(fee_for_gas(27_000, 0).is_err());
+        assert!(fee_for_gas(0, 1_100_000_000).is_err());
+        assert_eq!(fee_for_gas(1_000_000_000, 1_000_000_000), Ok(MAX_SUGGESTED_FEE));
+        assert!(fee_for_gas(1_000_000_000, 1_000_000_001).is_err());
+        assert!(fee_for_gas(u64::MAX, u64::MAX).is_err());
     }
 
     #[test]
