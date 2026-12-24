@@ -296,13 +296,13 @@ curl -X POST http://localhost:8546 \
 
 ### Halving Schedule
 
-Block rewards halve every **2 years** (approximately):
+Block rewards halve every 12,614,400 block numbers. The testnet adds a number about every 4 seconds, so that is about every **1.6 years**:
 
-| Year | Stream A Reward | Stream B Reward | Daily Emission |
-|------|-----------------|-----------------|----------------|
-| 1-2 | 50 IDAG | 25 IDAG | ~2.59M IDAG |
-| 3-4 | 25 IDAG | 12.5 IDAG | ~1.30M IDAG |
-| 5-6 | 12.5 IDAG | 6.25 IDAG | ~648K IDAG |
+| Years | Stream A Reward | Stream B Reward | Daily Emission |
+|-------|-----------------|-----------------|----------------|
+| 0 to 1.6 | 50 IDAG | 25 IDAG | ~864,000 IDAG |
+| 1.6 to 3.2 | 25 IDAG | 12.5 IDAG | ~432,000 IDAG |
+| 3.2 to 4.8 | 12.5 IDAG | 6.25 IDAG | ~216,000 IDAG |
 
 ### Fee Market
 
