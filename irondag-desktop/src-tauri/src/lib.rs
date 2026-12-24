@@ -2018,6 +2018,19 @@ impl Default for AppSettings {
     }
 }
 
+/// Size to open the window at: the one saved at the last resize. A size too small to use,
+/// such as one saved while the window was minimized, gives the default.
+fn window_size(settings: &AppSettings) -> (f64, f64) {
+    let AppSettings { window_width, window_height, .. } = if settings.window_width < 400
+        || settings.window_height < 300
+    {
+        AppSettings::default()
+    } else {
+        settings.clone()
+    };
+    (window_width.into(), window_height.into())
+}
+
 fn get_settings_path() -> Result<PathBuf, String> {
     Ok(get_data_dir()?.join("settings.json"))
 }
@@ -2131,6 +2144,11 @@ pub fn run() {
     }).ok();
     let exit_manager = node_manager.clone();
 
+    let mut context = tauri::generate_context!();
+    if let Some(window) = context.config_mut().app.windows.first_mut() {
+        (window.width, window.height) = window_size(&load_settings());
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -2196,7 +2214,7 @@ pub fn run() {
             update_setting,
             reset_settings,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running IronDAG Desktop")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
@@ -2507,6 +2525,18 @@ mod input_tests {
         };
         let result = tauri::async_runtime::block_on(post_rpc(&config, "m", None, 5));
         assert!(!result.err().unwrap().maybe_done);
+    }
+
+    #[test]
+    fn the_window_opens_at_its_saved_size() {
+        let size = |window_width, window_height| {
+            window_size(&AppSettings { window_width, window_height, ..Default::default() })
+        };
+        assert_eq!(size(1000, 700), (1000.0, 700.0));
+        assert_eq!(size(400, 300), (400.0, 300.0));
+        for (width, height) in [(0, 0), (160, 28), (1000, 28), (0, 700)] {
+            assert_eq!(size(width, height), (1200.0, 800.0), "{}x{}", width, height);
+        }
     }
 
     #[test]

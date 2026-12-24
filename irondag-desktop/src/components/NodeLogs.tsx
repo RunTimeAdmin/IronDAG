@@ -3,18 +3,19 @@ import { invoke } from "@tauri-apps/api/core";
 import type { NodeProcessInfo } from "../types";
 
 interface NodeLogsProps {
+  /** The Dashboard's list. The backend reports a node's exit only once, so it is not asked again here. */
+  nodeProcesses: NodeProcessInfo[];
   setError: (error: string | null) => void;
 }
 
-export const NodeLogs: React.FC<NodeLogsProps> = ({ setError }) => {
-  const [nodeProcesses, setNodeProcesses] = useState<NodeProcessInfo[]>([]);
-  const [logNodeId, setLogNodeId] = useState<string>("");
+export const NodeLogs: React.FC<NodeLogsProps> = ({ nodeProcesses, setError }) => {
+  const [pickedId, setPickedId] = useState<string>("");
   const [logLines, setLogLines] = useState<string[]>([]);
   const [logAutoRefresh, setLogAutoRefresh] = useState<boolean>(true);
 
-  useEffect(() => {
-    loadNodeProcesses();
-  }, []);
+  // A node that has stopped has no logs to load. The lines already loaded stay on screen.
+  const running = nodeProcesses.filter((node) => node.exit_code == null);
+  const logNodeId = running.some((node) => node.id === pickedId) ? pickedId : "";
 
   useEffect(() => {
     if (!logNodeId || !logAutoRefresh) return;
@@ -23,15 +24,6 @@ export const NodeLogs: React.FC<NodeLogsProps> = ({ setError }) => {
     }, 2000);
     return () => clearInterval(interval);
   }, [logNodeId, logAutoRefresh]);
-
-  const loadNodeProcesses = async () => {
-    try {
-      const processes = await invoke<NodeProcessInfo[]>("get_node_processes");
-      setNodeProcesses(processes);
-    } catch (e: any) {
-      setError(e?.toString?.() ?? "Failed to load node processes");
-    }
-  };
 
   const loadNodeLogs = async (id: string) => {
     try {
@@ -71,7 +63,7 @@ export const NodeLogs: React.FC<NodeLogsProps> = ({ setError }) => {
           value={logNodeId}
           onChange={(e) => {
             const selected = e.target.value;
-            setLogNodeId(selected);
+            setPickedId(selected);
             if (selected) {
               loadNodeLogs(selected);
             }
@@ -86,7 +78,7 @@ export const NodeLogs: React.FC<NodeLogsProps> = ({ setError }) => {
           }}
         >
           <option value="">Select node</option>
-          {nodeProcesses.map((node) => (
+          {running.map((node) => (
             <option key={node.id} value={node.id}>
               {node.id}
             </option>

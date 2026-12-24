@@ -756,7 +756,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </section>
 
-      <NodeLogs setError={setError} />
+      <NodeLogs nodeProcesses={nodeProcesses} setError={setError} />
     </>
   );
 };
