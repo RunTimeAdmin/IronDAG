@@ -10,6 +10,7 @@ This is what the public IronDAG testnet promises, and what happens when it break
 | Chain ID | 11569 |
 | Genesis hash | `0x71279f33ab3a423b3e5bc71dcf943219d148098c0a0cb3678af724e742993069` |
 | Genesis started | 2026-12-12 06:05 UTC |
+| Forks with a height | Fork 5 at block 525,000, Fork 6 at block 1,000,000 |
 | Always-on nodes | 2 (node A and node B), run by the maintainer |
 | Explorer and status | https://explorer.irondag.io, status at https://explorer.irondag.io/status |
 

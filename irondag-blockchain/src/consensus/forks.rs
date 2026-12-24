@@ -17,9 +17,9 @@ use crate::types::DEFAULT_CHAIN_ID;
 /// 2026 with the tip near 219,500: about 14 days' notice at 21,600 numbers a day.
 const FORK5_HEIGHT: Option<u64> = Some(525_000);
 
-/// The height of Fork 6 on the public chain. Not set yet: a release sets it with at
-/// least 14 days' notice, at or above `FORK5_HEIGHT`.
-const FORK6_HEIGHT: Option<u64> = None;
+/// The height of Fork 6 on the public chain. Set on 24 December 2026 with the tip
+/// near 253,700: about 34 days' notice at 21,600 numbers a day.
+const FORK6_HEIGHT: Option<u64> = Some(1_000_000);
 
 /// `hash_version` of a block under Fork 5. Blocks before it declare
 /// `HASH_VERSION_BLAKE3`. The hash algorithms are the same; the byte marks the

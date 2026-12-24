@@ -1,7 +1,7 @@
 {
   "name": "irondag-desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "All-in-One Desktop Experience for IronDAG Blockchain - Node control, wallet, mining, explorer, and metrics. Phase 2 complete with zero-timeout performance.",
   "author": "IronDAG Protocol",
