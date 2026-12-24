@@ -265,6 +265,7 @@ IronDAG/
 | [PQ Threat Model](docs/POST_QUANTUM_THREAT_MODEL.md) | Post-quantum coverage and open design items |
 | [Fork choice review](docs/D3C_FORK_CHOICE_REVIEW.md) | Fork 1 and Fork 3 design and measurements |
 | [QUIC sync operations](docs/QUIC_SYNC_OPERATIONS.md) | P2P transport and sync for node operators |
+| [Node identity key](docs/NODE_KEY.md) | Backing up, restoring and changing a node's key |
 | [Reproducible builds](REPRODUCIBLE_BUILDS.md) | Rebuilding a release and checking its signature |
 | [Security Policy](SECURITY.md) | Reporting vulnerabilities |
 | [Wiki](wiki/Home.md) | Full documentation |
