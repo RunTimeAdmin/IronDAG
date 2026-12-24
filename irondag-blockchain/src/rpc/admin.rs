@@ -523,36 +523,21 @@ impl RpcServer {
         // Get recent blocks (last 100 or all if fewer)
         let mut recent_blocks = blockchain.get_blocks_tail(100);
         recent_blocks.reverse();
+        let database = blockchain.database().ok_or_else(|| JsonRpcError {
+            code: -32603,
+            message: "This chain is not stored on disk".to_string(),
+            data: None,
+        })?;
+        // Read under the chain lock, so balances, code and storage are of one block.
+        let snapshot = crate::storage::SnapshotManager::new(&database)
+            .create_snapshot(block_number, block_hash, &accounts_map, &recent_blocks)
+            .map_err(|e| JsonRpcError {
+                code: -32603,
+                message: format!("Failed to create snapshot: {}", e),
+                data: None,
+            })?;
         // Compressing and writing the file need no chain lock.
         drop(blockchain);
-
-        // Create snapshot
-        let snapshot = crate::storage::BlockchainSnapshot {
-            metadata: crate::storage::SnapshotMetadata {
-                version: 1,
-                block_number,
-                block_hash,
-                created_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                account_count: accounts_map.len(),
-                block_count: recent_blocks.len(),
-                state_size_bytes: 0,      // Will be calculated
-                top_accounts: Vec::new(), // Will be calculated after accounts
-            },
-            accounts: accounts_map
-                .iter()
-                .map(|(addr, (balance, nonce))| crate::storage::AccountSnapshot {
-                    address: *addr,
-                    balance: *balance,
-                    nonce: *nonce,
-                    code: None,
-                })
-                .collect(),
-            storage: vec![],
-            blocks: recent_blocks,
-        };
 
         let snapshot_dir = &self.snapshot_dir;
 

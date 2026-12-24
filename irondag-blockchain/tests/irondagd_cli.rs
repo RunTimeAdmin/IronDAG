@@ -74,3 +74,21 @@ fn a_bad_miner_address_in_the_config_file_stops_the_node() {
     assert_eq!(code, Some(1), "{}", stderr);
     assert!(stderr.contains("miner address"), "{}", stderr);
 }
+
+#[test]
+fn a_bad_peer_stops_the_node() {
+    for flag in ["--peer", "--bootstrap-peer"] {
+        let (code, stderr) = run(&["--disable-mining", flag, "node.example:8080"]);
+        assert_eq!(code, Some(1), "{}", stderr);
+        assert!(stderr.contains(flag), "{}", stderr);
+    }
+}
+
+#[test]
+fn a_bad_idle_timeout_stops_the_node() {
+    for bad in ["2m", "4", "301"] {
+        let (code, stderr) = run(&["--disable-mining", "--quic-idle-timeout", bad]);
+        assert_eq!(code, Some(1), "{}", stderr);
+        assert!(stderr.contains("--quic-idle-timeout"), "{}", stderr);
+    }
+}

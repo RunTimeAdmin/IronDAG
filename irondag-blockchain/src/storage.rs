@@ -2104,10 +2104,31 @@ impl<'a> SnapshotManager<'a> {
             });
         }
 
+        // A contract with no balance and no nonce is not among `accounts`.
+        let code_prefix = make_prefix(key_prefix::CONTRACT);
+        for entry in self.db.try_scan_prefix_bytes(&code_prefix)? {
+            let (key, value) = entry?;
+            let Ok(address) = key[code_prefix.len()..].try_into().map(Address) else {
+                continue;
+            };
+            if !accounts.contains_key(&address) {
+                snapshot.accounts.push(AccountSnapshot {
+                    address,
+                    balance: 0,
+                    nonce: 0,
+                    code: Some(
+                        decompress_if_needed(&value)
+                            .map_err(crate::error::BlockchainError::Storage)?,
+                    ),
+                });
+            }
+        }
+
         // Collect contract storage using optimized prefix scan (5-10x faster)
         // First try versioned binary prefix (new v1 format)
         let storage_prefix = make_prefix(key_prefix::CONTRACT_STORAGE);
-        for (key, value) in self.db.scan_prefix_bytes(&storage_prefix) {
+        for entry in self.db.try_scan_prefix_bytes(&storage_prefix)? {
+            let (key, value) = entry?;
             // Storage key format: [VERSION][TYPE][20-byte address][32-byte storage key]
             if key.len() == 54 {
                 // 2 + 20 + 32

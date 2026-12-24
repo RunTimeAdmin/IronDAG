@@ -2483,12 +2483,6 @@ impl MiningManager {
                 txs.len()
             );
 
-            debug!(
-                "Stream A: assembling candidate block #{}, txs: {}",
-                block_number,
-                txs.len()
-            );
-
             // Pre-PoW block size validation - prevent wasted mining on oversized blocks
             // QUA-006 + ARC-008: Use shared trim helper with O(log n) binary search
             txs = self

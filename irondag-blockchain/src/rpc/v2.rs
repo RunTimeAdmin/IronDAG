@@ -163,20 +163,6 @@ impl BlockchainServiceV2Impl {
         .await
     }
 
-    /// Gas a transaction used: its receipt's figure. A block applied before receipts
-    /// were stored has none, so then it is 21,000 for a plain transfer and the gas
-    /// limit otherwise, as JSON-RPC counts it.
-    fn tx_gas_used(bc: &Blockchain, tx: &BlockchainTx) -> u64 {
-        bc.get_tx_receipt(&tx.hash).map_or(
-            if tx.data.is_empty() {
-                21_000
-            } else {
-                tx.gas_limit
-            },
-            |receipt| receipt.gas_used,
-        )
-    }
-
     /// Convert blockchain Block to proto Block
     fn block_to_proto(
         bc: &Blockchain,
@@ -222,11 +208,7 @@ impl BlockchainServiceV2Impl {
             transactions,
             stream_type,
             state_root: block.header.state_root.to_vec(),
-            gas_used: block
-                .transactions
-                .iter()
-                .map(|tx| Self::tx_gas_used(bc, tx))
-                .sum(),
+            gas_used: bc.block_gas_used(block),
             gas_limit: crate::blockchain::MAX_BLOCK_GAS,
         }
     }
@@ -441,13 +423,13 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         if let Some((block, tx, tx_index)) = bc.get_transaction_by_hash(&hash) {
             // None for a block applied before receipts were stored.
             let executed = bc.get_tx_receipt(&hash);
-            let gas_used = Self::tx_gas_used(&bc, &tx);
+            let gas_used = bc.tx_gas_used(&tx);
             // This transaction's gas and that of the ones before it in the block.
             let cumulative_gas_used = block
                 .transactions
                 .iter()
                 .take(tx_index + 1)
-                .map(|earlier| Self::tx_gas_used(&bc, earlier))
+                .map(|earlier| bc.tx_gas_used(earlier))
                 .sum();
             let logs = executed
                 .as_ref()

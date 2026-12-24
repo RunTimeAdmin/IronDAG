@@ -86,7 +86,9 @@ impl RpcServer {
 
         let block = block_for_param(&blockchain, block_num_str)?;
 
-        Ok(block_to_json(block))
+        Ok(block.map_or(Value::Null, |b| {
+            block_to_json(&b, blockchain.block_gas_used(&b))
+        }))
     }
 
     /// eth_getBlockByHash - Get block by hash
@@ -102,7 +104,9 @@ impl RpcServer {
         let blockchain = self.acquire_blockchain_read().await?;
         let block = blockchain.get_block_by_hash(&hash);
 
-        Ok(block_to_json(block.as_ref().cloned()))
+        Ok(block.map_or(Value::Null, |b| {
+            block_to_json(&b, blockchain.block_gas_used(&b))
+        }))
     }
 
     /// eth_getTransactionByHash - Get transaction by hash
@@ -131,9 +135,8 @@ impl RpcServer {
 
     /// eth_sendTransaction - Send a transaction (Metamask compatible)
     ///
-    /// Accepts Ethereum-style transaction format from Metamask and converts to internal format.
-    /// Note: Metamask uses ECDSA/secp256k1 signatures, but our blockchain uses Ed25519.
-    /// For now, this accepts the transaction structure - signature conversion can be added later.
+    /// Takes an Ethereum-style transaction object. An unsigned one is refused: the node
+    /// holds no keys, and the chain takes post-quantum signatures only.
     pub(super) async fn eth_send_transaction(
         &self,
         params: Option<Value>,
@@ -237,10 +240,6 @@ impl RpcServer {
         } else {
             crate::blockchain::Transaction::new(from, to, value, fee, nonce)
         };
-
-        // Note: Metamask signs with ECDSA/secp256k1, but our blockchain uses Ed25519
-        // For now, we'll accept unsigned transactions for testing, or use irondag_send_raw_transaction
-        // with pre-signed Ed25519 transactions
 
         // Verify balance first
         let balance = self.account_state(from).await?.balance;
@@ -806,17 +805,7 @@ impl RpcServer {
             .iter()
             .rev()
             .map(|b| {
-                let gas_used: u64 = b
-                    .transactions
-                    .iter()
-                    .map(|tx| {
-                        if tx.data.is_empty() {
-                            21_000u64
-                        } else {
-                            tx.gas_limit
-                        }
-                    })
-                    .sum();
+                let gas_used = blockchain.block_gas_used(b);
                 let gas_limit = match b.header.stream_type {
                     crate::types::StreamType::StreamA => crate::mining::STREAM_A_GAS_LIMIT,
                     crate::types::StreamType::StreamB => crate::mining::STREAM_B_GAS_LIMIT,

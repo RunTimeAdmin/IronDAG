@@ -227,6 +227,20 @@ fn parse_port(flag: &str, value: &str) -> Result<u16, String> {
         .map_err(|_| format!("Invalid {} value: {}", flag, value))
 }
 
+/// `--quic-idle-timeout`: 5 to 300 seconds.
+fn parse_quic_idle_timeout(value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|secs| (5..=300).contains(secs))
+        .ok_or_else(|| {
+            format!(
+                "Invalid --quic-idle-timeout value: {}. Expected 5 to 300 seconds",
+                value
+            )
+        })
+}
+
 /// A miner address: 40 hex characters with an optional 0x prefix. The command
 /// line and the config file both use this check, so neither can fall back to
 /// the placeholder address without saying so.
@@ -307,7 +321,7 @@ fn print_help() {
     println!("    --rpc-burst-size <N>             RPC burst size: burst allowance for rate limiting (default: 50)");
     println!("    --rpc-tx-submit-limit <N>        Raw transaction submissions per minute per IP (default: 100)");
     println!("    --rpc-trusted-proxy <IP>         Reverse proxy whose X-Real-IP header names the client (default: none)");
-    println!("    --enable-grpc-v2                 Enable experimental gRPC v2 server (some methods unimplemented)");
+    println!("    --enable-grpc-v2                 Enable experimental gRPC v2 server");
     println!(
         "    --public-ip <IP>                 Public IP for P2P handshake (skips UDP discovery)"
     );
@@ -700,19 +714,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
-        } else if arg == "--peer" && idx + 1 < args.len() {
-            if let Ok((peer_addr, id)) = irondag::network::parse_peer(&args[idx + 1]) {
-                info!("Will connect to peer: {}", args[idx + 1]);
-                // Dialled by node.start() with the bootstrap peers
-                config
-                    .bootstrap_peers
-                    .push(irondag::network::format_peer(peer_addr, id));
-            } else {
-                warn!("Invalid peer address: {}", args[idx + 1]);
-            }
-            skip_indices.insert(idx + 1);
-            skip_next = true;
-        } else if arg == "--bootstrap-peer" && idx + 1 < args.len() {
+        } else if (arg == "--peer" || arg == "--bootstrap-peer") && idx + 1 < args.len() {
             let peer_str = args[idx + 1].clone();
             match irondag::network::parse_peer(&peer_str) {
                 Ok((addr, id)) => {
@@ -723,8 +725,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(e) => {
                     eprintln!(
-                        "Invalid --bootstrap-peer '{}': {}. Expected IP:PORT or NODE_ID@IP:PORT",
-                        peer_str, e
+                        "Invalid {} '{}': {}. Expected IP:PORT or NODE_ID@IP:PORT",
+                        arg, peer_str, e
                     );
                     std::process::exit(1);
                 }
@@ -850,16 +852,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.single_stream = true;
             info!("Single-stream mining enabled (Stream A only, ~66% less CPU)");
         } else if arg == "--quic-idle-timeout" && idx + 1 < args.len() {
-            if let Ok(secs) = args[idx + 1].parse::<u64>() {
-                if (5..=300).contains(&secs) {
-                    quic_idle_timeout_secs = secs;
-                    info!("QUIC idle timeout: {} seconds", quic_idle_timeout_secs);
-                } else {
-                    warn!(
-                        "--quic-idle-timeout must be between 5 and 300 seconds, using default: 30"
-                    );
-                }
-            }
+            quic_idle_timeout_secs = or_exit(parse_quic_idle_timeout(&args[idx + 1]));
+            info!("QUIC idle timeout: {} seconds", quic_idle_timeout_secs);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--enable-stream-c" {
@@ -1119,7 +1113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_next = true;
         } else if arg == "--enable-grpc-v2" {
             config.enable_grpc_v2 = true;
-            warn!("gRPC v2 server enabled (experimental - some methods are unimplemented)");
+            warn!("gRPC v2 server enabled (experimental)");
         } else if arg == "--public-ip" && idx + 1 < args.len() {
             let ip_str = args[idx + 1].clone();
             match ip_str.parse::<std::net::IpAddr>() {
