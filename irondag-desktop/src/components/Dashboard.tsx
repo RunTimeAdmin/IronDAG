@@ -369,7 +369,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         }}
       >
         <h2 style={{ fontSize: "1.4rem", marginBottom: "1rem", fontWeight: "600", color: "#f8fafc" }}>
-          TriStream Mining
+          BraidCore Mining
         </h2>
         <div style={{ marginBottom: "1rem", display: "flex", gap: "0.75rem" }}>
           <button
