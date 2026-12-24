@@ -2,8 +2,9 @@
 // so no test framework is installed: `npm test`.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { layoutDag, hitTest, lineage, lowerBound } from '../src/components/dag/layout.ts'
-import { mergeWindow, missingParents, normalize } from '../src/components/dag/data.ts'
+import { mergeWindow, normalize, parentsOf, walkBack } from '../src/components/dag/data.ts'
 import { syntheticDag } from '../src/components/dag/synthetic.ts'
 import { GEOM, type DagBlock } from '../src/components/dag/types.ts'
 
@@ -84,11 +85,51 @@ test('a backfilled older block does not pulse', () => {
   assert.deepEqual(mergeWindow(now, [block('a4', 4, 'A')], 10).arrived, [])
 })
 
-test('missing parents are asked for only while a stream is short, never twice', () => {
-  const blocks = new Map([['a5', block('a5', 5, 'A', ['a4', 'b4'])]])
-  assert.deepEqual(missingParents(blocks, 2, new Set()), ['a4', 'b4'])
-  assert.deepEqual(missingParents(blocks, 2, new Set(['a4', 'b4'])), [])
-  assert.deepEqual(missingParents(blocks, 1, new Set()), [])
+// A chain like the testnet's: one selected block per number, every third on Stream A, and
+// at every fifth number a side block that a later block merges.
+function chain(length: number) {
+  const main: DagBlock[] = []
+  const side: DagBlock[] = []
+  for (let n = 0; n < length; n++) {
+    const parents = n === 0 ? [] : [`m${n - 1}`]
+    if (n > 2 && n % 5 === 2) parents.push(`s${n - 2}`)
+    main.push(block(`m${n}`, n, n % 3 === 0 ? 'A' : 'B', parents))
+    if (n > 0 && n % 5 === 0) side.push(block(`s${n}`, n, n % 2 === 0 ? 'A' : 'B', [`m${n - 1}`], n + 0.5))
+  }
+  const all = [...main, ...side].sort((a, b) => a.number - b.number || a.timestamp - b.timestamp)
+  return { main, all, newest: (s: 'A' | 'B', count: number) => all.filter(b => b.stream === s).slice(-count) }
+}
+
+async function backfill(c: ReturnType<typeof chain>, perStream: number, listed = 25) {
+  const first = [...c.newest('A', listed), ...c.newest('B', listed)]
+  let window = mergeWindow(new Map(), first, perStream).blocks
+  let calls = 0
+  const ask = (blocks: DagBlock[], asked: number) => {
+    assert.ok(asked <= 20, `${asked} blocks in one request`)
+    calls += asked
+    return blocks
+  }
+  await walkBack(first, perStream, {
+    byNumber: async numbers => ask(numbers.map(n => c.main[n]), numbers.length),
+    byHash: async hashes => ask(c.all.filter(b => hashes.includes(b.hash)), hashes.length),
+  }, blocks => { window = mergeWindow(window, blocks, perStream).blocks })
+  return { window, calls }
+}
+
+test('a window longer than the node lists fills with the newest blocks of both streams', async () => {
+  const c = chain(2000)
+  for (const perStream of [50, 100, 250]) {
+    const { window, calls } = await backfill(c, perStream)
+    const want = [...c.newest('A', perStream), ...c.newest('B', perStream)].map(b => b.hash).sort()
+    assert.deepEqual([...window.keys()].sort(), want)
+    assert.ok(calls <= 4 * perStream, `${calls} blocks read for ${perStream}`)
+  }
+})
+
+test('the backfill ends at genesis on a short chain, and asks nothing for a full window', async () => {
+  const c = chain(60)
+  assert.equal((await backfill(c, 250)).window.size, c.all.length)
+  assert.equal((await backfill(chain(2000), 5)).calls, 0)
 })
 
 test('normalize reads parentHashes, drops the zero hash and maps the stream', () => {
@@ -99,6 +140,20 @@ test('normalize reads parentHashes, drops the zero hash and maps the stream', ()
   assert.equal(b.number, 16)
   assert.equal(b.stream, 'B')
   assert.deepEqual(b.parents, ['0xaa'])
+})
+
+test('a block names every parent, and genesis names none', () => {
+  assert.deepEqual(parentsOf({ parentHash: '0xaa', parentHashes: ['0xaa', '0xbb', '0xcc'] }), ['0xaa', '0xbb', '0xcc'])
+  assert.deepEqual(parentsOf({ parentHash: '0xaa' }), ['0xaa'])
+  assert.deepEqual(parentsOf({ parentHash: '0x0000', parentHashes: [] }), [])
+})
+
+test('the explorer expects no more blocks per stream than the node lists', () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
+  const node = read('../../irondag-blockchain/src/rpc.rs').match(/const MAX_STREAM_BLOCKS: usize = (\d+);/)
+  const explorer = read('../src/lib/rpc.ts').match(/const STREAM_LIST_MAX = (\d+)/)
+  assert.ok(node && explorer)
+  assert.equal(explorer[1], node[1])
 })
 
 test('2,000 nodes lay out quickly', () => {

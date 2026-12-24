@@ -1,4 +1,4 @@
-import type { RpcBlock } from '../../lib/types.ts'
+import type { HexString, RpcBlock } from '../../lib/types.ts'
 import { byAge } from './layout.ts'
 import { STREAMS, type DagBlock, type Stream } from './types.ts'
 
@@ -9,14 +9,19 @@ export function streamOf(b: Pick<RpcBlock, 'streamType' | 'stream'>): Stream {
   return s.endsWith('B') ? 'B' : s.endsWith('C') ? 'C' : 'A'
 }
 
-/** RPC block to the view's shape. Parent hashes come from parentHashes, else parentHash. */
-export function normalize(b: RpcBlock): DagBlock {
+/** A block's parents: parentHashes, else parentHash. The genesis block's zero hash is left out. */
+export function parentsOf(b: Pick<RpcBlock, 'parentHash' | 'parentHashes'>): HexString[] {
   const parents = b.parentHashes ?? (Array.isArray(b.parentHash) ? b.parentHash : b.parentHash ? [b.parentHash] : [])
+  return parents.filter(p => !/^0x0+$/.test(p))
+}
+
+/** RPC block to the view's shape. */
+export function normalize(b: RpcBlock): DagBlock {
   return {
     hash: b.hash,
     number: hex(b.number),
     stream: streamOf(b),
-    parents: parents.filter(p => !/^0x0+$/.test(p)),
+    parents: parentsOf(b),
     miner: b.miner ?? '',
     timestamp: hex(b.timestamp),
     txCount: b.transactionCount ?? (Array.isArray(b.transactions) ? b.transactions.length : 0),
@@ -57,26 +62,49 @@ export function countByStream(blocks: Iterable<DagBlock>): Record<Stream, number
   return c
 }
 
+/** Blocks one request asks for. The node counts each against the visitor's burst of 50. */
+const PAGE = 20
+
+/** Where walkBack reads older blocks from. */
+export interface BlockSource {
+  byNumber: (numbers: number[]) => Promise<DagBlock[]>
+  byHash: (hashes: string[]) => Promise<DagBlock[]>
+}
+
 /**
- * Parents to fetch so a stream that is still short of `perStream` blocks can reach
- * further back: the missing parents of that stream's blocks, oldest first, skipping
- * hashes already `tried` (a parent fetched and then trimmed must not loop). The node
- * lists at most 100 blocks per stream, so a longer window walks back this way.
+ * Load blocks older than `first`, the node's newest-block lists, until each stream in
+ * them has `perStream`. A number names one block, on the selected chain, so the blocks
+ * merged beside it are read as the parents they are. Each batch goes to `onBlocks`.
  */
-export function missingParents(
-  blocks: ReadonlyMap<string, DagBlock>,
+export async function walkBack(
+  first: readonly DagBlock[],
   perStream: number,
-  tried: ReadonlySet<string>,
-  limit = 100,
-): string[] {
-  const counts = countByStream(blocks.values())
-  const want = new Set<string>()
-  for (const b of [...blocks.values()].sort(byAge)) {
-    if (counts[b.stream] >= perStream) continue
-    for (const p of b.parents) {
-      if (!blocks.has(p) && !tried.has(p)) want.add(p)
-      if (want.size >= limit) return [...want]
-    }
+  source: BlockSource,
+  onBlocks: (blocks: DagBlock[]) => void,
+  pages = 60,
+): Promise<void> {
+  const known = new Map(first.map(b => [b.hash, b]))
+  const add = (blocks: DagBlock[]) => {
+    for (const b of blocks) known.set(b.hash, b)
+    onBlocks(blocks)
   }
-  return [...want]
+  const streams = STREAMS.filter(s => first.some(b => b.stream === s))
+  const oldest = (s: Stream) => Math.min(...first.filter(b => b.stream === s).map(b => b.number))
+  // Every block above this number is known: the lists reach at least that far.
+  let floor = Math.max(...streams.map(oldest))
+  const short = () => {
+    const counts = countByStream([...known.values()].filter(b => b.number > floor))
+    return streams.some(s => counts[s] < perStream)
+  }
+  while (floor >= 0 && short() && pages-- > 0) {
+    const from = Math.max(0, floor - PAGE + 1)
+    add(await source.byNumber(Array.from({ length: floor - from + 1 }, (_, i) => floor - i)))
+    // Twice, for a merged block whose own parent was merged too.
+    for (let pass = 0; pass < 2; pass++) {
+      const missing = new Set([...known.values()].filter(b => b.number > from).flatMap(b => b.parents).filter(h => !known.has(h)))
+      if (missing.size === 0) break
+      add(await source.byHash([...missing].slice(0, PAGE)))
+    }
+    floor = from - 1
+  }
 }

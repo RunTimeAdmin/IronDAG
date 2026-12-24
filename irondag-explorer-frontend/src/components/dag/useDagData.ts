@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { getBlocksByHashes, getStreams, STREAM_LIST_MAX } from '@/lib/rpc'
+import { getBlocksByHashes, getBlocksByNumbers, getStreams, STREAM_LIST_MAX } from '@/lib/rpc'
 import { useShareHead } from '@/lib/queries'
-import { mergeWindow, missingParents, normalize } from './data'
+import { mergeWindow, normalize, walkBack } from './data'
 import { syntheticDag } from './synthetic'
+import type { RpcBlock } from '@/lib/types'
 import type { DagBlock } from './types'
 
 const POLL_MS = 5_000
-/** Pause between backfill requests: the public proxy allows about 10 requests a second. */
-const BACKFILL_GAP_MS = 150
-const BACKFILL_ROUNDS = 400
+/** Pause per block asked for: the node allows a visitor about 16 calls a second, batched or not. */
+const BACKFILL_CALL_MS = 75
 
 export interface DagData {
   blocks: DagBlock[]
@@ -19,7 +19,7 @@ export interface DagData {
   status: 'loading' | 'live' | 'error'
   error: Error | null
   updatedAt: number
-  /** Walking back through parents to fill a window longer than the node lists. */
+  /** Loading older blocks to fill a window longer than the node lists. */
   backfilling: boolean
   synthetic: boolean
   retry: () => void
@@ -68,23 +68,25 @@ export function useDagData(perStream: number): DagData {
     if (q.data) merge(q.data.blocks.map(normalize), perStream)
   }, [q.data, perStream])
 
-  // A window longer than the node's list: walk back through missing parents, paced.
+  // A window longer than the node's list: load older blocks, paced. It starts once the
+  // window holds the first blocks, since it walks back from those.
+  const ready = win.perStream === perStream && win.map.size > 0
   useEffect(() => {
-    if (synthetic || perStream <= STREAM_LIST_MAX || !q.data) return
+    if (synthetic || perStream <= STREAM_LIST_MAX || !ready) return
     const ctrl = new AbortController()
-    const tried = new Set<string>()
-    let rounds = 0
+    const paced = async (calls: number, load: Promise<RpcBlock[]>) => {
+      const blocks = (await load).map(normalize)
+      await new Promise(r => setTimeout(r, calls * BACKFILL_CALL_MS))
+      ctrl.signal.throwIfAborted()
+      return blocks
+    }
     async function run() {
       setBackfilling(true)
       try {
-        while (!ctrl.signal.aborted && rounds++ < BACKFILL_ROUNDS) {
-          const want = missingParents(winRef.current.map, perStream, tried)
-          if (want.length === 0) break
-          want.forEach(h => tried.add(h))
-          const got = await getBlocksByHashes(want, ctrl.signal)
-          merge(got.map(normalize), perStream)
-          await new Promise(r => setTimeout(r, BACKFILL_GAP_MS))
-        }
+        await walkBack([...winRef.current.map.values()], perStream, {
+          byNumber: numbers => paced(numbers.length, getBlocksByNumbers(numbers, ctrl.signal)),
+          byHash: hashes => paced(hashes.length, getBlocksByHashes(hashes, ctrl.signal)),
+        }, blocks => merge(blocks, perStream))
       } catch {
         // Aborted or the node refused: the window simply stays shorter.
       } finally {
@@ -92,9 +94,12 @@ export function useDagData(perStream: number): DagData {
       }
     }
     void run()
-    return () => ctrl.abort()
-    // Restart only when the window size changes or the first data arrives.
-  }, [perStream, synthetic, !!q.data])
+    return () => {
+      ctrl.abort()
+      setBackfilling(false)
+    }
+    // Restart only when the window size changes or the first blocks arrive.
+  }, [perStream, synthetic, ready])
 
   // Dev synthetic DAG: a fixed history plus a new block every 2.5 s.
   useEffect(() => {

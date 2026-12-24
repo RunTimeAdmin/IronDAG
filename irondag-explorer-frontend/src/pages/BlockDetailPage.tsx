@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { getBlockByHash, getBlockByNumber } from '@/lib/rpc'
 import { HashBadge } from '@/components/HashBadge'
 import { TxRow } from '@/components/TxRow'
+import { parentsOf } from '@/components/dag/data'
 import { LoadError } from '@/components/ui/EmptyState'
 import { hexToDecimal, isHash, timeAgo, formatTimestamp, streamLabel, streamClass } from '@/lib/utils'
 import type { HexString } from '@/lib/types'
@@ -39,15 +40,18 @@ export function BlockDetailPage() {
   // The node always lists a block's transactions as hashes (RPC_API_REFERENCE.md), whatever
   // fullTxs asks for. Full objects are still shown if a node ever sends them.
   const txs = block.transactions ?? []
+  const parents = parentsOf(block)
 
   const rows: [string, React.ReactNode][] = [
     ['Block Height', <span className="text-white font-semibold">#{num}</span>],
     ['Stream', <span className={`text-xs px-2 py-0.5 rounded font-semibold ${streamClass(stream)}`}>{streamLabel(stream) === '?' ? 'Unknown' : `Stream ${streamLabel(stream)}`}</span>],
     ['Timestamp', <span className="text-white">{formatTimestamp(ts)} <span className="text-brand-muted">({timeAgo(ts)})</span></span>],
     ['Hash', <HashBadge hash={block.hash} copyable />],
-    ['Parent', Array.isArray(block.parentHash)
-      ? <span>{block.parentHash.length} parents</span>
-      : <HashBadge hash={block.parentHash as string} type="block" />
+    [parents.length > 1 ? `Parents (${parents.length})` : 'Parent', parents.length === 0
+      ? 'None (genesis)'
+      : <div className="flex flex-wrap gap-x-4 gap-y-1">
+          {parents.map(p => <HashBadge key={p} hash={p} type="block" />)}
+        </div>
     ],
     ['Miner', <HashBadge hash={block.miner} type="address" chars={20} />],
     ['Difficulty', BigInt(block.difficulty).toLocaleString()],
