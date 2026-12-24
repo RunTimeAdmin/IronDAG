@@ -1,7 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useKeystore } from "../hooks/useKeystore";
-import { isValidAmount } from "../format";
+import { formatIdag, isValidAmount } from "../format";
 import { KeystorePanel } from "./KeystorePanel";
 import type { SendResult } from "../types";
 import type { ToastType } from "./common/Toast";
@@ -12,21 +12,46 @@ interface SendTransactionProps {
   addToast?: (message: string, type: ToastType) => void;
 }
 
+const isValidAddress = (addr: string): boolean => {
+  return /^(0x)?[0-9a-fA-F]{40}$/.test(addr);
+};
+
 export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setConfirmDialog, addToast }) => {
   const keystore = useKeystore();
   const { walletAddress, saved } = keystore;
 
   const [sendTo, setSendTo] = useState<string>("");
   const [sendValue, setSendValue] = useState<string>("");
-  const [sendFee, setSendFee] = useState<string>("");
+  /** What the user typed as the fee. Null: the suggested fee is used. */
+  const [typedFee, setTypedFee] = useState<string | null>(null);
+  const [suggestedFee, setSuggestedFee] = useState<string | null>(null);
+  const [feeError, setFeeError] = useState(false);
+  const sendFee = typedFee ?? suggestedFee ?? "";
   const [result, setResult] = useState<SendResult | null>(null);
   const [loading, setLoading] = useState(false);
 
   const [password, setPassword] = useState<string>("");
 
-  const isValidAddress = (addr: string): boolean => {
-    return /^(0x)?[0-9a-fA-F]{40}$/.test(addr);
-  };
+  const readyForFee = saved && isValidAddress(sendTo) && isValidAmount(sendValue);
+  useEffect(() => {
+    setSuggestedFee(null);
+    setFeeError(false);
+    if (!readyForFee) return;
+    let current = true;
+    const timer = setTimeout(async () => {
+      try {
+        const units = await invoke<string>("suggest_fee", { toAddress: sendTo, value: sendValue });
+        if (current) setSuggestedFee(formatIdag(BigInt(units)));
+      } catch (e) {
+        console.error("No suggested fee:", e);
+        if (current) setFeeError(true);
+      }
+    }, 400);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [readyForFee, sendTo, sendValue, walletAddress]);
 
   const handleSendTx = async () => {
     setLoading(true);
@@ -185,9 +210,10 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
             <input
               type="text"
               value={sendFee}
-              onChange={(e) => setSendFee(e.target.value)}
-              placeholder="0.001"
+              onChange={(e) => setTypedFee(e.target.value)}
+              placeholder="Filled in from the node"
               aria-label="Transaction fee"
+              aria-describedby="fee-hint"
               style={{
                 width: "100%",
                 padding: "0.75rem",
@@ -198,6 +224,35 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
                 fontSize: "0.95rem",
               }}
             />
+            <p id="fee-hint" role="status" style={{ color: "#94a3b8", fontSize: "0.85rem", marginTop: "0.25rem" }}>
+              {feeError
+                ? "The node gave no usable fee. Enter one yourself."
+                : suggestedFee === null
+                  ? readyForFee
+                    ? "Asking the node for a fee..."
+                    : "Enter the address and value to get a suggested fee."
+                  : typedFee === null
+                    ? "Suggested from the node's gas price and your key type. You can change it."
+                    : `Suggested: ${suggestedFee} IDAG. A lower fee may not go through.`}
+              {suggestedFee !== null && typedFee !== null && (
+                <button
+                  type="button"
+                  onClick={() => setTypedFee(null)}
+                  style={{
+                    marginLeft: "0.5rem",
+                    padding: 0,
+                    border: "none",
+                    background: "none",
+                    color: "#818cf8",
+                    cursor: "pointer",
+                    fontSize: "0.85rem",
+                    textDecoration: "underline",
+                  }}
+                >
+                  Use suggested fee
+                </button>
+              )}
+            </p>
           </div>
 
           <div style={{ marginBottom: "1.25rem" }}>

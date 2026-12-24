@@ -81,7 +81,7 @@ The desktop window will open automatically.
   - **Import a backup**: a backup names its scheme (`ml-dsa-87:0x...`). One with no prefix (`0x` and 64 hex digits) is read as ML-DSA-65; those keys still load and sign. Ed25519 keystores are not accepted by the post-quantum chain
   - **Save to keystore**: a new or imported key is only in memory until you save it under a password of at least 12 characters. Only a saved key can send
   - **Unlock**, **Lock**, **Show backup**, **Change password** and **Delete keystore**
-- **Send Transaction**: Enter recipient, value (IDAG), fee (IDAG) and the keystore password
+- **Send Transaction**: Enter recipient, value (IDAG), fee (IDAG) and the keystore password. The wallet fills in a fee from the node's gas price and your key type, and you can change it
 - Transaction signed locally and submitted via `irondag_sendRawTransaction`
 
 ### Explorer Tab
