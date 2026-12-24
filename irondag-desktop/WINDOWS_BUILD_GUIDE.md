@@ -81,16 +81,16 @@ npm run tauri build
 
 **Expected output:**
 ```
-   Compiling irondag-desktop v0.2.0
+   Compiling irondag-desktop v0.2.1
     Finished `release` profile [optimized] target(s) in 3m 24s
-    Bundling IronDAG-Desktop_0.2.0_x64_en-US.msi
+    Bundling IronDAG-Desktop_0.2.1_x64_en-US.msi
 ```
 
 ### Step 4: Locate the Installer
 
 **MSI Installer:**
 ```
-irondag-desktop\src-tauri\target\release\bundle\msi\IronDAG-Desktop_0.2.0_x64_en-US.msi
+irondag-desktop\src-tauri\target\release\bundle\msi\IronDAG-Desktop_0.2.1_x64_en-US.msi
 ```
 
 **Portable EXE:**
@@ -104,7 +104,7 @@ irondag-desktop\src-tauri\target\release\irondag-desktop.exe
 
 ### Option 1: MSI Installer (Recommended)
 
-1. Double-click `IronDAG-Desktop_0.2.0_x64_en-US.msi`
+1. Double-click `IronDAG-Desktop_0.2.1_x64_en-US.msi`
 2. Click **Next** through the installation wizard
 3. Choose installation location (default: `C:\Program Files\IronDAG Desktop`)
 4. Click **Install**
@@ -284,7 +284,7 @@ npm run tauri dev
 After successful build, you'll have:
 
 1. **MSI Installer** (Signed, Installable)
-   - Location: `src-tauri\target\release\bundle\msi\IronDAG-Desktop_0.2.0_x64_en-US.msi`
+   - Location: `src-tauri\target\release\bundle\msi\IronDAG-Desktop_0.2.1_x64_en-US.msi`
    - Size: ~15MB
    - Includes: Application + Dependencies
 

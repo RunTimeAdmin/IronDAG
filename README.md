@@ -59,7 +59,7 @@ cd IronDAG/irondag-blockchain && cargo run --release --bin irondagd   # needs pr
 
 The testnet has run since 6 December 2026 as two always-on nodes. Watch it on the [block explorer](https://explorer.irondag.io).
 
-- Since 12 December 2026 it runs era 4 (chain ID 11569, genesis `0x71279f33…3069`): GHOSTDAG k-cluster colouring with k = 24, ML-DSA-87 block headers and node identities, ML-KEM-1024 and AES-256-GCM on P2P, Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. The nodes run image `testnet52`, built from main 9e4e7a3, with their data in redb. Fork 5 starts at block 525,000, around 5 January 2027 at today's pace: a node of your own needs a build from main 924c32f or later before then (see the [changelog](CHANGELOG.md)).
+- Since 12 December 2026 it runs era 4 (chain ID 11569, genesis `0x71279f33…3069`): GHOSTDAG k-cluster colouring with k = 24, ML-DSA-87 block headers and node identities, ML-KEM-1024 and AES-256-GCM on P2P, Fork 4's Shanghai EVM rules, EIP-6780 SELFDESTRUCT and a state digest in every header. The nodes run image `testnet52`, built from main 9e4e7a3, with their data in redb. Fork 5 starts at block 525,000, around 5 January 2027 at today's pace: a node of your own needs a build from main 924c32f or later before then. Fork 6 follows at block 1,000,000, around 27 January, and needs a newer build that has its height (see the [changelog](CHANGELOG.md)).
 - **No more planned resets.** Before era 4 the testnet restarted from genesis at each consensus fork. From the era-4 genesis it doesn't: consensus changes ship as forks activated at a block height, and any reset gets a public post-mortem. See the [testnet policy](docs/testnet/POLICY.md) and the [incidents](docs/testnet/incidents/README.md).
 - **Attack it.** The [adversarial testnet program](docs/testnet/ADVERSARIAL.md) invites outside nodes and attacks (orphan floods, bad Stream B blocks, reorg attempts and more), with public credit for participants and findings. Status, counters and peer addresses are on the [status page](https://explorer.irondag.io/status).
 - **Load tested.** On 14 December 2026 (run 5) the two nodes mined ML-DSA-87 transfers at up to 132 a second over 30 s, with every accepted transfer mined. The ceiling from the block limits is about 170 a second. Method, results and limits are in [LOAD_TEST.md](docs/testnet/LOAD_TEST.md).
@@ -223,7 +223,7 @@ Run `irondagd --help` for the full reference.
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
 | Block explorer | ✅ Public at [explorer.irondag.io](https://explorer.irondag.io) |
-| Desktop wallet | ✅ v0.2.0: ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |
+| Desktop wallet | ✅ v0.2.1: ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |
 | External security audit | Pending |
 
 Open security items are tracked in the [threat model](docs/POST_QUANTUM_THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
