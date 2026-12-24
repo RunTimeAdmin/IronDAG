@@ -1162,7 +1162,7 @@ fn test_block_json_carries_cumulative_work() {
     let mut block = create_test_block(1, vec![Hash([0u8; 32])]);
     // Above 64 bits: the JSON value is a hex string, not a number.
     block.header.cumulative_work = (1u128 << 64) + 0xab;
-    let json = block_to_json(Some(block));
+    let json = block_to_json(&block, 0);
     assert_eq!(json["cumulativeWork"], "0x100000000000000ab");
 }
 
@@ -1182,12 +1182,62 @@ fn test_block_json_reports_the_blocks_own_values() {
     let size = bincode::serialize(&block).unwrap().len();
     assert!(size > 5_000, "an ML-DSA-65 transfer alone is over 5 KB");
 
-    let json = block_to_json(Some(block));
+    let json = block_to_json(&block, 0);
     assert_eq!(json["nonce"], "0x0000000000000abc");
     assert_eq!(json["difficulty"], "0x4d2");
     assert_eq!(json["stateRoot"], format!("0x{}", "07".repeat(32)));
     assert_eq!(json["size"], format!("0x{size:x}"));
     assert_eq!(json["gasLimit"], "0x1c9c380");
+}
+
+/// A block's gas is what its receipts say, in every method that reports it: an
+/// ML-DSA-87 transfer uses 27,000, not 21,000. Without a receipt the surcharge is
+/// still counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_gas_comes_from_the_receipts() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+    let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+    let genesis = create_test_block(0, vec![]);
+    chain.add_block_unchecked(genesis.clone()).await.unwrap();
+    let key = crate::pqc::PqAccount::new_ml_dsa_87();
+    let fee = 100_000 * crate::mining::BASE_FEE_INITIAL;
+    let mut tx = Transaction::new(key.address(), Address([9u8; 20]), 1, fee, 0)
+        .with_chain_id(crate::types::DEFAULT_CHAIN_ID);
+    tx.gas_limit = 50_000;
+    tx.hash = tx.calculate_hash();
+    let tx = tx.sign_pq(&key).unwrap();
+    chain.set_balance(key.address(), 1 + fee).unwrap();
+    let mut block = create_test_block(1, vec![genesis.hash]);
+    block.transactions = vec![tx.clone()];
+    block.header.cumulative_work = chain
+        .expected_cumulative_work(
+            &block.header.parent_hashes,
+            block.header.stream_type,
+            block.header.difficulty,
+        )
+        .unwrap();
+    let block = crate::blockchain::Block::new(block.header, block.transactions);
+    chain.add_block_unchecked(block.clone()).await.unwrap();
+    assert_eq!(chain.get_tx_receipt(&tx.hash).unwrap().gas_used, 27_000);
+    assert_eq!(Blockchain::new().tx_gas_used(&tx), 27_000);
+
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    let hash = format!("0x{}", hex::encode(block.hash));
+    for (method, params) in [
+        ("eth_getBlockByNumber", json!(["0x1", false])),
+        ("eth_getBlockByHash", json!([hash, false])),
+        ("irondag_getBlocksByStream", json!(["A", 1])),
+    ] {
+        let reply = call(&server, method, params).await.result.expect(method);
+        let reply = if reply.is_array() { &reply[0] } else { &reply };
+        assert_eq!(reply["hash"], hash.as_str(), "{method}");
+        assert_eq!(reply["gasUsed"], "0x6978", "{method}");
+    }
+    let fees = call(&server, "eth_feeHistory", json!([1, "latest", []])).await;
+    let ratio = fees.result.expect("fee history")["gasUsedRatio"][1].as_f64();
+    let limit = crate::mining::STREAM_A_GAS_LIMIT as f64;
+    assert_eq!(ratio, Some(27_000.0 / limit));
 }
 
 /// Estimates include ML-DSA-87's signature surcharge, and read `input` as well
@@ -1219,16 +1269,26 @@ async fn gas_estimates_include_the_signature_surcharge() {
 // Snapshot methods stay inside the snapshots folder
 // =========================================================================
 
-/// A server with one block, so createSnapshot has something to save.
+const SNAPSHOT_CONTRACT: Address = Address([0xc0; 20]);
+
+/// A stored chain with one block and one contract, so createSnapshot has something
+/// to save. The contract has no balance and no nonce.
 async fn snapshot_server(dir: &std::path::Path) -> RpcServer {
-    let blockchain = create_test_blockchain();
-    blockchain
-        .write()
-        .await
+    std::fs::create_dir_all(dir).unwrap();
+    let db = Arc::new(crate::storage::Database::open(dir.join("chain.db")).unwrap());
+    let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+    chain
         .add_block_unchecked(create_test_block(0, vec![]))
         .await
         .unwrap();
-    let mut server = RpcServer::without_auth(blockchain);
+    let store = crate::storage::StateStore::new(&db);
+    store
+        .put_contract_code(&SNAPSHOT_CONTRACT, vec![0x60, 0x00])
+        .unwrap();
+    store
+        .put_contract_storage(&SNAPSHOT_CONTRACT, &[1u8; 32], &[2u8; 32])
+        .unwrap();
+    let mut server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
     server.snapshot_dir = dir.to_path_buf();
     server
 }
@@ -1605,6 +1665,19 @@ async fn test_snapshot_create_list_and_info() {
     let made = made.result.expect("snapshot created");
     let name = made["filename"].as_str().unwrap().to_string();
     assert!(folder.join(&name).is_file());
+
+    // The file holds the contract's code and storage, not only balances.
+    let saved = crate::storage::BlockchainSnapshot::load_from_file(folder.join(&name)).unwrap();
+    let contract = saved
+        .accounts
+        .iter()
+        .find(|account| account.address == SNAPSHOT_CONTRACT)
+        .expect("contract in the snapshot");
+    assert_eq!(contract.code, Some(vec![0x60, 0x00]));
+    assert_eq!(saved.storage.len(), 1);
+    assert_eq!(saved.storage[0].address, SNAPSHOT_CONTRACT);
+    assert_eq!(saved.storage[0].key, [1u8; 32]);
+    assert_eq!(saved.storage[0].value, vec![2u8; 32]);
 
     let listed = call(&server, "irondag_listSnapshots", json!({})).await;
     let listed = listed.result.expect("snapshots listed");

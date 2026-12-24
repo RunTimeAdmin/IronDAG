@@ -818,6 +818,11 @@ impl RpcServer {
         self.trusted_proxy = proxy;
     }
 
+    /// The proxy `set_trusted_proxy` named.
+    pub fn trusted_proxy(&self) -> Option<std::net::IpAddr> {
+        self.trusted_proxy
+    }
+
     /// The address a request counts against: the one the trusted proxy names, or
     /// else the connection's own.
     pub fn client_ip(
@@ -1856,78 +1861,54 @@ fn read_storage_slot0(executor: &crate::evm::EvmTransactionExecutor, address: Ad
 }
 
 /// Convert block to JSON
-fn block_to_json(block: Option<Block>) -> Value {
-    match block {
-        Some(b) => {
-            // Map stream type to string
-            let stream_type_str = match b.header.stream_type {
-                crate::types::StreamType::StreamA => "A",
-                crate::types::StreamType::StreamB => "B",
-                crate::types::StreamType::StreamC => "C",
-            };
+fn block_to_json(b: &Block, gas_used: u64) -> Value {
+    // Map stream type to string
+    let stream_type_str = match b.header.stream_type {
+        crate::types::StreamType::StreamA => "A",
+        crate::types::StreamType::StreamB => "B",
+        crate::types::StreamType::StreamC => "C",
+    };
 
-            // Compute transactions_root from actual transaction data
-            // TODO: compute from actual data - use proper trie root calculation
-            let transactions_root = compute_transactions_root(&b.transactions);
+    // Compute transactions_root from actual transaction data
+    // TODO: compute from actual data - use proper trie root calculation
+    let transactions_root = compute_transactions_root(&b.transactions);
 
-            // Compute gas_used from actual transactions
-            // TODO: Store ExecutionResult.gas_used per-transaction in the block so we can
-            //       report true gas consumption. Until then, use a better heuristic:
-            //       simple transfers (no data) = 21,000 gas (Ethereum standard);
-            //       contract calls/deployments = gas_limit as upper-bound approximation.
-            let gas_used: u64 = b
-                .transactions
-                .iter()
-                .map(|tx| {
-                    if tx.data.is_empty() {
-                        21_000u64
-                    } else {
-                        tx.gas_limit
-                    }
-                })
-                .sum();
+    // The block's coinbase, which every node pays (D2)
+    let miner_value = format!("0x{}", hex::encode(b.header.coinbase));
 
-            // The block's coinbase, which every node pays (D2)
-            let miner_value = format!("0x{}", hex::encode(b.header.coinbase));
-
-            let json = serde_json::json!({
-                "number": format!("0x{:x}", b.header.block_number),
-                "hash": format!("0x{}", hex::encode(b.hash)),
-                "parentHash": b.header.parent_hashes.first()
-                    .map(|h| format!("0x{}", hex::encode(h)))
-                    .unwrap_or_else(|| "0x0000000000000000000000000000000000000000000000000000000000000000".to_string()),
-                // DAG: Include ALL parent hashes for visualization
-                "parentHashes": b.header.parent_hashes.iter()
-                    .map(|h| format!("0x{}", hex::encode(h)))
-                    .collect::<Vec<_>>(),
-                "streamType": stream_type_str,
-                "nonce": format!("0x{:016x}", b.header.nonce),
-                "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
-                "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                "transactionsRoot": transactions_root,
-                // What the header commits (H-2): the state its selected parent left
-                "stateRoot": format!("0x{}", hex::encode(b.header.state_root)),
-                // Blocks commit no receipts
-                "receiptsRoot": format!("0x{}", hex::encode(Hash::zero())),
-                "miner": miner_value,
-                "difficulty": format!("0x{:x}", b.header.difficulty),
-                "totalDifficulty": format!("0x{:x}", b.header.cumulative_work),
-                // The work the header commits (Fork 1): the block and its whole past
-                "cumulativeWork": format!("0x{:x}", b.header.cumulative_work),
-                "extraData": "0x",
-                "size": format!("0x{:x}", b.encoded_size()),
-                "gasLimit": format!("0x{:x}", crate::blockchain::MAX_BLOCK_GAS),
-                "gasUsed": format!("0x{:x}", gas_used),
-                "timestamp": format!("0x{:x}", b.header.timestamp),
-                "transactions": b.transactions.iter().map(|tx| format!("0x{}", hex::encode(tx.hash))).collect::<Vec<_>>(),
-                "uncles": [],
-                "transactionCount": b.transactions.len(),
-            });
-
-            json
-        }
-        None => Value::Null,
-    }
+    serde_json::json!({
+        "number": format!("0x{:x}", b.header.block_number),
+        "hash": format!("0x{}", hex::encode(b.hash)),
+        "parentHash": b.header.parent_hashes.first()
+            .map(|h| format!("0x{}", hex::encode(h)))
+            .unwrap_or_else(|| "0x0000000000000000000000000000000000000000000000000000000000000000".to_string()),
+        // DAG: Include ALL parent hashes for visualization
+        "parentHashes": b.header.parent_hashes.iter()
+            .map(|h| format!("0x{}", hex::encode(h)))
+            .collect::<Vec<_>>(),
+        "streamType": stream_type_str,
+        "nonce": format!("0x{:016x}", b.header.nonce),
+        "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+        "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "transactionsRoot": transactions_root,
+        // What the header commits (H-2): the state its selected parent left
+        "stateRoot": format!("0x{}", hex::encode(b.header.state_root)),
+        // Blocks commit no receipts
+        "receiptsRoot": format!("0x{}", hex::encode(Hash::zero())),
+        "miner": miner_value,
+        "difficulty": format!("0x{:x}", b.header.difficulty),
+        "totalDifficulty": format!("0x{:x}", b.header.cumulative_work),
+        // The work the header commits (Fork 1): the block and its whole past
+        "cumulativeWork": format!("0x{:x}", b.header.cumulative_work),
+        "extraData": "0x",
+        "size": format!("0x{:x}", b.encoded_size()),
+        "gasLimit": format!("0x{:x}", crate::blockchain::MAX_BLOCK_GAS),
+        "gasUsed": format!("0x{:x}", gas_used),
+        "timestamp": format!("0x{:x}", b.header.timestamp),
+        "transactions": b.transactions.iter().map(|tx| format!("0x{}", hex::encode(tx.hash))).collect::<Vec<_>>(),
+        "uncles": [],
+        "transactionCount": b.transactions.len(),
+    })
 }
 
 /// Compute transactions root from transaction list

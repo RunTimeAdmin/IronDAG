@@ -92,7 +92,7 @@ Requests are rate limited per client IP with a token bucket. Each request in a b
 | `--rpc-rate-limit <N>` | 1000 requests per minute per IP (max 100000) |
 | `--rpc-burst-size <N>` | 50 (max 10000) |
 | `--rpc-tx-submit-limit <N>` | 100 raw transaction submissions per minute per IP (max 100000). Submissions also count toward `--rpc-rate-limit`. |
-| `--rpc-trusted-proxy <IP>` | None. The address of a reverse proxy in front of the node. On connections from it, the limits count the client named in `X-Real-IP`, not the proxy. The proxy must set that header itself, so a client cannot choose it. |
+| `--rpc-trusted-proxy <IP>` | None. The address of a reverse proxy in front of the node. On connections from it, the limits count the client named in `X-Real-IP`, not the proxy. The proxy must set that header itself, so a client cannot choose it. The limit of 16 open connections per address does not apply to the proxy, so limit each client's connections there. |
 
 Over the limit, the node returns error `-32005` "Rate limit exceeded".
 

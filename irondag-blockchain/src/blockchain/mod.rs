@@ -5177,6 +5177,27 @@ impl Blockchain {
     }
 
     /// Retrieve a persisted transaction receipt from the database.
+    /// Gas a transaction used: its receipt's figure. A block applied before receipts
+    /// were stored has none, so then it is what a native transfer is charged, or the
+    /// gas limit for a transaction with data.
+    pub fn tx_gas_used(&self, tx: &Transaction) -> u64 {
+        match self.get_tx_receipt(&tx.hash) {
+            Some(receipt) => receipt.gas_used,
+            None if tx.data.is_empty() => NATIVE_TRANSFER_GAS
+                .saturating_add(signature_surcharge(tx))
+                .min(tx.gas_limit),
+            None => tx.gas_limit,
+        }
+    }
+
+    /// Gas a block's transactions used, by `tx_gas_used`.
+    pub fn block_gas_used(&self, block: &Block) -> u64 {
+        block
+            .transactions
+            .iter()
+            .fold(0, |sum, tx| sum.saturating_add(self.tx_gas_used(tx)))
+    }
+
     pub fn get_tx_receipt(&self, tx_hash: &crate::types::Hash) -> Option<TxReceipt> {
         let db = self.database.as_ref()?;
         let key = make_key(crate::storage::key_prefix::RECEIPT, &tx_hash.0);

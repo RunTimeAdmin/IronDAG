@@ -220,7 +220,7 @@ Run `irondagd --help` for the full reference.
 | EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
 | P2P (QUIC, TLS 1.3 + ML-KEM-1024) | ⚠️ ML-KEM-1024 key exchange with AES-256-GCM (era 4) and ML-DSA-87 peer authentication (D5-2), no Ed25519 left on the wire (D5-5), and peers can be pinned to their node ID (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet and server-side key generation disabled |
-| gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`), some methods unimplemented |
+| gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`) |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
 | Block explorer | ✅ Public at [explorer.irondag.io](https://explorer.irondag.io) |
 | Desktop wallet | ✅ v0.2.1: ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |

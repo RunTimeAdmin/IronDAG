@@ -98,7 +98,7 @@ pub struct NodeConfig {
     pub rpc_trusted_proxy: Option<std::net::IpAddr>,
     /// Pruning batch size: number of blocks to process per pruning cycle (default: 200)
     pub prune_batch_size: usize,
-    /// Enable experimental gRPC v2 server (some methods unimplemented)
+    /// Enable experimental gRPC v2 server
     pub enable_grpc_v2: bool,
     /// QUIC connection idle timeout in seconds (default: 30)
     pub quic_idle_timeout_secs: u64,
@@ -1210,7 +1210,8 @@ const RPC_REPLY_DEADLINE_SECS: u64 = 60;
 /// Open RPC connections at once; further connections are closed on accept.
 const RPC_MAX_CONNECTIONS: usize = 256;
 /// Open RPC connections from one address, where an IPv6 /64 counts as one address.
-/// Loopback is not counted: a reverse proxy on this machine connects from it.
+/// Loopback and the trusted proxy are not counted: a reverse proxy brings every
+/// visitor's connections from its own address, and limits each visitor itself.
 const RPC_MAX_CONNECTIONS_PER_IP: usize = 16;
 /// Body limit and deadline for a request without the API key. Such a caller can only
 /// use the public read methods, and a full batch of those is about 13 KB.
@@ -1220,6 +1221,8 @@ const RPC_PUBLIC_BODY_DEADLINE_SECS: u64 = 10;
 /// Open RPC connections per client address, for `RPC_MAX_CONNECTIONS_PER_IP`.
 #[derive(Default)]
 struct RpcIpSlots {
+    /// `--rpc-trusted-proxy`: a proxy in front of a container is not on loopback.
+    trusted_proxy: Option<std::net::IpAddr>,
     open: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
 }
 
@@ -1249,6 +1252,9 @@ impl RpcIpSlots {
     /// A place for one more connection from `ip`: `Ok(None)` when the address is not
     /// counted, `Err(())` when it already has `RPC_MAX_CONNECTIONS_PER_IP` open.
     fn take(self: &Arc<Self>, ip: std::net::IpAddr) -> Result<Option<RpcIpSlot>, ()> {
+        if self.trusted_proxy == Some(ip) {
+            return Ok(None);
+        }
         let Some(key) = Self::key(ip) else {
             return Ok(None);
         };
@@ -1638,7 +1644,10 @@ async fn start_rpc_server(
     // Clone CORS allowed origins for use in request handler
     let cors_allowed_origins_clone = cors_allowed_origins.clone();
     let connection_slots = Arc::new(tokio::sync::Semaphore::new(RPC_MAX_CONNECTIONS));
-    let ip_slots = Arc::new(RpcIpSlots::default());
+    let ip_slots = Arc::new(RpcIpSlots {
+        trusted_proxy: rpc_server.trusted_proxy(),
+        ..Default::default()
+    });
     // On loopback, only requests naming this machine in Host are answered.
     let loopback_only = listener
         .local_addr()
@@ -2823,6 +2832,24 @@ mod rpc_exposure_tests {
             assert!(slots.take(ip("127.0.0.1")).unwrap().is_none());
             assert!(slots.take(ip("::1")).unwrap().is_none());
         }
+    }
+
+    /// Every visitor of a reverse proxy comes from the proxy's address, so that address
+    /// is not held to one visitor's limit. Its neighbours still are.
+    #[test]
+    fn the_trusted_proxy_is_not_held_to_one_visitors_connections() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let slots = Arc::new(RpcIpSlots {
+            trusted_proxy: Some(ip("192.0.2.1")),
+            ..Default::default()
+        });
+        for _ in 0..RPC_MAX_CONNECTIONS_PER_IP * 2 {
+            assert!(slots.take(ip("192.0.2.1")).unwrap().is_none());
+        }
+        let _held: Vec<_> = (0..RPC_MAX_CONNECTIONS_PER_IP)
+            .map(|_| slots.take(ip("192.0.2.2")).unwrap().unwrap())
+            .collect();
+        assert!(slots.take(ip("192.0.2.2")).is_err());
     }
 
     #[test]

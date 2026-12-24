@@ -185,12 +185,16 @@ impl RpcServer {
             _ => crate::types::StreamType::StreamC,
         };
         let blockchain = self.acquire_blockchain_read().await?;
-        let filtered = blockchain.latest_stream_blocks(stream, count);
+        let filtered: Vec<_> = blockchain
+            .latest_stream_blocks(stream, count)
+            .into_iter()
+            .map(|b| (blockchain.block_gas_used(&b), b))
+            .collect();
         drop(blockchain);
 
         let blocks_json: Vec<Value> = filtered
             .into_iter()
-            .map(|b| block_to_json(Some(b)))
+            .map(|(gas_used, b)| block_to_json(&b, gas_used))
             .collect();
 
         Ok(Value::Array(blocks_json))

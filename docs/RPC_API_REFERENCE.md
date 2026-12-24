@@ -110,7 +110,7 @@ Returns block information by block number. Several blocks can share a number in 
 - `totalDifficulty`: the same value as `cumulativeWork`.
 - `receiptsRoot`: zero. Blocks commit no receipts.
 - `transactionsRoot`: Keccak-256 over the transaction hashes, not a Merkle Patricia root and not the commitment the proof of work covers.
-- `gasUsed`: an estimate. A transfer counts 21,000 and a transaction with data counts its whole gas limit.
+- `gasUsed`: the sum of the receipts' `gasUsed`. A transaction with no stored receipt counts 21,000 plus its signature surcharge, or its whole gas limit if it has data.
 
 ```json
 {
@@ -589,7 +589,7 @@ Verkle state mode, which no node build switched on, is removed with `irondag_get
 All three need the API key. Snapshots live only in the `snapshots` folder under the node's working directory: the methods refuse a `directory` parameter, and `irondag_getSnapshotInfo` takes a bare file name, never a path.
 
 #### irondag_createSnapshot
-Saves the accounts and the last 100 blocks at the latest block.
+Saves the accounts, contract code and storage, and the last 100 blocks at the latest block.
 
 **Parameters**: None
 
