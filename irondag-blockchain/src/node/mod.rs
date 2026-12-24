@@ -433,18 +433,13 @@ impl Node {
         let mut rpc_server: RpcServer = if config.rpc_no_auth {
             warn!("RPC authentication disabled. Do not use in production.");
             RpcServer::without_auth_with_chain_id(blockchain_arc.clone(), config.chain_id)
+        } else if let Some(key) = &config.rpc_api_key {
+            println!("RPC API Key loaded from configuration (static key active).");
+            RpcServer::with_chain_id_and_auth(blockchain_arc.clone(), config.chain_id, key.clone())
         } else {
-            // Default: auth enabled (auto-generates API key)
+            // Default: auth enabled with a new key at each start, printed for the operator
             RpcServer::new_with_chain_id(blockchain_arc.clone(), config.chain_id)
         };
-
-        // Apply static API key if configured (overrides auto-generated key, survives restarts)
-        if !config.rpc_no_auth {
-            if let Some(ref key) = config.rpc_api_key {
-                rpc_server.set_api_key(key.clone());
-                println!("RPC API Key loaded from configuration (static key active).");
-            }
-        }
 
         rpc_server.set_allow_unsigned_eth_send(config.allow_unsigned_eth_send);
         rpc_server.set_miner_address(config.miner_address);

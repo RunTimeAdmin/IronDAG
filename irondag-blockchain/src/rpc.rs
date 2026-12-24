@@ -697,9 +697,7 @@ impl RpcServer {
 
     /// Create RPC server with API key authentication. Key is hashed immediately; plain key is not stored.
     pub fn with_auth(blockchain: Arc<RwLock<Blockchain>>, api_key: String) -> Self {
-        let mut server = Self::new(blockchain);
-        server.api_key_hash = Some(hash_api_key(&api_key));
-        server
+        Self::with_chain_id_and_auth(blockchain, DEFAULT_CHAIN_ID, api_key)
     }
 
     /// Create RPC server with chain ID and API key authentication. Key is hashed immediately; plain key is not stored.
