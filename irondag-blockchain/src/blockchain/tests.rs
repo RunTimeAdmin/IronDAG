@@ -5032,6 +5032,86 @@ mod tests {
             assert_eq!(chain.applied_blocks(), before);
         }
 
+        /// The network splits in two, each side mines `heavy` and `light` blocks of its
+        /// own under Fork 5, and it rejoins with a block merging both tips. Returns a
+        /// node from each side, the light side's blocks and the merging block.
+        fn split_and_rejoin(heavy: u64, light: u64) -> ([Blockchain; 2], Vec<Block>, Block) {
+            let genesis = genesis_block();
+            let forks = crate::consensus::forks::ForkSchedule::for_chain(1, Some(1), None).unwrap();
+            let mine = |count: u64, coinbase: Address| {
+                let mut node = forked_chain(None, &genesis, forks);
+                let mut blocks = vec![genesis.clone()];
+                for number in 1..=count {
+                    let parent = &blocks[number as usize - 1];
+                    let root = digest_after(&node, parent);
+                    let block =
+                        ruled_block(forks, vec![parent.hash], number, root, coinbase, vec![]);
+                    add_checked(&mut node, block.clone()).unwrap();
+                    blocks.push(block);
+                }
+                blocks.remove(0);
+                (node, blocks)
+            };
+            let (mut heavy_node, heavy_blocks) = mine(heavy, COINBASE);
+            let (mut light_node, light_blocks) = mine(light, SIDE_MINER);
+
+            for block in &light_blocks {
+                add_checked(&mut heavy_node, block.clone()).unwrap();
+            }
+            for block in &heavy_blocks {
+                add_checked(&mut light_node, block.clone()).unwrap();
+            }
+            let tip = heavy_blocks.last().unwrap();
+            let merge = ruled_block(
+                forks,
+                vec![tip.hash, light_blocks.last().unwrap().hash],
+                heavy + 1,
+                digest_after(&heavy_node, tip),
+                COINBASE,
+                vec![],
+            );
+            add_checked(&mut heavy_node, merge.clone()).unwrap();
+            add_checked(&mut light_node, merge.clone()).unwrap();
+            ([heavy_node, light_node], light_blocks, merge)
+        }
+
+        /// Fork 5: after a network split both sides end on the same chain, and
+        /// `MAX_MERGED_ROOT_UNDO` takes no reward from the side that lost. A block of
+        /// that side has every block the other side mined in its anticone, so it is
+        /// red once those are more than k, long before its parent is too far from the
+        /// chain for the check of its state root. With k or fewer it is paid. The two
+        /// sides exchange nothing while split; a link that is only slow is not covered.
+        #[test]
+        fn test_a_network_split_costs_no_reward_through_the_merged_root_limit() {
+            use crate::blockchain::MAX_MERGED_ROOT_UNDO;
+            use crate::consensus::kcluster::KCLUSTER_K;
+            let k = KCLUSTER_K as u64;
+            let over_the_limit = MAX_MERGED_ROOT_UNDO as u64 + 10;
+            for (heavy, light) in [(k, k - 1), (k + 1, k), (over_the_limit, over_the_limit - 5)] {
+                let ([a, mut b], light_blocks, merge) = split_and_rejoin(heavy, light);
+
+                assert_eq!(a.applied.last(), Some(merge.hash));
+                assert_eq!(a.applied, b.applied);
+                assert_eq!(digest_after(&a, &merge), digest_after(&b, &merge));
+
+                let red = a.with_dag(|dag| dag.reds(&merge.hash));
+                let paid: u128 = light_blocks
+                    .iter()
+                    .filter(|block| !red.contains(&block.hash))
+                    .map(|block| reward(block.header.block_number))
+                    .sum();
+                assert_eq!(a.get_balance(SIDE_MINER), paid);
+                assert_eq!(paid > 0, heavy <= k, "{heavy} against {light} blocks");
+
+                if heavy == over_the_limit {
+                    // The limit does call the later ones wrong, but they are red.
+                    let light: Vec<&Block> = light_blocks.iter().collect();
+                    let wrong = block_on(b.wrong_merged_roots(&light)).unwrap();
+                    assert!(!wrong.is_empty() && wrong.is_subset(&red));
+                }
+            }
+        }
+
         /// A call that runs out of gas is the sender's own fault: failed receipt, fee
         /// paid, nonce advanced, block accepted.
         #[test]
