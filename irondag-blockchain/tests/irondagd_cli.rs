@@ -1,5 +1,8 @@
-//! irondagd refuses a command line it can't read before it opens anything.
+//! irondagd refuses a command line it can't read before it opens anything, and prints
+//! an RPC API key only when it made one.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -91,4 +94,88 @@ fn a_bad_idle_timeout_stops_the_node() {
         assert_eq!(code, Some(1), "{}", stderr);
         assert!(stderr.contains("--quic-idle-timeout"), "{}", stderr);
     }
+}
+
+/// A running irondagd, stopped when dropped.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts a node on its own chain with these ports and `args`, waits until its RPC
+/// answers, and returns what it printed by then and its replies to `eth_gasPrice`, which
+/// needs the key: without a key, then with `key`.
+fn start_and_ask(ports: [&str; 3], args: &[&str], key: &str) -> (Vec<String>, [String; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = Running(
+        Command::new(env!("CARGO_BIN_EXE_irondagd"))
+            .args(["--chain-id", "1", "--disable-mining", "--port", ports[0]])
+            .args(["--rpc-port", ports[1], "--http-api-port", ports[2]])
+            .args(args)
+            .env_remove("IRONDAG_API_KEY")
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = node.0.stdout.take().unwrap();
+    let (sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = sender.send(line);
+        }
+    });
+    let started = Instant::now();
+    let address = format!("127.0.0.1:{}", ports[1]);
+    while TcpStream::connect(&address).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(60), "no RPC");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let ask = |header: String| {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_gasPrice","params":[]}"#;
+        let mut stream = TcpStream::connect(&address).unwrap();
+        write!(
+            stream,
+            "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    let replies = [ask(String::new()), ask(format!("X-API-Key: {key}\r\n"))];
+    (lines.try_iter().collect(), replies)
+}
+
+/// The node used to print a random key at every start, also when it then used the
+/// configured one.
+#[test]
+fn a_node_with_a_configured_key_prints_no_other() {
+    let key = "configured-key-for-this-test-0123456789";
+    let (lines, [without, with]) =
+        start_and_ask(["52561", "53561", "54561"], &["--rpc-api-key", key], key);
+    assert!(
+        !lines.iter().any(|line| line.contains("RPC API KEY")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|line| line.contains(key)), "{lines:?}");
+    assert!(without.contains("Unauthorized"), "{without}");
+    assert!(with.contains("\"result\""), "{with}");
+}
+
+#[test]
+fn a_node_without_a_configured_key_prints_the_one_it_made() {
+    let (lines, [without, _]) = start_and_ask(["52562", "53562", "54562"], &[], "not-the-key");
+    let printed = lines
+        .iter()
+        .filter(|line| line.contains("RPC API KEY"))
+        .count();
+    assert_eq!(printed, 1, "{lines:?}");
+    assert!(without.contains("Unauthorized"), "{without}");
 }
