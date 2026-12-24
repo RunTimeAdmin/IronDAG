@@ -5,11 +5,15 @@ on:
     branches: [main]
     paths:
       - 'irondag-explorer-frontend/**'
+      # The explorer's tests read the node's list limit from here.
+      - 'irondag-blockchain/src/rpc.rs'
       - '.github/workflows/explorer.yml'
   pull_request:
     branches: [main]
     paths:
       - 'irondag-explorer-frontend/**'
+      # The explorer's tests read the node's list limit from here.
+      - 'irondag-blockchain/src/rpc.rs'
       - '.github/workflows/explorer.yml'
 
 # A newer push to the same pull request cancels its older run.

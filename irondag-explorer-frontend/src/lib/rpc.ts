@@ -123,8 +123,8 @@ export async function getLiveSnapshot(perStream = 10, signal?: AbortSignal): Pro
   return { height: parseInt(heightHex, 16), streamA, streamB, latest: [...streamA, ...streamB].sort(newestFirst) }
 }
 
-/** Blocks the node returns per stream at most (irondag_getBlocksByStream). */
-export const STREAM_LIST_MAX = 100
+/** Blocks the node returns per stream at most (MAX_STREAM_BLOCKS in irondag-blockchain/src/rpc.rs). */
+export const STREAM_LIST_MAX = 25
 
 // The newest blocks of both streams and the tip height, in one request.
 export async function getStreams(perStream: number, signal?: AbortSignal): Promise<{ height: number; blocks: RpcBlock[] }> {
