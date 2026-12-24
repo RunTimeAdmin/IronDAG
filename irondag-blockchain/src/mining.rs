@@ -268,115 +268,19 @@ const FUTURE_TX_TTL_SECS: u64 = 300;
 // replace a cheaper one if someone fills the queue to keep others out.
 const MAX_FUTURE_TX_BYTES: usize = 128 * 1024 * 1024;
 
-/// ARC-008: Shared helper to trim block transactions to fit within MAX_BLOCK_SIZE
-///
-/// This function efficiently calculates the maximum number of transactions that can fit
-/// in a block without exceeding MAX_BLOCK_SIZE. It uses a binary search approach
-/// instead of the previous O(n^2) loop that removed transactions one at a time.
-///
-/// # Arguments
-/// * `header_template` - The block header template (used for serialization)
-/// * `transactions` - The full list of candidate transactions
-/// * `stream_name` - Name of the stream for logging (e.g., "Stream A")
-///
-/// # Returns
-/// The longest prefix of `transactions` that fits within the block size limit
-fn trim_block_transactions(
-    header_template: &crate::blockchain::BlockHeader,
-    transactions: &[Transaction],
-    stream_name: &str,
-) -> Vec<Transaction> {
-    if transactions.is_empty() {
-        return Vec::new();
-    }
-
-    // Try to serialize with all transactions first
+/// How many of `transactions`, from the first on, fit in a block with this header
+/// without passing `MAX_BLOCK_SIZE` (ARC-008).
+fn transactions_that_fit(header: &BlockHeader, transactions: &[Transaction]) -> usize {
     // Sizing only: the hash is a fixed 32 bytes, so skip computing it.
-    let temp_block = crate::blockchain::Block::with_hash(
-        header_template.clone(),
-        transactions.to_vec(),
-        Hash::zero(),
-    );
-    match bincode::serialize(&temp_block) {
-        Ok(bytes) if bytes.len() <= MAX_BLOCK_SIZE => {
-            // All transactions fit, return the full list
-            return transactions.to_vec();
-        }
-        Ok(bytes) => {
-            // Need to trim - use binary search to find the right size efficiently
-            tracing::warn!(
-                "{}: Assembled block exceeds MAX_BLOCK_SIZE ({} > {}), trimming transactions",
-                stream_name,
-                bytes.len(),
-                MAX_BLOCK_SIZE
-            );
-
-            // Estimate average tx size from the full block
-            let avg_tx_size = bytes.len() / transactions.len();
-            let header_size = bytes.len() - (avg_tx_size * transactions.len());
-            let available_space = MAX_BLOCK_SIZE.saturating_sub(header_size);
-            let estimated_count = (available_space / avg_tx_size.max(1)).max(1);
-
-            // Binary search for the exact count that fits
-            let mut low = 1usize;
-            let mut high = estimated_count.min(transactions.len());
-            let mut best_fit = low;
-
-            while low <= high {
-                let mid = (low + high) / 2;
-                let test_block = crate::blockchain::Block::new(
-                    header_template.clone(),
-                    transactions[..mid].to_vec(),
-                );
-
-                match bincode::serialize(&test_block) {
-                    Ok(test_bytes) if test_bytes.len() <= MAX_BLOCK_SIZE => {
-                        best_fit = mid;
-                        low = mid + 1; // Try to fit more
-                    }
-                    Ok(_) => {
-                        high = mid.saturating_sub(1); // Too big, try fewer
-                    }
-                    Err(e) => {
-                        tracing::error!("{}: Failed to serialize test block: {}", stream_name, e);
-                        break;
-                    }
-                }
-            }
-
-            let trimmed = transactions[..best_fit].to_vec();
-            let final_block = crate::blockchain::Block::with_hash(
-                header_template.clone(),
-                trimmed.clone(),
-                Hash::zero(),
-            );
-            if let Ok(final_bytes) = bincode::serialize(&final_block) {
-                tracing::info!(
-                    "{}: Trimmed block to {} transactions ({} bytes)",
-                    stream_name,
-                    trimmed.len(),
-                    final_bytes.len()
-                );
-            }
-            trimmed
-        }
-        Err(e) => {
-            // Serialization failed, fall back to half
-            tracing::error!(
-                "{}: Failed to serialize block for size check: {}",
-                stream_name,
-                e
-            );
-            let half_count = transactions.len() / 2;
-            let fallback = transactions[..half_count.max(1)].to_vec();
-            tracing::warn!(
-                "{}: Using fallback trim to {} transactions due to serialization error",
-                stream_name,
-                fallback.len()
-            );
-            fallback
-        }
-    }
+    let mut size = Block::with_hash(header.clone(), Vec::new(), Hash::zero()).encoded_size();
+    transactions
+        .iter()
+        .take_while(|tx| {
+            let tx_size = bincode::serialized_size(tx).map_or(usize::MAX, |n| n as usize);
+            size = size.saturating_add(tx_size);
+            size <= MAX_BLOCK_SIZE
+        })
+        .count()
 }
 
 /// ERR-005: Wrapper for pooled transactions with submission timestamp
@@ -1228,14 +1132,22 @@ impl MiningManager {
     async fn trim_to_block_size(
         &self,
         header_template: &BlockHeader,
-        txs: Vec<Transaction>,
+        mut txs: Vec<Transaction>,
         stream_type: StreamType,
         stream_name: &str,
     ) -> Vec<Transaction> {
-        let sized = self.with_signature_room(header_template);
-        let kept = trim_block_transactions(&sized, &txs, stream_name);
-        self.requeue(&txs[kept.len()..], stream_type).await;
-        kept
+        let kept = transactions_that_fit(&self.with_signature_room(header_template), &txs);
+        if kept < txs.len() {
+            info!(
+                "{}: {} of {} transactions fit in the block, the rest wait for a later one",
+                stream_name,
+                kept,
+                txs.len()
+            );
+            self.requeue(&txs[kept..], stream_type).await;
+            txs.truncate(kept);
+        }
+        txs
     }
 
     /// The template with a placeholder header signature of the final length, for
@@ -3656,6 +3568,53 @@ mod block_processor_tests {
         let in_flight = manager.in_flight_txs.read().await;
         assert!(cut.iter().all(|h| !in_flight.contains_key(h)));
         assert!(kept.iter().all(|tx| in_flight.contains_key(&tx.hash)));
+    }
+
+    /// Trimming fills the block whatever order the sizes come in: the first
+    /// transaction cut is one that no longer fits. The count used to be capped by the
+    /// average size, so small transactions ahead of large ones were cut too early.
+    #[tokio::test]
+    async fn test_trimming_fills_the_block_when_sizes_differ() {
+        let (blockchain, genesis) = funded_chain(&[]).await;
+        let manager = single_stream_manager(&blockchain);
+        let header = BlockHeader::new(vec![genesis], 1, StreamType::StreamA, 4, 1_000_000_000);
+        let (small, large) = (vec![3 * 1024; 400], vec![120 * 1024; 40]);
+        for sizes in [
+            [small.clone(), large.clone()].concat(),
+            [large, small].concat(),
+        ] {
+            let txs: Vec<Transaction> = (0u64..)
+                .zip(&sizes)
+                .map(|(nonce, &size)| {
+                    Transaction::with_data(
+                        Address([1u8; 20]),
+                        RECEIVER,
+                        0,
+                        FEE,
+                        nonce,
+                        vec![7u8; size],
+                        21_000,
+                    )
+                })
+                .collect();
+
+            let kept = manager
+                .trim_to_block_size(&header, txs.clone(), StreamType::StreamA, "Stream A")
+                .await;
+
+            let size = |count: usize| {
+                let header = manager.with_signature_room(&header);
+                Block::with_hash(header, txs[..count].to_vec(), Hash::zero()).encoded_size()
+            };
+            assert!(size(kept.len()) <= MAX_BLOCK_SIZE);
+            assert!(
+                size(kept.len() + 1) > MAX_BLOCK_SIZE,
+                "kept {} of {} transactions, {} bytes",
+                kept.len(),
+                txs.len(),
+                size(kept.len())
+            );
+        }
     }
 
     /// A block trimmed to the size limit still fits once the miner adds its ML-DSA-87
