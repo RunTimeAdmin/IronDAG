@@ -2318,6 +2318,22 @@ impl Blockchain {
         max: usize,
         max_bytes: usize,
     ) -> Vec<Block> {
+        let mut size = 0;
+        self.blocks_after_while(locator, offset, max, |block| {
+            size += block.encoded_size();
+            size <= max_bytes
+        })
+    }
+
+    /// `blocks_after`, up to the first block `fits` refuses. `fits` may change the
+    /// block that goes out.
+    pub fn blocks_after_while(
+        &self,
+        locator: &[crate::types::Hash],
+        offset: usize,
+        max: usize,
+        mut fits: impl FnMut(&mut Block) -> bool,
+    ) -> Vec<Block> {
         let Some(tip) = self.applied.last() else {
             return Vec::new();
         };
@@ -2336,7 +2352,6 @@ impl Blockchain {
             return Vec::new();
         };
         let blocks_data = self.blocks_read();
-        let mut size = 0;
         // Stops at a block that cannot be read in full: the blocks after it build
         // on it, so the peer could not add them.
         self.applied.as_slice()[fork + 1..]
@@ -2345,9 +2360,8 @@ impl Blockchain {
             .take(max)
             .map_while(|hash| {
                 let &idx = blocks_data.block_by_hash.get(hash)?;
-                let block = self.full_block(&blocks_data, idx)?;
-                size += block.encoded_size();
-                (size <= max_bytes).then_some(block)
+                let mut block = self.full_block(&blocks_data, idx)?;
+                fits(&mut block).then_some(block)
             })
             .collect()
     }

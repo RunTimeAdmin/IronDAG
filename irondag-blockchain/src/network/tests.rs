@@ -651,6 +651,89 @@ async fn test_a_block_request_waits_for_a_free_reply_slot() {
         .unwrap();
 }
 
+/// Both sync replies bring the same blocks, and the one with each key once is smaller.
+/// Its pages stop at `MAX_SYNC_RESPONSE_SIZE`.
+#[tokio::test]
+async fn test_sync_with_each_key_once_brings_the_same_blocks() {
+    use crate::pqc::{PqAccount, PqAccountType, PqSignature};
+    use sync::{KeysOncePage, SyncTransportOps};
+
+    let (dialed, accepted, _endpoints) = connected_pair().await;
+    let peer = accepted.remote_address();
+    let ctx = node_with_peer(peer, &accepted).await;
+    // The first one mines too.
+    let accounts = [PqAccount::new_ml_dsa_87(), PqAccount::new_ml_dsa_87()];
+    let fee = 100_000 * crate::blockchain::MIN_BASE_FEE_PER_GAS;
+    for account in &accounts {
+        let mut chain = ctx.blockchain.write().await;
+        chain.set_balance(account.address(), 100 * fee).unwrap();
+    }
+    let transfer = |account: &PqAccount, nonce| {
+        let mut tx = Transaction::new(account.address(), [8; 20], 0, fee, nonce);
+        tx.gas_limit = 100_000;
+        tx.with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(account)
+            .unwrap()
+    };
+    // The second and third blocks after genesis do not fit in one page.
+    let signature_sizes = [64, 64, 3 * 1024 * 1024, 3 * 1024 * 1024, 64];
+    let mut parent = None;
+    for (number, size) in (0u64..).zip(signature_sizes) {
+        let mut header = crate::blockchain::BlockHeader::new(
+            parent.into_iter().collect(),
+            number,
+            crate::types::StreamType::StreamA,
+            4,
+            1_000_000_000,
+        );
+        header.cumulative_work = 4 * (u128::from(number) + 1);
+        header.pq_signature = Some(PqSignature::new(
+            PqAccountType::MlDsa87,
+            vec![1; size],
+            accounts[0].public_key().to_vec(),
+        ));
+        let transactions = vec![
+            transfer(&accounts[0], number),
+            transfer(&accounts[1], 2 * number),
+            transfer(&accounts[1], 2 * number + 1),
+        ];
+        let block = Block::new(header, transactions);
+        parent = Some(block.hash);
+        let mut chain = ctx.blockchain.write().await;
+        chain.add_block_unchecked(block).await.unwrap();
+    }
+    let chain = ctx.blockchain.clone();
+    let genesis = chain.read().await.get_block_by_number(0).unwrap().hash;
+    tokio::spawn(handle_connection_streams(accepted, peer, ctx));
+
+    let bytes = |blocks: &Vec<Block>| bincode::serialize(blocks).unwrap();
+    let full = sync::QuicTransport::new(&dialed, false);
+    let keys_once = sync::QuicTransport::new(&dialed, true);
+    let want = full.download_blocks_after(&[genesis], 0, 2).await.unwrap();
+    assert_eq!(want.len(), 2);
+    let got = keys_once
+        .download_blocks_after(&[genesis], 0, 2)
+        .await
+        .unwrap();
+    assert!(bytes(&got) == bytes(&want));
+
+    let chain = chain.read().await;
+    let page = KeysOncePage::build(&chain, &[genesis], 0, 1);
+    let one = chain.blocks_after(&[genesis], 0, 1, usize::MAX);
+    // Four keys in the full form, two in the page, each index 4 bytes.
+    assert_eq!(
+        bytes(&one).len() - bincode::serialized_size(&page).unwrap() as usize,
+        2 * 2592 - 4 * 4 - 3 * 8
+    );
+    for (offset, blocks) in [(0, 2), (2, 2), (3, 1)] {
+        let page = KeysOncePage::build(&chain, &[genesis], offset, 100);
+        assert_eq!(page.len(), blocks, "from {offset}");
+        let got = KeysOncePage::decode(&bincode::serialize(&page).unwrap()).unwrap();
+        let want = chain.blocks_after(&[genesis], offset, blocks, usize::MAX);
+        assert!(bytes(&got) == bytes(&want), "from {offset}");
+    }
+}
+
 /// A connection gets `SYNC_REPLIES_PER_PEER` block replies at once. The next is refused
 /// without taking one of the node's slots.
 #[tokio::test]

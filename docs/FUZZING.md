@@ -4,7 +4,7 @@
 
 | Target | What it feeds | What it checks |
 |---|---|---|
-| `network_message` | `TimestampedMessage` (every P2P message) and the `GetBlocksAfter` locator decoder | Decoding, and encoding what decoded, never panics or runs away with memory |
+| `network_message` | `TimestampedMessage` (every P2P message), the `GetBlocksAfter` locator decoder and the sync page with each public key once | Decoding, and encoding what decoded, never panics or runs away with memory |
 | `block` | `Block` | Decoding, then `Blockchain::precheck_block` (the checks every peer block passes before it reaches the chain), block and transaction hashes |
 | `transaction` | `Transaction` | Decoding, hashing and the signature check |
 | `kcluster` | DAG recipes: each 4 bytes add a block with up to three parents among the last 64 and a stream and difficulty | GHOSTDAG k-cluster colouring never panics, and `classify` predicts what `insert` stores |

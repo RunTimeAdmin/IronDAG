@@ -1409,6 +1409,7 @@ async fn sync_with_peer(
     };
     match crate::network::sync::SyncClient::full_sync_quic(
         &connection,
+        network_manager.sends_keys_once(addr).await,
         blockchain.clone(),
         Some(mining_manager.clone()),
     )

@@ -505,7 +505,7 @@ impl OrphanPool {
 // Protocol format (v3):
 // - Magic: "MSHWSYNC" (8 bytes)
 // - Version: u8 (3)
-// - Request type: u8 (2=GetTip, 3=GetBlocksAfter)
+// - Request type: u8 (2=GetTip, 3=GetBlocksAfter, 4=GetBlocksAfterKeysOnce)
 // - Payload: varies by request type
 //
 // Response format:
@@ -526,6 +526,10 @@ pub const SYNC_MAGIC: &[u8; 8] = b"MSHWSYNC";
 pub const SYNC_VERSION: u8 = 3;
 /// Maximum sync response size (5MB pre-auth limit to prevent memory exhaustion)
 pub const MAX_SYNC_RESPONSE_SIZE: u64 = 5 * 1024 * 1024;
+/// The same for `GetBlocksAfterKeysOnce`. Its pages also stop at
+/// `MAX_SYNC_RESPONSE_SIZE`, so that a slow link gets one within `SYNC_STALL`. Only
+/// a page of one block may be larger.
+pub const MAX_KEYS_ONCE_RESPONSE_SIZE: u64 = 8 * 1024 * 1024;
 /// Sync timeout in seconds (2 minutes for large block transfers)
 pub const SYNC_TIMEOUT_SECS: u64 = 120;
 /// Blocks a sync session must add to pause mining for `SYNC_PAUSE`, each giving this
@@ -616,11 +620,16 @@ impl<'a> QuicTransport<'a> {
 /// QUIC transport implementation for sync operations.
 pub struct QuicTransport<'a> {
     connection: &'a quinn::Connection,
+    /// The peer answers `GetBlocksAfterKeysOnce` (`CAP_SYNC_KEYS_ONCE`).
+    keys_once: bool,
 }
 
 impl<'a> QuicTransport<'a> {
-    pub fn new(connection: &'a quinn::Connection) -> Self {
-        Self { connection }
+    pub fn new(connection: &'a quinn::Connection, keys_once: bool) -> Self {
+        Self {
+            connection,
+            keys_once,
+        }
     }
 }
 
@@ -640,6 +649,16 @@ impl<'a> SyncTransportOps for QuicTransport<'a> {
         max: u32,
     ) -> Result<Vec<Block>, Box<dyn std::error::Error + Send + Sync>> {
         let body = encode_blocks_after(locator, offset, max);
+        if self.keys_once {
+            let data = self
+                .request(
+                    SyncRequestType::GetBlocksAfterKeysOnce,
+                    &body,
+                    MAX_KEYS_ONCE_RESPONSE_SIZE,
+                )
+                .await?;
+            return Ok(KeysOncePage::decode(&data)?);
+        }
         let data = self
             .request(
                 SyncRequestType::GetBlocksAfter,
@@ -682,6 +701,116 @@ pub enum SyncRequestType {
     /// Blocks of the peer's applied order after the newest block both selected
     /// chains share, found from a locator (D3b-5).
     GetBlocksAfter = 3,
+    /// The same request, answered with a `KeysOncePage`.
+    GetBlocksAfterKeysOnce = 4,
+}
+
+/// The public keys in a block's signatures: the miner's, then the senders'.
+fn public_keys(block: &mut Block) -> impl Iterator<Item = &mut Vec<u8>> {
+    let senders = block
+        .transactions
+        .iter_mut()
+        .filter_map(|tx| tx.pq_signature.as_mut());
+    block
+        .header
+        .pq_signature
+        .iter_mut()
+        .chain(senders)
+        .map(|sig| &mut sig.public_key)
+        .filter(|key| !key.is_empty())
+}
+
+/// A sync reply that carries each public key once. In `blocks` a public key is its
+/// index in `keys`, a u32 little-endian. Block hashes commit to the keys, so a
+/// page with a wrong key fails the checks every block gets.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct KeysOncePage {
+    keys: Vec<Vec<u8>>,
+    blocks: Vec<Block>,
+}
+
+/// The keys of a page while it fills.
+#[derive(Default)]
+struct PageKeys {
+    keys: Vec<Vec<u8>>,
+    indexes: HashMap<Vec<u8>, u32>,
+    /// Bytes of the page so far.
+    size: usize,
+}
+
+impl PageKeys {
+    /// Put indexes in place of the block's public keys. False if the block does not
+    /// fit in the page, which is then full.
+    fn take_from(&mut self, block: &mut Block) -> bool {
+        // Some room spare for the two list lengths.
+        let limit = if self.size == 0 {
+            MAX_KEYS_ONCE_RESPONSE_SIZE
+        } else {
+            MAX_SYNC_RESPONSE_SIZE
+        } as usize
+            - 64 * 1024;
+        let keys_before = self.keys.len();
+        for key in public_keys(block) {
+            let index = *self.indexes.entry(key.clone()).or_insert_with(|| {
+                self.size += 8 + key.len();
+                self.keys.push(key.clone());
+                self.keys.len() as u32 - 1
+            });
+            *key = index.to_le_bytes().to_vec();
+        }
+        self.size += block.encoded_size();
+        let fits = self.size <= limit;
+        if !fits {
+            self.keys.truncate(keys_before);
+        }
+        fits
+    }
+}
+
+impl KeysOncePage {
+    /// Fill a page from `chain` with at most `max` blocks (`Blockchain::blocks_after`).
+    pub fn build(
+        chain: &crate::blockchain::Blockchain,
+        locator: &[Hash],
+        offset: usize,
+        max: usize,
+    ) -> Self {
+        let mut keys = PageKeys::default();
+        let blocks = chain.blocks_after_while(locator, offset, max, |block| keys.take_from(block));
+        let keys = keys.keys;
+        Self { keys, blocks }
+    }
+
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// Read a page and put the keys back. The keys put back are limited too: a page
+    /// could otherwise name one key in every transaction and take many times its own
+    /// size in memory. An honest page stays under the limit, since every key comes
+    /// with a longer signature that is in the page.
+    pub fn decode(data: &[u8]) -> Result<Vec<Block>, String> {
+        let mut page: Self = bincode::deserialize(data).map_err(|e| e.to_string())?;
+        let mut restored = 0;
+        for key in page.blocks.iter_mut().flat_map(public_keys) {
+            let index = <[u8; 4]>::try_from(key.as_slice())
+                .map_err(|_| "a public key is not an index".to_string())?;
+            let full = page
+                .keys
+                .get(u32::from_le_bytes(index) as usize)
+                .ok_or("a public key is missing from the page")?;
+            restored += full.len() as u64;
+            if restored > MAX_KEYS_ONCE_RESPONSE_SIZE {
+                return Err("the page repeats too many public keys".to_string());
+            }
+            key.clone_from(full);
+        }
+        Ok(page.blocks)
+    }
 }
 
 /// Most hashes a GetBlocksAfter locator may carry. Ten plus one per doubling back
@@ -732,6 +861,61 @@ mod locator_wire_tests {
         // Too many hashes, or a body that does not match its length, is refused.
         assert!(decode_blocks_after(MAX_LOCATOR_HASHES as u32 + 1, &[]).is_err());
         assert!(decode_blocks_after(2, &body[4..body.len() - 1]).is_err());
+    }
+
+    /// `count` transactions that all give `key` as their public key.
+    fn block_with_key(key: Vec<u8>, count: usize) -> Block {
+        use crate::pqc::{PqAccountType, PqSignature};
+        let header = BlockHeader::new(vec![], 0, crate::types::StreamType::StreamA, 4, 1);
+        let mut tx = crate::blockchain::Transaction::new([1; 20], [2; 20], 1, 1, 0);
+        tx.pq_signature = Some(PqSignature::new(PqAccountType::MlDsa87, vec![1; 64], key));
+        Block::new(header, vec![tx; count])
+    }
+
+    fn decode(keys: Vec<Vec<u8>>, blocks: Vec<Block>) -> Result<Vec<Block>, String> {
+        KeysOncePage::decode(&bincode::serialize(&KeysOncePage { keys, blocks }).unwrap())
+    }
+
+    #[test]
+    fn a_page_with_a_key_it_does_not_hold_is_refused() {
+        let first = 0u32.to_le_bytes().to_vec();
+        let blocks = decode(vec![vec![7; 2592]], vec![block_with_key(first.clone(), 2)]).unwrap();
+        for tx in &blocks[0].transactions {
+            assert_eq!(tx.pq_signature.as_ref().unwrap().public_key, [7; 2592]);
+        }
+        // Past the end of the list, and a key where its index should be.
+        assert!(decode(vec![], vec![block_with_key(first, 1)]).is_err());
+        assert!(decode(vec![vec![7; 2592]], vec![block_with_key(vec![7; 2592], 1)]).is_err());
+    }
+
+    /// A page stops at `MAX_SYNC_RESPONSE_SIZE`, except that its first block may take
+    /// it to `MAX_KEYS_ONCE_RESPONSE_SIZE`. A block that does not fit leaves no key.
+    #[test]
+    fn only_the_first_block_of_a_page_may_pass_the_usual_limit() {
+        let block = |key: u8, mib: usize| {
+            let mut block = block_with_key(vec![key; 2592], 1);
+            block.transactions[0].data = vec![0; mib * 1024 * 1024];
+            block
+        };
+        let mut page = PageKeys::default();
+        assert!(page.take_from(&mut block(1, 6)));
+        assert!(!page.take_from(&mut block(2, 0)));
+        assert_eq!(page.keys, [vec![1; 2592]]);
+
+        let mut page = PageKeys::default();
+        assert!(page.take_from(&mut block(1, 2)));
+        assert!(!page.take_from(&mut block(1, 3)));
+        assert!(!PageKeys::default().take_from(&mut block(1, 8)));
+    }
+
+    /// A small page cannot grow past the limit when its keys are put back.
+    #[test]
+    fn a_page_that_repeats_a_key_too_often_is_refused() {
+        let index = 0u32.to_le_bytes().to_vec();
+        let key = vec![7; 1024 * 1024];
+        let most = (MAX_KEYS_ONCE_RESPONSE_SIZE / key.len() as u64) as usize;
+        assert!(decode(vec![key.clone()], vec![block_with_key(index.clone(), most)]).is_ok());
+        assert!(decode(vec![key], vec![block_with_key(index, most + 1)]).is_err());
     }
 }
 
@@ -1031,12 +1215,14 @@ impl SyncClient {
     /// * `connection` - The QUIC connection to the peer
     /// * `blockchain` - The blockchain to sync blocks into
     /// * `mining_manager` - Optional mining manager to pause during IBD (SYNC-001)
+    /// * `keys_once` - The peer has `CAP_SYNC_KEYS_ONCE`
     pub async fn full_sync_quic(
         connection: &quinn::Connection,
+        keys_once: bool,
         blockchain: Arc<tokio::sync::RwLock<crate::blockchain::Blockchain>>,
         mining_manager: Option<Arc<crate::mining::MiningManager>>,
     ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-        let transport = QuicTransport::new(connection);
+        let transport = QuicTransport::new(connection, keys_once);
         Self::full_sync_impl(&transport, blockchain, mining_manager).await
     }
 }
