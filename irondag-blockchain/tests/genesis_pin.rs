@@ -2,16 +2,19 @@
 //! pinned one, whether it builds genesis now or finds one in its data dir. Nor
 //! does it start on an empty chain when it cannot open its data dir.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use irondag::node::{Node, NodeConfig};
 use irondag::storage::Database;
 use irondag::types::{Address, Hash};
+use ports::free_port;
 use tempfile::TempDir;
 
-fn config(dir: &TempDir, port: u16, genesis_hash: Option<Hash>) -> NodeConfig {
+fn config(dir: &TempDir, genesis_hash: Option<Hash>) -> NodeConfig {
     NodeConfig {
-        port,
-        rpc_port: port + 1000,
-        http_api_port: port + 2000,
+        port: free_port(),
+        rpc_port: free_port(),
         miner_address: Address([45; 20]),
         data_dir: dir.path().to_str().unwrap().to_string(),
         enable_mining: false,
@@ -34,7 +37,7 @@ async fn test_genesis_hash_pin() {
         let dir = TempDir::new().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let genesis = runtime.block_on(async {
-            let node = Node::new(config(&dir, 52501, None)).await;
+            let node = Node::new(config(&dir, None)).await;
             node.start().await.expect("starts without a pin");
             let genesis = genesis_of(&node).await.expect("genesis built");
             let _ = node.shutdown().await;
@@ -46,7 +49,7 @@ async fn test_genesis_hash_pin() {
 
     // A new data dir with the right pin starts and builds that genesis.
     let right_dir = TempDir::new().unwrap();
-    let right = Node::new(config(&right_dir, 52511, Some(genesis))).await;
+    let right = Node::new(config(&right_dir, Some(genesis))).await;
     right.start().await.expect("starts with the right pin");
     assert_eq!(genesis_of(&right).await, Some(genesis));
     let _ = right.shutdown().await;
@@ -54,13 +57,13 @@ async fn test_genesis_hash_pin() {
     // A new data dir with another pin refuses to start and writes no genesis.
     let wrong_pin = Hash([9; 32]);
     let wrong_dir = TempDir::new().unwrap();
-    let wrong = Node::new(config(&wrong_dir, 52521, Some(wrong_pin))).await;
+    let wrong = Node::new(config(&wrong_dir, Some(wrong_pin))).await;
     let err = wrong.start().await.expect_err("refuses another genesis");
     assert!(err.contains("--genesis-hash"), "{}", err);
     assert_eq!(genesis_of(&wrong).await, None);
 
     // A restart on a stored chain checks the stored genesis.
-    let restarted = Node::new(config(&first_dir, 52531, Some(wrong_pin))).await;
+    let restarted = Node::new(config(&first_dir, Some(wrong_pin))).await;
     let err = restarted
         .start()
         .await
@@ -82,7 +85,7 @@ async fn test_unreadable_data_dir_stops_the_node() {
         db.flush().unwrap();
     }
 
-    let node = Node::new(config(&dir, 52541, None)).await;
+    let node = Node::new(config(&dir, None)).await;
     let err = node.start().await.expect_err("refuses to start");
     assert!(err.contains("storage format"), "{}", err);
 }
