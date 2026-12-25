@@ -179,3 +179,42 @@ fn a_node_without_a_configured_key_prints_the_one_it_made() {
     assert_eq!(printed, 1, "{lines:?}");
     assert!(without.contains("Unauthorized"), "{without}");
 }
+
+/// A bare IP:PORT is a peer to dial. Any other bare word is reported, and the value of
+/// a flag is neither.
+#[test]
+fn a_bare_address_is_dialed_as_a_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = Running(
+        Command::new(env!("CARGO_BIN_EXE_irondagd"))
+            .args(["--chain-id", "1", "--disable-mining", "--port", "52563"])
+            .args(["--rpc-port", "53563", "--http-api-port", "54563"])
+            .args(["127.0.0.1:9", "stray", "--public-ip", "192.0.2.1"])
+            .args(["--quic-idle-timeout", "60"])
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = node.0.stdout.take().unwrap();
+    let (sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = sender.send(line);
+        }
+    });
+    let mut warned = Vec::new();
+    loop {
+        let line = lines
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the address must be dialed");
+        if line.contains("Unrecognized positional argument") {
+            warned.push(line);
+        } else if line.contains("Connecting to peer: 127.0.0.1:9") {
+            break;
+        }
+    }
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("'stray'"), "{warned:?}");
+}
