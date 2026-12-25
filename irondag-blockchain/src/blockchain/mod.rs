@@ -1558,7 +1558,7 @@ impl Blockchain {
 
         let mut batch = db.begin_batch();
         for (number, hash) in &numbers {
-            batch.remove_raw(make_key(crate::storage::key_prefix::BLOCK, &hash.0));
+            batch.remove_block(&db, hash);
             batch.remove_raw(crate::storage::slim_block_key(*number, hash));
         }
         db.commit_batch(batch)?;
