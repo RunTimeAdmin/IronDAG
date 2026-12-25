@@ -468,7 +468,7 @@ Returns transactions for an address.
 - `address`: String
 - `limit`: Number (optional, default 50, at most 500)
 
-Looks through the last 1,000 blocks.
+Looks through the whole chain, newest first. A transaction is listed once, under the block it applied in; one that did not apply is left out.
 
 **Returns**: `Array` - Transaction objects
 

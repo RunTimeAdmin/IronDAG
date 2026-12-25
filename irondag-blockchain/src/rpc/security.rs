@@ -551,39 +551,25 @@ impl RpcServer {
             .min(MAX_ADDRESS_TRANSACTIONS as u64) as usize;
 
         let blockchain = self.acquire_blockchain_read().await?;
-        let mut transactions = Vec::new();
-
-        // Iterate through last 1000 blocks in reverse to get most recent first
-        let mut blocks = blockchain.get_blocks_tail(1000);
+        let history = blockchain.address_transactions(&address, limit);
         drop(blockchain);
-        blocks.reverse();
-
-        for block in blocks {
-            for tx in &block.transactions {
-                // Check if address is involved (sender or receiver)
-                if tx.from == address || tx.to == address {
-                    transactions.push(serde_json::json!({
-                        "hash": format!("0x{}", hex::encode(tx.hash)),
-                        "from": format!("0x{}", hex::encode(tx.from)),
-                        "to": format!("0x{}", hex::encode(tx.to)),
-                        "value": format!("0x{:x}", tx.value),
-                        "fee": format!("0x{:x}", tx.fee),
-                        "nonce": format!("0x{:x}", tx.nonce),
-                        "block_number": format!("0x{:x}", block.header.block_number),
-                        "block_hash": format!("0x{}", hex::encode(block.hash)),
-                        "timestamp": format!("0x{:x}", block.header.timestamp),
-                        "direction": if tx.from == address { "outgoing" } else { "incoming" },
-                    }));
-
-                    if transactions.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            if transactions.len() >= limit {
-                break;
-            }
-        }
+        let transactions: Vec<Value> = history
+            .iter()
+            .map(|tx| {
+                serde_json::json!({
+                    "hash": format!("0x{}", hex::encode(tx.hash)),
+                    "from": format!("0x{}", hex::encode(tx.from)),
+                    "to": format!("0x{}", hex::encode(tx.to)),
+                    "value": format!("0x{:x}", tx.value),
+                    "fee": format!("0x{:x}", tx.fee),
+                    "nonce": format!("0x{:x}", tx.nonce),
+                    "block_number": format!("0x{:x}", tx.block_number),
+                    "block_hash": format!("0x{}", hex::encode(tx.block_hash)),
+                    "timestamp": format!("0x{:x}", tx.timestamp),
+                    "direction": if tx.from == address { "outgoing" } else { "incoming" },
+                })
+            })
+            .collect();
 
         Ok(serde_json::json!({
             "address": format!("0x{}", hex::encode(address)),

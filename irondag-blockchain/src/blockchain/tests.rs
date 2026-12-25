@@ -2987,6 +2987,47 @@ mod tests {
             assert_eq!(chain.last_applied_block().unwrap(), Some((0, genesis.hash)));
         }
 
+        /// An address's history lists each transaction once, newest first, though
+        /// parallel blocks carry the same one, and only once it applies.
+        #[test]
+        fn test_address_history_lists_a_shared_transaction_once() {
+            let genesis = genesis_block();
+            let alice = address_of(&ALICE);
+            let shared = transfer(&ALICE, RECEIVER, 100, 0);
+            let next = transfer(&ALICE, RECEIVER, 200, 1);
+            let x = block_with_work(vec![genesis.hash], 1, 10, vec![shared.clone()]);
+            let y = block_with_work(vec![genesis.hash], 1, 5, vec![shared.clone(), next.clone()]);
+            let z = block_with_work(vec![x.hash, y.hash], 2, 10, vec![]);
+
+            for arrival in [[&x, &y], [&y, &x]] {
+                let mut chain = test_chain(None, &genesis);
+                chain.set_balance(alice, 10 * FEE).unwrap();
+                for block in arrival {
+                    block_on(chain.add_block_unchecked(block.clone())).unwrap();
+                }
+                let history = |chain: &Blockchain, address, limit| {
+                    let found = chain.address_transactions(&address, limit);
+                    found.iter().map(|tx| tx.hash).collect::<Vec<_>>()
+                };
+                // Only x applies until a block merges y.
+                assert_eq!(history(&chain, alice, 50), [shared.hash]);
+                block_on(chain.add_block_unchecked(z.clone())).unwrap();
+                assert_eq!(history(&chain, alice, 50), [next.hash, shared.hash]);
+                assert_eq!(history(&chain, RECEIVER, 50), [next.hash, shared.hash]);
+                assert_eq!(history(&chain, RECEIVER, 1), [next.hash]);
+                assert!(history(&chain, Address([0x77; 20]), 50).is_empty());
+
+                // Undoing blocks takes their transactions out again.
+                block_on(chain.undo_block(&z.hash)).unwrap();
+                block_on(chain.undo_block(&y.hash)).unwrap();
+                assert_eq!(history(&chain, alice, 50), [shared.hash]);
+                assert_eq!(history(&chain, RECEIVER, 50), [shared.hash]);
+                block_on(chain.undo_block(&x.hash)).unwrap();
+                assert!(history(&chain, alice, 50).is_empty());
+                assert!(chain.blocks_read().txs_by_address.is_empty());
+            }
+        }
+
         /// Blocks that share a number give the same answer by number in any arrival
         /// order: the first of them in the applied order, else the lowest hash.
         #[test]
@@ -5791,6 +5832,26 @@ mod tests {
             let (_, served, _) = chain.get_transaction_by_hash(&tx_hash).unwrap();
             assert_eq!(served.data, payload);
             assert_served_in_full(&chain, &blocks);
+        }
+
+        /// An address's history holds transactions in slim blocks, before a restart
+        /// and after it.
+        #[test]
+        fn test_address_history_covers_slim_blocks() {
+            let dir = tempfile::tempdir().unwrap();
+            let account = crate::pqc::PqAccount::new_dilithium3();
+            let blocks = slim_test_blocks(&account);
+            let chain = slim_test_chain(dir.path(), &blocks, account.address());
+            assert!(slim_in_memory(&chain, &blocks)[2]);
+            let before = chain.address_transactions(&RECEIVER, 50);
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].hash, blocks[2].transactions[0].hash);
+            assert_eq!(before[0].block_hash, blocks[2].hash);
+            assert_eq!((before[0].block_number, before[0].value), (2, 100));
+            drop(chain);
+
+            let chain = slim_test_open(reopen(dir.path()));
+            assert_eq!(chain.address_transactions(&RECEIVER, 50), before);
         }
 
         /// A restart loads the same chain: tip, applied order, counts, indexes and

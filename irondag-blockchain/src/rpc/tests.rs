@@ -158,6 +158,53 @@ async fn the_address_history_limit_is_capped() {
     assert_eq!(reply["limit"], json!(MAX_ADDRESS_TRANSACTIONS));
 }
 
+/// `irondag_getAddressTransactions` covers the whole chain. It used to look through
+/// the last 1,000 blocks, about an hour on the public testnet.
+#[tokio::test]
+async fn the_address_history_reaches_past_a_thousand_blocks() {
+    let mut chain = Blockchain::new();
+    let key = crate::pqc::PqAccount::new_ml_dsa_87();
+    let fee = 100_000 * crate::mining::BASE_FEE_INITIAL;
+    let mut tx = Transaction::new(key.address(), Address([9u8; 20]), 1, fee, 0)
+        .with_chain_id(crate::types::DEFAULT_CHAIN_ID);
+    tx.gas_limit = 50_000;
+    tx.hash = tx.calculate_hash();
+    let tx = tx.sign_pq(&key).unwrap();
+    chain.set_balance(key.address(), 1 + fee).unwrap();
+    let mut parents = vec![];
+    for number in 0..=1_002 {
+        let mut header = create_test_block(number, parents).header;
+        header.cumulative_work = chain
+            .expected_cumulative_work(&header.parent_hashes, header.stream_type, header.difficulty)
+            .unwrap();
+        let txs = if number == 1 {
+            vec![tx.clone()]
+        } else {
+            vec![]
+        };
+        let block = crate::blockchain::Block::new(header, txs);
+        parents = vec![block.hash];
+        chain.add_block_unchecked(block).await.unwrap();
+    }
+
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    for (address, direction) in [
+        (key.address(), "outgoing"),
+        (Address([9u8; 20]), "incoming"),
+    ] {
+        let address = format!("0x{}", hex::encode(address));
+        let reply = server
+            .irondag_get_address_transactions(Some(json!([address])))
+            .await
+            .unwrap();
+        assert_eq!(reply["total"], json!(1));
+        let found = &reply["transactions"][0];
+        assert_eq!(found["hash"], format!("0x{}", hex::encode(tx.hash)));
+        assert_eq!(found["block_number"], "0x1");
+        assert_eq!(found["direction"], direction);
+    }
+}
+
 // =========================================================================
 // parse_block_number() helper tests
 // =========================================================================
