@@ -39,23 +39,51 @@ pub const STREAM_A_REWARD: u128 = 50_000_000_000_000_000_000; // 50 IDAG
 pub const STREAM_B_REWARD: u128 = 25_000_000_000_000_000_000; // 25 IDAG
 pub const STREAM_C_REWARD: u128 = 0; // Fee-based only
 
-/// Halving interval: approximately 4 years at 10-second average block time
-/// 4 years * 365 days * 24 hours * 3600 seconds / 10 seconds = 12,614,400 blocks
+/// Block numbers between halvings below Fork 7. It was meant as 4 years at a number
+/// every 10 seconds, but both streams advance the number, about every 4 seconds, so
+/// it is about 1.6 years.
 pub const HALVING_INTERVAL: u64 = 12_614_400;
 
-/// Maximum supply: 10 billion IDAG (in base units, 18 decimals)
-pub const MAX_SUPPLY: u128 = 10_000_000_000_000_000_000_000_000_000;
+/// Block numbers between halvings from Fork 7 on: 4 years of 365 days at a number
+/// every 4 seconds.
+pub const HALVING_INTERVAL_FORK7: u64 = 31_536_000;
 
-/// Calculate block reward based on height and halving schedule
+/// Most coins that may ever be issued, 2.5 billion IDAG in base units: the genesis
+/// allocations plus the rewards. Blocks from Fork 7 on are paid only up to it (RWD-5).
+pub const MAX_SUPPLY: u128 = 2_500_000_000_000_000_000_000_000_000;
+
+/// Block numbers between halvings for a block with this `hash_version`.
+pub fn halving_interval(hash_version: u8) -> u64 {
+    if hash_version >= crate::consensus::forks::RULES_VERSION_FORK7 {
+        HALVING_INTERVAL_FORK7
+    } else {
+        HALVING_INTERVAL
+    }
+}
+
+/// What a blue block with this number, stream and `hash_version` earns (RWD-1), before
+/// the supply cap (RWD-5). Genesis earns nothing.
+pub fn block_reward(block_number: u64, stream: StreamType, hash_version: u8) -> u128 {
+    if block_number == 0 {
+        return 0;
+    }
+    reward_in_era(block_number / halving_interval(hash_version), stream)
+}
+
+/// Block reward by height, on the halving schedule below Fork 7
 pub fn get_block_reward(block_height: u64, stream: StreamType) -> u128 {
-    let era = block_height / HALVING_INTERVAL;
+    reward_in_era(block_height / HALVING_INTERVAL, stream)
+}
+
+/// Block reward after `era` halvings.
+fn reward_in_era(era: u64, stream: StreamType) -> u128 {
     let base_reward = match stream {
         StreamType::StreamA => STREAM_A_REWARD,
         StreamType::StreamB => STREAM_B_REWARD,
         StreamType::StreamC => return 0, // Fee-only stream
     };
     if era >= 64 {
-        return 0; // Reward exhausted after 64 halvings (~256 years)
+        return 0; // Reward exhausted after 64 halvings
     }
     base_reward >> era
 }
@@ -2887,9 +2915,10 @@ async fn process_blocks(
         // The reward if the block ends up blue. The reward and fee split are paid to
         // block.header.coinbase by every node while executing the block (D2,
         // Blockchain::credit_coinbase), not here, and a block the k-cluster rule
-        // makes red (Fork 3) is paid nothing.
-        let actual_reward = get_block_reward(block_number, stream_type);
-        let era = block_number / HALVING_INTERVAL;
+        // makes red (Fork 3) is paid nothing. The supply cap (RWD-5) is not counted.
+        let hash_version = block.header.hash_version;
+        let actual_reward = block_reward(block_number, stream_type, hash_version);
+        let era = block_number / halving_interval(hash_version);
         if era > 0 {
             info!(
                 "Block {} reward: {} IDAG (halving era {})",
@@ -3195,6 +3224,35 @@ mod halving_tests {
     // =========================================================================
     // Additional Halving Edge Case Tests (TEST-07)
     // =========================================================================
+
+    #[test]
+    fn test_halvings_come_every_four_years_from_fork7() {
+        use crate::consensus::forks::{RULES_VERSION_FORK6, RULES_VERSION_FORK7};
+        let a = |number, version| block_reward(number, StreamType::StreamA, version);
+        // Below Fork 7 the old schedule holds, and genesis earns nothing under any.
+        for number in [1, HALVING_INTERVAL - 1, HALVING_INTERVAL, u64::MAX] {
+            assert_eq!(
+                a(number, RULES_VERSION_FORK6),
+                get_block_reward(number, StreamType::StreamA)
+            );
+        }
+        assert_eq!(a(0, RULES_VERSION_FORK6), 0);
+        assert_eq!(a(0, RULES_VERSION_FORK7), 0);
+
+        // Four years of 365 days at a number every 4 seconds.
+        assert_eq!(HALVING_INTERVAL_FORK7 * 4, 4 * 365 * 24 * 3600);
+        assert_eq!(a(HALVING_INTERVAL, RULES_VERSION_FORK7), STREAM_A_REWARD);
+        let first = HALVING_INTERVAL_FORK7;
+        assert_eq!(a(first - 1, RULES_VERSION_FORK7), STREAM_A_REWARD);
+        assert_eq!(a(first, RULES_VERSION_FORK7), STREAM_A_REWARD / 2);
+        assert_eq!(a(3 * first, RULES_VERSION_FORK7), STREAM_A_REWARD / 8);
+        assert_eq!(a(64 * first, RULES_VERSION_FORK7), 0);
+        assert_eq!(
+            block_reward(first, StreamType::StreamB, RULES_VERSION_FORK7),
+            STREAM_B_REWARD / 2
+        );
+        assert_eq!(MAX_SUPPLY, 2_500_000_000 * 10u128.pow(18));
+    }
 
     #[test]
     fn test_halving_stream_b() {

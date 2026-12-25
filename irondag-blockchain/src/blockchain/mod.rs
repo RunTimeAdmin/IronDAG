@@ -416,6 +416,11 @@ pub struct Blockchain {
     /// This tracks the cumulative amount of IDAG removed from circulation via fee burning.
     total_fees_burned: Arc<tokio::sync::RwLock<u128>>,
 
+    /// The sum of the genesis allocations, which count toward the supply cap (RWD-5).
+    /// `None` when the database has no record of it: the chain has none, or a build
+    /// from before the record wrote them (`check_genesis_supply`).
+    genesis_supply: Option<u128>,
+
     /// Startup synchronization barrier: prevents sync/mining before load_from_storage completes
     /// When the database has 5000 blocks but only 100 are loaded into memory, latest_block_number() returns 100
     /// Sync compares against peer height (5000), sees a massive gap, and triggers fork recovery
@@ -828,6 +833,7 @@ impl Blockchain {
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
             forks: Default::default(),
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
+            genesis_supply: None,
             blockchain_ready: Arc::new(AtomicBool::new(false)),
         };
         // In-memory blockchain is immediately ready (no storage to load)
@@ -905,6 +911,7 @@ impl Blockchain {
             chain_id: DEFAULT_CHAIN_ID_LOCAL,
             forks: Default::default(),
             total_fees_burned: Arc::new(tokio::sync::RwLock::new(0)),
+            genesis_supply: None,
             blockchain_ready: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1102,6 +1109,15 @@ impl Blockchain {
             // memory. The recent ones are read again in full below
             // (`restore_recent`).
             let applied = Self::read_applied_log(db)?;
+            self.genesis_supply = db
+                .get_raw(&make_key(crate::storage::key_prefix::GENESIS_SUPPLY, &[]))?
+                .map(|bytes| bytes.as_slice().try_into().map(u128::from_be_bytes))
+                .transpose()
+                .map_err(|_| {
+                    crate::error::BlockchainError::Storage(
+                        "Malformed genesis supply record".to_string(),
+                    )
+                })?;
             let stored_blocks = match block_store.get_all_slim_blocks()? {
                 Some(blocks) => match Self::slim_index_gap(&blocks, &applied, &block_store)? {
                     None => blocks,
@@ -1724,11 +1740,83 @@ impl Blockchain {
                     .map(|b| b.hash)
                     .filter(|hash| transition.red.contains(hash)),
             );
+            // RWD-5: what the blocks applied before each one earned. It follows from
+            // the DAG alone, so a switch or a restart has nothing to put back.
+            let mut earned = self
+                .with_dag(|dag| {
+                    let parent = dag.selected_parent(&blocks.last()?.hash)?;
+                    dag.rewards(&parent)
+                })
+                .unwrap_or(0);
             for block in &blocks {
-                self.apply_block(block, !red.contains(&block.hash)).await?;
+                let header = &block.header;
+                let reward = if transition.red.contains(&block.hash) {
+                    0
+                } else {
+                    crate::mining::block_reward(
+                        header.block_number,
+                        header.stream_type,
+                        header.hash_version,
+                    )
+                };
+                let paid = (!red.contains(&block.hash))
+                    .then(|| self.capped_reward(reward, earned, header.hash_version));
+                self.apply_block(block, paid).await?;
+                earned = earned.saturating_add(reward);
             }
         }
         Ok(())
+    }
+
+    /// The part of `reward` the supply cap leaves (RWD-5), for a block with this
+    /// `hash_version` applied after blocks that earned `earned` together.
+    fn capped_reward(&self, reward: u128, earned: u128, hash_version: u8) -> u128 {
+        if hash_version < crate::consensus::forks::RULES_VERSION_FORK7 {
+            return reward;
+        }
+        let issued = self.genesis_supply.unwrap_or(0).saturating_add(earned);
+        reward.min(crate::mining::MAX_SUPPLY.saturating_sub(issued))
+    }
+
+    /// Coins issued up to the applied tip: the genesis allocations plus the rewards of
+    /// the blue blocks, burned coins included. A reward withheld for a wrong state
+    /// root (RWD-4) counts too, as it does toward the supply cap (RWD-5).
+    pub fn coins_issued(&self) -> u128 {
+        let earned = self
+            .applied
+            .last()
+            .and_then(|tip| self.with_dag(|dag| dag.rewards(&tip)))
+            .unwrap_or(0);
+        let genesis = self.genesis_supply.unwrap_or(0);
+        let issued = genesis.saturating_add(earned);
+        if self.forks.is_fork7(self.latest_block_number()) {
+            issued.min(crate::mining::MAX_SUPPLY.max(genesis))
+        } else {
+            issued
+        }
+    }
+
+    /// Refuse a stored chain whose supply cap (RWD-5) this node would get wrong: it
+    /// has a Fork 7 height, and its genesis allocations were written by a build that
+    /// kept no record of their sum.
+    pub fn check_genesis_supply(&self) -> Result<(), String> {
+        use crate::types::GenesisConfig;
+        if self.genesis_supply.is_some() || self.forks.fork7_height().is_none() {
+            return Ok(());
+        }
+        let none = GenesisConfig::genesis_commitment(
+            crate::types::NETWORK_ERA,
+            self.chain_id,
+            GenesisConfig::allocations_digest(&[])?,
+        );
+        let genesis = self.genesis_hash().and_then(|h| self.get_block_by_hash(&h));
+        match genesis.map(|block| block.header.state_root) {
+            Some(root) if root != none => Err(
+                "This chain has genesis allocations, but the database does not hold their sum, which the supply cap of Fork 7 needs. Start from an empty data directory."
+                    .to_string(),
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// Fork 5: which of the blue blocks a chain block merges (`blocks`) declare a
@@ -1979,14 +2067,15 @@ impl Blockchain {
     }
 
     /// Execute a stored block on the current state and commit it: state, receipts,
-    /// undo record and applied-block log entry in one batch. `blue` is the block's colour
-    /// in the order being applied (Fork 3): a red block mints nothing.
+    /// undo record and applied-block log entry in one batch. `reward` is what the block
+    /// mints in the order being applied, `None` for a red block (Fork 3), which gets
+    /// no fees either.
     async fn apply_block(
         &mut self,
         block: &Block,
-        blue: bool,
+        reward: Option<u128>,
     ) -> crate::error::BlockchainResult<()> {
-        let overlay = self.execute_block(block, blue).await?;
+        let overlay = self.execute_block(block, reward).await?;
         self.commit_block_state(block, overlay).await?;
         Ok(())
     }
@@ -1997,10 +2086,11 @@ impl Blockchain {
     async fn execute_block(
         &mut self,
         block: &Block,
-        blue: bool,
+        reward: Option<u128>,
     ) -> crate::error::BlockchainResult<overlay::BlockOverlay> {
         let guard = overlay::OverlayGuard::begin(&self.block_overlay);
-        self.validate_and_process_transactions(block, blue).await?;
+        self.validate_and_process_transactions(block, reward)
+            .await?;
         Ok(guard.finish())
     }
 
@@ -3369,6 +3459,8 @@ impl Blockchain {
                 difficulty,
                 // The work rule does not read the new block's own timestamp.
                 timestamp: 0,
+                // Nor its rules version, which only its reward depends on.
+                hash_version: 0,
             }))
         })
     }
@@ -3566,7 +3658,7 @@ impl Blockchain {
     async fn validate_and_process_transactions(
         &mut self,
         block: &Block,
-        blue: bool,
+        reward: Option<u128>,
     ) -> crate::error::BlockchainResult<()> {
         let mut applied = Vec::with_capacity(block.transactions.len());
         for (index, tx) in block.transactions.iter().enumerate() {
@@ -3579,7 +3671,7 @@ impl Blockchain {
             }
         }
 
-        self.credit_coinbase(block, &applied, blue);
+        self.credit_coinbase(block, &applied, reward);
 
         Ok(())
     }
@@ -3736,11 +3828,11 @@ impl Blockchain {
     /// Only `applied` transactions count, each by what it was charged: a skipped one
     /// paid no fee.
     ///
-    /// A red block (Fork 3, `blue` false) mints nothing: no reward, and its coinbase
+    /// A red block (Fork 3, `reward` is `None`) mints nothing: no reward, and its coinbase
     /// share of fees is burned with the rest. Its transactions still apply. Paying
     /// the merging block instead, as Kaspa does, would pay miners to collect red
     /// blocks, which is the emission path the k-cluster rule closes.
-    fn credit_coinbase(&self, block: &Block, applied: &[FeeCharge], blue: bool) {
+    fn credit_coinbase(&self, block: &Block, applied: &[FeeCharge], reward: Option<u128>) {
         let header = &block.header;
         if header.block_number == 0 {
             return;
@@ -3755,16 +3847,11 @@ impl Blockchain {
             coinbase_fees = coinbase_fees.saturating_add(share);
             burned = burned.saturating_add(burn);
         }
-        if !blue {
+        if reward.is_none() {
             burned = burned.saturating_add(coinbase_fees);
             coinbase_fees = 0;
         }
-        let reward = if blue {
-            crate::mining::get_block_reward(header.block_number, header.stream_type)
-        } else {
-            0
-        };
-        let payout = reward.saturating_add(coinbase_fees);
+        let payout = reward.unwrap_or(0).saturating_add(coinbase_fees);
         if payout > 0 {
             let balance = self.get_balance(header.coinbase);
             self.with_overlay(|o| {
@@ -4727,9 +4814,14 @@ impl Blockchain {
             for (address, balance) in &balances {
                 batch.put_balance(address, *balance);
             }
+            batch.put_raw(
+                make_key(crate::storage::key_prefix::GENESIS_SUPPLY, &[]),
+                total_allocation.to_be_bytes().to_vec(),
+            );
             db.commit_batch(batch)
                 .map_err(|e| format!("Failed to set genesis balances: {}", e))?;
         }
+        self.genesis_supply = Some(total_allocation);
         for ((address, balance), alloc) in balances.into_iter().zip(allocations) {
             // The nonce is kept, as `set_balance` does.
             self.cache_account(address, Some(balance), None);

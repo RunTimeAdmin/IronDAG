@@ -54,6 +54,8 @@ pub struct BlueData {
     /// Blue anticone sizes, in this block's context, of the blocks it changed.
     pub blues_anticone_sizes: HashMap<Hash, usize>,
     pub blue_work: u128,
+    /// Rewards of the blue blocks in this block's past and its own (`DagNode::reward`).
+    pub rewards: u128,
     /// Longest parent path (0 with no parent in the set), the same as the block number.
     pub height: u64,
     /// Blue blocks in this block's past, counting the block itself.
@@ -260,6 +262,7 @@ impl KCluster {
         let Some(sp) = parents.iter().copied().max_by_key(|p| self.key(p)) else {
             let data = BlueData {
                 blue_work: own,
+                rewards: node.reward(0),
                 blue_count: 1,
                 ..BlueData::default()
             };
@@ -281,6 +284,7 @@ impl KCluster {
         };
         let mut taken = Vec::new();
         let mut work = self.data[&sp].blue_work;
+        let mut rewards = self.data[&sp].rewards;
         let sp_height = self.data[&sp].height;
         let floor = sp_height.saturating_sub(self.depth);
         for candidate in self.merge_set(sp, &parents) {
@@ -294,7 +298,9 @@ impl KCluster {
                     for (peer, peer_size) in sizes {
                         new.blues_anticone_sizes.insert(peer, peer_size + 1);
                     }
-                    work = work.saturating_add(self.nodes[&candidate].own_work());
+                    let node = &self.nodes[&candidate];
+                    work = work.saturating_add(node.own_work());
+                    rewards = rewards.saturating_add(node.reward(self.data[&candidate].height));
                     taken.push(Candidate {
                         hash: candidate,
                         blue: true,
@@ -314,6 +320,7 @@ impl KCluster {
             }
         }
         new.blue_work = work.saturating_add(own);
+        new.rewards = rewards.saturating_add(node.reward(height));
         let sp_data = &self.data[&sp];
         new.blue_count = sp_data.blue_count + new.mergeset_blues.len() as u64;
         new.red_count = sp_data.red_count + new.mergeset_reds.len() as u64;
@@ -454,6 +461,7 @@ mod tests {
             stream: StreamType::StreamA,
             difficulty: 1,
             timestamp,
+            hash_version: 1,
         }
     }
 

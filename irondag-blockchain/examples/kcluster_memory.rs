@@ -95,6 +95,7 @@ fn simulate(blocks: u64, race: f64, seed: u64) -> Vec<(Hash, DagNode)> {
                 stream,
                 difficulty: 1_000_000,
                 timestamp: 1_765_000_000 + n * 4,
+                hash_version: 1,
             };
             nodes.push((hash, node));
             new_tips.push(hash);

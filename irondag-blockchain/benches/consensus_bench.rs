@@ -75,6 +75,7 @@ fn node(parents: Vec<Hash>, timestamp: u64) -> DagNode {
         stream: StreamType::StreamA,
         difficulty: 1,
         timestamp,
+        hash_version: 1,
     }
 }
 

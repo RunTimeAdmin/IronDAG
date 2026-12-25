@@ -51,7 +51,7 @@ cd IronDAG/irondag-blockchain && cargo run --release --bin irondagd   # needs pr
 | **Signatures** | Post-quantum only: ML-DSA-87 (FIPS 204, CNSA 2.0, default from era 4), ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205) or, opt-in from Fork 3, SQIsign level III (NIST round 3, not yet a standard; testnet only, see below) |
 | **P2P** | QUIC over TLS 1.3 with ML-KEM-1024 key exchange and AES-256-GCM only; peers authenticated with ML-DSA-87 node keys |
 | **Smart contracts** | EVM via SputnikVM (evm 0.41, Shanghai opcodes); precompiles 0x01 to 0x09, no 0x0a (KZG, Cancun); BLOCKHASH and PREVRANDAO read the selected-parent chain, so they differ from Ethereum |
-| **Supply** | $IDAG, planned cap 10,000,000,000, not enforced by the node yet; see [Supply](#supply) |
+| **Supply** | $IDAG, cap 2,500,000,000, enforced from Fork 7 on, which has no start height yet; see [Supply](#supply) |
 
 ---
 
@@ -84,7 +84,7 @@ Two independent proof-of-work streams reference each other's blocks as parents, 
 - Both streams run by default; `--single-stream` mines Stream A only.
 - Difficulty is a consensus rule (design item D1). It is the expected number of hashes, set by an LWMA over the stream's recent blocks in the block's ancestry, so miners cannot choose it.
 - Stream B is memory-hard (Argon2d, 64 MiB per hash), GPU-mineable, not ASIC-proof. It replaced B3MemHash, which ran in constant memory (D7). Why and how: [docs/STREAM_B_ARGON2D.md](docs/STREAM_B_ARGON2D.md).
-- Block rewards halve every 12,614,400 blocks.
+- Block rewards halve every 12,614,400 block numbers (about 1.6 years), and every 31,536,000 (about 4 years) from Fork 7 on.
 - Stream C (no proof of work) is removed: its blocks are refused on every path and the node does not mine it.
 
 ### Fork choice
@@ -277,7 +277,7 @@ IronDAG/
 
 ## Supply
 
-$IDAG has a planned cap of 10,000,000,000. The node does not enforce it yet ([SPEC.md](SPEC.md), section 16).
+The cap is 2,500,000,000 $IDAG, genesis allocations included. The node enforces it from Fork 7 on, which has no start height yet ([SPEC.md](SPEC.md), RWD-5). `irondag_getDagStats` reports the coins issued so far.
 
 ---
 

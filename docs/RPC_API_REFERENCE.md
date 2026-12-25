@@ -306,9 +306,12 @@ Returns GhostDAG statistics.
   "total_transactions": 5678,
   "total_size_bytes": 1234567,
   "avg_block_size": 1000,
-  "avg_txs_per_block": 4.5
+  "avg_txs_per_block": 4.5,
+  "coins_issued": "0x88b60bcf089a3b80000"
 }
 ```
+
+`coins_issued` is in base units, hex: the genesis allocations plus the rewards of every blue block, burned coins included. It is the count the supply cap uses (SPEC RWD-5).
 
 #### irondag_getNetworkHealth
 Returns what peers have done to this node since it started, for the [adversarial testnet program](testnet/ADVERSARIAL.md): blocks refused by reason, orphans, reorgs and peers. Public, and it contains no peer addresses. Every total starts at zero when the node starts, at `node_started_at` (Unix seconds).

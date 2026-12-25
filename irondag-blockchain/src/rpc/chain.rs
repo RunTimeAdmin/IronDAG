@@ -77,6 +77,7 @@ impl RpcServer {
 
         let blockchain = self.acquire_blockchain_read().await?;
         let stats = blockchain.get_dag_stats();
+        let coins_issued = blockchain.coins_issued();
         drop(blockchain);
 
         let result = serde_json::json!({
@@ -87,6 +88,7 @@ impl RpcServer {
             "total_size_bytes": stats.total_size_bytes,
             "avg_block_size": stats.avg_block_size,
             "avg_txs_per_block": stats.avg_txs_per_block,
+            "coins_issued": format!("0x{:x}", coins_issued),
         });
 
         {
@@ -302,7 +304,8 @@ impl RpcServer {
     /// Mining statistics over the last `DASHBOARD_SAMPLE` blocks, per stream: how many
     /// blocks there were, the rate they came at, and how many of them paid this node's
     /// miner address. `earnings` is the block reward of those blocks at the current
-    /// halving; a block that ends up red pays nothing, and fee shares are not counted.
+    /// halving; a block that ends up red pays nothing, and neither the supply cap nor fee
+    /// shares are counted.
     /// Parameters are ignored.
     pub(super) async fn irondag_get_mining_dashboard(
         &self,
@@ -337,8 +340,11 @@ impl RpcServer {
             stream.in_sample += 1;
             if Some(header.coinbase) == mine {
                 stream.mined += 1;
-                stream.earnings +=
-                    crate::mining::get_block_reward(header.block_number, header.stream_type);
+                stream.earnings += crate::mining::block_reward(
+                    header.block_number,
+                    header.stream_type,
+                    header.hash_version,
+                );
                 if header.stream_type == StreamType::StreamC {
                     stream.fees += block.transactions.iter().map(|tx| tx.fee).sum::<u128>();
                 }
@@ -371,12 +377,15 @@ impl RpcServer {
                 "reward_per_block": format!("0x{:x}", reward),
             })
         };
-        let height = tail
+        let newest = tail
             .iter()
-            .map(|block| block.header.block_number)
-            .max()
-            .unwrap_or(0);
-        let reward = |stream| crate::mining::get_block_reward(height, stream);
+            .map(|b| &b.header)
+            .max_by_key(|h| h.block_number);
+        let reward = |stream| {
+            newest.map_or(0, |header| {
+                crate::mining::block_reward(header.block_number, stream, header.hash_version)
+            })
+        };
         let mut stream_c = stream_json(&c, crate::mining::STREAM_C_BLOCK_TIME, 0);
         stream_c["earnings"] = json!(format!("0x{:x}", c.fees));
         stream_c["fees_collected"] = json!(format!("0x{:x}", c.fees));

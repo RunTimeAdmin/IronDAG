@@ -82,6 +82,7 @@ pub struct DagNode {
     pub stream: StreamType,
     pub difficulty: u64,
     pub timestamp: u64,
+    pub hash_version: u8,
 }
 
 impl DagNode {
@@ -94,6 +95,7 @@ impl DagNode {
                 stream: block.header.stream_type,
                 difficulty: block.header.difficulty,
                 timestamp: block.header.timestamp,
+                hash_version: block.header.hash_version,
             },
         )
     }
@@ -101,6 +103,12 @@ impl DagNode {
     /// The work this block adds by itself (`own_work`).
     pub fn own_work(&self) -> u128 {
         own_work(self.stream, self.difficulty)
+    }
+
+    /// The reward this block earns if it is blue, before the supply cap. `height` is
+    /// its number (`BlueData::height`).
+    pub fn reward(&self, height: u64) -> u128 {
+        crate::mining::block_reward(height, self.stream, self.hash_version)
     }
 }
 
@@ -349,6 +357,12 @@ impl CanonicalDag {
     /// of its blue merge-set blocks, plus its own.
     pub fn work(&self, hash: &Hash) -> Option<u128> {
         self.cluster.data(hash).map(|d| d.blue_work)
+    }
+
+    /// What the blue blocks in the order of a block in this set earn together, that
+    /// block included, before the supply cap (RWD-5).
+    pub fn rewards(&self, hash: &Hash) -> Option<u128> {
+        self.cluster.data(hash).map(|d| d.rewards)
     }
 
     /// The blue work a block with this header would have in this set, which is
@@ -1751,6 +1765,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// RWD-5: a block's reward total is that of its order's blocks without the red
+    /// ones, each once. With a small k some are red.
+    #[test]
+    fn rewards_are_those_of_the_blue_blocks_in_the_order() {
+        let mut reds_seen = 0;
+        for seed in 0..20 {
+            let blocks = random_dag(seed, 40);
+            let mut dag = CanonicalDag::empty(1, kcluster::UNBOUNDED_DEPTH);
+            dag.extend(blocks.iter().map(DagNode::of));
+            for b in &blocks {
+                let reds = dag.reds(&b.hash);
+                reds_seen += reds.len();
+                let total: u128 = dag
+                    .order(&b.hash)
+                    .iter()
+                    .filter(|h| !reds.contains(h))
+                    .map(|h| dag.node(h).unwrap().reward(dag.score(h).unwrap() - 1))
+                    .sum();
+                assert_eq!(dag.rewards(&b.hash), Some(total), "seed {seed}");
+            }
+        }
+        assert!(reds_seen > 0);
     }
 
     /// Fork 1: Stream B difficulty counts `STREAM_B_WORK_WEIGHT` times, Stream A

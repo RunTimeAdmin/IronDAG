@@ -4886,6 +4886,185 @@ mod tests {
             crate::mining::get_block_reward(number, StreamType::StreamA)
         }
 
+        const IDAG: u128 = 1_000_000_000_000_000_000;
+
+        /// `forked_chain` with one genesis allocation, which leaves `room` under the
+        /// supply cap.
+        fn capped_chain(
+            dir: Option<&std::path::Path>,
+            genesis: &Block,
+            forks: crate::consensus::forks::ForkSchedule,
+            room: u128,
+        ) -> Blockchain {
+            let mut chain = forked_chain(dir, genesis, forks);
+            chain
+                .apply_genesis_allocations(&[crate::types::GenesisAllocation {
+                    address: "0x6100000000000000000000000000000000000061".to_string(),
+                    balance: crate::mining::MAX_SUPPLY - room,
+                    public_key: String::new(),
+                    signature: String::new(),
+                }])
+                .unwrap();
+            chain
+        }
+
+        /// Add `count` blocks paying `miner` to a new chain, each on the last from
+        /// `genesis` on. The last holds a transfer.
+        fn capped_branch(
+            genesis: &Block,
+            forks: crate::consensus::forks::ForkSchedule,
+            room: u128,
+            miner: Address,
+            count: u64,
+        ) -> (Blockchain, Vec<Block>) {
+            let mut chain = capped_chain(None, genesis, forks, room);
+            let mut blocks = vec![genesis.clone()];
+            for number in 1..=count {
+                let parent = blocks.last().unwrap();
+                let root = digest_after(&chain, parent);
+                let txs = if number == count {
+                    vec![transfer(&ALICE, RECEIVER, 100, 0)]
+                } else {
+                    vec![]
+                };
+                let block = ruled_block(forks, vec![parent.hash], number, root, miner, txs);
+                add_checked(&mut chain, block.clone()).unwrap();
+                blocks.push(block);
+            }
+            blocks.remove(0);
+            (chain, blocks)
+        }
+
+        /// RWD-5: the reward that reaches the cap is cut to what is left, the next is
+        /// zero, and its block still gets its fees. Without Fork 7 nothing is cut.
+        #[test]
+        fn test_rewards_stop_at_the_supply_cap_from_fork7() {
+            use crate::consensus::forks::ForkSchedule;
+            use crate::mining::MAX_SUPPLY;
+            let genesis = genesis_block();
+            for (fork7, last_two, issued) in [
+                (None, [50 * IDAG, 50 * IDAG], MAX_SUPPLY + 80 * IDAG),
+                (Some(4), [50 * IDAG, 0], MAX_SUPPLY),
+                (Some(3), [20 * IDAG, 0], MAX_SUPPLY),
+                (Some(1), [20 * IDAG, 0], MAX_SUPPLY),
+            ] {
+                let forks = ForkSchedule::for_chain(1, Some(1), Some(1), fork7).unwrap();
+                let (chain, blocks) = capped_branch(&genesis, forks, 120 * IDAG, COINBASE, 4);
+                let paid: Vec<u128> = blocks
+                    .iter()
+                    .map(|b| {
+                        let undo = chain.get_block_undo(&b.hash).unwrap();
+                        let entry = undo.balances.iter().find(|e| e.0 == COINBASE);
+                        entry.map_or(0, |(_, old, new)| new - old.unwrap_or(0))
+                    })
+                    .collect();
+                let [third, fourth] = last_two;
+                let fee = paid[3] - fourth;
+                assert_eq!(paid[..3], [50 * IDAG, 50 * IDAG, third], "{fork7:?}");
+                assert!(fee > 0 && fee < IDAG, "{fork7:?}");
+                assert_eq!(chain.coins_issued(), issued, "{fork7:?}");
+                assert_eq!(chain.get_balance(RECEIVER), 100);
+            }
+        }
+
+        /// RWD-5 over a branch switch: each branch reaches the cap by itself, the
+        /// better one gets the coins, and the blocks it merges earn only fees. Every
+        /// arrival order, and a chain reopened in between, ends in the same state.
+        #[test]
+        fn test_supply_cap_holds_over_a_branch_switch_and_a_restart() {
+            use crate::consensus::forks::ForkSchedule;
+            use crate::mining::MAX_SUPPLY;
+            let genesis = genesis_block();
+            let forks = ForkSchedule::for_chain(1, Some(1), Some(1), Some(1)).unwrap();
+            let room = 120 * IDAG;
+            let (_, a) = capped_branch(&genesis, forks, room, SIDE_MINER, 4);
+            let (b_chain, b) = capped_branch(&genesis, forks, room, RIGHT_MINER, 5);
+            // c is on b5 and merges a1 to a4. b5's transfer applied, so a4's doesn't.
+            let c = ruled_block(
+                forks,
+                vec![b[4].hash, a[3].hash],
+                6,
+                digest_after(&b_chain, &b[4]),
+                COINBASE,
+                vec![],
+            );
+
+            let check = |chain: &Blockchain| {
+                assert_eq!(chain.applied.last(), Some(c.hash));
+                assert_eq!(chain.applied_blocks().len(), 11);
+                assert!(a.iter().all(|block| chain.is_blue_block(&block.hash)));
+                assert_eq!(chain.coins_issued(), MAX_SUPPLY);
+                let b_paid = chain.get_balance(RIGHT_MINER);
+                assert!(b_paid > room && b_paid < room + IDAG);
+                assert_eq!(chain.get_balance(SIDE_MINER), 0);
+                assert_eq!(chain.get_balance(COINBASE), 0);
+                digest_after(chain, &c)
+            };
+            let mut digests = Vec::new();
+            for order in [[&a[..], &b[..]], [&b[..], &a[..]]] {
+                let mut chain = capped_chain(None, &genesis, forks, room);
+                for block in order.concat().iter().chain([&c]) {
+                    add_checked(&mut chain, block.clone()).unwrap();
+                }
+                digests.push(check(&chain));
+            }
+
+            // On disk, reopened on branch a at the cap, and again at the end.
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = capped_chain(Some(dir.path()), &genesis, forks, room);
+            for block in a.iter().chain(&b[..3]) {
+                add_checked(&mut chain, block.clone()).unwrap();
+            }
+            let a_paid = chain.get_balance(SIDE_MINER);
+            assert!(a_paid > room && a_paid < room + IDAG);
+            let reopened = |old: Blockchain| {
+                drop(old);
+                let db = reopen(dir.path());
+                let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+                chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
+                chain.evm_enabled = true;
+                chain.set_allow_classical_signatures(true);
+                chain.set_forks(forks);
+                block_on(chain.resume()).unwrap();
+                assert_eq!(chain.coins_issued(), MAX_SUPPLY);
+                chain
+            };
+            let mut chain = reopened(chain);
+            for block in b[3..].iter().chain([&c]) {
+                add_checked(&mut chain, block.clone()).unwrap();
+            }
+            digests.push(check(&chain));
+            digests.push(check(&reopened(chain)));
+            assert!(digests.iter().all(|digest| *digest == digests[0]));
+        }
+
+        /// RWD-5 needs the sum of the genesis allocations. A database that doesn't
+        /// hold it is refused with a Fork 7 height, unless the genesis block shows
+        /// there were none.
+        #[test]
+        fn test_a_chain_without_its_genesis_supply_is_refused_from_fork7() {
+            use crate::consensus::forks::ForkSchedule;
+            use crate::types::GenesisConfig;
+            let forks = ForkSchedule::for_chain(1, Some(1), Some(1), Some(1)).unwrap();
+            let mut genesis = genesis_block();
+            // This genesis block does not commit to an empty list.
+            let mut chain = test_chain(None, &genesis);
+            assert!(chain.check_genesis_supply().is_ok());
+            chain.set_forks(forks);
+            assert!(chain.check_genesis_supply().is_err());
+            let chain = capped_chain(None, &genesis, forks, IDAG);
+            assert!(chain.check_genesis_supply().is_ok());
+
+            genesis.header.state_root = GenesisConfig::genesis_commitment(
+                crate::types::NETWORK_ERA,
+                chain.chain_id(),
+                GenesisConfig::allocations_digest(&[]).unwrap(),
+            );
+            let mut chain = test_chain(None, &built(genesis));
+            chain.set_forks(forks);
+            assert!(chain.check_genesis_supply().is_ok());
+        }
+
         /// Fork 5: a blue block merged with a wrong state root mints nothing, and
         /// its transactions still apply. Before the fork height it is paid like any
         /// blue block. A block merged with the right root is paid either way, also
@@ -5606,7 +5785,8 @@ mod tests {
             assert!(chain.has_block_hash(&block.hash));
 
             // Apply the block's state again.
-            let overlay = block_on(chain.execute_block(&block, true)).unwrap();
+            let reward = crate::mining::get_block_reward(1, StreamType::StreamA);
+            let overlay = block_on(chain.execute_block(&block, Some(reward))).unwrap();
             block_on(chain.commit_block_state(&block, overlay)).unwrap();
             assert_eq!(snapshot(&chain, &watched), after);
             assert_eq!(slot_0(&chain, counter), Some(word(1)));
