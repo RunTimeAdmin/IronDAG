@@ -1030,6 +1030,9 @@ impl EvmTransactionExecutor {
     }
 
     /// Executes a transaction in the EVM using SputnikVM.
+    /// It writes straight to storage, past the block overlay, so only tests may use
+    /// it. Never compiled into the node.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn execute_transaction(
         &self,
         tx: &Transaction,
@@ -1079,6 +1082,7 @@ impl EvmTransactionExecutor {
     }
 
     /// Execute contract deployment
+    #[cfg(any(test, feature = "test-support"))]
     fn execute_deployment(
         &self,
         tx: &Transaction,
@@ -1224,6 +1228,9 @@ impl EvmTransactionExecutor {
     }
 
     /// Deploys a contract to the EVM.
+    /// It writes straight to storage, past the block overlay, so only tests may use
+    /// it. Never compiled into the node.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn deploy_contract(
         &self,
         from: Address,
@@ -1262,6 +1269,9 @@ impl EvmTransactionExecutor {
     }
 
     /// Calls a contract with the given data.
+    /// It writes straight to storage, past the block overlay, so only tests may use
+    /// it. Never compiled into the node.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn call_contract(
         &self,
         from: Address,
@@ -1336,6 +1346,9 @@ impl EvmTransactionExecutor {
     }
 
     /// Executes a raw SputnikVM call for testing/debugging purposes.
+    /// With `commit` it writes straight to storage, past the block overlay, so only
+    /// tests may use it. Never compiled into the node.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn execute_sputnik_raw(
         &self,
         caller: Address,
@@ -1375,32 +1388,6 @@ impl EvmTransactionExecutor {
 
         // Fall back to memory state (currently not implemented)
         None
-    }
-
-    /// Sets the contract storage value for the given key.
-    pub fn set_contract_storage(
-        &self,
-        address: Address,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<(), String> {
-        let key_prefix_len = 4.min(key.len());
-        tracing::debug!(target: "evm::storage",
-            address = %hex::encode(&address.0[0..8]),
-            key = %hex::encode(&key[0..key_prefix_len]),
-            value_len = value.len(),
-            "Setting contract storage");
-
-        // Persist to database
-        if let Some(ref db) = self.database {
-            use crate::storage::StateStore;
-            let state_store = StateStore::new(db);
-            state_store
-                .put_contract_storage(&address, key, value)
-                .map_err(|e| format!("Failed to store contract storage: {:?}", e))
-        } else {
-            Err("No database available for storage persistence".to_string())
-        }
     }
 }
 

@@ -145,7 +145,7 @@ EVM integration using SputnikVM (`evm` 0.41) with `Config::shanghai()` (PUSH0 su
 #### Key Methods
 
 ```rust
-// Deploy a contract
+// Deploy a contract (tests only)
 pub fn deploy_contract(
     &self,
     from: Address,
@@ -157,7 +157,7 @@ pub fn deploy_contract(
     block_timestamp: u64,
 ) -> Result<(Address, ExecutionResult), String>
 
-// Call a contract
+// Call a contract (tests only)
 pub fn call_contract(
     &self,
     from: Address,
@@ -170,7 +170,7 @@ pub fn call_contract(
 ) -> Result<ExecutionResult, String>
 ```
 
-Inside a block the executor runs through `execute_in_block`: it reads and writes the block's overlay (`evm::BlockState`) and never writes to sled itself. A revert or an execution error such as out of gas returns `success == false`; the block stays valid, the sender pays the fee and the receipt records the failure. `deploy_contract`, `call_contract` and `execute_transaction` are for direct use outside a block and still write straight to the database.
+Inside a block the executor runs through `execute_in_block`: it reads and writes the block's overlay (`evm::BlockState`) and never writes to sled itself. A revert or an execution error such as out of gas returns `success == false`; the block stays valid, the sender pays the fee and the receipt records the failure. `deploy_contract`, `call_contract`, `execute_transaction` and `execute_sputnik_raw` run outside a block and can write straight to the database, so they exist only under `cfg(test)` and the `test-support` feature.
 
 Blocks are applied atomically (design item D3a), in the canonical DAG order of the best tip (D3b-3).
 
