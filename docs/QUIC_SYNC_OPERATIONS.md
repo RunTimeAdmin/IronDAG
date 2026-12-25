@@ -78,7 +78,7 @@ The serving node answers on incoming QUIC streams in `handle_sync_stream`, which
 
 **Serving node:**
 
-- `Sending N blocks after the fork point (offset M) to ...`
+- `Sending N blocks after the fork point (offset M, B bytes) to ...`
 
 ## Mining during sync
 

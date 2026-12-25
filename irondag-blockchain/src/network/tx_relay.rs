@@ -274,6 +274,24 @@ mod tests {
             .sum()
     }
 
+    /// After connecting, each node knows that the other can sync with each key once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connected_nodes_know_the_other_sends_keys_once() {
+        let (a, b) = (TestPeer::start().await, TestPeer::start().await);
+        assert!(!a.network.sends_keys_once(b.addr).await);
+        a.connect(&b).await;
+        let dialler = b.network.get_peers().await[0];
+        timeout(Duration::from_secs(5), async {
+            while !(a.network.sends_keys_once(b.addr).await
+                && b.network.sends_keys_once(dialler).await)
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both handshakes carry the capability");
+    }
+
     /// In a line A to B to C, what A sends reaches C through B, and B sends none of
     /// it back to A. Load test 8 (2026-12-15) sent 77,109 transfers through a node
     /// connected to node A only, and node B mined 286 of them.

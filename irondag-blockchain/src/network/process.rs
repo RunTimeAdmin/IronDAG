@@ -139,8 +139,11 @@ pub(super) async fn handle_sync_stream(
                 (blocks.len(), payload)
             };
             info!(
-                "Sending {} blocks after the fork point (offset {}) to {}",
-                count, offset, peer_addr
+                "Sending {} blocks after the fork point (offset {}, {} bytes) to {}",
+                count,
+                offset,
+                payload.len(),
+                peer_addr
             );
             send_stream
                 .write_all(&(payload.len() as u32).to_le_bytes())
