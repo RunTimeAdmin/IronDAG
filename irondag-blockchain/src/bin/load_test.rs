@@ -34,7 +34,9 @@
 //! minute (about 1,660 a second), and a poll that meets the limit fails whole, so
 //! keep senders / poll seconds plus the send rate under that.
 
+use irondag::blockchain::block::HASH_VERSION_BLAKE3;
 use irondag::blockchain::{Transaction, MAX_BLOCK_SIZE};
+use irondag::consensus::forks::RULES_VERSION_FORK7;
 use irondag::pqc::PqAccount;
 use irondag::types::Address;
 use serde_json::{json, Value};
@@ -341,6 +343,21 @@ fn new_account(scheme: &str, seed: &[u8; 32]) -> Result<PqAccount, String> {
     }
 }
 
+/// Bytes of `tx` that count toward `MAX_BLOCK_SIZE` on a node with this
+/// `irondag_getNetworkHealth`: under Fork 7 the public key doesn't (LIM-1).
+fn counted_bytes(tx: &Transaction, health: &Value) -> usize {
+    let fork7 = health["forks"].as_array().is_some_and(|forks| {
+        forks
+            .iter()
+            .any(|fork| fork["name"] == "fork7" && fork["active"] == true)
+    });
+    tx.limited_size(if fork7 {
+        RULES_VERSION_FORK7
+    } else {
+        HASH_VERSION_BLAKE3
+    })
+}
+
 /// Seed of sender `index` in run `run_id`.
 fn sender_seed(seed: &[u8; 32], run_id: u64, index: usize) -> [u8; 32] {
     let mut h = Keccak256::new();
@@ -560,8 +577,12 @@ async fn run() -> Result<(), String> {
     // Load.
     let height_start = node.height().await?;
     let dag_start = (node.dag_counts().await?, Instant::now());
-    let tx_bytes = bincode::serialized_size(&build(&accounts[0], SINK, VALUE, 0)?)
-        .map_err(|e| e.to_string())?;
+    let transfer = build(&accounts[0], SINK, VALUE, 0)?;
+    let tx_bytes = bincode::serialized_size(&transfer).map_err(|e| e.to_string())?;
+    // shortcut: a run that crosses the Fork 7 height is measured by the rule it began
+    // under; read the rule per block if such a run is ever needed.
+    let health = node.call("irondag_getNetworkHealth", json!([])).await?;
+    let counted = counted_bytes(&transfer, &health);
     let state = Arc::new(Mutex::new(Load {
         idle: (0..senders).collect(),
         nonce,
@@ -769,16 +790,17 @@ async fn run() -> Result<(), String> {
     let per_block = in_blocks as f64 / blocks.max(1) as f64;
     let _ = writeln!(
         out,
-        "Blocks: {} added to the DAG of the node sent to in {:.0} s ({:.2} a second), holding {} transactions, {:.0} a block. A transfer is {} bytes, so about {} fit a {} MiB block: blocks averaged {:.0}% full.",
+        "Blocks: {} added to the DAG of the node sent to in {:.0} s ({:.2} a second), holding {} transactions, {:.0} a block. A transfer is {} bytes, of which {} count toward the {} MiB block limit, so about {} fit: blocks averaged {:.0}% full.",
         blocks,
         dag_secs,
         blocks as f64 / dag_secs,
         in_blocks,
         per_block,
         tx_bytes,
-        MAX_BLOCK_SIZE as u64 / tx_bytes.max(1),
+        counted,
         MAX_BLOCK_SIZE / (1024 * 1024),
-        100.0 * per_block * tx_bytes as f64 / MAX_BLOCK_SIZE as f64
+        MAX_BLOCK_SIZE / counted.max(1),
+        100.0 * per_block * counted as f64 / MAX_BLOCK_SIZE as f64
     );
     let extra = in_blocks.saturating_sub(total_mined as u64);
     let _ = writeln!(
@@ -824,6 +846,24 @@ mod tests {
         assert!(outcome_unknown("Request timed out after 15s"));
         assert!(!outcome_unknown("Invalid nonce: expected 1, got 0"));
         assert!(!outcome_unknown("Insufficient balance: have 0, need 1"));
+    }
+
+    #[test]
+    fn public_keys_count_toward_a_full_block_until_fork7_is_active() {
+        let acct = new_account("ml-dsa-87", &[7; 32]).unwrap();
+        let tx = Transaction::with_data(acct.address(), SINK, VALUE, 1, 0, vec![], 27_000)
+            .sign_pq(&acct)
+            .unwrap();
+        let full = bincode::serialized_size(&tx).unwrap() as usize;
+        let forks = |fork7: bool| {
+            json!({"forks": [
+                {"name": "fork6", "height": 5, "active": true, "blocks_remaining": 0},
+                {"name": "fork7", "height": 9, "active": fork7, "blocks_remaining": 0},
+            ]})
+        };
+        assert_eq!(counted_bytes(&tx, &json!({"forks": []})), full);
+        assert_eq!(counted_bytes(&tx, &forks(false)), full);
+        assert_eq!(counted_bytes(&tx, &forks(true)), full - 2592);
     }
 
     #[test]
