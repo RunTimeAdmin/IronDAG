@@ -344,7 +344,7 @@ After running, the data directory (default `data/`) holds:
 
 ```
 data/
-├── (sled database files)  # Blocks, state, contracts and storage in one sled database
+├── irondag.redb           # Blocks, state, contracts and storage in one database file
 ├── db.lock                # Lock file that stops two nodes sharing a directory
 ├── peers.json             # Known peers
 ├── node_pq_key            # P2P node identity key (ML-DSA-87 seed; the node ID)
