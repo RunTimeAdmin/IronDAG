@@ -670,10 +670,13 @@ Returns DAG statistics. Public. Results are cached for up to 10 seconds.
     "total_transactions": 250,
     "total_size_bytes": 512000,
     "avg_block_size": 512,
-    "avg_txs_per_block": 0.25
+    "avg_txs_per_block": 0.25,
+    "coins_issued": "0x88b60bcf089a3b80000"
   }
 }
 ```
+
+`coins_issued` is in base units, hex: the genesis allocations plus the rewards of every blue block, burned coins included. It is the count the supply cap uses (SPEC RWD-5).
 
 ---
 

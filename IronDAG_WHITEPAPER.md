@@ -465,7 +465,7 @@ Measured on the testnet (two nodes run by the maintainer, ML-DSA-87 transfers, 1
 
 ## 15. Supply
 
-The planned supply cap is 10,000,000,000 IDAG. The node does not enforce it yet ([SPEC.md](SPEC.md), section 16).
+The supply cap is 2,500,000,000 IDAG, genesis allocations included. The node enforces it from Fork 7 on, which has no start height yet ([SPEC.md](SPEC.md), RWD-5).
 
 ---
 

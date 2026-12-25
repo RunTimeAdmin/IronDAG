@@ -1388,7 +1388,7 @@ async fn latest_is_the_tip_not_the_block_count() {
 /// The dashboard counts a stream's blocks in the sample, and as mined only the blocks
 /// that pay this node's address. The rate comes from the time the sample spans, and
 /// the block times are the mining constants.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_mining_dashboard_counts_this_nodes_blocks() {
     use crate::consensus::order::{CanonicalDag, DagNode};
     use crate::types::StreamType;
@@ -1446,6 +1446,12 @@ async fn the_mining_dashboard_counts_this_nodes_blocks() {
     assert_eq!(b["block_time_seconds"], json!(5.0));
     let reward_b = crate::mining::get_block_reward(2, StreamType::StreamB);
     assert_eq!(b["earnings"], json!(format!("0x{:x}", reward_b)));
+    let stats = call(&server, "irondag_getDagStats", json!([])).await;
+    let issued = 3 * crate::mining::STREAM_A_REWARD + 3 * crate::mining::STREAM_B_REWARD;
+    assert_eq!(
+        stats.result.unwrap()["coins_issued"],
+        json!(format!("0x{:x}", issued))
+    );
 
     // A node that does not mine has mined nothing, whatever the blocks pay.
     server.miner_address = Address::zero();

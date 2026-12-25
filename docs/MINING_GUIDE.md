@@ -304,6 +304,8 @@ Block rewards halve every 12,614,400 block numbers. The testnet adds a number ab
 | 1.6 to 3.2 | 25 IDAG | 12.5 IDAG | ~432,000 IDAG |
 | 3.2 to 4.8 | 12.5 IDAG | 6.25 IDAG | ~216,000 IDAG |
 
+From Fork 7 on, which has no start height yet, they halve every 31,536,000 numbers, about every 4 years, and stop at the supply cap of 2,500,000,000 IDAG (SPEC RWD-1 and RWD-5).
+
 ### Fee Market
 
 Transaction fees are paid to the `coinbase` of the block that applies the transaction (design item D2):

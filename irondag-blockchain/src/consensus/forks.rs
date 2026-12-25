@@ -242,6 +242,8 @@ mod tests {
         }
         if let Some(fork7) = FORK7_HEIGHT {
             assert!(FORK6_HEIGHT.is_some_and(|fork6| fork6 <= fork7));
+            // Its halvings come later (RWD-1): past the first one, the reward would rise.
+            assert!(fork7 < crate::mining::HALVING_INTERVAL);
         }
     }
 }

@@ -664,6 +664,7 @@ impl Node {
             } else {
                 let block_count = tokio::task::block_in_place(|| blockchain.get_block_count());
                 info!("Loaded existing blockchain ({} blocks)", block_count);
+                blockchain.check_genesis_supply()?;
                 match blockchain.genesis_hash() {
                     Some(genesis_hash) => {
                         info!("GENESIS HASH: 0x{}", hex::encode(genesis_hash));

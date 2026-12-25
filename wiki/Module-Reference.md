@@ -191,7 +191,7 @@ BraidCore mining with two proof-of-work streams and a third stream that is not a
 
 Stream C (no proof of work) is not mined, and its blocks are refused on every path. New transactions go only to the pools of the streams that are mining.
 
-Rewards halve every 12,614,400 blocks (`HALVING_INTERVAL`). Every node, while executing a block, pays the reward plus the coinbase share of fees to the header's `coinbase` (design item D2, `Blockchain::credit_coinbase`). The coinbase is covered by the proof-of-work hash and the signed header, so a relayer cannot redirect it. Of each fee the sender pays (`tx.fee`), the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). Stream B uses Argon2d at 64 MiB per hash: memory-hard, GPU-mineable, not ASIC-proof (design item D7).
+Rewards halve every 12,614,400 block numbers (`HALVING_INTERVAL`), and from Fork 7 on, which has no start height yet, every 31,536,000 (`HALVING_INTERVAL_FORK7`) up to a supply cap of 2,500,000,000 IDAG (`MAX_SUPPLY`). Every node, while executing a block, pays the reward plus the coinbase share of fees to the header's `coinbase` (design item D2, `Blockchain::credit_coinbase`). The coinbase is covered by the proof-of-work hash and the signed header, so a relayer cannot redirect it. Of each fee the sender pays (`tx.fee`), the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). Stream B uses Argon2d at 64 MiB per hash: memory-hard, GPU-mineable, not ASIC-proof (design item D7).
 
 #### Key Types
 

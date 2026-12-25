@@ -114,7 +114,10 @@ pub mod key_prefix {
     /// The first bytes of a stored block, `BLOCK_PIECE_SIZE` to a record, keyed by
     /// block hash and big-endian index. The rest is the block's `BLOCK` record.
     pub const BLOCK_PIECE: u8 = 0x14;
-    // Reserve 0x15-0xFF for future entity types
+    /// The sum of the genesis allocations, a big-endian u128 (RWD-5). One record,
+    /// written with the allocations.
+    pub const GENESIS_SUPPLY: u8 = 0x15;
+    // Reserve 0x16-0xFF for future entity types
 }
 
 /// Bytes of a stored block in one `BLOCK_PIECE` record: with its 38-byte key and
