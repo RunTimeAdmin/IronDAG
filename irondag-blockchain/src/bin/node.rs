@@ -1140,13 +1140,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // After the flag loop, check for unrecognized positional args
+    // What is left is neither a flag nor a flag's value. An IP:PORT is a peer to
+    // dial once the node is up.
+    let mut positional_peers = Vec::new();
     for (idx, arg) in args.iter().enumerate().skip(1) {
         if !arg.starts_with("--") && !skip_indices.contains(&idx) {
-            warn!(
-                "Unrecognized positional argument '{}' — use --flag syntax instead",
-                arg
-            );
+            match arg.parse::<std::net::SocketAddr>() {
+                Ok(addr) => positional_peers.push(addr),
+                Err(_) => warn!(
+                    "Unrecognized positional argument '{}', use --flag syntax instead",
+                    arg
+                ),
+            }
         }
     }
 
@@ -1188,73 +1193,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // bootstrap peers in the background.
     node.start().await?;
 
-    // Connect to peers if provided as raw addresses (skip flags and their values)
-    // NOTE: This second pass processes positional arguments as peer addresses.
-    // skip_indices (HashSet<usize>) is used in the first pass to track consumed flag values.
-    // skip_flag_value (bool) is used here because this pass iterates differently (by value, not index).
-    // Two mechanisms exist because the first pass uses index-based tracking while this pass
-    // uses a state machine approach for the same purpose.
-    let flags_with_values = [
-        "--config",
-        "--port",
-        "--p2p-port",
-        "--rpc-port",
-        "--rpc-bind",
-        "--http-api-port",
-        "--data-dir",
-        "--peer",
-        "--bootstrap-peer",
-        "--advertise",
-        "--max-peers",
-        "--chain-id",
-        "--fork5-height",
-        "--fork6-height",
-        "--genesis-file",
-        "--genesis-hash",
-        "--miner-address",
-        "--tls-cert",
-        "--tls-key",
-        "--cors-origin",
-        "--mining-backend",
-        "--db-cache-mb",
-        "--sled-cache-mb",
-        "--stream-b-workers",
-        "--db-flush-ms",
-        "--sled-flush-ms",
-        "--ghostdag-k",
-        "--rpc-rate-limit",
-        "--rpc-burst-size",
-        "--rpc-tx-submit-limit",
-        "--rpc-trusted-proxy",
-    ];
-    let mut skip_flag_value = false;
-
-    for arg in args.iter().skip(1) {
-        // Skip if this is a flag's value
-        if skip_flag_value {
-            skip_flag_value = false;
-            continue;
-        }
-
-        // Skip flags
-        if arg.starts_with("--") {
-            if flags_with_values.iter().any(|f| *f == arg) {
-                skip_flag_value = true;
-            }
-            continue;
-        }
-
-        // Skip numeric values that look like port numbers (for legacy parsing)
-        if arg.parse::<u16>().is_ok() && !arg.contains(':') {
-            continue;
-        }
-
-        // Try to parse as peer address
-        if let Ok(peer_addr) = arg.parse::<std::net::SocketAddr>() {
-            info!("Connecting to peer: {}", peer_addr);
-            if let Err(e) = node.connect_peer(peer_addr).await {
-                warn!("Failed to connect to {}: {}", peer_addr, e);
-            }
+    for peer_addr in positional_peers {
+        info!("Connecting to peer: {}", peer_addr);
+        if let Err(e) = node.connect_peer(peer_addr).await {
+            warn!("Failed to connect to {}: {}", peer_addr, e);
         }
     }
 
