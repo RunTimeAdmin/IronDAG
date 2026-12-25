@@ -312,7 +312,6 @@ Rule-based security and fraud detection.
 | `RiskScorer` | Address and transaction risk scoring |
 | `ForensicAnalyzer` | Fund tracing and analysis |
 | `SecurityPolicyManager` | Dynamic security policies |
-| `SecurityHardening` | Per-IP rate limits, whitelist/blacklist, auto-ban. Not used: the node never sets it, and RPC rate limits come from `rpc/rate_limit.rs` |
 
 #### Pattern Rules
 

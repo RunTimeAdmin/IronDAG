@@ -580,8 +580,6 @@ pub struct RpcServer {
     forensic_analyzer: Option<Arc<tokio::sync::RwLock<crate::security::ForensicAnalyzer>>>,
     /// Security policy manager for opt-in behavior gating
     policy_manager: Option<Arc<tokio::sync::RwLock<crate::security::SecurityPolicyManager>>>,
-    /// Security hardening (DoS protection, IP filtering, rate limiting)
-    security_hardening: Option<Arc<tokio::sync::RwLock<crate::security::SecurityHardening>>>,
     /// API key hash for authentication (only hash is stored; key never kept in memory). If None, auth disabled.
     api_key_hash: Option<[u8; 32]>,
     /// Allow unsigned eth_sendTransaction (dev only). When false, require signed tx or use eth_sendRawTransaction.
@@ -678,7 +676,6 @@ impl RpcServer {
             mining_manager: None,
             forensic_analyzer: None,
             policy_manager: None,
-            security_hardening: None,
             api_key_hash: None,
             allow_unsigned_eth_send: false,
             chain_id,
@@ -765,7 +762,6 @@ impl RpcServer {
             mining_manager: None,
             forensic_analyzer: None,
             policy_manager: None,
-            security_hardening: None,
             api_key_hash: None,
             allow_unsigned_eth_send: false,
             chain_id,
@@ -909,26 +905,6 @@ impl RpcServer {
     /// Set metrics handle
     pub fn set_metrics(&mut self, metrics: crate::metrics::MetricsHandle) {
         self.metrics = Some(metrics);
-    }
-
-    /// Set security hardening
-    pub fn set_security_hardening(
-        &mut self,
-        hardening: Arc<tokio::sync::RwLock<crate::security::SecurityHardening>>,
-    ) {
-        self.security_hardening = Some(hardening);
-    }
-
-    /// Create RPC server with security hardening
-    pub fn with_security_hardening(
-        blockchain: Arc<RwLock<Blockchain>>,
-        config: crate::security::SecurityConfig,
-    ) -> Self {
-        let mut server = Self::new(blockchain);
-        server.security_hardening = Some(Arc::new(tokio::sync::RwLock::new(
-            crate::security::SecurityHardening::new(config),
-        )));
-        server
     }
 
     // ============================================================================
@@ -1190,7 +1166,7 @@ impl RpcServer {
     /// # Arguments
     /// * `request` - The JSON-RPC request
     /// * `api_key_header` - Optional API key from HTTP header (X-API-Key)
-    /// * `client_ip` - Optional client IP address for security hardening
+    /// * `client_ip` - Optional client IP address for the rate limits
     pub async fn handle_request(
         &self,
         request: JsonRpcRequest,
@@ -1212,92 +1188,9 @@ impl RpcServer {
         // Increment RPC request counter for metrics
         self.rpc_requests_total.fetch_add(1, Ordering::Relaxed);
 
-        // Security hardening: Check IP if provided
-        if let Some(ip) = client_ip {
-            if let Some(ref hardening) = self.security_hardening {
-                let hardening = hardening.read().await;
-                match hardening.check_ip(ip).await {
-                    Err(crate::security::SecurityError::Blacklisted) => {
-                        return JsonRpcResponse {
-                            jsonrpc: "2.0".to_string(),
-                            result: None,
-                            error: Some(JsonRpcError {
-                                code: -32003,
-                                message: "Access denied: IP is blacklisted".to_string(),
-                                data: None,
-                            }),
-                            id: request.id,
-                        };
-                    }
-                    Err(crate::security::SecurityError::Banned) => {
-                        return JsonRpcResponse {
-                            jsonrpc: "2.0".to_string(),
-                            result: None,
-                            error: Some(JsonRpcError {
-                                code: -32004,
-                                message: "Access denied: IP is temporarily banned".to_string(),
-                                data: None,
-                            }),
-                            id: request.id,
-                        };
-                    }
-                    Err(crate::security::SecurityError::RateLimitExceeded) => {
-                        hardening.record_failed_request(ip).await;
-                        return JsonRpcResponse {
-                            jsonrpc: "2.0".to_string(),
-                            result: None,
-                            error: Some(JsonRpcError {
-                                code: -32005,
-                                message: "Rate limit exceeded".to_string(),
-                                data: None,
-                            }),
-                            id: request.id,
-                        };
-                    }
-                    Ok(()) => {}
-                    other => {
-                        warn!("Unhandled security error variant: {:?}", other);
-                    }
-                }
-            }
-        }
-
-        // Check request size (DoS protection)
-        // Estimate request size from method and params
-        let request_size = request.method.len()
-            + request
-                .params
-                .as_ref()
-                .map(|p| serde_json::to_string(p).map(|s| s.len()).unwrap_or(0))
-                .unwrap_or(0);
-        if let Some(ref hardening) = self.security_hardening {
-            let hardening = hardening.read().await;
-            if let Err(_) = hardening.check_request_size(request_size) {
-                if let Some(ip) = client_ip {
-                    hardening.record_invalid_request(ip).await;
-                }
-                return JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32600,
-                        message: "Request too large".to_string(),
-                        data: None,
-                    }),
-                    id: request.id,
-                };
-            }
-        }
-
         // Check authentication if required
         if self.requires_auth(&request.method) {
             if !self.verify_api_key(&request, api_key_header) {
-                if let Some(ip) = client_ip {
-                    if let Some(ref hardening) = self.security_hardening {
-                        let hardening = hardening.read().await;
-                        hardening.record_failed_request(ip).await;
-                    }
-                }
                 return JsonRpcResponse {
                     jsonrpc: "2.0".to_string(),
                     result: None,
