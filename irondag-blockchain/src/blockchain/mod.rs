@@ -422,6 +422,20 @@ pub struct Blockchain {
     blockchain_ready: Arc<AtomicBool>,
 }
 
+/// One entry of an address's history (`Blockchain::address_transactions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressTransaction {
+    pub hash: crate::types::Hash,
+    pub from: Address,
+    pub to: Address,
+    pub value: u128,
+    pub fee: u128,
+    pub nonce: u64,
+    pub block_number: u64,
+    pub block_hash: crate::types::Hash,
+    pub timestamp: u64,
+}
+
 /// Blocks and metadata grouped together (locked as a unit)
 #[derive(Clone, Default)]
 struct BlocksData {
@@ -431,6 +445,8 @@ struct BlocksData {
     block_by_hash: HashMap<crate::types::Hash, usize>,
     /// O(1) transaction lookup: hash → (block_index, tx_index_in_block)
     tx_by_hash: HashMap<crate::types::Hash, (usize, usize)>,
+    /// The entries of `tx_by_hash` from or to each address, in the order they applied.
+    txs_by_address: HashMap<Address, Vec<(usize, usize)>>,
     /// Per stream (A, B, C), each block as (highest number first, Vec index), so
     /// the public stream RPCs read a count or the newest blocks without a scan.
     by_stream: [BTreeSet<(Reverse<u64>, usize)>; 3],
@@ -460,6 +476,42 @@ struct BlocksData {
 }
 
 impl BlocksData {
+    /// Index a transaction that applied. Call in the order transactions apply.
+    fn index_tx(&mut self, block_idx: usize, tx_idx: usize) {
+        let tx = &self.blocks[block_idx].transactions[tx_idx];
+        self.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
+        let to = (tx.to != tx.from).then_some(tx.to);
+        for address in std::iter::once(tx.from).chain(to) {
+            let entries = self.txs_by_address.entry(address).or_default();
+            entries.push((block_idx, tx_idx));
+        }
+    }
+
+    /// Drop the index entries of the transactions that applied in a block. It must
+    /// be the last block applied, so its entries end each address's list.
+    fn unindex_txs(&mut self, block_idx: usize, tx_hashes: &[crate::types::Hash]) {
+        for hash in tx_hashes {
+            let Some(&(held_idx, tx_idx)) = self.tx_by_hash.get(hash) else {
+                continue;
+            };
+            if held_idx != block_idx {
+                continue;
+            }
+            self.tx_by_hash.remove(hash);
+            let tx = &self.blocks[block_idx].transactions[tx_idx];
+            for address in [tx.from, tx.to] {
+                if let Some(entries) = self.txs_by_address.get_mut(&address) {
+                    while entries.last().is_some_and(|&(idx, _)| idx == block_idx) {
+                        entries.pop();
+                    }
+                    if entries.is_empty() {
+                        self.txs_by_address.remove(&address);
+                    }
+                }
+            }
+        }
+    }
+
     /// Append a block and index it. `blocks` only grows, so indexes stay valid.
     fn push(&mut self, block: Block) {
         let idx = self.blocks.len();
@@ -1123,15 +1175,15 @@ impl Blockchain {
                         )));
                     };
                     let applied_txs: HashSet<&crate::types::Hash> = undo.tx_hashes.iter().collect();
-                    let entries: Vec<(crate::types::Hash, usize)> = blocks_data.blocks[block_idx]
+                    let entries: Vec<usize> = blocks_data.blocks[block_idx]
                         .transactions
                         .iter()
                         .enumerate()
                         .filter(|(_, tx)| applied_txs.contains(&tx.hash))
-                        .map(|(tx_idx, tx)| (tx.hash, tx_idx))
+                        .map(|(tx_idx, _)| tx_idx)
                         .collect();
-                    for (tx_hash, tx_idx) in entries {
-                        blocks_data.tx_by_hash.insert(tx_hash, (block_idx, tx_idx));
+                    for tx_idx in entries {
+                        blocks_data.index_tx(block_idx, tx_idx);
                     }
                     total_tx_count += undo.tx_hashes.len() as u64;
                     burned_total = burned_total.saturating_add(undo.burned_fees);
@@ -2177,7 +2229,7 @@ impl Blockchain {
                 let applied_txs: HashSet<&crate::types::Hash> = undo.tx_hashes.iter().collect();
                 for (tx_idx, tx) in block.transactions.iter().enumerate() {
                     if applied_txs.contains(&tx.hash) {
-                        blocks_data.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
+                        blocks_data.index_tx(block_idx, tx_idx);
                     }
                 }
             }
@@ -2466,11 +2518,8 @@ impl Blockchain {
         self.memory_undo.remove(block_hash);
         {
             let mut blocks_data = self.blocks_write();
-            let block_idx = blocks_data.block_by_hash.get(block_hash).copied();
-            for tx_hash in &undo.tx_hashes {
-                if blocks_data.tx_by_hash.get(tx_hash).map(|(b, _)| *b) == block_idx {
-                    blocks_data.tx_by_hash.remove(tx_hash);
-                }
+            if let Some(&block_idx) = blocks_data.block_by_hash.get(block_hash) {
+                blocks_data.unindex_txs(block_idx, &undo.tx_hashes);
             }
         }
         self.cached_total_tx_count
@@ -4599,6 +4648,33 @@ impl Blockchain {
         let start = len.saturating_sub(n);
         (start..len)
             .filter_map(|idx| self.full_block(&blocks_data, idx))
+            .collect()
+    }
+
+    /// The newest `limit` transactions from or to `address`, newest first, over the
+    /// whole chain. Each is listed once, under the block it applied in. Transactions
+    /// that did not apply are left out.
+    pub fn address_transactions(&self, address: &Address, limit: usize) -> Vec<AddressTransaction> {
+        let data = self.blocks_read();
+        let entries = data.txs_by_address.get(address).into_iter().flatten();
+        entries
+            .rev()
+            .take(limit)
+            .map(|&(block_idx, tx_idx)| {
+                let block = &data.blocks[block_idx];
+                let tx = &block.transactions[tx_idx];
+                AddressTransaction {
+                    hash: tx.hash,
+                    from: tx.from,
+                    to: tx.to,
+                    value: tx.value,
+                    fee: tx.fee,
+                    nonce: tx.nonce,
+                    block_number: block.header.block_number,
+                    block_hash: block.hash,
+                    timestamp: block.header.timestamp,
+                }
+            })
             .collect()
     }
 

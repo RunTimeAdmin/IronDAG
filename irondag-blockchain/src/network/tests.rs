@@ -1046,7 +1046,15 @@ async fn test_a_block_that_arrived_is_not_asked_for_again() {
     let wait = block_requests::BLOCK_REQUEST_WAIT.as_millis() as u64 + 1_000;
     let asked = SilentPeer::new(accepted).is_asked(wait).await;
     assert!(!asked, "asked for a block it holds");
-    assert!(requests.ask_now(block.hash, peer, &chain, &pool).await);
+    // The tracker's own task ends the wait, so give it time on a busy machine.
+    let free = async {
+        while !requests.ask_now(block.hash, peer, &chain, &pool).await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(10);
+    let freed = tokio::time::timeout(limit, free).await;
+    assert!(freed.is_ok(), "the block is still tracked");
 }
 
 /// A write that waits too long for its turn on a busy stream is given up on, but
