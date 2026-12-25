@@ -68,7 +68,6 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | `sled` | 0.34 | 0.34.7 | Embedded database |
 | `zstd` | 0.13 | 0.13.6 | Compression for contract code and snapshots |
 | `fs2` | 0.4 | 0.4.3 | Exclusive database lock file |
-| `tempfile` | 3 | 3.27.0 | Temporary files (also a dev dependency) |
 
 ### Concurrency
 
