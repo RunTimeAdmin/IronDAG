@@ -12,11 +12,15 @@
 //! All tests use real TCP networking with in-process nodes to ensure
 //! realistic network behavior while maintaining test isolation.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use irondag::blockchain::{Blockchain, Transaction};
 use irondag::mining::MiningManager;
 use irondag::network::NetworkManager;
 use irondag::node::{Node, NodeConfig};
 use irondag::types::Address;
+use ports::free_port;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +33,11 @@ use tokio::time::{sleep, timeout};
 // Test Helper Types and Utilities
 // =============================================================================
 
+/// `port` on this machine.
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
 /// A wrapper around Node for testing that provides convenient lifecycle management
 pub struct TestNode {
     pub node: Node,
@@ -39,13 +48,14 @@ pub struct TestNode {
 }
 
 impl TestNode {
-    /// Create a new test node with the given configuration
-    pub async fn new(
-        node_id: u16,
-        p2p_port: u16,
-        rpc_port: u16,
-        enable_mining: bool,
-    ) -> Result<Self, String> {
+    /// Create a new test node on free ports
+    pub async fn new(node_id: u16, enable_mining: bool) -> Result<Self, String> {
+        Self::on_port(node_id, free_port(), enable_mining).await
+    }
+
+    /// Create a test node on a P2P port, such as that of a node shut down before
+    pub async fn on_port(node_id: u16, p2p_port: u16, enable_mining: bool) -> Result<Self, String> {
+        let rpc_port = free_port();
         let temp_dir = TempDir::new().map_err(|e| format!("Failed to create temp dir: {}", e))?;
         let data_dir = temp_dir.path().to_path_buf();
 
@@ -58,7 +68,6 @@ impl TestNode {
         let config = NodeConfig {
             port: p2p_port,
             rpc_port,
-            http_api_port: rpc_port + 1000, // Use larger offset to avoid conflicts with sync port (p2p_port + 1)
             miner_address,
             data_dir: data_dir_str.clone(),
             enable_mining,
@@ -86,7 +95,7 @@ impl TestNode {
 
     /// Get the P2P listen address
     pub fn p2p_addr(&self) -> SocketAddr {
-        format!("127.0.0.1:{}", self.p2p_port).parse().unwrap()
+        loopback(self.p2p_port)
     }
 
     /// Get the network manager
@@ -227,14 +236,14 @@ async fn wait_for_sync(nodes: &[&TestNode], timeout_secs: u64) -> Result<(), Str
 /// Verify all 3 nodes see 2 peers each
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_three_node_network_formation() {
-    // Create 3 nodes with different ports (spaced by 10 to avoid sync port conflicts)
-    let node1 = TestNode::new(1, 50101, 51101, false)
+    // Create 3 nodes
+    let node1 = TestNode::new(1, false)
         .await
         .expect("Failed to create node1");
-    let node2 = TestNode::new(2, 50111, 51111, false)
+    let node2 = TestNode::new(2, false)
         .await
         .expect("Failed to create node2");
-    let node3 = TestNode::new(3, 50121, 51121, false)
+    let node3 = TestNode::new(3, false)
         .await
         .expect("Failed to create node3");
 
@@ -287,12 +296,11 @@ async fn test_three_node_network_formation() {
 /// counted the peer twice, so the race runs several times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_simultaneous_dial_keeps_one_connection() {
-    for round in 0..6u16 {
-        let p2p = 52101 + round * 20;
-        let node1 = TestNode::new(41, p2p, p2p + 1000, false)
+    for round in 0..6 {
+        let node1 = TestNode::new(41, false)
             .await
             .expect("Failed to create node1");
-        let node2 = TestNode::new(42, p2p + 10, p2p + 1010, false)
+        let node2 = TestNode::new(42, false)
             .await
             .expect("Failed to create node2");
         node1.start().await.expect("Failed to start node1");
@@ -331,7 +339,7 @@ async fn test_simultaneous_dial_keeps_one_connection() {
 /// must still count the peer once connected; it used to report 0 peers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_saved_peer_is_counted_once_connected() {
-    let node2 = TestNode::new(44, 52311, 53311, false)
+    let node2 = TestNode::new(44, false)
         .await
         .expect("Failed to create node2");
     node2.start().await.expect("Failed to start node2");
@@ -341,9 +349,8 @@ async fn test_saved_peer_is_counted_once_connected() {
     // racing it, the loser's cleanup removed the peer and hid the bug.
     let temp_dir = TempDir::new().unwrap();
     let node1 = Node::new(NodeConfig {
-        port: 52301,
-        rpc_port: 53301,
-        http_api_port: 54301,
+        port: free_port(),
+        rpc_port: free_port(),
         miner_address: Address([43; 20]),
         data_dir: temp_dir.path().to_str().unwrap().to_string(),
         enable_mining: false,
@@ -381,15 +388,16 @@ async fn test_saved_peer_is_counted_once_connected() {
 /// Three nodes, `a` -> `b` <- `c`, each advertising its loopback address. `c`
 /// dials `b` first, then `a` dials `b` and asks it for peers over that connection.
 /// Returns how many peers `a` has a few seconds later.
-async fn peer_exchange_over_dialled_connection(base_port: u16, a_max_peers: u32) -> usize {
+async fn peer_exchange_over_dialled_connection(a_max_peers: u32) -> usize {
     let dirs = [
         TempDir::new().unwrap(),
         TempDir::new().unwrap(),
         TempDir::new().unwrap(),
     ];
+    let ports = [free_port(), free_port(), free_port()];
     let mut nodes = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
-        let port = base_port + 10 * i as u16;
+        let port = ports[i];
         let mut config = restart_test_config(port, dir.path(), 60 + i as u8);
         config.advertise_addr = Some(format!("127.0.0.1:{}", port));
         if i == 0 {
@@ -399,11 +407,7 @@ async fn peer_exchange_over_dialled_connection(base_port: u16, a_max_peers: u32)
         node.start().await.expect("node starts");
         nodes.push(node);
     }
-    let addr = |i: usize| -> SocketAddr {
-        format!("127.0.0.1:{}", base_port + 10 * i as u16)
-            .parse()
-            .unwrap()
-    };
+    let addr = |i: usize| loopback(ports[i]);
 
     nodes[2].connect_peer(addr(1)).await.expect("c dials b");
     let b_sees_c = timeout(Duration::from_secs(10), async {
@@ -435,7 +439,7 @@ async fn peer_exchange_over_dialled_connection(base_port: u16, a_max_peers: u32)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_peer_exchange_over_dialled_connection() {
     assert_eq!(
-        peer_exchange_over_dialled_connection(52611, 10).await,
+        peer_exchange_over_dialled_connection(10).await,
         2,
         "a should have dialled c, which it heard of from b"
     );
@@ -445,18 +449,17 @@ async fn test_peer_exchange_over_dialled_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_peer_exchange_over_dialled_connection_keeps_max_peers() {
     assert_eq!(
-        peer_exchange_over_dialled_connection(52711, 1).await,
+        peer_exchange_over_dialled_connection(1).await,
         1,
         "a is at its limit of one peer and must not dial c"
     );
 }
 
-/// Node config for the restart test: no mining, ports derived from `port`.
+/// Node config for the restart test: no mining, P2P on `port`.
 fn restart_test_config(port: u16, data_dir: &std::path::Path, miner: u8) -> NodeConfig {
     NodeConfig {
         port,
-        rpc_port: port + 1000,
-        http_api_port: port + 2000,
+        rpc_port: free_port(),
         miner_address: Address([miner; 20]),
         data_dir: data_dir.to_str().unwrap().to_string(),
         enable_mining: false,
@@ -474,12 +477,13 @@ fn restart_test_config(port: u16, data_dir: &std::path::Path, miner: u8) -> Node
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_shutdown_frees_the_port_and_drops_peers() {
     let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
-    let staying = Node::new(restart_test_config(52421, dirs[0].path(), 47)).await;
-    let leaving = Node::new(restart_test_config(52431, dirs[1].path(), 48)).await;
+    let staying = Node::new(restart_test_config(free_port(), dirs[0].path(), 47)).await;
+    let leaving_addr = loopback(free_port());
+    let leaving = Node::new(restart_test_config(leaving_addr.port(), dirs[1].path(), 48)).await;
     staying.start().await.expect("first node starts");
     leaving.start().await.expect("second node starts");
     staying
-        .connect_peer("127.0.0.1:52431".parse().unwrap())
+        .connect_peer(leaving_addr)
         .await
         .expect("nodes connect");
     let staying_network = staying.network_manager();
@@ -489,7 +493,7 @@ async fn test_shutdown_frees_the_port_and_drops_peers() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let bound = loop {
-        match std::net::UdpSocket::bind("127.0.0.1:52431") {
+        match std::net::UdpSocket::bind(leaving_addr) {
             Ok(socket) => break Some(socket),
             Err(_) if tokio::time::Instant::now() < deadline => {
                 sleep(Duration::from_millis(100)).await
@@ -521,11 +525,11 @@ async fn test_pinned_peer_must_prove_its_node_id() {
                 .unwrap();
         irondag::quic_transport::node_id(identity.public_key())
     };
-    let dialler = Node::new(restart_test_config(52441, dirs[0].path(), 49)).await;
-    let target = Node::new(restart_test_config(52451, dirs[1].path(), 50)).await;
+    let dialler = Node::new(restart_test_config(free_port(), dirs[0].path(), 49)).await;
+    let target_addr = loopback(free_port());
+    let target = Node::new(restart_test_config(target_addr.port(), dirs[1].path(), 50)).await;
     dialler.start().await.expect("dialler starts");
     target.start().await.expect("target starts");
-    let target_addr: SocketAddr = "127.0.0.1:52451".parse().unwrap();
     let network = dialler.network_manager();
 
     let mut wrong = target_id;
@@ -561,12 +565,12 @@ async fn test_an_inbound_peer_must_prove_its_pinned_node_id() {
                 .unwrap();
         irondag::quic_transport::node_id(identity.public_key())
     };
-    let dialler = Node::new(restart_test_config(52461, dirs[0].path(), 51)).await;
-    let target = Node::new(restart_test_config(52471, dirs[1].path(), 52)).await;
+    let dialler_addr = loopback(free_port());
+    let target_addr = loopback(free_port());
+    let dialler = Node::new(restart_test_config(dialler_addr.port(), dirs[0].path(), 51)).await;
+    let target = Node::new(restart_test_config(target_addr.port(), dirs[1].path(), 52)).await;
     dialler.start().await.expect("dialler starts");
     target.start().await.expect("target starts");
-    let dialler_addr: SocketAddr = "127.0.0.1:52461".parse().unwrap();
-    let target_addr: SocketAddr = "127.0.0.1:52471".parse().unwrap();
     let network = target.network_manager();
 
     let mut wrong = dialler_id;
@@ -600,9 +604,9 @@ async fn test_an_inbound_peer_must_prove_its_pinned_node_id() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_a_node_does_not_connect_to_itself() {
     let dir = TempDir::new().unwrap();
-    let node = Node::new(restart_test_config(52481, dir.path(), 53)).await;
+    let own = loopback(free_port());
+    let node = Node::new(restart_test_config(own.port(), dir.path(), 53)).await;
     node.start().await.expect("node starts");
-    let own: SocketAddr = "127.0.0.1:52481".parse().unwrap();
 
     assert!(node.connect_peer(own).await.is_err());
     sleep(Duration::from_millis(500)).await;
@@ -638,8 +642,8 @@ async fn test_restarted_peer_reconnects_past_stale_connection() {
     } else {
         (&dirs[1], &dirs[0])
     };
-    let survivor_addr: SocketAddr = "127.0.0.1:52401".parse().unwrap();
-    let restarted_addr: SocketAddr = "127.0.0.1:52411".parse().unwrap();
+    let survivor_addr = loopback(free_port());
+    let restarted_addr = loopback(free_port());
 
     // The first run lives on its own runtime, so it can crash: shutting that
     // runtime down stops every task without closing a connection.
@@ -653,7 +657,7 @@ async fn test_restarted_peer_reconnects_past_stale_connection() {
             .build()
             .unwrap();
         let node = runtime.block_on(async move {
-            let node = Node::new(restart_test_config(52411, &first_dir, 46)).await;
+            let node = Node::new(restart_test_config(restarted_addr.port(), &first_dir, 46)).await;
             node.start().await.expect("first run starts");
             let _ = started_tx.send(());
             let _ = crash_rx.await;
@@ -668,7 +672,12 @@ async fn test_restarted_peer_reconnects_past_stale_connection() {
         cleanup.block_on(async move { drop(node) });
     });
 
-    let survivor = Node::new(restart_test_config(52401, survivor_dir.path(), 45)).await;
+    let survivor = Node::new(restart_test_config(
+        survivor_addr.port(),
+        survivor_dir.path(),
+        45,
+    ))
+    .await;
     survivor.start().await.expect("survivor starts");
     started_rx.await.expect("first run started");
     survivor
@@ -696,7 +705,12 @@ async fn test_restarted_peer_reconnects_past_stale_connection() {
         second_dir.path().join("node_pq_key"),
     )
     .unwrap();
-    let restarted = Node::new(restart_test_config(52411, second_dir.path(), 46)).await;
+    let restarted = Node::new(restart_test_config(
+        restarted_addr.port(),
+        second_dir.path(),
+        46,
+    ))
+    .await;
     restarted.start().await.expect("restart starts");
     let restarted_network = restarted.network_manager();
     let dialled_at = std::time::Instant::now();
@@ -764,13 +778,13 @@ async fn test_block_propagation_three_nodes() {
     // both links are up, so every block it mines has somewhere to go. With mining on
     // here, Node::start would mine before the links exist, and start_mining would
     // add a second mining loop to the first.
-    let node1 = TestNode::new(1, 50201, 51201, false)
+    let node1 = TestNode::new(1, false)
         .await
         .expect("Failed to create node1");
-    let node2 = TestNode::new(2, 50211, 51211, false)
+    let node2 = TestNode::new(2, false)
         .await
         .expect("Failed to create node2");
-    let node3 = TestNode::new(3, 50221, 51221, false)
+    let node3 = TestNode::new(3, false)
         .await
         .expect("Failed to create node3");
 
@@ -839,10 +853,10 @@ async fn test_block_propagation_three_nodes() {
 }
 
 /// A node joining an existing network dials the miner (the usual direction for a new
-/// node), connecting twice as irondagd does with --peer, and must catch up. Ports avoid ranges Windows commonly reserves (50000-50259).
+/// node), connecting twice as irondagd does with --peer, and must catch up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_joining_node_dials_miner_and_syncs() {
-    let miner = TestNode::new(1, 56101, 57101, true)
+    let miner = TestNode::new(1, true)
         .await
         .expect("Failed to create miner");
     miner.start().await.expect("Failed to start miner");
@@ -850,7 +864,7 @@ async fn test_joining_node_dials_miner_and_syncs() {
     // Let the miner build a short chain before anyone joins.
     sleep(Duration::from_secs(8)).await;
 
-    let joiner = TestNode::new(2, 56111, 57111, false)
+    let joiner = TestNode::new(2, false)
         .await
         .expect("Failed to create joining node");
     joiner.start().await.expect("Failed to start joining node");
@@ -901,14 +915,14 @@ async fn test_joining_node_dials_miner_and_syncs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore] // Flaky on CI shared runners — QUIC reconnection timeouts; run in scheduled slow-tests job
 async fn test_node_failure_and_recovery() {
-    // Create 3 nodes (spaced by 10)
-    let node1 = TestNode::new(1, 50301, 51301, true)
+    // Create 3 nodes
+    let node1 = TestNode::new(1, true)
         .await
         .expect("Failed to create node1");
-    let node2 = TestNode::new(2, 50311, 51311, false)
+    let node2 = TestNode::new(2, false)
         .await
         .expect("Failed to create node2");
-    let node3 = TestNode::new(3, 50321, 51321, false)
+    let node3 = TestNode::new(3, false)
         .await
         .expect("Failed to create node3");
 
@@ -956,7 +970,7 @@ async fn test_node_failure_and_recovery() {
     node1.stop_mining().await;
 
     // Restart node3
-    let node3_recovered = TestNode::new(3, 50321, 51321, false)
+    let node3_recovered = TestNode::on_port(3, node3.p2p_port, false)
         .await
         .expect("Failed to recreate node3");
     node3_recovered
@@ -1008,14 +1022,14 @@ async fn test_node_failure_and_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Long-running test (>30s)"]
 async fn test_network_partition_and_healing() {
-    // Create 3 nodes, all with mining enabled to create forks (spaced by 10)
-    let node1 = TestNode::new(1, 50401, 51401, true)
+    // Create 3 nodes, all with mining enabled to create forks
+    let node1 = TestNode::new(1, true)
         .await
         .expect("Failed to create node1");
-    let node2 = TestNode::new(2, 50411, 51411, true)
+    let node2 = TestNode::new(2, true)
         .await
         .expect("Failed to create node2");
-    let node3 = TestNode::new(3, 50421, 51421, true)
+    let node3 = TestNode::new(3, true)
         .await
         .expect("Failed to create node3");
 
@@ -1064,7 +1078,7 @@ async fn test_network_partition_and_healing() {
     node2.stop_mining().await;
 
     // Restart node3 (partition 2) and mine independently
-    let node3_partitioned = TestNode::new(3, 50421, 51421, true)
+    let node3_partitioned = TestNode::on_port(3, node3.p2p_port, true)
         .await
         .expect("Failed to recreate node3");
     node3_partitioned
@@ -1127,14 +1141,14 @@ async fn test_network_partition_and_healing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Long-running test (>30s)"]
 async fn test_concurrent_mining() {
-    // Create 3 nodes, all with mining enabled (spaced by 10)
-    let node1 = TestNode::new(1, 50501, 51501, true)
+    // Create 3 nodes, all with mining enabled
+    let node1 = TestNode::new(1, true)
         .await
         .expect("Failed to create node1");
-    let node2 = TestNode::new(2, 50511, 51511, true)
+    let node2 = TestNode::new(2, true)
         .await
         .expect("Failed to create node2");
-    let node3 = TestNode::new(3, 50521, 51521, true)
+    let node3 = TestNode::new(3, true)
         .await
         .expect("Failed to create node3");
 
@@ -1223,11 +1237,11 @@ async fn test_concurrent_mining() {
 /// Verify transaction is included
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_transaction_propagation() {
-    // Create 2 nodes (spaced by 10)
-    let node1 = TestNode::new(1, 50601, 51601, false)
+    // Create 2 nodes
+    let node1 = TestNode::new(1, false)
         .await
         .expect("Failed to create node1");
-    let node2 = TestNode::new(2, 50611, 51611, true)
+    let node2 = TestNode::new(2, true)
         .await
         .expect("Failed to create node2");
 
@@ -1276,10 +1290,10 @@ async fn test_transaction_propagation() {
 /// node's. Neither node mines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_gossiped_transaction_reaches_peer_mempool() {
-    let dialler = TestNode::new(1, 50621, 51621, false)
+    let dialler = TestNode::new(1, false)
         .await
         .expect("Failed to create dialler");
-    let acceptor = TestNode::new(2, 50631, 51631, false)
+    let acceptor = TestNode::new(2, false)
         .await
         .expect("Failed to create acceptor");
     dialler.start().await.expect("Failed to start dialler");
@@ -1349,10 +1363,10 @@ async fn test_gossiped_transaction_reaches_peer_mempool() {
 /// a transaction sent after them still reaches the receiver's mempool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_relayed_transactions_the_pool_refuses_do_not_ban_the_peer() {
-    let sender = TestNode::new(1, 50661, 51661, false)
+    let sender = TestNode::new(1, false)
         .await
         .expect("Failed to create sender");
-    let receiver = TestNode::new(2, 50671, 51671, false)
+    let receiver = TestNode::new(2, false)
         .await
         .expect("Failed to create receiver");
     sender.start().await.expect("Failed to start sender");
@@ -1439,11 +1453,11 @@ async fn test_relayed_transactions_the_pool_refuses_do_not_ban_the_peer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Long-running test (>30s)"]
 async fn test_sustained_transaction_load() {
-    // Create 2 nodes (spaced by 10)
-    let node1 = TestNode::new(1, 50701, 51701, true)
+    // Create 2 nodes
+    let node1 = TestNode::new(1, true)
         .await
         .expect("Failed to create node1");
-    let node2 = TestNode::new(2, 50711, 51711, true)
+    let node2 = TestNode::new(2, true)
         .await
         .expect("Failed to create node2");
 
@@ -1506,11 +1520,10 @@ async fn test_sustained_transaction_load() {
 /// Test peer count functionality
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_peer_count_tracking() {
-    // Use ports spaced by 10 to avoid sync port conflicts (sync uses p2p_port + 1)
-    let node1 = TestNode::new(1, 50001, 51001, false)
+    let node1 = TestNode::new(1, false)
         .await
         .expect("Failed to create node1");
-    let node2 = TestNode::new(2, 50011, 51011, false)
+    let node2 = TestNode::new(2, false)
         .await
         .expect("Failed to create node2");
 
@@ -1542,9 +1555,7 @@ async fn test_peer_count_tracking() {
 /// Test basic block height tracking
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_block_height_tracking() {
-    let node = TestNode::new(1, 50801, 51801, true)
-        .await
-        .expect("Failed to create node");
+    let node = TestNode::new(1, true).await.expect("Failed to create node");
 
     node.start().await.expect("Failed to start node");
 
@@ -1581,9 +1592,8 @@ async fn test_block_height_tracking() {
 async fn test_unreachable_bootstrap_peer_does_not_delay_mining() {
     let temp_dir = TempDir::new().unwrap();
     let config = NodeConfig {
-        port: 50901,
-        rpc_port: 51901,
-        http_api_port: 52901,
+        port: free_port(),
+        rpc_port: free_port(),
         miner_address: Address([9; 20]),
         data_dir: temp_dir.path().to_str().unwrap().to_string(),
         enable_mining: true,
@@ -1619,7 +1629,7 @@ async fn test_unreachable_bootstrap_peer_does_not_delay_mining() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_bootstrap_peer_refused_at_startup_is_redialled() {
     irondag::quic_transport::init_crypto_provider();
-    let peer_addr: SocketAddr = "127.0.0.1:56211".parse().unwrap();
+    let peer_addr = loopback(free_port());
 
     // Stand-in for the bootstrap peer: a QUIC listener that refuses every dial.
     let refuser = irondag::quic_transport::create_endpoint(peer_addr, 30).unwrap();
@@ -1636,9 +1646,8 @@ async fn test_bootstrap_peer_refused_at_startup_is_redialled() {
 
     let temp_dir = TempDir::new().unwrap();
     let config = NodeConfig {
-        port: 56201,
-        rpc_port: 57201,
-        http_api_port: 58201,
+        port: free_port(),
+        rpc_port: free_port(),
         miner_address: Address([8; 20]),
         data_dir: temp_dir.path().to_str().unwrap().to_string(),
         enable_mining: false,
@@ -1675,7 +1684,7 @@ async fn test_bootstrap_peer_refused_at_startup_is_redialled() {
     drop(refuser);
 
     // The real peer comes up on the same address.
-    let peer = TestNode::new(2, 56211, 57211, false)
+    let peer = TestNode::on_port(2, peer_addr.port(), false)
         .await
         .expect("Failed to create bootstrap peer");
     peer.start().await.expect("Failed to start bootstrap peer");
@@ -1705,13 +1714,19 @@ async fn test_fork_height_crossing_leaves_an_outdated_node_behind() {
         TempDir::new().unwrap(),
         TempDir::new().unwrap(),
     ];
+    let miner_addr = loopback(free_port());
     let mut nodes = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
-        let mut config = restart_test_config(56301 + 10 * i as u16, dir.path(), 70 + i as u8);
+        let port = if i == 0 {
+            miner_addr.port()
+        } else {
+            free_port()
+        };
+        let mut config = restart_test_config(port, dir.path(), 70 + i as u8);
         config.chain_id = 7;
         config.fork5_height = (i < 2).then_some(FORK);
         if i > 0 {
-            config.bootstrap_peers = vec!["127.0.0.1:56301".to_string()];
+            config.bootstrap_peers = vec![miner_addr.to_string()];
         }
         let node = Node::new(config).await;
         node.start().await.expect("node starts");
@@ -1764,7 +1779,7 @@ async fn test_fork_height_crossing_leaves_an_outdated_node_behind() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_public_chain_refuses_a_fork_height_setting() {
     let dir = TempDir::new().unwrap();
-    let mut config = restart_test_config(56341, dir.path(), 73);
+    let mut config = restart_test_config(free_port(), dir.path(), 73);
     config.fork5_height = Some(100);
     let error = Node::new(config).await.start().await.unwrap_err();
     assert!(error.contains("fork height"), "{error}");

@@ -1,6 +1,10 @@
 //! irondagd refuses a command line it can't read before it opens anything, and prints
 //! an RPC API key only when it made one.
 
+#[path = "common/ports.rs"]
+mod ports;
+
+use ports::free_port;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -106,15 +110,16 @@ impl Drop for Running {
     }
 }
 
-/// Starts a node on its own chain with these ports and `args`, waits until its RPC
+/// Starts a node on its own chain with `args`, waits until its RPC
 /// answers, and returns what it printed by then and its replies to `eth_gasPrice`, which
 /// needs the key: without a key, then with `key`.
-fn start_and_ask(ports: [&str; 3], args: &[&str], key: &str) -> (Vec<String>, [String; 2]) {
+fn start_and_ask(args: &[&str], key: &str) -> (Vec<String>, [String; 2]) {
+    let ports = [(); 3].map(|_| free_port().to_string());
     let dir = tempfile::tempdir().unwrap();
     let mut node = Running(
         Command::new(env!("CARGO_BIN_EXE_irondagd"))
-            .args(["--chain-id", "1", "--disable-mining", "--port", ports[0]])
-            .args(["--rpc-port", ports[1], "--http-api-port", ports[2]])
+            .args(["--chain-id", "1", "--disable-mining", "--port", &ports[0]])
+            .args(["--rpc-port", &ports[1], "--http-api-port", &ports[2]])
             .args(args)
             .env_remove("IRONDAG_API_KEY")
             .current_dir(dir.path())
@@ -158,8 +163,7 @@ fn start_and_ask(ports: [&str; 3], args: &[&str], key: &str) -> (Vec<String>, [S
 #[test]
 fn a_node_with_a_configured_key_prints_no_other() {
     let key = "configured-key-for-this-test-0123456789";
-    let (lines, [without, with]) =
-        start_and_ask(["52561", "53561", "54561"], &["--rpc-api-key", key], key);
+    let (lines, [without, with]) = start_and_ask(&["--rpc-api-key", key], key);
     assert!(
         !lines.iter().any(|line| line.contains("RPC API KEY")),
         "{lines:?}"
@@ -171,7 +175,7 @@ fn a_node_with_a_configured_key_prints_no_other() {
 
 #[test]
 fn a_node_without_a_configured_key_prints_the_one_it_made() {
-    let (lines, [without, _]) = start_and_ask(["52562", "53562", "54562"], &[], "not-the-key");
+    let (lines, [without, _]) = start_and_ask(&[], "not-the-key");
     let printed = lines
         .iter()
         .filter(|line| line.contains("RPC API KEY"))
@@ -185,10 +189,11 @@ fn a_node_without_a_configured_key_prints_the_one_it_made() {
 #[test]
 fn a_bare_address_is_dialed_as_a_peer() {
     let dir = tempfile::tempdir().unwrap();
+    let ports = [(); 3].map(|_| free_port().to_string());
     let mut node = Running(
         Command::new(env!("CARGO_BIN_EXE_irondagd"))
-            .args(["--chain-id", "1", "--disable-mining", "--port", "52563"])
-            .args(["--rpc-port", "53563", "--http-api-port", "54563"])
+            .args(["--chain-id", "1", "--disable-mining", "--port", &ports[0]])
+            .args(["--rpc-port", &ports[1], "--http-api-port", &ports[2]])
             .args(["127.0.0.1:9", "stray", "--public-ip", "192.0.2.1"])
             .args(["--quic-idle-timeout", "60"])
             .current_dir(dir.path())
