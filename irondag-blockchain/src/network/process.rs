@@ -81,10 +81,11 @@ pub(super) async fn handle_sync_stream(
             send_stream.write_all(&payload).await?;
             send_stream.flush().await?;
         }
-        3 => {
+        3 | 4 => {
             // GetBlocksAfter (D3b-5): the applied order after the newest block both
-            // selected chains share, found from the peer's locator.
-            use crate::network::sync::{decode_blocks_after, MAX_LOCATOR_HASHES};
+            // selected chains share, found from the peer's locator. Type 4 gets each
+            // public key once.
+            use crate::network::sync::{decode_blocks_after, KeysOncePage, MAX_LOCATOR_HASHES};
             let mut len_bytes = [0u8; 4];
             tokio::time::timeout(
                 Duration::from_secs(SYNC_TIMEOUT_SECS),
@@ -124,22 +125,23 @@ pub(super) async fn handle_sync_stream(
                 return Ok(());
             };
             // Only the encoded reply is kept while the peer reads it.
-            let payload = {
+            let (count, payload) = if request_type == 4 {
+                let page = KeysOncePage::build(&*blockchain.read().await, &locator, offset, max);
+                (page.len(), bincode::serialize(&page)?)
+            } else {
                 let blocks = blockchain
                     .read()
                     .await
                     .blocks_after(&locator, offset, max, BUDGET);
-                info!(
-                    "Sending {} blocks after the fork point (offset {}) to {}",
-                    blocks.len(),
-                    offset,
-                    peer_addr
-                );
                 let mut payload = Vec::new();
                 payload.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
                 bincode::serialize_into(&mut payload, &blocks)?;
-                payload
+                (blocks.len(), payload)
             };
+            info!(
+                "Sending {} blocks after the fork point (offset {}) to {}",
+                count, offset, peer_addr
+            );
             send_stream
                 .write_all(&(payload.len() as u32).to_le_bytes())
                 .await?;

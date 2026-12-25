@@ -82,9 +82,12 @@ pub const CAP_NETWORK_ERA_4: u32 = 1 << 9;
 pub const CAP_FORK5: u32 = 1 << 10;
 /// The same for Fork 6.
 pub const CAP_FORK6: u32 = 1 << 11;
+/// The node answers a sync request with each public key once
+/// (`sync::SyncRequestType::GetBlocksAfterKeysOnce`).
+pub const CAP_SYNC_KEYS_ONCE: u32 = 1 << 12;
 
 /// Every bit defined above. A peer that sends another runs newer software.
-const KNOWN_CAPABILITIES: u32 = (CAP_FORK6 << 1) - 1;
+const KNOWN_CAPABILITIES: u32 = (CAP_SYNC_KEYS_ONCE << 1) - 1;
 
 /// Bitmask of capabilities this node advertises. Update when new features ship.
 pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
@@ -92,7 +95,8 @@ pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
     | CAP_DILITHIUM3
     | CAP_SPHINCS_PLUS
     | CAP_COMPACT_BLOCKS
-    | CAP_NETWORK_ERA_4;
+    | CAP_NETWORK_ERA_4
+    | CAP_SYNC_KEYS_ONCE;
 
 /// Minimum capability set a peer MUST advertise to be accepted.
 /// Peers missing these bits cannot validate IronDAG blocks and are rejected
@@ -676,6 +680,16 @@ impl NetworkManager {
             .await
             .get(&peer_addr)
             .cloned()
+    }
+
+    /// Whether the peer's handshake has `CAP_SYNC_KEYS_ONCE`.
+    pub async fn sends_keys_once(&self, peer_addr: SocketAddr) -> bool {
+        self.peer_scores
+            .read()
+            .await
+            .get(&peer_addr)
+            .and_then(|score| score.capabilities)
+            .is_some_and(|capabilities| capabilities & CAP_SYNC_KEYS_ONCE != 0)
     }
 
     /// Close the connections of connected peers that have lost their gossip stream
