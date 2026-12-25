@@ -205,7 +205,7 @@ irondag-blockchain (crate name: irondag)
 test-support = []
 ```
 
-- `test-support` (off): test-only entry points (`Blockchain::add_block_unchecked`, `set_allow_classical_signatures`); never in a node build. There is no GPU mining feature: mining runs on the CPU.
+- `test-support` (off): test-only entry points (`Blockchain::add_block_unchecked`, `set_allow_classical_signatures`, and the EVM executor's `execute_transaction`, `deploy_contract`, `call_contract` and `execute_sputnik_raw`); never in a node build. There is no GPU mining feature: mining runs on the CPU.
 
 ---
 

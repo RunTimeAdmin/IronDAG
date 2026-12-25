@@ -102,7 +102,8 @@ tonic-build = "0.12"
 
 [features]
 # Test-only entry points (Blockchain::add_block_unchecked and
-# set_allow_classical_signatures). Never in a node build.
+# set_allow_classical_signatures, and the EVM executor calls that write past a
+# block). Never in a node build.
 test-support = []
 
 [[bin]]
