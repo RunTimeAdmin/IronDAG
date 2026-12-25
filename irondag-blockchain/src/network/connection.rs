@@ -337,6 +337,7 @@ pub(super) async fn handle_peer(
                         &ctx.peers_asked,
                         &ctx.sync_wanted,
                         &ctx.tx_relay,
+                        &ctx.block_requests,
                         &ctx.forks,
                     )
                     .await

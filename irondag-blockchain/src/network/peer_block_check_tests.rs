@@ -305,7 +305,7 @@ async fn check_peer_block_when_pool_free(
 }
 
 /// A block mined at its stream's floor difficulty and signed, as a miner sends it.
-fn mined_block(miner: &crate::pqc::PqAccount, stream: StreamType, n: u64) -> Block {
+pub(super) fn mined_block(miner: &crate::pqc::PqAccount, stream: StreamType, n: u64) -> Block {
     let mut header = BlockHeader::new(
         vec![[7u8; 32].into()],
         n + 1,

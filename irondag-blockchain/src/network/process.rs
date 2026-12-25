@@ -206,6 +206,7 @@ pub(super) async fn process_message_with_arc(
     // Peers to sync from soon (D3b-5)
     sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
     tx_relay: &Arc<tx_relay::TxRelay>,
+    block_requests: &Arc<block_requests::BlockRequests>,
     forks: &ForkSchedule,
 ) -> crate::error::BlockchainResult<()> {
     process_message(
@@ -233,6 +234,7 @@ pub(super) async fn process_message_with_arc(
         peers_asked,
         sync_wanted,
         tx_relay,
+        block_requests,
         forks,
     )
     .await
@@ -480,6 +482,7 @@ pub(super) async fn process_message(
     // Peers to sync from soon (D3b-5)
     sync_wanted: &Arc<Mutex<HashSet<SocketAddr>>>,
     tx_relay: &Arc<tx_relay::TxRelay>,
+    block_requests: &Arc<block_requests::BlockRequests>,
     forks: &ForkSchedule,
 ) -> crate::error::BlockchainResult<()> {
     match message {
@@ -848,9 +851,13 @@ pub(super) async fn process_message(
             if !rebuilt {
                 // Nothing received so far is tied to the hash, so it is not seen yet: a
                 // made-up compact block must not hide the real one from another peer.
-                // shortcut: each peer that announces it is asked for the full block,
-                // until requests in flight are tracked (compact relay).
                 block_seen.write().await.remove(&block_hash);
+                if !block_requests
+                    .ask_now(block_hash, from_addr, blockchain, orphan_pool)
+                    .await
+                {
+                    return Ok(());
+                }
                 debug!(
                     "[COMPACT_MISS] Requesting full block 0x{} from peer {}",
                     hex::encode(&block_hash.0[..8]),
