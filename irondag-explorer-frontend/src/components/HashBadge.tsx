@@ -11,12 +11,14 @@ interface Props {
 
 export function HashBadge({ hash, type, chars = 8, className = '', copyable = true }: Props) {
   const label = shortHash(hash, chars)
+  // A badge with a type is a link: a click opens its page.
+  const copies = copyable && !type
 
   const inner = (
     <span
       className={`hash text-sm ${className}`}
-      onClick={copyable ? (e) => { e.preventDefault(); copyToClipboard(hash) } : undefined}
-      title={copyable ? `${hash} (click to copy)` : hash}
+      onClick={copies ? () => copyToClipboard(hash) : undefined}
+      title={copies ? `${hash} (click to copy)` : hash}
     >
       {label}
     </span>
