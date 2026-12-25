@@ -7,6 +7,7 @@
 //! - Chain synchronization (headers-first sync)
 //! - Orphan pool for out-of-order BlockDAG blocks
 
+mod block_requests;
 mod connection;
 mod peer_score;
 mod peers;
@@ -259,6 +260,8 @@ pub struct NetworkContext {
     sync_reply_slots: Arc<tokio::sync::Semaphore>,
     /// Sends transactions received from a peer on to the others
     tx_relay: Arc<tx_relay::TxRelay>,
+    /// Blocks asked for and not here yet
+    block_requests: Arc<block_requests::BlockRequests>,
     /// Which rules apply to a block, by its number
     pub forks: ForkSchedule,
 }
@@ -520,6 +523,9 @@ impl NetworkManager {
             sync_wanted: sync_wanted.clone(),
             sync_reply_slots: Arc::new(tokio::sync::Semaphore::new(process::SYNC_REPLIES_TOTAL)),
             tx_relay: Arc::new(tx_relay::TxRelay::new(peer_gossip_streams.clone())),
+            block_requests: Arc::new(block_requests::BlockRequests::new(
+                peer_gossip_streams.clone(),
+            )),
             forks: ForkSchedule::default(),
         });
 
@@ -867,6 +873,7 @@ impl NetworkManager {
         let cached_fanout_peers = self.cached_fanout_peers.clone();
         let sync_wanted = self.sync_wanted.clone();
         let tx_relay = self.ctx.tx_relay.clone();
+        let block_requests = self.ctx.block_requests.clone();
         let sync_reply_slots = self.ctx.sync_reply_slots.clone();
         let peers_asked = self.ctx.peers_asked.clone();
         let forks = self.ctx.forks;
@@ -1085,6 +1092,7 @@ impl NetworkManager {
                                     sync_wanted: sync_wanted.clone(),
                                     sync_reply_slots: sync_reply_slots.clone(),
                                     tx_relay: tx_relay.clone(),
+                                    block_requests: block_requests.clone(),
                                     forks,
                                 });
 

@@ -378,6 +378,7 @@ async fn test_a_peer_list_sent_unasked_is_ignored() {
                 &ctx.peers_asked,
                 &ctx.sync_wanted,
                 &ctx.tx_relay,
+                &ctx.block_requests,
                 &ctx.forks,
             )
             .await
@@ -849,6 +850,7 @@ async fn handle_from(
         &ctx.peers_asked,
         &ctx.sync_wanted,
         &ctx.tx_relay,
+        &ctx.block_requests,
         &ctx.forks,
     )
     .await
@@ -958,53 +960,93 @@ async fn test_a_synced_block_refused_when_added_is_penalized() {
     assert!(scores.get(&peer).is_some_and(|s| s.invalid_blocks > 0));
 }
 
-/// A compact block that cannot be rebuilt does not hide the real block: anyone can
-/// send one with a real block's hash and made-up short IDs.
+/// The far end of a gossip stream, which reads what is written to it and never answers.
+struct SilentPeer {
+    connection: quinn::Connection,
+    recv: Option<quinn::RecvStream>,
+}
+
+impl SilentPeer {
+    fn new(connection: quinn::Connection) -> Self {
+        Self {
+            connection,
+            recv: None,
+        }
+    }
+
+    /// Whether the start of a message arrives within `ms`.
+    async fn is_asked(&mut self, ms: u64) -> bool {
+        let read = async {
+            if self.recv.is_none() {
+                self.recv = Some(self.connection.accept_bi().await.unwrap().1);
+            }
+            let recv = self.recv.as_mut().unwrap();
+            recv.read_exact(&mut [0u8; 1]).await.is_ok()
+        };
+        let wait = std::time::Duration::from_millis(ms);
+        tokio::time::timeout(wait, read).await.unwrap_or(false)
+    }
+}
+
+/// Several peers announce a block this node can't rebuild. The first is asked for it
+/// in full, and the others only when it does not answer: anyone can send a compact
+/// block with a real block's header and made-up short IDs, and then keep quiet.
 #[tokio::test]
-async fn test_a_compact_block_not_rebuilt_is_not_seen() {
-    use crate::blockchain::BlockHeader;
-    use crate::types::StreamType;
-    let (streams, peer, _accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
-    let stream = streams.lock().await[&peer].clone();
+async fn test_a_block_is_asked_from_the_other_peers_when_the_first_is_silent() {
     let chain = Arc::new(RwLock::new(Blockchain::new()));
     let ctx = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap())
         .ctx
         .clone();
-
-    let header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, 1_000_000_000);
-    let block = Block::new(header, vec![]);
+    let miner = crate::pqc::PqAccount::new_ml_dsa_87();
+    let stream_type = crate::types::StreamType::StreamA;
+    let block = peer_block_check_tests::mined_block(&miner, stream_type, 0);
     let mut compact_block = sync::CompactBlock::from_block(&block, &HashSet::new());
     compact_block.short_ids = vec![[7; 6]];
-    process_message_with_arc(
-        NetworkMessage::NewCompactBlock { compact_block },
-        &ctx.blockchain,
-        &ctx.peers,
-        &stream,
-        peer,
-        &ctx.orphan_pool,
-        None,
-        &ctx.gossip_streams,
-        None,
-        ctx.listen_addr,
-        None,
-        &ctx.tx_seen,
-        &ctx.block_seen,
-        &ctx.peer_scores,
-        &ctx.partition_detected,
-        &ctx.partition_start,
-        &ctx.last_block_received,
-        &ctx.local_tip_height,
-        &ctx.peer_advertised_addrs,
-        &ctx.peer_request_peers_time,
-        &ctx.peer_exchange_lists,
-        &ctx.peers_asked,
-        &ctx.sync_wanted,
-        &ctx.tx_relay,
-        &ctx.forks,
-    )
-    .await
-    .unwrap();
-    assert!(!ctx.block_seen.read().await.contains_key(&block.hash));
+
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        let (streams, peer, accepted, endpoints) = gossip_stream_to_a_silent_peer().await;
+        let stream = streams.lock().await[&peer].clone();
+        ctx.gossip_streams.lock().await.insert(peer, stream.clone());
+        let message = NetworkMessage::NewCompactBlock {
+            compact_block: compact_block.clone(),
+        };
+        handle_from(&ctx, &stream, peer, message).await;
+        open.push((SilentPeer::new(accepted), endpoints));
+        assert!(!ctx.block_seen.read().await.contains_key(&block.hash));
+    }
+
+    let [(first, _open1), (second, _open2), (third, _open3)] = &mut open[..] else {
+        unreachable!("three peers");
+    };
+    assert!(first.is_asked(1_000).await, "the first peer must be asked");
+    let asked = tokio::join!(second.is_asked(300), third.is_asked(300));
+    assert_eq!(asked, (false, false), "one copy of the block is enough");
+    let asked = tokio::join!(second.is_asked(5_000), third.is_asked(5_000));
+    assert_eq!(asked, (true, true), "the block must not depend on one peer");
+}
+
+/// Once the block is here, nobody else is asked for it, and it is no longer tracked.
+#[tokio::test]
+async fn test_a_block_that_arrived_is_not_asked_for_again() {
+    let (streams, peer, accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+    let block = Block::new(
+        crate::blockchain::BlockHeader::new(vec![], 0, crate::types::StreamType::StreamA, 4, 1),
+        vec![],
+    );
+    let mut chain = Blockchain::new();
+    chain.add_genesis(block.clone(), &[]).await.unwrap();
+    let chain = Arc::new(RwLock::new(chain));
+    let pool = Arc::new(sync::OrphanPool::new(10));
+    let requests = Arc::new(block_requests::BlockRequests::new(streams));
+    let first: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+    assert!(requests.ask_now(block.hash, first, &chain, &pool).await);
+    assert!(!requests.ask_now(block.hash, peer, &chain, &pool).await);
+    let wait = block_requests::BLOCK_REQUEST_WAIT.as_millis() as u64 + 1_000;
+    let asked = SilentPeer::new(accepted).is_asked(wait).await;
+    assert!(!asked, "asked for a block it holds");
+    assert!(requests.ask_now(block.hash, peer, &chain, &pool).await);
 }
 
 /// A write that waits too long for its turn on a busy stream is given up on, but
