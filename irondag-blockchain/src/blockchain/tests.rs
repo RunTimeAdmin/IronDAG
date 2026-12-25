@@ -660,7 +660,7 @@ mod tests {
             }
             (chain, tip, 70 + quiet + 1)
         };
-        let fork_at = |height| ForkSchedule::for_chain(1, Some(height), None).unwrap();
+        let fork_at = |height| ForkSchedule::for_chain(1, Some(height), None, None).unwrap();
         let next_a = |chain: &Blockchain, tip| {
             (
                 chain.expected_difficulty(&[tip], StreamA).unwrap(),
@@ -1460,7 +1460,7 @@ mod tests {
     #[test]
     fn test_header_signature_covers_the_block_from_fork6() {
         use crate::consensus::forks::ForkSchedule;
-        let forks = ForkSchedule::for_chain(1, Some(1), Some(2)).unwrap();
+        let forks = ForkSchedule::for_chain(1, Some(1), Some(2), Some(3)).unwrap();
         let mut chain = Blockchain::new();
         chain.set_forks(forks);
         let genesis = Block::new(
@@ -1514,6 +1514,9 @@ mod tests {
             (2, v1, signing_hash, false),
             (2, v2, signing_hash, false),
             (2, v2, block_hash, true),
+            // Fork 7 keeps the rule.
+            (3, v1, signing_hash, false),
+            (3, v2, block_hash, true),
         ];
         for (number, purpose, message, valid) in cases {
             let block = make(&chain, parent, number, purpose, message);
@@ -1537,7 +1540,7 @@ mod tests {
             assert!(futures::executor::block_on(chain.add_checked_block(checked)).unwrap());
             parent = block.hash;
         }
-        assert_eq!(chain.latest_block_number(), 2);
+        assert_eq!(chain.latest_block_number(), 3);
     }
 
     #[test]
@@ -1802,6 +1805,93 @@ mod tests {
         }
     }
 
+    /// LIM-1: from Fork 7 on, public keys don't count toward the block size limit. A
+    /// block at the limit passes and one byte more is refused, on the peer path and
+    /// on the local one, and below Fork 7 the same block is over it.
+    #[test]
+    fn test_public_keys_do_not_count_toward_the_block_size_from_fork7() {
+        use crate::consensus::forks::{RULES_VERSION_FORK6, RULES_VERSION_FORK7};
+        use crate::pqc::{PqAccountType, PqSignature};
+        let chain = Blockchain::new();
+        let sized = |account_type: PqAccountType| {
+            PqSignature::new(
+                account_type,
+                vec![1; account_type.signature_size()],
+                vec![2; account_type.public_key_size()],
+            )
+        };
+        let limits = |block: &Block| {
+            let peer = Blockchain::validate_block_limits(block);
+            assert_eq!(peer.is_ok(), chain.validate_block_structure(block).is_ok());
+            peer
+        };
+
+        for account_type in [PqAccountType::Dilithium3, PqAccountType::MlDsa87] {
+            let mut header = BlockHeader::new(
+                vec![[1u8; 32].into()],
+                1,
+                StreamType::StreamA,
+                4,
+                1_000_000_000,
+            );
+            header.timestamp = 1_700_000_000;
+            header.hash_version = RULES_VERSION_FORK7;
+            header.pq_signature = Some(sized(PqAccountType::MlDsa87));
+            let mut tx = Transaction::new([1u8; 20], [2u8; 20], 1, 1, 0);
+            tx.pq_signature = Some(sized(account_type));
+            // As many as fit, then data up to the exact limit.
+            let empty = Block::with_hash(header, vec![], Default::default());
+            let room = MAX_BLOCK_SIZE - empty.limited_size();
+            let count = room / tx.limited_size(RULES_VERSION_FORK7);
+            let mut block = empty;
+            block.transactions = vec![tx; count];
+            let left = MAX_BLOCK_SIZE - block.limited_size();
+            block.transactions[0].data = vec![0; left];
+
+            let full = bincode::serialize(&block).unwrap().len();
+            let keys = 2592 + count * account_type.public_key_size();
+            assert_eq!(full - keys, MAX_BLOCK_SIZE);
+            assert!(limits(&block).is_ok());
+            // The most a block can take in full.
+            assert!(full < 63 * 1024 * 1024 / 10, "{full}");
+
+            let mut before = block.clone();
+            before.header.hash_version = RULES_VERSION_FORK6;
+            assert_eq!(
+                limits(&before),
+                Err(BlockValidationError::BlockSizeExceeded {
+                    size: full,
+                    max: MAX_BLOCK_SIZE
+                })
+            );
+
+            let mut over = block.clone();
+            over.transactions[0].data.push(0);
+            assert_eq!(
+                limits(&over),
+                Err(BlockValidationError::BlockSizeExceeded {
+                    size: MAX_BLOCK_SIZE + 1,
+                    max: MAX_BLOCK_SIZE
+                })
+            );
+
+            // A key whose length, or whose signature's length, is not its type's
+            // counts, so that nothing large hides in it.
+            for change in [
+                |sig: &mut PqSignature| sig.public_key.push(0),
+                |sig: &mut PqSignature| sig.signature.truncate(1),
+            ] {
+                let mut odd = Block::with_hash(
+                    block.header.clone(),
+                    block.transactions[1..2].to_vec(),
+                    Default::default(),
+                );
+                change(odd.transactions[0].pq_signature.as_mut().unwrap());
+                assert_eq!(odd.limited_size(), odd.encoded_size() - 2592);
+            }
+        }
+    }
+
     #[test]
     fn test_block_with_tampered_hash_rejected() {
         let mut blockchain = Blockchain::new();
@@ -1938,8 +2028,10 @@ mod tests {
     #[test]
     fn test_rules_version_follows_the_block_number() {
         use crate::blockchain::block::HASH_VERSION_BLAKE3;
-        use crate::consensus::forks::{ForkSchedule, RULES_VERSION_FORK5, RULES_VERSION_FORK6};
-        let forks = ForkSchedule::for_chain(1, Some(2), Some(4)).unwrap();
+        use crate::consensus::forks::{
+            ForkSchedule, RULES_VERSION_FORK5, RULES_VERSION_FORK6, RULES_VERSION_FORK7,
+        };
+        let forks = ForkSchedule::for_chain(1, Some(2), Some(4), Some(5)).unwrap();
         let mut chain = Blockchain::new();
         chain.set_forks(forks);
         let genesis = Block::new(
@@ -1953,8 +2045,8 @@ mod tests {
             (1, HASH_VERSION_BLAKE3, RULES_VERSION_FORK5),
             (2, RULES_VERSION_FORK5, HASH_VERSION_BLAKE3),
             (3, RULES_VERSION_FORK5, RULES_VERSION_FORK6),
-            (4, RULES_VERSION_FORK6, RULES_VERSION_FORK5),
-            (5, RULES_VERSION_FORK6, HASH_VERSION_BLAKE3),
+            (4, RULES_VERSION_FORK6, RULES_VERSION_FORK7),
+            (5, RULES_VERSION_FORK7, RULES_VERSION_FORK6),
         ] {
             let block = |version| {
                 let mut header =
@@ -2522,7 +2614,8 @@ mod tests {
     #[tokio::test]
     async fn test_both_miners_follow_fork5() {
         use crate::consensus::forks::{ForkSchedule, RULES_VERSION_FORK5};
-        let chain = mined_by_both_streams(ForkSchedule::for_chain(1, Some(1), None).unwrap()).await;
+        let chain =
+            mined_by_both_streams(ForkSchedule::for_chain(1, Some(1), None, None).unwrap()).await;
         for block in &chain.read().await.get_blocks()[1..] {
             assert_eq!(block.header.hash_version, RULES_VERSION_FORK5);
         }
@@ -3683,7 +3776,7 @@ mod tests {
                 chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
                 chain.set_allow_classical_signatures(true);
                 chain.exempt_from_state_root_checks(all.map(|b| b.hash));
-                chain.set_forks(ForkSchedule::for_chain(1, Some(2), None).unwrap());
+                chain.set_forks(ForkSchedule::for_chain(1, Some(2), None, None).unwrap());
                 chain
             };
             let check_clean = || {
@@ -3738,7 +3831,7 @@ mod tests {
             let mut chain = Blockchain::with_storage(db.clone()).unwrap();
             chain.evm_executor = Some(EvmTransactionExecutor::with_database(db));
             chain.exempt_from_state_root_checks(blocks.iter().map(|b| b.hash));
-            chain.set_forks(ForkSchedule::for_chain(1, Some(2), None).unwrap());
+            chain.set_forks(ForkSchedule::for_chain(1, Some(2), None, None).unwrap());
             assert_eq!(
                 block_on(chain.discard_wrong_rules_blocks()).unwrap(),
                 MAX_REORG_UNDO + 1
@@ -3966,7 +4059,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut chain = test_chain(Some(dir.path()), &genesis);
             chain.set_forks(
-                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(1), Some(3))
+                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(1), Some(3), None)
                     .unwrap(),
             );
             let alice = address_of(&ALICE);
@@ -4025,7 +4118,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut chain = test_chain(Some(dir.path()), &genesis);
             chain.set_forks(
-                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2), None).unwrap(),
+                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2), None, None)
+                    .unwrap(),
             );
             let alice = address_of(&ALICE);
             let plain = Address([0x77; 20]);
@@ -4084,7 +4178,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut chain = test_chain(Some(dir.path()), &genesis);
             chain.set_forks(
-                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(3), None).unwrap(),
+                ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(3), None, None)
+                    .unwrap(),
             );
             let alice = address_of(&ALICE);
             chain.set_balance(alice, 10 * FEE).unwrap();
@@ -4800,7 +4895,7 @@ mod tests {
             use crate::consensus::forks::ForkSchedule;
             let genesis = genesis_block();
             for fork5 in [None, Some(1)] {
-                let forks = ForkSchedule::for_chain(1, fork5, None).unwrap();
+                let forks = ForkSchedule::for_chain(1, fork5, None, None).unwrap();
                 let blocks = off_chain_merge(&genesis, forks);
                 let c = blocks.last().unwrap().hash;
                 let mut chain = forked_chain(None, &genesis, forks);
@@ -4828,7 +4923,7 @@ mod tests {
         fn test_merged_wrong_state_root_beside_the_chain_mints_nothing() {
             use crate::consensus::forks::ForkSchedule;
             let genesis = genesis_block();
-            let forks = ForkSchedule::for_chain(1, Some(1), None).unwrap();
+            let forks = ForkSchedule::for_chain(1, Some(1), None, None).unwrap();
             let mut chain = forked_chain(None, &genesis, forks);
             let mut parent = genesis.clone();
             let mut a = Vec::new();
@@ -4877,7 +4972,7 @@ mod tests {
         fn test_merged_wrong_state_root_is_handled_alike_in_any_arrival_order() {
             use crate::consensus::forks::ForkSchedule;
             let genesis = genesis_block();
-            let forks = ForkSchedule::for_chain(1, Some(1), None).unwrap();
+            let forks = ForkSchedule::for_chain(1, Some(1), None, None).unwrap();
             let blocks = off_chain_merge(&genesis, forks);
             let c = blocks.last().unwrap();
             let run = |order: [usize; 7]| {
@@ -4903,7 +4998,7 @@ mod tests {
             use crate::consensus::forks::ForkSchedule;
             let dir = tempfile::tempdir().unwrap();
             let genesis = genesis_block();
-            let forks = ForkSchedule::for_chain(1, Some(1), None).unwrap();
+            let forks = ForkSchedule::for_chain(1, Some(1), None, None).unwrap();
             let blocks = off_chain_merge(&genesis, forks);
             let (a3, c) = (&blocks[2], &blocks[6]);
 
@@ -4960,7 +5055,7 @@ mod tests {
         fn test_merged_blocks_on_two_off_chain_parents() {
             use crate::consensus::forks::ForkSchedule;
             let genesis = genesis_block();
-            let forks = ForkSchedule::for_chain(1, Some(1), None).unwrap();
+            let forks = ForkSchedule::for_chain(1, Some(1), None, None).unwrap();
             let mut chain = forked_chain(None, &genesis, forks);
             let root = digest_after(&chain, &genesis);
             let mut parent = genesis.clone();
@@ -5034,7 +5129,7 @@ mod tests {
             use crate::blockchain::{MAX_MERGED_ROOT_UNDO, MAX_REORG_UNDO};
             use crate::consensus::forks::ForkSchedule;
             let genesis = genesis_block();
-            let forks = ForkSchedule::for_chain(1, Some(1), None).unwrap();
+            let forks = ForkSchedule::for_chain(1, Some(1), None, None).unwrap();
             let mut chain = forked_chain(None, &genesis, forks);
             let root = digest_after(&chain, &genesis);
             let s1 = ruled_block(forks, vec![genesis.hash], 1, root, SIDE_MINER, vec![]);
@@ -5078,7 +5173,8 @@ mod tests {
         /// node from each side, the light side's blocks and the merging block.
         fn split_and_rejoin(heavy: u64, light: u64) -> ([Blockchain; 2], Vec<Block>, Block) {
             let genesis = genesis_block();
-            let forks = crate::consensus::forks::ForkSchedule::for_chain(1, Some(1), None).unwrap();
+            let forks =
+                crate::consensus::forks::ForkSchedule::for_chain(1, Some(1), None, None).unwrap();
             let mine = |count: u64, coinbase: Address| {
                 let mut node = forked_chain(None, &genesis, forks);
                 let mut blocks = vec![genesis.clone()];
@@ -6345,7 +6441,8 @@ mod tests {
     fn test_unused_signature_fields_are_refused_from_fork5() {
         use crate::consensus::forks::ForkSchedule;
         let forks =
-            ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2), None).unwrap();
+            ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2), None, None)
+                .unwrap();
         let mut chain = Blockchain::new();
         chain.set_forks(forks);
         let genesis = Block::new(
@@ -6413,7 +6510,8 @@ mod tests {
     fn test_gas_limit_below_a_transfer_is_refused_from_fork5() {
         use crate::consensus::forks::ForkSchedule;
         let forks =
-            ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2), None).unwrap();
+            ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(2), None, None)
+                .unwrap();
         let mut chain = Blockchain::new();
         chain.set_forks(forks);
         let genesis = Block::new(
@@ -6476,7 +6574,8 @@ mod tests {
     fn test_gas_limit_below_data_and_signature_is_refused_from_fork6() {
         use crate::consensus::forks::ForkSchedule;
         let forks =
-            ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(1), Some(3)).unwrap();
+            ForkSchedule::for_chain(crate::types::DEFAULT_CHAIN_ID + 1, Some(1), Some(3), None)
+                .unwrap();
         let mut chain = Blockchain::new();
         chain.set_forks(forks);
         let genesis = Block::new(

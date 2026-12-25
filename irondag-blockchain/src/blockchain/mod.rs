@@ -14,8 +14,9 @@ mod tests_quick_wins;
 pub use block::{Block, BlockHeader, EcdsaSignature, PublicKey, Transaction, TransactionSignature};
 pub use overlay::BlockUndo;
 
-/// Maximum serialized block size (4MB). This is a fixed protocol constant —
-/// all nodes must enforce the same limit for consensus compatibility.
+/// Maximum block size (4 MiB), of the bytes `Block::limited_size` counts. This is a
+/// fixed protocol constant: all nodes must enforce the same limit for consensus
+/// compatibility.
 pub const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Maximum number of parent hashes in a block (DoS protection)
@@ -2664,87 +2665,10 @@ impl Blockchain {
         }
     }
 
-    /// Validate block structure for sync - skips median timestamp check
-    #[allow(dead_code)]
-    fn validate_block_structure_for_sync(
-        &self,
-        block: &Block,
-    ) -> crate::error::BlockchainResult<()> {
-        // Check block size without allocating the full buffer (DoS protection)
-        let block_size = bincode::serialized_size(block)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?
-            as usize;
-        if block_size > MAX_BLOCK_SIZE {
-            return Err(crate::error::BlockchainError::InvalidBlock(format!(
-                "Block size {} exceeds maximum {}",
-                block_size, MAX_BLOCK_SIZE
-            )));
-        }
-
-        // Check parent hash count (DoS protection)
-        if block.header.parent_hashes.len() > MAX_PARENT_HASHES {
-            return Err(crate::error::BlockchainError::InvalidBlock(format!(
-                "Too many parent hashes: {} (max: {})",
-                block.header.parent_hashes.len(),
-                MAX_PARENT_HASHES
-            )));
-        }
-
-        // For genesis block, allow empty parent hashes
-        if block.header.block_number == 0 {
-            debug!("Genesis block detected, checking chain state...");
-            let blocks_data = self.blocks_read();
-            let block_count = blocks_data.blocks.len();
-            debug!("Current chain has {} blocks", block_count);
-            if !blocks_data.blocks.is_empty() {
-                // During sync, we might receive genesis again - ignore it
-                debug!("Genesis already exists in chain - will skip silently");
-                return Ok(());
-            }
-            debug!("Genesis block allowed (chain is empty)");
-            return Ok(());
-        }
-
-        // For non-genesis blocks, must have at least one parent
-        if block.header.parent_hashes.is_empty() {
-            return Err(crate::error::BlockchainError::InvalidBlock(
-                "Non-genesis block must have at least one parent".to_string(),
-            ));
-        }
-
-        // Validate timestamp - allow historical blocks but reject obviously invalid ones
-        let current_time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        // Allow 10 minutes into the future (clock skew)
-        if block.header.timestamp > current_time + 600 {
-            return Err(crate::error::BlockchainError::Validation(
-                "Block timestamp too far in future".to_string(),
-            ));
-        }
-
-        // Must be after 2020
-        if block.header.timestamp < 1577836800 {
-            return Err(crate::error::BlockchainError::Validation(
-                "Block timestamp too old".to_string(),
-            ));
-        }
-
-        // NOTE: During sync, we SKIP the median timestamp check
-        // This allows syncing historical blocks from peers
-        // The PoW verification ensures block integrity
-
-        Ok(())
-    }
-
     /// Validate block structure (number, timestamp, etc.)
     fn validate_block_structure(&self, block: &Block) -> crate::error::BlockchainResult<()> {
         // Check block size without allocating the full buffer (DoS protection)
-        let block_size = bincode::serialized_size(block)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?
-            as usize;
+        let block_size = block.limited_size();
         if block_size > MAX_BLOCK_SIZE {
             return Err(crate::error::BlockchainError::InvalidBlock(format!(
                 "Block size {} exceeds maximum {}",
@@ -3064,29 +2988,16 @@ impl Blockchain {
         }
 
         // Check serialized block size (measured without building the bytes)
-        match bincode::serialized_size(block) {
-            Ok(size) => {
-                if size > MAX_BLOCK_SIZE as u64 {
-                    warn!(
-                        "Block #{} rejected: size {} bytes exceeds max {} bytes",
-                        block.header.block_number, size, MAX_BLOCK_SIZE
-                    );
-                    return Err(BlockValidationError::BlockSizeExceeded {
-                        size: usize::try_from(size).unwrap_or(usize::MAX),
-                        max: MAX_BLOCK_SIZE,
-                    });
-                }
-            }
-            Err(e) => {
-                warn!(
-                    "Block #{} rejected: serialization error: {}",
-                    block.header.block_number, e
-                );
-                return Err(BlockValidationError::BlockSizeExceeded {
-                    size: usize::MAX,
-                    max: MAX_BLOCK_SIZE,
-                });
-            }
+        let size = block.limited_size();
+        if size > MAX_BLOCK_SIZE {
+            warn!(
+                "Block #{} rejected: size {} bytes exceeds max {} bytes",
+                block.header.block_number, size, MAX_BLOCK_SIZE
+            );
+            return Err(BlockValidationError::BlockSizeExceeded {
+                size,
+                max: MAX_BLOCK_SIZE,
+            });
         }
 
         Ok(())

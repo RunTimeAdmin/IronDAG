@@ -770,7 +770,7 @@ async fn test_peers_need_the_fork_bit_once_the_chain_reaches_it() {
         LOCAL_CAPABILITIES
     );
     assert_eq!(LOCAL_CAPABILITIES & CAP_FORK5, 0);
-    let forks = ForkSchedule::for_chain(1, Some(1), None).unwrap();
+    let forks = ForkSchedule::for_chain(1, Some(1), None, None).unwrap();
     assert_eq!(local_capabilities(&forks), LOCAL_CAPABILITIES | CAP_FORK5);
 
     let chain = Arc::new(RwLock::new(Blockchain::new()));
@@ -825,7 +825,7 @@ async fn test_peers_need_the_fork_bit_once_the_chain_reaches_it() {
     // welcome while Fork 6 is ahead, counted as not ready, and refused once the
     // chain has reached Fork 6.
     let fork5_only = LOCAL_CAPABILITIES | CAP_FORK5;
-    let ahead = ForkSchedule::for_chain(1, Some(1), Some(2)).unwrap();
+    let ahead = ForkSchedule::for_chain(1, Some(1), Some(2), None).unwrap();
     assert_eq!(
         local_capabilities(&ahead),
         LOCAL_CAPABILITIES | CAP_FORK5 | CAP_FORK6
@@ -835,7 +835,7 @@ async fn test_peers_need_the_fork_bit_once_the_chain_reaches_it() {
         .await
         .unwrap();
     assert!(node.peer_readiness().await.0 >= 1);
-    node.set_forks(ForkSchedule::for_chain(1, Some(1), Some(1)).unwrap());
+    node.set_forks(ForkSchedule::for_chain(1, Some(1), Some(1), None).unwrap());
     assert!(admit_handshake(&node.ctx, peer(5), fork5_only)
         .await
         .is_err());
@@ -846,6 +846,21 @@ async fn test_peers_need_the_fork_bit_once_the_chain_reaches_it() {
     )
     .await
     .is_ok());
+
+    // The same for Fork 7, one fork later.
+    let through_fork6 = LOCAL_CAPABILITIES | CAP_FORK5 | CAP_FORK6;
+    node.set_forks(ForkSchedule::for_chain(1, Some(1), Some(1), Some(2)).unwrap());
+    assert_eq!(local_capabilities(&node.forks()), through_fork6 | CAP_FORK7);
+    admit_handshake(&node.ctx, peer(7), through_fork6)
+        .await
+        .unwrap();
+    node.set_forks(ForkSchedule::for_chain(1, Some(1), Some(1), Some(1)).unwrap());
+    assert!(admit_handshake(&node.ctx, peer(8), through_fork6)
+        .await
+        .is_err());
+    admit_handshake(&node.ctx, peer(8), through_fork6 | CAP_FORK7)
+        .await
+        .unwrap();
 }
 
 /// The first message must be a handshake: after any other, the check that the peer

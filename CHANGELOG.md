@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Fork 7, without a height: public keys don't count toward the block size (LIM-1).** From its height on, a full block holds 865 plain ML-DSA-87 transfers where it holds 563 today, with the same 4 MiB limit on everything else. In full, with every key, a block stays under 6.3 MiB. Fork 7 has its own `hash_version` (0x04), handshake bit (13) and rehearsal flag, `--fork7-height`. The public chain has no height for it, so nothing changes there yet.
 - **The desktop wallet suggests a fee.** The send screen fills in the node's gas price times the gas your key type and recipient need. You can type another fee, and the wallet doesn't suggest one above 1 IDAG.
 - **Fork 6 starts at block 1,000,000.** The height was set on 24 December 2026 with the chain near 253,700, so it is about 34 days ahead at 21,600 numbers a day (around 27 January 2027). From that block on, transactions declare the gas their data needs (TX-15), the miner signs the block hash (HDR-4) and value sent to a contract runs its code (EVM-6). A node without this height stops following the chain there and updated peers disconnect it, even if it already knows Fork 5. Update before then. `irondag_getNetworkHealth` lists both heights under `forks`.
 - **Desktop wallet 0.2.2.** It suggests a fee on the send screen, its log picker lists the running nodes, and its window opens at its last size (see below). Keys, backups and saved wallets are the same as in 0.2.1.

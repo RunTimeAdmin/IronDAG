@@ -581,8 +581,9 @@ async fn test_network_health_shows_the_fork_schedule() {
     let chain = create_test_blockchain();
     for forks in [
         ForkSchedule::default(),
-        ForkSchedule::for_chain(1, Some(500), None).unwrap(),
-        ForkSchedule::for_chain(1, Some(500), Some(700)).unwrap(),
+        ForkSchedule::for_chain(1, Some(500), None, None).unwrap(),
+        ForkSchedule::for_chain(1, Some(500), Some(700), None).unwrap(),
+        ForkSchedule::for_chain(1, Some(500), Some(700), Some(900)).unwrap(),
     ] {
         let mut network =
             crate::network::NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap());
@@ -593,6 +594,7 @@ async fn test_network_health_shows_the_fork_schedule() {
         let expected: Vec<serde_json::Value> = [
             ("fork5", forks.fork5_height()),
             ("fork6", forks.fork6_height()),
+            ("fork7", forks.fork7_height()),
         ]
         .into_iter()
         .filter_map(|(name, fork)| {

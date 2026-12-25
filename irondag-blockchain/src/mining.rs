@@ -272,12 +272,11 @@ const MAX_FUTURE_TX_BYTES: usize = 128 * 1024 * 1024;
 /// without passing `MAX_BLOCK_SIZE` (ARC-008).
 fn transactions_that_fit(header: &BlockHeader, transactions: &[Transaction]) -> usize {
     // Sizing only: the hash is a fixed 32 bytes, so skip computing it.
-    let mut size = Block::with_hash(header.clone(), Vec::new(), Hash::zero()).encoded_size();
+    let mut size = Block::with_hash(header.clone(), Vec::new(), Hash::zero()).limited_size();
     transactions
         .iter()
         .take_while(|tx| {
-            let tx_size = bincode::serialized_size(tx).map_or(usize::MAX, |n| n as usize);
-            size = size.saturating_add(tx_size);
+            size = size.saturating_add(tx.limited_size(header.hash_version));
             size <= MAX_BLOCK_SIZE
         })
         .count()
@@ -3614,6 +3613,31 @@ mod block_processor_tests {
                 txs.len(),
                 size(kept.len())
             );
+        }
+    }
+
+    /// LIM-1: a full block holds 563 plain ML-DSA-87 transfers, and 865 from Fork 7 on,
+    /// where their public keys don't count. The miner counts as the block checks do.
+    #[tokio::test]
+    async fn test_a_full_block_holds_more_transfers_from_fork7() {
+        use crate::consensus::forks::{RULES_VERSION_FORK6, RULES_VERSION_FORK7};
+        let (blockchain, genesis) = funded_chain(&[]).await;
+        let manager = single_stream_manager(&blockchain);
+        let account = crate::pqc::PqAccount::new_ml_dsa_87();
+        let tx = Transaction::new(account.address(), RECEIVER, 1, FEE, 0)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+            .sign_pq(&account)
+            .unwrap();
+        let txs = vec![tx; 1000];
+        let mut header = BlockHeader::new(vec![genesis], 1, StreamType::StreamA, 4, 1_000_000_000);
+        for (version, most) in [(RULES_VERSION_FORK6, 563), (RULES_VERSION_FORK7, 865)] {
+            header.hash_version = version;
+            let header = manager.with_signature_room(&header);
+            assert_eq!(transactions_that_fit(&header, &txs), most);
+            let size = |count: usize| {
+                Block::with_hash(header.clone(), txs[..count].to_vec(), Hash::zero()).limited_size()
+            };
+            assert!(size(most) <= MAX_BLOCK_SIZE && size(most + 1) > MAX_BLOCK_SIZE);
         }
     }
 

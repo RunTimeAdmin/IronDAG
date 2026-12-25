@@ -134,7 +134,8 @@ impl CompactBlock {
 pub const MAX_BLOCK_TXS: usize = crate::blockchain::MAX_TRANSACTIONS_PER_BLOCK;
 
 /// The transactions of `pool` that the short IDs name, by short ID, up to the first
-/// that would take them past `max_bytes`. Only those are copied.
+/// that would take them past `max_bytes`. Only those are copied. Public keys are not
+/// counted: a block from Fork 7 on may hold that many bytes without them (LIM-1).
 pub fn find_transactions_by_short_ids<'a>(
     pool: impl Iterator<Item = &'a crate::blockchain::Transaction>,
     short_ids: &[[u8; 6]],
@@ -150,7 +151,7 @@ pub fn find_transactions_by_short_ids<'a>(
     for tx in pool {
         let short_id = generate_short_id(&tx.hash, nonce);
         if wanted.contains(&short_id) {
-            size += bincode::serialized_size(tx).map_or(0, |size| size as usize);
+            size += tx.limited_size(crate::consensus::forks::RULES_VERSION_FORK7);
             if size > max_bytes {
                 break;
             }
@@ -164,8 +165,8 @@ pub fn find_transactions_by_short_ids<'a>(
     result
 }
 
-/// Most serialized bytes the orphan pool holds (H-1). A block may be 4 MiB, so a
-/// count limit alone would let 1,000 orphans take about 4 GiB.
+/// Most serialized bytes the orphan pool holds (H-1). A block may be 4 MiB
+/// and more, so a count limit alone would let 1,000 orphans take over 4 GiB.
 pub const MAX_ORPHAN_BYTES: usize = 64 * 1024 * 1024;
 /// Most orphans one peer may have in the pool, counted by IP address so that more
 /// connections from one address buy no more room (N-4). A peer over it loses its
@@ -1304,6 +1305,23 @@ mod short_id_lookup_tests {
         let one = bincode::serialized_size(&txs[1]).unwrap() as usize;
         let found = find_transactions_by_short_ids(txs.iter(), &wanted, nonce, 2 * one - 1);
         assert_eq!(found.len(), 1);
+
+        // Public keys take no room in it, as in a block from Fork 7 on
+        let kind = crate::pqc::PqAccountType::MlDsa87;
+        let signed: Vec<Transaction> = txs
+            .into_iter()
+            .map(|mut tx| {
+                tx.pq_signature = Some(crate::pqc::PqSignature::new(
+                    kind,
+                    vec![1; kind.signature_size()],
+                    vec![2; kind.public_key_size()],
+                ));
+                tx
+            })
+            .collect();
+        let one = bincode::serialized_size(&signed[1]).unwrap() as usize - kind.public_key_size();
+        let found = find_transactions_by_short_ids(signed.iter(), &wanted, nonce, 2 * one);
+        assert_eq!(found.len(), 2);
     }
 }
 
