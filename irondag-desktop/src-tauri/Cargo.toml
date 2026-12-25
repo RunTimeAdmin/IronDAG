@@ -1,6 +1,6 @@
 [package]
 name = "irondag-desktop"
-version = "0.2.1"
+version = "0.2.2"
 description = "All-in-One Desktop Experience for IronDAG Blockchain - Phase 2 Complete"
 authors = ["IronDAG Protocol"]
 edition = "2021"

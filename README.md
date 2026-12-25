@@ -223,7 +223,7 @@ Run `irondagd --help` for the full reference.
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`) |
 | MetaMask / Web3 | ⚠️ Read-only: transactions need post-quantum signatures |
 | Block explorer | ✅ Public at [explorer.irondag.io](https://explorer.irondag.io) |
-| Desktop wallet | ✅ v0.2.1: ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |
+| Desktop wallet | ✅ v0.2.2: ML-DSA-87 (default), ML-DSA-65, SLH-DSA or SQIsign signing, encrypted keystore (format v2) |
 | External security audit | Pending |
 
 Open security items are tracked in the [threat model](docs/POST_QUANTUM_THREAT_MODEL.md) and [SECURITY.md](SECURITY.md).
