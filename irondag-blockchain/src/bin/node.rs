@@ -292,6 +292,7 @@ fn print_help() {
     println!("    --chain-id <N>                  Chain ID for EIP-155 replay protection (default: 11569)");
     println!("    --fork5-height <N>               Rehearse Fork 5 at block N on a private chain (needs another --chain-id)");
     println!("    --fork6-height <N>               Rehearse Fork 6 at block N on a private chain (needs --fork5-height at or below N)");
+    println!("    --fork7-height <N>               Rehearse Fork 7 at block N on a private chain (needs --fork6-height at or below N)");
     println!("    --genesis-file <PATH>            Genesis file (JSON or TOML) with signed PQ allocations");
     println!("    --genesis-hash <HEX>             Expected genesis block hash; refuse to start on any other");
     println!("    --miner-address <HEX>            Miner reward address (40 hex chars, optional 0x prefix)");
@@ -793,6 +794,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(height) => config.fork6_height = Some(height),
                 Err(_) => {
                     eprintln!("Invalid --fork6-height: {}", args[idx + 1]);
+                    std::process::exit(1);
+                }
+            }
+            skip_indices.insert(idx + 1);
+            skip_next = true;
+        } else if arg == "--fork7-height" && idx + 1 < args.len() {
+            match args[idx + 1].parse::<u64>() {
+                Ok(height) => config.fork7_height = Some(height),
+                Err(_) => {
+                    eprintln!("Invalid --fork7-height: {}", args[idx + 1]);
                     std::process::exit(1);
                 }
             }

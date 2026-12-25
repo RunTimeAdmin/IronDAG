@@ -82,12 +82,14 @@ pub const CAP_NETWORK_ERA_4: u32 = 1 << 9;
 pub const CAP_FORK5: u32 = 1 << 10;
 /// The same for Fork 6.
 pub const CAP_FORK6: u32 = 1 << 11;
+/// The same for Fork 7.
+pub const CAP_FORK7: u32 = 1 << 13;
 /// The node answers a sync request with each public key once
 /// (`sync::SyncRequestType::GetBlocksAfterKeysOnce`).
 pub const CAP_SYNC_KEYS_ONCE: u32 = 1 << 12;
 
 /// Every bit defined above. A peer that sends another runs newer software.
-const KNOWN_CAPABILITIES: u32 = (CAP_SYNC_KEYS_ONCE << 1) - 1;
+const KNOWN_CAPABILITIES: u32 = (CAP_FORK7 << 1) - 1;
 
 /// Bitmask of capabilities this node advertises. Update when new features ship.
 pub const LOCAL_CAPABILITIES: u32 = CAP_BLAKE3_POW
@@ -110,10 +112,11 @@ pub fn meets_required_capabilities(peer_caps: u32) -> bool {
 }
 
 /// Each fork's capability bit and its height on this node's schedule.
-fn fork_bits(forks: &ForkSchedule) -> [(u32, Option<u64>); 2] {
+fn fork_bits(forks: &ForkSchedule) -> [(u32, Option<u64>); 3] {
     [
         (CAP_FORK5, forks.fork5_height()),
         (CAP_FORK6, forks.fork6_height()),
+        (CAP_FORK7, forks.fork7_height()),
     ]
 }
 
@@ -602,7 +605,7 @@ impl NetworkManager {
     /// How many connected peers do not know a fork this node has a height for, and
     /// how many run newer rules than this node knows.
     pub async fn peer_readiness(&self) -> (usize, usize) {
-        let expected = local_capabilities(&self.ctx.forks) & (CAP_FORK5 | CAP_FORK6);
+        let expected = local_capabilities(&self.ctx.forks) & (CAP_FORK5 | CAP_FORK6 | CAP_FORK7);
         let scores = self.peer_scores.read().await;
         let capabilities = || scores.values().filter_map(|s| s.capabilities);
         (

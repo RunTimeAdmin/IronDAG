@@ -1628,6 +1628,39 @@ mod tests {
     }
 }
 
+/// Serialized bytes, for a limit: what cannot be serialized is over any.
+fn limited_bytes(value: &impl Serialize) -> usize {
+    bincode::serialized_size(value)
+        .ok()
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// Bytes of `sig`'s public key that LIM-1 leaves out in a block of this
+/// `hash_version`. A key counts unless it and its signature have the lengths of their
+/// account type. The size is checked before the signatures are, and so a key left out
+/// always comes with a longer signature that counts: no block over 6.3 MiB in
+/// full passes.
+fn uncounted_key_bytes(sig: &Option<crate::pqc::PqSignature>, hash_version: u8) -> usize {
+    match sig {
+        Some(sig)
+            if hash_version >= crate::consensus::forks::RULES_VERSION_FORK7
+                && sig.verify_size() =>
+        {
+            sig.public_key.len()
+        }
+        _ => 0,
+    }
+}
+
+impl Transaction {
+    /// Bytes this transaction adds to `Block::limited_size` of a block with this
+    /// `hash_version`.
+    pub fn limited_size(&self, hash_version: u8) -> usize {
+        limited_bytes(self).saturating_sub(uncounted_key_bytes(&self.pq_signature, hash_version))
+    }
+}
+
 /// Block
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Block {
@@ -1645,7 +1678,7 @@ impl Block {
     /// (HDR-2) before the signature. The block hash is the declared one: whoever
     /// verifies the signature also recomputes the hash.
     pub fn miner_signed_message(&self) -> (crate::pqc::SignaturePurpose, Hash) {
-        if self.header.hash_version == crate::consensus::forks::RULES_VERSION_FORK6 {
+        if self.header.hash_version >= crate::consensus::forks::RULES_VERSION_FORK6 {
             (crate::pqc::SignaturePurpose::BlockHashV2, self.hash)
         } else {
             (
@@ -1655,8 +1688,20 @@ impl Block {
         }
     }
 
-    /// Bytes of the block as it travels, which `MAX_BLOCK_SIZE` limits. The block store
-    /// leaves out public keys it already has.
+    /// Bytes of the block that count toward `MAX_BLOCK_SIZE` (LIM-1). From Fork 7 on,
+    /// chosen by `hash_version` as in `miner_signed_message`, that is its size without
+    /// the public keys, which nodes store and sync once.
+    pub fn limited_size(&self) -> usize {
+        let version = self.header.hash_version;
+        std::iter::once(&self.header.pq_signature)
+            .chain(self.transactions.iter().map(|tx| &tx.pq_signature))
+            .fold(limited_bytes(self), |size, sig| {
+                size.saturating_sub(uncounted_key_bytes(sig, version))
+            })
+    }
+
+    /// Bytes of the block as it travels. The block store leaves out public keys it
+    /// already has.
     pub fn encoded_size(&self) -> usize {
         bincode::serialized_size(self).map_or(0, |size| size as usize)
     }

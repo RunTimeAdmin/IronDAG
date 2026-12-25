@@ -35,6 +35,8 @@ pub struct NodeConfig {
     /// Height of Fork 6, to rehearse it on a private chain (`--fork6-height`). It
     /// needs a Fork 5 height at or below it, and is refused on the public chain.
     pub fork6_height: Option<u64>,
+    /// The same for Fork 7 (`--fork7-height`), at or above Fork 6.
+    pub fork7_height: Option<u64>,
     /// Enable mining (set to false for RPC-only mode)
     pub enable_mining: bool,
     /// Single-stream mining mode (only Stream A)
@@ -118,6 +120,7 @@ impl Default for NodeConfig {
             chain_id: DEFAULT_CHAIN_ID, // Changed from 1337 to force MetaMask reset
             fork5_height: None,
             fork6_height: None,
+            fork7_height: None,
             enable_mining: true,  // Enabled by default
             single_stream: false, // BraidCore by default; use --single-stream for reduced CPU
             bootstrap_peers: vec![],
@@ -259,6 +262,7 @@ impl Node {
             config.chain_id,
             config.fork5_height,
             config.fork6_height,
+            config.fork7_height,
         ) {
             Ok(forks) => forks,
             Err(e) => {
@@ -273,6 +277,9 @@ impl Node {
         }
         if let Some(height) = forks.fork6_height() {
             info!("Fork 6 rules apply from block {}", height);
+        }
+        if let Some(height) = forks.fork7_height() {
+            info!("Fork 7 rules apply from block {}", height);
         }
 
         // Blocks this node stored under other rules, if it was updated after a fork
