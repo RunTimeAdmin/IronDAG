@@ -152,6 +152,8 @@ Mining is on by default (`--disable-mining` turns it off). The node prints an RP
 
 A data directory written by a node from before Fork 1 is refused at startup. Delete it and resync from genesis.
 
+The first start of a build that uses storage format 4 changes the data directory from format 3, and older builds then refuse it. Copy the directory before you update if you may want to go back.
+
 To stop the node and free its ports:
 
 ```bash

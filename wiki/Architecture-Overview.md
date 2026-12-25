@@ -192,11 +192,15 @@ Keys are binary: `[STORAGE_VERSION = 1][type byte][entity key]` (`storage::key_p
 | `0x03` | Contract bytecode | 20-byte address |
 | `0x04` | Contract storage | address + 32-byte slot |
 | `0x05` / `0x06` | DAG children / parents | 32-byte block hash |
-| `0x07` | Block | 32-byte block hash |
+| `0x07` | Block, after its pieces | 32-byte block hash |
 | `0x08` | Block height index | 8-byte height |
 | `0x09` | Transaction | 32-byte tx hash |
 | `0x0C` | Receipt | 32-byte tx hash |
 | `0x0D` | Block undo record | 32-byte block hash |
+| `0x13` | Public key left out of stored blocks | 20-byte sender address, or 32-byte `miner_key_hash` |
+| `0x14` | Block piece, 4,046 bytes | block hash + 4-byte index |
+
+A stored block has an empty public key wherever the key is in the `0x13` records, and gets it back when it is read. Its bytes are the `0x14` pieces in order, then the `0x07` record. A piece fills one database page; redb rounds a larger value up to 2, 4, 8 or more pages. Blocks written before storage format 4 are whole in `0x07`, with their keys.
 
 GhostDAG state (blue scores, blue set, ordering, checkpoint) uses its own prefixes `0x10` to `0x12` in `consensus::storage`.
 

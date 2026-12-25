@@ -53,9 +53,14 @@ const STORAGE_FORMAT_KEY: &[u8] = b"__storage_format__";
 const CHAIN_ID_KEY: &[u8] = b"__chain_id__";
 /// Encoding of stored values. Format 1 wrote `Hash` and `Address` as `0x` hex
 /// strings even in bincode; format 2 (#140) writes the raw 32 or 20 bytes; format 3
-/// (H-2) adds the state digest to each block's undo record. None can be read as
-/// another, and the era stamp does not tell them apart.
-const CURRENT_STORAGE_FORMAT: u32 = 3;
+/// (H-2) adds the state digest to each block's undo record. None of these can be
+/// read as another, and the era stamp does not tell them apart. Format 4 leaves
+/// public keys out of stored blocks (`key_prefix::PUBLIC_KEY`) and stores them in
+/// pieces (`key_prefix::BLOCK_PIECE`).
+const CURRENT_STORAGE_FORMAT: u32 = 4;
+/// Its blocks are whole and hold their public keys, which this build also reads, so
+/// a directory in this format is stamped with the current one and used as it is.
+const WHOLE_BLOCKS_STORAGE_FORMAT: u32 = 3;
 /// The format an era-3 directory written before the stamp existed is in, when its
 /// stored blocks read back: format 2, since format 3 came after the stamp.
 const UNSTAMPED_READABLE_FORMAT: u32 = 2;
@@ -101,8 +106,22 @@ pub mod key_prefix {
     /// block number then hash, so startup reads every block in number order
     /// without reading the full ones (`BlockStore::get_all_slim_blocks`).
     pub const SLIM_BLOCK: u8 = 0x0F;
-    // Reserve 0x10-0xFF for future entity types
+    /// A public key that stored blocks leave out (`Batch::put_block`), keyed by the
+    /// sender's 20-byte address, or by the 32-byte `miner_key_hash` for a header's
+    /// key. Never removed: any stored block may need it. (`consensus::storage` uses
+    /// 0x10 to 0x12, as the first byte of its keys.)
+    pub const PUBLIC_KEY: u8 = 0x13;
+    /// The first bytes of a stored block, `BLOCK_PIECE_SIZE` to a record, keyed by
+    /// block hash and big-endian index. The rest is the block's `BLOCK` record.
+    pub const BLOCK_PIECE: u8 = 0x14;
+    // Reserve 0x15-0xFF for future entity types
 }
+
+/// Bytes of a stored block in one `BLOCK_PIECE` record: with its 38-byte key and
+/// redb's 12 bytes, a 4,096-byte page. redb gives a larger value 2, 4, 8... pages of
+/// its own, so a whole block of 4.9 KB takes as much disk as one of 7.5 KB. The rest
+/// goes under another prefix, where it shares pages with other blocks' rests.
+const BLOCK_PIECE_SIZE: usize = 4096 - 12 - 38;
 
 /// Set once every stored block has a slim record (`key_prefix::SLIM_BLOCK`).
 /// Every block write after that adds the record in the same transaction.
@@ -127,6 +146,22 @@ pub(crate) fn slim_block_key(number: u64, hash: &Hash) -> Vec<u8> {
     entity.extend_from_slice(&number.to_be_bytes());
     entity.extend_from_slice(hash.as_ref());
     make_key(key_prefix::SLIM_BLOCK, &entity)
+}
+
+/// Each `pq_signature` of a block with the storage key its public key has
+/// (`key_prefix::PUBLIC_KEY`).
+fn signatures_mut(
+    block: &mut Block,
+) -> impl Iterator<Item = (Vec<u8>, &mut crate::pqc::PqSignature)> {
+    let miner = block.header.miner_key_hash;
+    let header = block.header.pq_signature.as_mut();
+    header
+        .map(|sig| (make_key(key_prefix::PUBLIC_KEY, miner.as_ref()), sig))
+        .into_iter()
+        .chain(block.transactions.iter_mut().filter_map(|tx| {
+            let key = make_key(key_prefix::PUBLIC_KEY, tx.from.as_ref());
+            tx.pq_signature.as_mut().map(|sig| (key, sig))
+        }))
 }
 
 /// Build a storage key with version and type prefix
@@ -386,6 +421,8 @@ pub struct Batch {
     /// Writes in order; a later write to the same key wins, as in one transaction.
     ops: Vec<BatchOp>,
     key_builder: KeyBuilder,
+    /// Public keys this batch adds (`put_block`), by storage key.
+    public_keys: std::collections::HashMap<Vec<u8>, Vec<u8>>,
 }
 
 enum BatchOp {
@@ -399,6 +436,7 @@ impl Batch {
         Self {
             ops: Vec::new(),
             key_builder: KeyBuilder::new(),
+            public_keys: Default::default(),
         }
     }
 
@@ -436,18 +474,61 @@ impl Batch {
     }
 
     /// Add block to batch, with its slim record. A slim block (`Block::is_slim`)
-    /// is refused.
-    pub fn put_block(&mut self, block: &Block) -> Result<(), String> {
+    /// is refused. `db` is the database the batch will be committed to.
+    ///
+    /// Each public key is stored once (`key_prefix::PUBLIC_KEY`) and left empty in
+    /// the block. If another key already has its place, which takes two keys with
+    /// one address, the block keeps its own.
+    pub fn put_block(&mut self, db: &Database, block: &Block) -> Result<(), String> {
         if block.is_slim() {
             return Err(format!("Refusing to store slim block {}", block.hash));
         }
+        let mut stored = block.clone();
+        for (key, sig) in signatures_mut(&mut stored) {
+            // Read back, an empty key would mean one that was left out.
+            if sig.public_key.is_empty() {
+                return Err(format!(
+                    "Refusing to store block {}: a signature has no public key",
+                    block.hash
+                ));
+            }
+            let known = match self.public_keys.get(&key) {
+                Some(known) => Some(known.clone()),
+                None => db.get_raw(&key).map_err(|e| e.to_string())?,
+            };
+            match known {
+                Some(known) if known != sig.public_key => {}
+                Some(_) => sig.public_key = Vec::new(),
+                None => {
+                    let public_key = std::mem::take(&mut sig.public_key);
+                    self.insert(key.clone(), &public_key);
+                    self.public_keys.insert(key, public_key);
+                }
+            }
+        }
         let key = self.key_builder.block_key(&block.hash).to_vec();
-        let value = bincode::serialize(block).map_err(|e| format!("Serialization error: {}", e))?;
+        let value =
+            bincode::serialize(&stored).map_err(|e| format!("Serialization error: {}", e))?;
         let (slim_key, slim_value) =
-            slim_record(block).map_err(|e| format!("Serialization error: {}", e))?;
-        self.insert(key, value);
+            slim_record(&stored).map_err(|e| format!("Serialization error: {}", e))?;
+        let (pieces, rest) = value.as_chunks::<BLOCK_PIECE_SIZE>();
+        for (index, piece) in (0u32..).zip(pieces) {
+            let mut entity = block.hash.0.to_vec();
+            entity.extend_from_slice(&index.to_be_bytes());
+            self.insert(make_key(key_prefix::BLOCK_PIECE, &entity), piece);
+        }
+        self.insert(key, rest);
         self.insert(slim_key, slim_value);
         Ok(())
+    }
+
+    /// Remove a block's own records in this batch. Its slim record stays: the
+    /// caller, who knows the block's number, removes it (`slim_block_key`).
+    pub fn remove_block(&mut self, db: &Database, hash: &Hash) {
+        for (key, _) in db.scan_prefix_bytes(&make_key(key_prefix::BLOCK_PIECE, hash.as_ref())) {
+            self.remove(key);
+        }
+        self.remove(make_key(key_prefix::BLOCK, hash.as_ref()));
     }
 
     /// Remove a balance entry in this batch
@@ -579,6 +660,8 @@ fn check_network_era(db: &Database, fresh: bool) -> crate::error::BlockchainResu
 /// stamped with another (R-4). Call after `check_network_era`, so the data is of
 /// this era. An era-3 directory written before the stamp existed is format 2 if a
 /// stored block decodes under its own key, and format 0 otherwise; both are refused.
+/// A directory in `WHOLE_BLOCKS_STORAGE_FORMAT` gets the current stamp before anything
+/// is written to it, so an older build refuses it from then on.
 fn check_storage_format(db: &Database, fresh: bool) -> crate::error::BlockchainResult<()> {
     let current = CURRENT_STORAGE_FORMAT;
     let found = match db.get_raw(STORAGE_FORMAT_KEY)? {
@@ -598,6 +681,15 @@ fn check_storage_format(db: &Database, fresh: bool) -> crate::error::BlockchainR
         None if first_block_reads_back(db) => UNSTAMPED_READABLE_FORMAT,
         None => 0,
     };
+    if found == WHOLE_BLOCKS_STORAGE_FORMAT {
+        db.insert_raw(STORAGE_FORMAT_KEY.to_vec(), current.to_le_bytes().to_vec())?;
+        db.flush()?;
+        info!(
+            "Data directory moved from storage format {} to {}: builds before this one can no longer open it",
+            found, current
+        );
+        return Ok(());
+    }
     if found != current {
         return Err(crate::error::BlockchainError::WrongStorageFormat { found, current });
     }
@@ -1231,6 +1323,27 @@ impl Database {
         }))
     }
 
+    /// The bytes of the stored block whose `BLOCK` record is at `key`, its pieces
+    /// and record read from one snapshot. A block from before format 4 has no pieces.
+    fn block_bytes(&self, key: &[u8]) -> crate::error::BlockchainResult<Option<Vec<u8>>> {
+        let tx = self.store().db.begin_read().map_err(db_err)?;
+        let table = tx.open_table(KV).map_err(db_err)?;
+        let Some(rest) = table.get(key).map_err(db_err)? else {
+            return Ok(None);
+        };
+        let prefix = make_key(key_prefix::BLOCK_PIECE, &key[2..]);
+        let mut bytes = Vec::new();
+        for entry in table.range(prefix.as_slice()..).map_err(db_err)? {
+            let (key, piece) = entry.map_err(db_err)?;
+            if !key.value().starts_with(&prefix) {
+                break;
+            }
+            bytes.extend_from_slice(piece.value());
+        }
+        bytes.extend_from_slice(rest.value());
+        Ok(Some(bytes))
+    }
+
     /// Whether the database holds no keys at all.
     fn is_empty(&self) -> crate::error::BlockchainResult<bool> {
         let tx = self.store().db.begin_read().map_err(db_err)?;
@@ -1347,7 +1460,7 @@ impl<'a> BlockStore<'a> {
     pub fn put(&self, block: &Block) -> crate::error::BlockchainResult<()> {
         let mut batch = self.db.begin_batch();
         batch
-            .put_block(block)
+            .put_block(self.db, block)
             .map_err(crate::error::BlockchainError::Storage)?;
         self.db.commit_batch(batch)
     }
@@ -1427,10 +1540,31 @@ impl<'a> BlockStore<'a> {
     /// Get a block by hash
     pub fn get(&self, hash: &Hash) -> crate::error::BlockchainResult<Option<Block>> {
         let key = self.key_builder.borrow_mut().block_key(hash).to_vec();
-        match self.db.get_raw(&key)? {
-            Some(value) => Ok(Some(bincode::deserialize(&value)?)),
-            None => Ok(None),
+        let Some(value) = self.db.block_bytes(&key)? else {
+            return Ok(None);
+        };
+        let mut block = bincode::deserialize(&value)?;
+        if !self.restore_public_keys(&mut block)? {
+            return Err(crate::error::BlockchainError::Storage(format!(
+                "Stored block {} needs a public key that is not stored",
+                hash
+            )));
         }
+        Ok(Some(block))
+    }
+
+    /// Put back the public keys `Batch::put_block` left out. False if one is not
+    /// stored.
+    fn restore_public_keys(&self, block: &mut Block) -> crate::error::BlockchainResult<bool> {
+        for (key, sig) in signatures_mut(block) {
+            if sig.public_key.is_empty() {
+                let Some(public_key) = self.db.get_raw(&key)? else {
+                    return Ok(false);
+                };
+                sig.public_key = public_key;
+            }
+        }
+        Ok(true)
     }
 
     /// Get all blocks using optimized prefix scanning (7x faster than full scan)
@@ -1445,7 +1579,11 @@ impl<'a> BlockStore<'a> {
     /// first one.
     pub fn has_any_block(&self) -> crate::error::BlockchainResult<bool> {
         let prefix = make_prefix(key_prefix::BLOCK);
-        any_block(self.db.try_scan_prefix_bytes(&prefix)?)
+        any_block(self.db.try_scan_prefix_bytes(&prefix)?.map(|entry| {
+            let (key, _) = entry?;
+            let value = self.db.block_bytes(&key)?.unwrap_or_default();
+            Ok((key, value))
+        }))
     }
 
     /// Get all blocks with pagination support using optimized prefix scanning
@@ -1482,16 +1620,24 @@ impl<'a> BlockStore<'a> {
         let mut seen_hashes: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
 
         let prefix = make_prefix(key_prefix::BLOCK);
-        for (key, value) in self.db.scan_prefix_bytes(&prefix) {
+        for (key, _) in self.db.scan_prefix_bytes(&prefix) {
+            let value = self.db.block_bytes(&key)?.unwrap_or_default();
             // Startup goes on without it: an applied block that is missing stops
             // the node later, and any other block can be fetched from a peer again.
-            let Ok(block) = bincode::deserialize::<Block>(&value) else {
+            let Ok(mut block) = bincode::deserialize::<Block>(&value) else {
                 warn!(
                     key = %hex::encode(&key),
                     "A stored block does not decode: leaving it out"
                 );
                 continue;
             };
+            if !self.restore_public_keys(&mut block)? {
+                warn!(
+                    key = %hex::encode(&key),
+                    "A stored block needs a public key that is not stored: leaving it out"
+                );
+                continue;
+            }
             if seen_hashes.insert(block.hash.0) {
                 mapped.push(map(block));
             }
@@ -1504,11 +1650,11 @@ impl<'a> BlockStore<'a> {
     /// transaction. Returns true if a block was deleted, false if not found
     pub fn delete_block(&self, hash: &Hash) -> crate::error::BlockchainResult<bool> {
         let key = self.key_builder.borrow_mut().block_key(hash).to_vec();
-        let Some(value) = self.db.get_raw(&key)? else {
+        let Some(value) = self.db.block_bytes(&key)? else {
             return Ok(false);
         };
         let mut batch = self.db.begin_batch();
-        batch.remove_raw(key);
+        batch.remove_block(self.db, hash);
         // The slim record's key needs the number. A block that does not decode
         // has none: the index is written from decoded blocks.
         if let Ok(block) = bincode::deserialize::<Block>(&value) {
@@ -2198,7 +2344,7 @@ impl<'a> SnapshotManager<'a> {
 
         // Restore blocks in batch
         for block in &snapshot.blocks {
-            batch.put_block(block)?;
+            batch.put_block(self.db, block)?;
         }
 
         // Atomic commit all changes (single flush, 14x faster than individual writes)
@@ -3114,8 +3260,8 @@ mod tests {
         assert!(slim.is_slim());
         let err = store.put(&slim).unwrap_err();
         assert!(err.to_string().contains("slim block"), "{err}");
-        assert!(db.begin_batch().put_block(&slim).is_err());
-        assert!(db.begin_batch().put_block(&block).is_ok());
+        assert!(db.begin_batch().put_block(&db, &slim).is_err());
+        assert!(db.begin_batch().put_block(&db, &block).is_ok());
 
         // The full block is still what the store holds.
         let stored = store.get(&block.hash).unwrap().unwrap();
@@ -3127,6 +3273,236 @@ mod tests {
         // The mapped scan hands each block to the closure once.
         let hashes = store.get_all_blocks_mapped(|b| b.hash).unwrap();
         assert_eq!(hashes, vec![block.hash]);
+    }
+
+    /// A block whose header and transactions carry these keys. `txs` gives each
+    /// transaction's sender and key.
+    fn keyed_block(number: u64, miner_key: &[u8], txs: &[(Address, &[u8])]) -> Block {
+        use crate::blockchain::{BlockHeader, Transaction};
+        use crate::pqc::{PqAccountType, PqSignature};
+        let signed = |key: &[u8]| {
+            Some(PqSignature::new(
+                PqAccountType::MlDsa87,
+                vec![number as u8 + 1; 64],
+                key.to_vec(),
+            ))
+        };
+        let mut header = BlockHeader::new(
+            vec![],
+            number,
+            crate::types::StreamType::StreamA,
+            4,
+            1_000_000_000,
+        );
+        header.miner_key_hash = BlockHeader::miner_key_hash_for(miner_key);
+        header.pq_signature = signed(miner_key);
+        let txs = txs
+            .iter()
+            .enumerate()
+            .map(|(nonce, (from, key))| {
+                let mut tx = Transaction::new(*from, Address([0xEE; 20]), 1, 1, nonce as u64);
+                tx.pq_signature = signed(key);
+                tx
+            })
+            .collect();
+        Block::new(header, txs)
+    }
+
+    /// The public keys in a block's stored bytes, the header's first.
+    fn stored_keys(db: &Database, block: &Block) -> Vec<Vec<u8>> {
+        let key = make_key(key_prefix::BLOCK, block.hash.as_ref());
+        let bytes = db.block_bytes(&key).unwrap().unwrap();
+        let mut stored: Block = bincode::deserialize(&bytes).unwrap();
+        signatures_mut(&mut stored)
+            .map(|(_, sig)| sig.public_key.clone())
+            .collect()
+    }
+
+    fn assert_reads_back(store: &BlockStore<'_>, blocks: &[&Block]) {
+        let bytes = |block: &Block| bincode::serialize(block).unwrap();
+        for block in blocks {
+            let read = store.get(&block.hash).unwrap().unwrap();
+            assert_eq!(bytes(&read), bytes(block), "{}", block.header.block_number);
+        }
+        let mut all: Vec<_> = store.get_all_blocks().unwrap().iter().map(bytes).collect();
+        let mut want: Vec<_> = blocks.iter().map(|block| bytes(block)).collect();
+        all.sort();
+        want.sort();
+        assert_eq!(all, want);
+    }
+
+    /// A public key is stored once, whether its first block came alone, in the same
+    /// batch or in an earlier one, and every read gives the block back byte for byte.
+    #[test]
+    fn a_public_key_is_stored_once() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Database::open(temp_dir.path().join("db")).unwrap();
+        let store = BlockStore::new(&db);
+        let (alice, bob) = (Address([1; 20]), Address([2; 20]));
+        let (key_a, key_b) = (vec![0xA1u8; 2592], vec![0xB2u8; 2592]);
+        let (miner_1, miner_2) = (vec![0xC3u8; 2592], vec![0xD4u8; 2592]);
+
+        // Two transactions of one new sender in a block, then the same sender again.
+        let first = keyed_block(1, &miner_1, &[(alice, &key_a), (alice, &key_a)]);
+        let second = keyed_block(2, &miner_1, &[(alice, &key_a), (bob, &key_b)]);
+        store.put(&first).unwrap();
+        store.put(&second).unwrap();
+        // A new miner in two blocks of one batch.
+        let third = keyed_block(3, &miner_2, &[(bob, &key_b)]);
+        let fourth = keyed_block(4, &miner_2, &[]);
+        let mut batch = db.begin_batch();
+        batch.put_block(&db, &third).unwrap();
+        batch.put_block(&db, &fourth).unwrap();
+        db.commit_batch(batch).unwrap();
+
+        let blocks = [&first, &second, &third, &fourth];
+        for block in blocks {
+            assert!(stored_keys(&db, block).iter().all(Vec::is_empty));
+        }
+        let keys = db.scan_prefix_collect(&make_prefix(key_prefix::PUBLIC_KEY));
+        assert_eq!(keys.len(), 4, "two senders and two miners");
+        assert_reads_back(&store, &blocks);
+
+        // The keys stay when the block that brought them goes.
+        assert!(store.delete_block(&first.hash).unwrap());
+        assert_reads_back(&store, &blocks[1..]);
+    }
+
+    /// A block is stored in page-sized pieces and a rest, whatever its size, and
+    /// deleting it removes them all.
+    #[test]
+    fn a_block_is_stored_in_pieces() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Database::open(temp_dir.path().join("db")).unwrap();
+        let store = BlockStore::new(&db);
+        let miner = [0xC3; 2592];
+        let sized = |number: u64, data: usize| {
+            let mut block = keyed_block(number, &miner, &[(Address([1; 20]), &[0xA1; 2592])]);
+            block.transactions[0].data = (0..data).map(|i| (i % 251) as u8).collect();
+            block
+        };
+        // What a block stored without its keys takes besides the data.
+        let base = sized(1, 0).encoded_size() - 2 * 2592;
+        assert!(base < BLOCK_PIECE_SIZE);
+        let blocks = [
+            (sized(1, 0), 0, base),
+            (
+                sized(2, BLOCK_PIECE_SIZE - base - 1),
+                0,
+                BLOCK_PIECE_SIZE - 1,
+            ),
+            (sized(3, BLOCK_PIECE_SIZE - base), 1, 0),
+            (sized(4, BLOCK_PIECE_SIZE - base + 1), 1, 1),
+            // Past 256 pieces, so their order rests on the index's byte order.
+            (sized(5, 300 * BLOCK_PIECE_SIZE), 300, base),
+        ];
+        let pieces = |block: &Block| {
+            db.scan_prefix_collect(&make_key(key_prefix::BLOCK_PIECE, block.hash.as_ref()))
+        };
+        for (block, count, rest) in &blocks {
+            store.put(block).unwrap();
+            let stored = pieces(block);
+            assert_eq!(stored.len(), *count, "block {}", block.header.block_number);
+            assert!(stored
+                .iter()
+                .all(|(key, value)| key.len() + value.len() + 12 == 4096));
+            let key = make_key(key_prefix::BLOCK, block.hash.as_ref());
+            assert_eq!(db.get_raw(&key).unwrap().unwrap().len(), *rest);
+        }
+        let all: Vec<_> = blocks.iter().map(|(block, ..)| block).collect();
+        assert_reads_back(&store, &all);
+        assert!(store.has_any_block().unwrap());
+
+        for (block, ..) in &blocks {
+            assert!(store.delete_block(&block.hash).unwrap());
+            assert!(pieces(block).is_empty());
+            assert!(store.get(&block.hash).unwrap().is_none());
+        }
+        assert!(!store.has_any_block().unwrap());
+    }
+
+    /// Two keys with one address: the block with the second one keeps it, in the
+    /// same block, the same batch or a later write.
+    #[test]
+    fn a_second_key_under_one_address_stays_in_its_block() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Database::open(temp_dir.path().join("db")).unwrap();
+        let store = BlockStore::new(&db);
+        let from = Address([1; 20]);
+        let miner = vec![0xC3u8; 2592];
+        let (one, other) = (vec![0xA1u8; 2592], vec![0xB2u8; 2592]);
+
+        let both = keyed_block(1, &miner, &[(from, &one), (from, &other)]);
+        let batched = keyed_block(2, &miner, &[(from, &other)]);
+        let later = keyed_block(3, &miner, &[(from, &other), (from, &one)]);
+        let mut batch = db.begin_batch();
+        batch.put_block(&db, &both).unwrap();
+        batch.put_block(&db, &batched).unwrap();
+        db.commit_batch(batch).unwrap();
+        store.put(&later).unwrap();
+
+        let empty = Vec::new;
+        assert_eq!(stored_keys(&db, &both), [empty(), empty(), other.clone()]);
+        assert_eq!(stored_keys(&db, &batched), [empty(), other.clone()]);
+        assert_eq!(stored_keys(&db, &later), [empty(), other, empty()]);
+        assert_reads_back(&store, &[&both, &batched, &later]);
+    }
+
+    /// A block is never handed out without a key it needs, and one that arrives
+    /// without a key is not stored: read back, it would look like one left out.
+    #[test]
+    fn a_missing_public_key_is_an_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Database::open(temp_dir.path().join("db")).unwrap();
+        let store = BlockStore::new(&db);
+        let from = Address([1; 20]);
+        let block = keyed_block(1, &[0xC3; 2592], &[(from, &[0xA1; 2592])]);
+        store.put(&block).unwrap();
+
+        let key = make_key(key_prefix::PUBLIC_KEY, from.as_ref());
+        assert!(db.remove_raw(&key).unwrap());
+        let err = store.get(&block.hash).unwrap_err();
+        assert!(err.to_string().contains("public key"), "{err}");
+        assert!(store.get_all_blocks().unwrap().is_empty());
+
+        // Storing the block again brings the key back.
+        store.put(&block).unwrap();
+        assert_reads_back(&store, &[&block]);
+
+        let keyless = keyed_block(2, &[0xC3; 2592], &[(from, &[])]);
+        let err = store.put(&keyless).unwrap_err();
+        assert!(err.to_string().contains("no public key"), "{err}");
+        assert!(store.get(&keyless.hash).unwrap().is_none());
+    }
+
+    /// A data dir in format 3 opens, gets this build's stamp, and its blocks, which
+    /// hold their keys, read back beside ones written since.
+    #[test]
+    fn a_format_3_data_dir_is_used_as_it_is() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("db");
+        let from = Address([1; 20]);
+        let (miner, key) = (vec![0xC3u8; 2592], vec![0xA1u8; 2592]);
+        let old = keyed_block(1, &miner, &[(from, &key)]);
+        let mut entries = this_era_entries();
+        entries.push(kv(STORAGE_FORMAT_KEY, &3u32.to_le_bytes()));
+        entries.push(kv(
+            &make_key(key_prefix::BLOCK, old.hash.as_ref()),
+            &bincode::serialize(&old).unwrap(),
+        ));
+        raw_dir(&path, &entries);
+
+        let new = keyed_block(2, &miner, &[(from, &key)]);
+        for _ in 0..2 {
+            let db = Database::open(&path).unwrap();
+            let stamp = db.get_raw(STORAGE_FORMAT_KEY).unwrap().unwrap();
+            assert_eq!(stamp, CURRENT_STORAGE_FORMAT.to_le_bytes());
+            let store = BlockStore::new(&db);
+            store.put(&new).unwrap();
+            assert_eq!(stored_keys(&db, &old), [miner.clone(), key.clone()]);
+            assert!(stored_keys(&db, &new).iter().all(Vec::is_empty));
+            assert_reads_back(&store, &[&old, &new]);
+        }
     }
 
     /// Each block write and delete keeps the block's slim record in step. Once the
@@ -3166,7 +3542,7 @@ mod tests {
             }
             store.put(&pair[0]).unwrap();
             let mut batch = db.begin_batch();
-            batch.put_block(&pair[1]).unwrap();
+            batch.put_block(&db, &pair[1]).unwrap();
             db.commit_batch(batch).unwrap();
             parents = vec![pair[0].hash, pair[1].hash];
             blocks.extend(pair);

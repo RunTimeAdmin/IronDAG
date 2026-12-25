@@ -1655,7 +1655,8 @@ impl Block {
         }
     }
 
-    /// Bytes of the block as it travels and is stored, which `MAX_BLOCK_SIZE` limits.
+    /// Bytes of the block as it travels, which `MAX_BLOCK_SIZE` limits. The block store
+    /// leaves out public keys it already has.
     pub fn encoded_size(&self) -> usize {
         bincode::serialized_size(self).map_or(0, |size| size as usize)
     }
