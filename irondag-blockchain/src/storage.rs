@@ -817,6 +817,30 @@ impl From<sled::Error> for crate::error::BlockchainError {
     }
 }
 
+/// Whether `file` is a database whose creation was cut short. redb gives a new file its
+/// size, writes the header without the signature, and adds the signature last. Killed in
+/// between, it leaves a file it refuses at every later start. Such a file never held
+/// anything: it has no signature and only zeros after its first page. A larger file, or
+/// one with any data, is not touched.
+fn is_unfinished_database(file: &Path) -> std::io::Result<bool> {
+    const SIGNATURE_LEN: usize = 9;
+    const PAGE: usize = 4096;
+    // redb's new file is 72 KB.
+    const MAX_LEN: u64 = 1 << 20;
+    let len = match fs::metadata(file) {
+        Ok(metadata) => metadata.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // redb sets up an empty file itself.
+    if len == 0 || len > MAX_LEN {
+        return Ok(false);
+    }
+    let bytes = fs::read(file)?;
+    let zero = |part: &[u8]| part.iter().all(|b| *b == 0);
+    Ok(zero(&bytes[..bytes.len().min(SIGNATURE_LEN)]) && zero(&bytes[bytes.len().min(PAGE)..]))
+}
+
 // ============================================================================
 // CONVERSION FROM SLED
 // ============================================================================
@@ -1185,6 +1209,21 @@ impl Database {
             )))?;
 
         let file = path.join(DB_FILE);
+        let cannot = |action: &str, e: std::io::Error| {
+            crate::error::BlockchainError::Storage(format!(
+                "Cannot {} {}: {}",
+                action,
+                file.display(),
+                e
+            ))
+        };
+        if is_unfinished_database(&file).map_err(|e| cannot("read", e))? {
+            warn!(
+                "{} was never finished: the node stopped while creating it, before it held anything. Creating it again.",
+                file.display()
+            );
+            fs::remove_file(&file).map_err(|e| cannot("remove", e))?;
+        }
         if !file.exists() && holds_sled_data(path) {
             convert_from_sled(path, &config)?;
         }
@@ -2560,6 +2599,44 @@ mod tests {
             Some(&b"kept"[..])
         );
         assert!(!path.join(CONVERTING_FILE).exists());
+    }
+
+    /// A node killed while redb creates its file leaves one without a signature and
+    /// with nothing after the header. The next open creates it again. A database that
+    /// lost its signature but holds data is refused and left as it is.
+    #[test]
+    fn a_database_left_unfinished_at_creation_is_created_again() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data");
+        let file = path.join(DB_FILE);
+        Database::open(&path)
+            .unwrap()
+            .insert_raw(b"a".to_vec(), b"1".to_vec())
+            .unwrap();
+        let mut damaged = fs::read(&file).unwrap();
+        damaged[..9].fill(0);
+        fs::write(&file, &damaged).unwrap();
+        assert!(Database::open(&path).is_err());
+        assert_eq!(fs::read(&file).unwrap(), damaged);
+
+        // As redb leaves it: the header without its signature, then zeros.
+        let mut unfinished = damaged[..320].to_vec();
+        unfinished.resize(73_728, 0);
+        for len in [73_728, 4096, 320, 5] {
+            fs::write(&file, &unfinished[..len]).unwrap();
+            let db = Database::open(&path).unwrap();
+            assert_eq!(db.get_raw(b"a").unwrap(), None);
+            db.insert_raw(b"b".to_vec(), b"2".to_vec()).unwrap();
+            drop(db);
+            let db = Database::open(&path).unwrap();
+            assert_eq!(db.get_raw(b"b").unwrap().as_deref(), Some(&b"2"[..]));
+        }
+
+        // One byte after the first page is data.
+        unfinished[4096] = 1;
+        fs::write(&file, &unfinished).unwrap();
+        assert!(Database::open(&path).is_err());
+        assert_eq!(fs::read(&file).unwrap(), unfinished);
     }
 
     /// Writes that were never flushed by hand survive closing and reopening: the
