@@ -14,7 +14,7 @@ Testnet software, still being worked on. Use it with the IronDAG testnet or a pr
 
 ✅ **Integrated Wallet** — Create wallets, check balances, and send transactions with post-quantum signatures (ML-DSA-87 by default; ML-DSA-65 keys still load, and SLH-DSA-SHA2-192s or, experimentally, SQIsign level III are optional)
 
-✅ **One-Click Mining** — Start/stop BraidCore Mining (ASIC and CPU streams) with a single button (GPU planned)
+✅ **One-Click Mining**: Start/stop BraidCore Mining (ASIC and CPU streams) with a single button (no GPU mining)
 
 ✅ **Live Explorer** — Browse recent blocks, view DAG statistics (blue/red blocks), and monitor network performance
 
@@ -69,7 +69,7 @@ The desktop window will open automatically.
 ### Dashboard Tab
 - View node status: height, transaction count, peer count, mining state
 - **Start/Stop Mining** with one click
-- View BraidCore details: block times, max txs, and rewards for all three streams
+- View BraidCore details: block times, max txs, and rewards for both streams
 
 ### Wallet Tab
 - Enter any address (0x...) to view balance and nonce
@@ -135,7 +135,7 @@ npm run tauri build
 ```
 
 **Output:**
-- MSI Installer: `src-tauri\target\release\bundle\msi\IronDAG-Desktop_0.1.0_x64_en-US.msi`
+- MSI Installer: `src-tauri\target\release\bundle\msi\IronDAG-Desktop_<version>_x64_en-US.msi`
 - Portable EXE: `src-tauri\target\release\irondag-desktop.exe`
 
 **Installation:**
@@ -154,7 +154,7 @@ npm run tauri build
 ```bash
 npm run tauri build
 ```
-Output: `src-tauri/target/release/bundle/dmg/IronDAG-Desktop_0.1.0_x64.dmg`
+Output: `src-tauri/target/release/bundle/dmg/IronDAG-Desktop_<version>_x64.dmg`
 
 ### Linux
 ```bash
