@@ -48,12 +48,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
-/// Total time to keep retrying blockchain read lock before giving up.
-/// try_read() catches brief windows between mining writes; 30 s covers worst-case bursts.
+/// Longest a call waits for the blockchain read lock before it answers "Node busy".
 const RPC_LOCK_TIMEOUT_MS: u64 = 30_000;
-
-/// Sleep between try_read() attempts (ms). Short enough to catch inter-write gaps.
-const RPC_LOCK_RETRY_MS: u64 = 5;
 
 /// Maximum number of entries in the response cache (evict one when full)
 const RESPONSE_CACHE_MAX_SIZE: usize = 1000;
@@ -843,33 +839,26 @@ impl RpcServer {
         self.tx_submission_rate_limiter = Some(limiter);
     }
 
-    /// Acquire blockchain read lock without starving against frequent mining writes.
+    /// Wait for the chain's read lock, at most `RPC_LOCK_TIMEOUT_MS`.
     ///
-    /// `blockchain.read().await` registers in the RwLock wait-queue, but tokio's
-    /// writer-preferring policy means a steady stream of mining writes (5-10/s) can
-    /// starve readers indefinitely even with a 10 s timeout.
+    /// tokio's lock is a first-in, first-out queue: a call waits for the writers ahead
+    /// of it and goes before any that ask later, however often blocks are added.
     ///
-    /// `try_read()` does NOT enter the wait-queue — it succeeds the instant no write
-    /// lock is held, catching the brief gaps between block additions (~5-50 ms each).
-    /// With a 5 ms sleep between attempts the worst-case latency is ~10 ms; 30 s total
-    /// gives ample room before returning "Node busy".
+    /// Drop the guard before asking for another. With a writer queued between the two,
+    /// the second would wait for the writer and the writer for the first.
     async fn acquire_blockchain_read(
         &self,
     ) -> Result<tokio::sync::RwLockReadGuard<'_, Blockchain>, JsonRpcError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(RPC_LOCK_TIMEOUT_MS);
-        loop {
-            if let Ok(guard) = self.blockchain.try_read() {
-                return Ok(guard);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(JsonRpcError {
-                    code: -32000,
-                    message: "Node busy (mining in progress), please retry".to_string(),
-                    data: None,
-                });
-            }
-            tokio::time::sleep(Duration::from_millis(RPC_LOCK_RETRY_MS)).await;
-        }
+        tokio::time::timeout(
+            Duration::from_millis(RPC_LOCK_TIMEOUT_MS),
+            self.blockchain.read(),
+        )
+        .await
+        .map_err(|_| JsonRpcError {
+            code: -32000,
+            message: "Node busy (mining in progress), please retry".to_string(),
+            data: None,
+        })
     }
 
     /// Check if authentication is required for a method

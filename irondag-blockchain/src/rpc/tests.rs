@@ -1490,6 +1490,31 @@ async fn call(server: &RpcServer, method: &str, params: Value) -> JsonRpcRespons
     server.handle_request(request, None, None).await
 }
 
+/// A call waits its turn for the chain lock: a writer that asks after it gets the lock
+/// after it. Trying again now and then would let every later writer go first.
+#[tokio::test]
+async fn a_call_gets_the_chain_lock_before_a_later_writer() {
+    let chain = Arc::new(RwLock::new(Blockchain::new()));
+    let server = RpcServer::without_auth(chain.clone());
+    let first_writer = chain.clone().write_owned().await;
+
+    let waiting = tokio::spawn(async move { call(&server, "eth_gasPrice", json!([])).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let later_writer = tokio::spawn(async move {
+        let _guard = chain.write().await;
+        std::future::pending::<()>().await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    drop(first_writer);
+    let reply = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the later writer went first")
+        .unwrap();
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    later_writer.abort();
+}
+
 /// An ECDSA-signed transaction gets a clear refusal before it is decoded,
 /// whatever its bytes, and a test build that allows classical signatures still
 /// decodes it.
