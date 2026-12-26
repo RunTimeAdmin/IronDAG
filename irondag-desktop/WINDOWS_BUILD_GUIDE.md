@@ -316,8 +316,7 @@ After successful build, you'll have:
 ## Support
 
 **Issues:** https://github.com/RunTimeAdmin/IronDAG/issues  
-**Documentation:** https://irondag.io/docs  
-**Community:** https://discord.gg/irondag  
+**Documentation:** https://github.com/RunTimeAdmin/IronDAG/blob/main/wiki/Home.md  
 
 ---
 

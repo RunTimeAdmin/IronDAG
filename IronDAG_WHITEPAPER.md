@@ -1,836 +1,154 @@
-# IronDAG: Layer 1 Blockchain
+# IronDAG whitepaper
 
-**IronDAG Protocol** | Ticker: **IDAG**
+*Version 3.0, 26 December 2026. Describes the public testnet, era 4, chain ID 11569.*
 
-## Executive Summary
+IronDAG is a Layer 1 blockchain written in Rust. Only post-quantum signatures can move funds on it. Two proof-of-work streams mine blocks in parallel, GHOSTDAG puts those blocks into one order, and contracts run on an EVM.
 
-> **Status note (December 2026).** Parts of this whitepaper describe plans, not the code on the public testnet. Where it differs from the [README](README.md) status table, the README is current. Not true today:
-> - **GhostDAG:** the k-cluster rule (k = 16) and no reward for red blocks are live on the public testnet since the Fork 3 genesis restart on 9 December 2026. Era 4 raises k to 24, measured on the 24-hour 3-node run of 10 to 11 December 2026.
-> - **EVM:** SputnikVM with Shanghai opcodes and the precompiles 0x01 to 0x09 (no 0x0a KZG, which is Cancun), but BLOCKHASH reads the selected-parent chain and PREVRANDAO is derived from the selected parent's hash, so both differ from Ethereum. It is not fully EVM-compatible. Transactions need a post-quantum signature, so MetaMask and other ECDSA wallets cannot send.
-> - **Signatures:** transactions are signed with ML-DSA-87 (the wallet default from era 4), ML-DSA-65, SLH-DSA-SHA2-192s or, from Fork 3, the opt-in SQIsign level III (isogeny based, smaller, not a NIST standard). Block headers and peer authentication use ML-DSA-87 only (era 4; ML-DSA-65 before). There is no Ed25519 or ECDSA fallback and no dual-signature transaction.
-> - **Mining:** Stream B is memory-hard (Argon2d, 64 MiB per hash) but GPU-mineable and not ASIC-proof. Stream A (Blake3) has no ASIC resistance.
-> - **Sharding, Verkle trees, privacy and gas sponsorship:** removed in era 4 (roadmap 3.7); none ever ran on the testnet. Section 13 gives the throughput ceiling worked out from the block limits and the load tests measured so far.
+This paper describes what the code does today and says so where something is planned. The exact rules, each with the code that enforces it and its test, are in the [consensus specification](SPEC.md). If this paper and the code disagree, the code is right and the paper has a bug: please [open an issue](https://github.com/RunTimeAdmin/IronDAG/issues).
 
-IronDAG is a Layer 1 blockchain that combines quantum resistance with post-quantum cryptography and BraidCore mining architecture. Currently ready for testnet deployment, IronDAG integrates advanced features at the protocol level rather than as afterthoughts.
+> **Testnet only.** There is no mainnet and no $IDAG to buy, and testnet coins have no value. The software is alpha, one person maintains it, and nobody outside the project has audited it.
 
-**Websites**: [IRONDAG.network](https://irondag.network) | [IRONDAG.io](https://irondag.io) | [IRONDAG.xyz](https://irondag.xyz)
+## 1. Why post-quantum signatures
 
-**Key Differentiators:**
-- BraidCore Mining Architecture: IronDAG's multi-stream mining architecture where two parallel mining streams (A and B) cross-reference each other at the parent level, braiding into a single DAG ordered by GHOSTDAG (k-cluster colouring, live since Fork 3)
-- Post-Quantum Cryptography — NIST FIPS 203 (ML-KEM-1024), FIPS 204 (ML-DSA-87, ML-DSA-65), FIPS 205 (SLH-DSA)
-- Rule-Based Fraud Detection & Forensics
-- MEV-Aware Transaction Ordering
-- EVM via SputnikVM (Shanghai opcodes; precompiles 0x01 to 0x09)
+Most blockchains authorize a payment with an elliptic-curve signature. A large enough quantum computer running Shor's algorithm could work out the private key from the public key, and on most chains the public key is published with an account's first payment. Nobody has built such a machine. When one might exist is a matter of estimates, but a chain that means to hold value for decades has to change its signatures before that day.
 
----
+Changing later is awkward. Every holder has to move to a new key, and coins whose owners don't move stay exposed. The public testnet has accepted post-quantum signatures only since its first block, so it has no old accounts to migrate.
 
-## 1. BraidCore Mining Architecture
+In August 2024 NIST published three standards that IronDAG uses: FIPS 203 (ML-KEM, for agreeing on keys), FIPS 204 (ML-DSA, for signatures) and FIPS 205 (SLH-DSA, signatures that rest on hash functions alone). No quantum attack is known that breaks them. That's a statement about public knowledge and no proof.
 
-### Unique Two-Stream BraidCore Design
+## 2. The DAG and its order
 
-**Stream A: ASIC Mining**
-- Algorithm: Blake3
-- Block Time: 10 seconds
-- Transactions: 10,000 per block
-- Reward: 50 IDAG tokens
-- Purpose: Security & decentralization
+In a single chain, two blocks found at the same moment compete and one is thrown away. In a BlockDAG a block can name several parents, so both stay. IronDAG allows 1 to 10 parents per block.
 
-**Stream B: CPU Mining**
-- Algorithm: Argon2d (RFC 9106; 64 MiB, one pass, one lane)
-- Block Time: 5 seconds
-- Transactions: 5,000 per block
-- Reward: 25 IDAG tokens
-- Purpose: Accessibility & participation
-- **Note**: CPU-only. GPU mining is not implemented: `--mining-backend gpu` is accepted but mines on the CPU, and there is no OpenCL support
+The nodes still need one order for the transactions. IronDAG gets it from the GHOSTDAG k-cluster rule with k = 24:
 
-**Stream C: removed**
-- Stream C had no proof of work. The node does not mine it and Stream C blocks are refused on every path.
+- A block is **blue** if at most 24 blue blocks were mined alongside it, meaning neither came before the other. Beyond that it is **red**.
+- A blue block earns its reward and adds its work to the chain. A red block's transactions still go through, but it earns nothing and adds no work. Mining a private pile of blocks in parallel doesn't pay.
+- A node follows the tip with the most blue work behind it. Every header commits to that total, and every node recomputes it before accepting the block.
 
-### Why BraidCore?
+k = 24 came from a 24-hour run on three nodes in December 2026. On 26 December the public testnet held 372,905 blocks, 22 of them red. That is with two nodes and one operator, so it says little about a larger network.
 
-1. **Inclusivity**: Multiple mining algorithms allow various hardware participation
-2. **Speed**: Two parallel streams (10 s and 5 s targets) keep blocks arriving frequently
-3. **Security**: both streams are proof of work; neither is ASIC-resistant today (D7)
-4. **Decentralization**: Two parallel streams prevent single-point centralization
+A node refuses a branch switch that would undo more than 200 blocks. Below that depth a block is final for that node. It is a local rule: nodes that saw different branches first could disagree, and an operator would have to sort it out.
 
-**Implementation**: `src/mining.rs` - Full BraidCore production code
+Each header also carries a digest of the state after its selected parent (balances, nonces, contract code, storage and receipts). A block with a wrong digest can't become part of the selected chain.
 
----
+## 3. Mining
 
-## 2. Post-Quantum Cryptography
+Two streams run side by side and name each other's blocks as parents. The project calls this BraidCore.
 
-### NIST FIPS 203 / 204 / 205 — Aligned from Day One
+| | Stream A | Stream B |
+|---|---|---|
+| Hash | Blake3 | Argon2d, 64 MiB, one pass, one lane |
+| Target | one block every 10 s | one block every 5 s |
+| Reward | 50 IDAG | 25 IDAG |
+| Weight in fork choice | 1 per hash | 1,000,000 per hash |
 
-IronDAG implements all three finalized NIST post-quantum cryptography standards natively at the protocol layer, not as an add-on:
+Stream A is a fast hash, so it favours specialised hardware. Stream B makes a miner hold 64 MiB for every hash. That helps ordinary computers, but GPUs can mine it and it is not ASIC-proof. The node itself mines both streams on the CPU.
 
-**Key Encapsulation:**
-- **ML-KEM-1024 (FIPS 203)**: The P2P TLS 1.3 key exchange, implemented by `aws-lc-rs`, with AES-256-GCM traffic encryption (the CNSA 2.0 profile, era 4). It protects all P2P traffic, gossip and sync streams alike, and there is no separate ML-KEM layer. Replaces the X25519MLKEM768 hybrid used before era 4.
+The weight exists because one Argon2d hash costs far more to compute than one Blake3 hash. It was set from measurements on the kind of hardware an attacker would use; [STREAM_B_ARGON2D.md](docs/STREAM_B_ARGON2D.md) has the figures. Two streams are two ways to make blocks. They are not a second layer of security, and an attacker with most of the total work can still rewrite recent history, as on any proof-of-work chain.
 
-**Signature Schemes:**
-- **ML-DSA-87 (FIPS 204)** — Lattice-based digital signatures, NIST category 5, the CNSA 2.0 signature. Mandatory for block signing and node identity, and the wallet default from era 4.
-- **ML-DSA-65 (FIPS 204)** — The same scheme at category 3. Still accepted for transactions; the default before era 4. Consensus accepts no classical (ECDSA or Ed25519) transaction signatures.
-- **SLH-DSA-SHA2-192s (FIPS 205)** — Stateless hash-based signatures. Alternative account type for holders who want security resting only on hash functions, independent of lattice hardness.
-- **Ed25519**: the account type still exists in the library, but consensus refuses Ed25519 transaction signatures.
+Difficulty is a consensus rule. It follows from up to 61 recent blocks of the same stream in a block's own past, weighted toward the newest, so a miner can't pick it.
 
-**Account Types:**
+## 4. Cryptography
 
-```rust
-PqAccount::new_ml_dsa_87()    // ML-DSA-87 (FIPS 204), recommended default
-PqAccount::new_dilithium3()   // ML-DSA-65 (FIPS 204)
-PqAccount::new_sphincsplus()  // SLH-DSA-SHA2-192s (FIPS 205), hash-only trust
-PqAccount::new_ed25519()      // Ed25519: library only, refused by consensus
-```
+| Use | Algorithm |
+|---|---|
+| Transactions | ML-DSA-87 (the wallet's default), ML-DSA-65, SLH-DSA-SHA2-192s, or SQIsign level III (opt-in) |
+| Block headers | ML-DSA-87 only |
+| Node identity | ML-DSA-87 only |
+| Key exchange between nodes | ML-KEM-1024 only, in TLS 1.3 |
+| Encryption between nodes | AES-256-GCM only |
+| Transaction and state hashes | Keccak-256 |
 
-**Features:**
-- Account type auto-detection
+Consensus refuses ECDSA and Ed25519 signatures. Each kind of signature is made under its own label, so one made for a transaction can't be replayed as a block signature.
 
-**Implementation**: `src/pqc/accounts.rs`, `src/quic_transport.rs`
+The cost is size:
 
-### Crypto-Agility
+| Scheme | Key and signature as stored | Status |
+|---|---|---|
+| ML-DSA-87 | 7,251 bytes | FIPS 204 |
+| ML-DSA-65 | 5,293 bytes | FIPS 204 |
+| SLH-DSA-SHA2-192s | 16,272 bytes | FIPS 205 |
+| SQIsign level III | 435 bytes | NIST round 3 candidate |
 
-IronDAG is designed so cryptographic algorithms can be upgraded across the network without breaking the chain:
+SQIsign is small, but it isn't a standard yet and its security estimates are still being revised. The project's decision is to keep it off any mainnet until NIST has standardized it and a signing implementation runs in constant time. No rule in the code refuses it on another chain yet.
 
-**`hash_version` byte in every BlockHeader:**
-The hash algorithm identifier is committed into the PoW hash input itself — not just metadata — so a future node can unambiguously identify which algorithm produced a given block. Current value: `0x01 = BLAKE3`. Peers refuse any other value, so moving to a new PoW hash is a planned fork shipped in a release.
+A few things stay exposed. Addresses are 20 bytes, as on Ethereum, which leaves less room against collisions than the signatures have. A contract that calls `ecrecover` trusts ECDSA and gets no quantum protection from the chain around it. The libraries behind these algorithms are new, and none has been audited for this project. The [threat model](docs/POST_QUANTUM_THREAT_MODEL.md) goes through each of these.
 
-**Capabilities bitmask in P2P handshake:**
-Every node advertises its supported algorithms when connecting:
+## 5. The network between nodes
 
-| Bit | Constant | Meaning |
-|-----|----------|---------|
-| 0 | `CAP_BLAKE3_POW` | BLAKE3 proof-of-work |
-| 1 | `CAP_B3MEMHASH` | Retired (B3MemHash); never reused |
-| 2 | `CAP_ML_KEM_768` | Retired (a separate ML-KEM-768 layer, replaced by ML-KEM-1024 in TLS) |
-| 3 | `CAP_ML_DSA_65` | FIPS 204 signatures |
-| 4 | `CAP_SLH_DSA` | FIPS 205 signatures |
-| 5 | `CAP_COMPACT_BLOCKS` | Compact block relay |
-| 6 | `CAP_SHARDING` | Retired (sharding, removed in era 4) |
-| 7 | `CAP_ARGON2D_POW` | Argon2d Stream B mining (required) |
-| 8 | `CAP_NETWORK_ERA_3` | Retired (era 3, chain ID 11568); no longer sent |
-| 9 | `CAP_NETWORK_ERA_4` | Era 4 rules, chain ID 11569 (required) |
-
-This lets the network negotiate a safe upgrade window before requiring a new capability and rejecting peers that don't support it.
+Nodes talk over QUIC. A peer that offers a classical or hybrid key exchange is refused. After the TLS handshake each side signs a secret taken from that one session with its ML-DSA-87 node key, so somebody in the middle holding two sessions can't pass either proof along.
 
----
+Blocks and transactions on a public chain are public, so the encryption isn't there to keep them secret. It stops anyone on the path from changing the traffic or reading which transactions a node passed on first.
 
-## 3. Verkle Trees & Stateless Validation
+To make it harder to surround a node, it takes at most 10 peers from one /16 range of IPv4 addresses. Peers that send bad proof of work or malformed data are penalised and then banned.
 
-Removed in era 4 (roadmap 3.7), with the light client. No node build turned Verkle state on, and its proofs were placeholders that checked nothing.
+## 6. Transactions and fees
 
----
+Every transaction names the chain ID and the sender's next nonce. A block holds at most 30,000,000 gas, 10,000 transactions and 4 MiB. With ML-DSA-87 the size limit is reached first.
 
-## 4. MEV Protection & Transaction Fairness
+The base fee works like Ethereum's EIP-1559. It moves by up to 12.5% per block of a stream and never drops below 1 gwei. The base-fee part of a charge is burned. Half of the rest goes to the miner and the other half is burned too.
 
-### MEV Detection & Fairness Analysis
+A signature that costs more to check costs more gas. A plain transfer takes 21,000 gas with ML-DSA-65, 27,000 with ML-DSA-87, 75,000 with SLH-DSA and 811,000 with SQIsign.
 
-IronDAG includes protocol-level MEV detection and mitigation:
+The order of transactions inside a block is the miner's choice. The node takes the best-paying ones first and lets its operator choose how to order what it took. Nothing in consensus enforces either, so a miner can still front-run. The node has RPC methods that report how blocks were ordered.
 
-**Detection Capabilities:**
-- Sandwich attack identification
-- Front-running detection
-- Back-running analysis
-- Fee concentration monitoring
-- Reordering distance calculation
+## 7. Contracts
 
-**Fairness Metrics:**
-```json
-{
-  "fairness_score": 0.95,
-  "sandwich_detections": 0,
-  "frontrun_detections": 0,
-  "estimated_mev_value": "0x0",
-  "reordering_distance": 0.02
-}
-```
+Contracts run on SputnikVM with Ethereum's Shanghai rules and precompiles 0x01 to 0x09. Solidity contracts can be deployed and called. What differs from Ethereum:
 
-### Five Ordering Policies
+| | On IronDAG |
+|---|---|
+| Sending | A transaction needs a post-quantum signature, so MetaMask and other Ethereum wallets can read balances and blocks but can't send. The desktop wallet signs for all four schemes. |
+| `BLOCKHASH` | Looks along the block's chain of selected parents. Numbers can skip there, and a skipped number returns zero. |
+| `PREVRANDAO` | Derived from the selected parent's hash. A miner can influence it, so don't use it as randomness. |
+| `SELFDESTRUCT` | Follows the later EIP-6780 rule and only removes a contract created in the same transaction. |
+| JSON-RPC | The common `eth_*` and `net_*` calls, and `irondag_*` methods for the DAG, mining and post-quantum transactions. `eth_getLogs`, filters and WebSocket are missing. |
 
-Users and validators choose transaction ordering:
+Transactions in a block run one after another. Their signatures are checked in parallel.
 
-1. **FIFO** - First In, First Out (most fair)
-2. **Random** - Prevents front-running completely
-3. **Fee-Based** - Maximizes miner revenue
-4. **Hybrid** - FIFO with fee boost for old transactions
-5. **Time-Weighted** - Age-based priority with fee tiebreaker
+## 8. Supply
 
-**Change Policy via API:**
-```bash
-IronDAG_setOrderingPolicy --policy "random"
-```
+New coins come only from block rewards. The testnet had no premine: its genesis block holds no allocations.
 
-**Implementation**: `src/mining/fairness.rs`, `src/mining/ordering.rs`
+The planned cap is 2,500,000,000 IDAG, genesis allocations included, with the reward halving about every 4 years. Both arrive with Fork 7, which is written and tested but has no start height. **Until then the public testnet enforces no cap**, and its rewards halve every 12,614,400 block numbers, about 1.6 years at today's pace.
 
----
+The exact rules are RWD-1 to RWD-5 in [SPEC.md](SPEC.md).
 
-## 5. Rule-Based Fraud Detection & Forensics
+## 9. Throughput
 
-> **Experimental.** The node builds these services but feeds them no chain data yet. The risk scorer and the forensic index start empty and stay empty, so scores come back at their defaults and traces find nothing. Their RPC replies carry `"experimental": true`.
+A block of 4 MiB fits about 560 ML-DSA-87 transfers, and the two streams together aim for 0.3 blocks a second. That puts the ceiling near 170 transfers a second.
 
-### Native Fraud Detection
+Measured on the two-node testnet in December 2026, the best 30 seconds reached 132 a second and the longest sustained stretch held about 63. Both nodes ran on small cloud servers, one of them throttled by its provider during every run. [LOAD_TEST.md](docs/testnet/LOAD_TEST.md) has every run, including the ones that went wrong.
 
-IronDAG has rule-based security monitoring built into the node:
+From Fork 7 on, public keys stop counting toward the 4 MiB limit, so more transfers fit in a block.
 
-**Risk Scoring:**
-- Real-time transaction risk assessment
-- Pattern-based fraud detection
-- Confidence scoring
-- Address behavior analysis
+## 10. How the rules change
 
-**Risk Categories:**
-- Honeypot contracts
-- Mixer services
-- Phishing addresses
-- High-frequency trading bots
-- Suspicious fund movements
+The testnet restarted from genesis for its first forks. Since era 4 began on 12 December 2026 there are no planned resets, and new rules start at a block number announced ahead of time.
 
-### Forensic Analysis Tools
+| Fork | Starts at block | What it changes |
+|---|---|---|
+| Fork 5 | 525,000, about 5 January 2027 | Difficulty recovers faster when a stream goes quiet; a merged block has to declare the right state to be paid; unused signature fields are refused |
+| Fork 6 | 1,000,000, about 27 January 2027 | The miner signs the block hash itself; a transaction has to declare the gas for all its data; value sent to a contract runs its code |
+| Fork 7 | not set | Supply cap, 4-year halvings, public keys left out of the size limit |
 
-**Fund Tracing:**
-```bash
-IronDAG_traceFunds --address 0x123... --max-hops 5
-```
-- Follow money flows across addresses
-- Multi-hop transaction tracking
-- Value concentration analysis
+The dates are estimates from the block rate on 26 December. A node that isn't updated by then stops following the chain. The [testnet policy](docs/testnet/POLICY.md) says what happens if a reset can't be avoided.
 
-**Anomaly Detection:**
-- Rapid fund movement
-- Circular transactions
-- Many-to-one patterns (mixers)
-- One-to-many patterns (distribution)
-- High-frequency small transactions
+## 11. What isn't done
 
-**Address Summary:**
-- Total received/sent
-- Unique contacts
-- Suspicious patterns
-- Risk indicators
-- Transaction history
+The public testnet is two nodes run by one person, with no outside miners yet, so nothing here shows how the chain behaves with many independent ones. It hasn't been audited either, and an outside audit of consensus and the cryptography has to come before any mainnet. No mainnet date is set.
 
-**Implementation**: `src/security/forensics.rs`, `src/security/risk_scoring.rs`
+The node serves no state proofs. A wallet or explorer has to trust the node it asks, because there is no light client to check the answer. Nodes also keep the full history, and nobody has worked out yet what that costs over years.
 
----
+Sharding, the privacy layer, Verkle proofs, gas sponsorship and Stream C appeared in earlier versions of this paper. All of it has been removed from the code.
 
-## 6. Security Policies & Governance
+## 12. Try it
 
-### Opt-In Behavior Gating
+- Watch the chain on the [block explorer](https://explorer.irondag.io) and its [status page](https://explorer.irondag.io/status).
+- Run a node with the [getting started guide](wiki/Getting-Started.md). There is no faucet, so you get testnet coins by mining.
+- Get the desktop wallet from the [releases page](https://github.com/RunTimeAdmin/IronDAG/releases).
+- Try to break it. The [adversarial testnet program](docs/testnet/ADVERSARIAL.md) lists the attacks we most want tested and credits what you find. It pays no money.
+- Report security problems [privately on GitHub](https://github.com/RunTimeAdmin/IronDAG/security/advisories/new).
 
-> **Experimental.** Policies are kept in the node's memory and lost on restart. The node checks a transaction against them only when `irondag_evaluateTransactionPolicy` asks, and never refuses a transaction because of one. Replies carry `"experimental": true`.
-
-Users can store security policies and check transactions against them:
-
-**Policy Types:**
-- Max risk score thresholds
-- Required risk summaries for contracts
-- Blocked addresses/labels
-- Minimum confidence requirements
-- Custom policy rules
-
-**Example Policy:**
-```rust
-SecurityPolicy {
-    name: "No High-Risk Interactions",
-    policy_type: MaxRiskScore { threshold: 0.7 },
-    action: Reject { reason: "Risk too high" },
-    enabled: true
-}
-```
-
-**Use Cases:**
-- DeFi protocols blocking risky addresses
-- Wallets warning users about scams
-- Exchanges enforcing compliance
-- DAOs governing fund movements
-
-**Implementation**: `src/security/policies.rs`
-
----
-
-## 7. Sharding Architecture
-
-Removed in era 4 (roadmap 3.7). It never ran on the testnet, and its P2P messages and the `CAP_SHARDING` bit are retired.
-
----
-
-## 8. EVM Compatibility
-
-### Ethereum Smart Contract Support
-
-IronDAG runs an EVM (SputnikVM, Shanghai opcodes). It is not fully EVM-compatible yet: precompiles 0x01 to 0x09 are registered but 0x0a (KZG, Cancun) is not, block-context opcodes differ from Ethereum, and transactions need a post-quantum signature. The list below is the target:
-
-**Target:**
-- Solidity smart contracts
-- Web3.js/ethers.js integration
-- MetaMask wallet support
-- Existing Ethereum tooling
-- Remix IDE compatibility
-
-**Today:** contracts run on SputnikVM, and the `eth_*` read methods in Appendix B answer standard calls. Sending needs a post-quantum signature, so MetaMask, Remix through an injected wallet and other ECDSA tooling cannot send. There is no `eth_getLogs`, no filter method and no `web3_*` method yet.
-
-**JSON-RPC Methods:**
-```javascript
-// Ethereum-compatible
-eth_blockNumber()
-eth_getBalance(address)
-eth_sendTransaction(tx)
-eth_call(tx)
-eth_estimateGas(tx)
-
-// IronDAG-specific extensions
-irondag_getFairnessMetrics()
-irondag_getRiskScore(address)
-irondag_traceFunds(address)
-```
-
-**Implementation**: `src/evm/`, `src/rpc.rs`
-
----
-
-## 9. GhostDAG Consensus
-
-### BlockDAG Architecture
-
-IronDAG orders its BlockDAG with GHOSTDAG's k-cluster rule (Fork 3; k = 24 from era 4, 16 in era 3). A red block keeps its transactions but earns no reward and adds no work:
-
-**Features:**
-- Parallel block production
-- Blue/Red block classification
-- Topological ordering
-- Fork choice by blue work (the work of a block's blue past)
-- Block time targets of 5 s (Stream B) and 10 s (Stream A)
-
-**Compared with a single chain:**
-- Parallel blocks are merged instead of orphaned. A blue block adds its work and earns its reward; a red block's transactions still apply, but it earns nothing and adds no work.
-- Two streams with different proof of work feed one ordering.
-
-**Live numbers:** `irondag_getDagStats` returns the node's current blue and red block counts. No throughput figure has been measured on the testnet.
-
-**Implementation**: `src/consensus/` (`kcluster.rs` for the colouring, `order.rs` for the ordering)
-
----
-
-## 10. Production Monitoring
-
-### Prometheus & Grafana Integration
-
-Complete observability out of the box:
-
-**Metrics Collected:**
-- Blocks mined per stream
-- Transaction throughput (TPS)
-- Mining rewards
-- Network peers
-- Transaction pool size
-- Block size distribution
-
-**Pre-built Dashboards:**
-1. IronDAG Blockchain Overview
-2. Mining Metrics (per-stream)
-3. Network Metrics
-4. Transaction Metrics
-
-**Access:**
-- Prometheus: `http://localhost:9090`
-- Grafana: `http://localhost:3001` (user `admin`, password from `GRAFANA_ADMIN_PASSWORD`)
-
-**Implementation**: `src/metrics.rs`, `grafana/`
-
----
-
-## 11. Developer Experience
-
-### Complete API Suite
-
-**JSON-RPC API:**
-- 69 JSON-RPC methods: 48 IronDAG-specific (`irondag_*`), 19 `eth_*` and 2 `net_*`
-- An Ethereum-compatible subset (no `eth_getLogs`, filters or `web3_*` yet)
-- Security, forensics, PQ accounts, DAG stats
-- HTTP only (no WebSocket or `eth_subscribe` yet)
-- Rate limiting built-in
-
-**Block Explorer:**
-- Real-time blockchain data
-- Transaction search
-- Address lookup
-- Fairness metrics
-- Security analysis
-- Forensic tools
-
-**SDKs (Planned):**
-- JavaScript/TypeScript
-- Python
-- Rust
-- Go
-
----
-
-## 12. Architecture Overview
-
-### System Components
-
-```
-┌─────────────────────────────────────────────┐
-│          IronDAG Node Architecture            │
-├─────────────────────────────────────────────┤
-│                                             │
-│  ┌─────────────────────────────────────┐   │
-│  │   BraidCore Mining Manager          │   │
-│  │  ┌─────┐ ┌─────┐                  │   │
-│  │  │  A  │ │  B  │                  │   │
-│  │  │ 10s │ │  5s │                  │   │
-│  │  └─────┘ └─────┘                  │   │
-│  └─────────────────────────────────────┘   │
-│             ↓                               │
-│  ┌─────────────────────────────────────┐   │
-│  │    GhostDAG Consensus Engine        │   │
-│  │  • Block ordering                   │   │
-│  │  • Blue/Red classification          │   │
-│  └─────────────────────────────────────┘   │
-│             ↓                               │
-│  ┌─────────────────────────────────────┐   │
-│  │       Blockchain State              │   │
-│  │  • Account balances                 │   │
-│  │  • Smart contracts (EVM)            │   │
-│  └─────────────────────────────────────┘   │
-│             ↓                               │
-│  ┌─────────────────────────────────────┐   │
-│  │    Security & Fairness Layer        │   │
-│  │  • MEV Detection                    │   │
-│  │  • Risk Scoring                     │   │
-│  │  • Forensic Analysis                │   │
-│  │  • Policy Enforcement               │   │
-│  └─────────────────────────────────────┘   │
-│             ↓                               │
-│  ┌─────────────────────────────────────┐   │
-│  │      Storage & Persistence          │   │
-│  │  • Sled Database                    │   │
-│  │  • State persistence                │   │
-│  │  • Transaction indexing             │   │
-│  └─────────────────────────────────────┘   │
-│             ↓                               │
-│  ┌──────────────┬──────────────────────┐   │
-│  │  JSON-RPC    │   P2P Network        │   │
-│  │  API Server  │   • Peer discovery   │   │
-│  │  Port 8545   │   • Block prop       │   │
-│  └──────────────┴──────────────────────┘   │
-└─────────────────────────────────────────────┘
-```
-
----
-
-## 13. Performance Characteristics
-
-### Throughput
-
-The block limits give a ceiling:
-
-- A block holds at most 30,000,000 gas (`MAX_BLOCK_GAS`) and 4 MiB (`MAX_BLOCK_SIZE`).
-- An ML-DSA-65 transfer costs 21,000 gas and takes about 5 KB, so size binds first: about 800 transfers per block.
-- The streams target one block every 10 s (Stream A) and every 5 s (Stream B), 0.3 blocks a second together.
-- That puts the ceiling near 240 ML-DSA-65 transfers a second. An ML-DSA-87 transfer takes about 7.4 KB and 27,000 gas, so about 560 fit a block, near 170 a second (estimated from key and signature sizes). SLH-DSA (about 16 KB a signature) and SQIsign (790,000 extra gas a check) transactions lower it.
-
-Measured on the testnet (two nodes run by the maintainer, ML-DSA-87 transfers, 13 December 2026): a peak of 105 transfers a second over 30 s, and 28 a second on average over a five-minute run, with every accepted transfer mined. Those runs were limited by the load tool's sender count and the time to mining, not by full blocks. Results and method are in [docs/testnet/LOAD_TEST.md](docs/testnet/LOAD_TEST.md).
-
-### Latency
-
-- **Inclusion:** the next block on either stream; at the targets one comes every 3.3 s on average.
-- **Finality:** a block becomes final for a node once it is 200 places below the newest in that node's applied order (`MAX_REORG_UNDO`); the RPC `finalized` tag returns it. A deeper reorg is refused, so the node never undoes it, but this is final for that node only.
-
-### Storage
-
-- **Block size:** at most 4 MiB.
-- **Transaction size:** about 7.4 KB for ML-DSA-87, 5 KB for ML-DSA-65, 435 bytes for SQIsign level III.
-
----
-
-## 14. Security Model
-
-### Threat Resistance
-
-**Quantum Attacks:** Transaction signatures are post-quantum (ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s, or the opt-in SQIsign level III from Fork 3), and block signatures are ML-DSA-87. P2P peers are authenticated with ML-DSA-87 node keys, and the TLS key exchange is ML-KEM-1024 with AES-256-GCM, so recorded traffic stays confidential as long as ML-KEM-1024 holds (era 4; there is no classical second layer). Gossip and sync messages no longer carry Ed25519 signatures (D5-5); the authenticated channel covers them. Other open items: the consensus fixes listed in docs/POST_QUANTUM_THREAT_MODEL.md.
-**51% Attacks:** ✅ Mitigated (BraidCore)
-**MEV Exploitation:** ✅ Detected & mitigated
-**Front-Running:** ✅ Preventable (ordering policies)
-**Sybil Attacks:** ✅ PoW protection
-**Eclipse Attacks:** ✅ Peer diversity
-**DoS Attacks:** ✅ Rate limiting, pool limits
-
-### Cryptographic Primitives
-
-- **Hashing**: Blake3, SHA-256, Keccak-256
-- **Signatures**: ML-DSA-87 and ML-DSA-65 (FIPS 204), SLH-DSA-SHA2-192s (FIPS 205). Ed25519 and ECDSA are not accepted by consensus.
-- **Key Exchange**: ML-KEM-1024 (FIPS 203) in QUIC/TLS 1.3, the only group P2P accepts, with AES-256-GCM the only cipher suite
-
----
-
-## 15. Supply
-
-The supply cap is 2,500,000,000 IDAG, genesis allocations included. The node enforces it from Fork 7 on, which has no start height yet ([SPEC.md](SPEC.md), RWD-5).
-
----
-
-## 16. Comparison with Other L1s
-
-| Feature | IronDAG | Ethereum | Solana | Cardano | Kaspa |
-|---------|-------|----------|--------|---------|-------|
-| **Post-Quantum** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
-| **MEV Protection** | ✅ Built-in | 🟡 External | ❌ | ❌ | ✅ |
-| **Rule-Based Security** | ✅ Native | ❌ | ❌ | ❌ | ❌ |
-| **DAG Consensus** | ✅ GHOSTDAG k-cluster (k = 24 from era 4, Fork 3) | ❌ | ❌ | ❌ | ✅ |
-| **EVM Compatible** | 🟡 Precompiles 0x01-0x09; block context differs | ✅ | ❌ | ❌ | ❌ |
-| **TPS** | Not measured; ceiling about 240 (section 13) | 15-30 | 65,000 | 250 | 32,000+ |
-| **Block Time** | 5-10s | 12s | 0.4s | 20s | 1s |
-
----
-
-## 17. Use Cases
-
-### DeFi Applications
-- Decentralized exchanges (DEXs)
-- Lending/borrowing protocols
-- Stablecoins
-- Yield farming
-- Options/derivatives
-
-### Enterprise Solutions
-- Supply chain tracking
-- Identity management
-- Healthcare records
-- Financial settlements
-- Compliance systems
-
-### NFT & Gaming
-- NFT marketplaces
-- GameFi platforms
-- Digital collectibles
-- Metaverse assets
-- Play-to-earn games
-
-### AI & Machine Learning
-- On-chain AI inference
-- Model marketplaces
-- Data provenance
-- Federated learning
-- AI agent coordination
-
-> **Note:** AI/ML capabilities described above are under consideration for implementation as a separate L2 service or RPC-layer enhancement. They are not part of the L1 consensus protocol. Current L1 validation uses deterministic rule-based logic only.
-
----
-
-## 18. Roadmap
-
-### Phase 1: Core Implementation ✅
-- Core blockchain ✅
-- BraidCore mining ✅
-- GHOSTDAG k-cluster colouring ✅ (Fork 3; k = 24 from era 4)
-- P2P networking ✅
-- Storage persistence ✅
-- JSON-RPC API (69 methods) ✅
-
-### Phase 2: Advanced Features ✅
-- Post-quantum crypto ✅
-- MEV protection ✅
-- Security forensics (experimental, not fed chain data yet)
-- Block explorer ✅
-- Monitoring (Prometheus/Grafana) ✅
-
-### Phase 3: Testnet Launch (Current)
-- ✅ Testnet-ready deployment
-- ⚠️ Multi-node testing (recommended)
-- ⚠️ Documentation polish
-- ⚠️ Testnet configuration guide
-
-### Phase 4: Ecosystem (Q2 2026)
-- Public testnet launch
-- Developer SDKs
-- Wallet integrations
-- Bridge to Ethereum
-- Community building
-
-### Future Phase: AI Integration (Timeline TBD)
-- zkML verification
-- On-chain AI inference
-- Model registry
-- Verifiable computation
-- AI agent framework
-
-**Note:** Planned as L2/RPC layer service, not part of L1 mainnet launch.
-
-### Phase 5: Governance (Q3 2026)
-- On-chain governance
-- Parameter adjustment
-- Upgrade mechanisms
-- Community voting
-- Treasury management
-
----
-
-## 19. Technical Specifications
-
-### Node Requirements
-
-**Minimum:**
-- CPU: 4 cores
-- RAM: 8 GB
-- Storage: 100 GB SSD
-- Network: 10 Mbps
-
-**Recommended:**
-- CPU: 8+ cores
-- RAM: 16+ GB
-- Storage: 500 GB NVMe SSD
-- Network: 100+ Mbps
-
-### Software Stack
-
-- **Language**: Rust 1.75+
-- **Database**: Sled (embedded)
-- **Networking**: Tokio async runtime
-- **Cryptography**: RustCrypto (including `ml-dsa`, `slh-dsa`), `aws-lc-rs` for the P2P TLS provider
-- **EVM**: SputnikVM (evm 0.41)
-- **Monitoring**: Prometheus
-
----
-
-## 20. Getting Started
-
-### Installation
-
-```powershell
-# Clone repository
-git clone https://github.com/RunTimeAdmin/IronDAG
-cd IronDAG/irondag-blockchain
-
-# Build node
-cargo build --release
-
-# Run node
-./target/release/irondagd --config irondag.toml
-```
-
-### Configuration
-
-```toml
-# irondag.toml: top-level keys, no [sections]
-port = 30480
-rpc_port = 8545
-miner_address = "0x0101010101010101010101010101010101010101"
-```
-
-### Running Services
-
-```powershell
-# Start Prometheus & Grafana
-cd grafana
-docker-compose up -d
-
-# Access dashboards
-# Grafana: http://localhost:3001
-# Prometheus: http://localhost:9090
-```
-
----
-
-## 21. API Examples
-
-### Get Fairness Metrics
-
-```bash
-curl -X POST http://localhost:8546 \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc": "2.0",
-    "method": "IronDAG_getMevMetrics",
-    "params": [10],
-    "id": 1
-  }'
-```
-
-### Check Risk Score
-
-```bash
-curl -X POST http://localhost:8546 \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc": "2.0",
-    "method": "IronDAG_getRiskScore",
-    "params": ["0x742d35Cc6634C0532925a3b844Bc9e7595f0bEb"],
-    "id": 1
-  }'
-```
-
-### Trace Funds
-
-```bash
-curl -X POST http://localhost:8546 \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc": "2.0",
-    "method": "IronDAG_traceFunds",
-    "params": ["0x123...", 5, 10],
-    "id": 1
-  }'
-```
-
----
-
-## 22. Security Audits
-
-### Planned Audits
-- [ ] Trail of Bits (Q1 2026)
-- [ ] OpenZeppelin (Q2 2026)
-- [ ] CertiK (Q2 2026)
-- [ ] Quantstamp (Q3 2026)
-
-### Bug Bounty Program
-- Launch: Q2 2026
-- Rewards: Up to $100,000
-- Scope: Core protocol, smart contracts
-
----
-
-## 23. Community & Support
-
-### Resources
-- **Website**: https://IronDAG.io
-- **GitHub**: https://github.com/RunTimeAdmin/IronDAG
-- **Documentation**: https://docs.IronDAG.io 
-- **Discord**: https://discord.gg/IronDAG (Coming soon)
-
-### Developer Support
-- Stack Overflow: `IronDAG` tag
-- GitHub Issues
-- Discord #dev-support channel
-- Monthly community calls
-
----
-
-## 24. Team
-
-### Core Contributors
-- Core development team
-- Additional team members to be announced
-
-### Advisors
-- To be announced
-
----
-
-## 25. Legal & Compliance
-
-### Regulatory Compliance
-- GDPR compliant
-- AML/KYC at exchange level only
-- Open-source and transparent
-
----
-
-## Conclusion
-
-IronDAG is a Layer 1 blockchain that integrates:
-
-✅ **Quantum Resistance** - Future-proof cryptography
-✅ **Rule-Based Security** - Fraud detection, forensics and policies (experimental)  
-✅ **BraidCore Mining** - Multi-stream architecture
-✅ **Fair Transaction Ordering** - MEV protection
-🟡 **EVM** - SputnikVM, Shanghai opcodes, precompiles 0x01 to 0x09; block context not yet Ethereum-equal
-
-**IronDAG delivers post-quantum security with BraidCore mining architecture.**
-
----
-
-## Appendix A: File Structure
-
-Main folders of `irondag-blockchain/src` (not every file):
-
-```
-IronDAG/
-├── irondag-blockchain/
-│   ├── src/
-│   │   ├── bin/node.rs              # Node binary (irondagd)
-│   │   ├── blockchain/              # Blocks, validation, state, execution
-│   │   ├── consensus/               # GHOSTDAG: k-cluster colouring, ordering
-│   │   ├── mining.rs, mining/       # BraidCore mining, fairness, tx ordering
-│   │   ├── pow.rs                   # Proof of work (Blake3, Argon2d)
-│   │   ├── evm/                     # SputnikVM integration, precompiles
-│   │   ├── pqc/                     # Post-quantum accounts and signatures
-│   │   ├── network.rs, network/     # P2P, sync, orphan pool
-│   │   ├── quic_transport.rs        # QUIC with ML-KEM-1024 TLS
-│   │   ├── rpc.rs, rpc/             # JSON-RPC API
-│   │   ├── storage.rs               # Sled persistence
-│   │   ├── security/                # Risk scoring, forensics, policies
-│   │   └── metrics.rs               # Prometheus metrics
-│   ├── fuzz/                        # cargo-fuzz targets
-│   └── Cargo.toml
-├── irondag-desktop/                 # Desktop wallet
-├── grafana/                         # Monitoring dashboards
-└── docs/                            # Documentation
-```
-
----
-
-## Appendix B: RPC Methods (Selected)
-
-### Ethereum-Compatible Methods
-- `eth_blockNumber`
-- `eth_getBalance`
-- `eth_getTransactionCount`
-- `eth_getBlockByNumber`
-- `eth_getBlockByHash`
-- `eth_getTransactionByHash`
-- `eth_getTransactionReceipt`
-- `eth_sendTransaction`
-- `eth_sendRawTransaction`
-- `eth_call`
-- `eth_estimateGas`
-- `eth_gasPrice`
-- `eth_chainId`
-- `eth_syncing`
-- `eth_getCode`
-- `eth_getStorageAt`
-- `eth_feeHistory`
-- `eth_maxPriorityFeePerGas`
-- `eth_getBlockTransactionCountByNumber`
-- `net_version`
-- `net_peerCount`
-
-All 19 `eth_*` and both `net_*` methods are listed above.
-
-### IronDAG-Specific Methods
-
-**DAG & Consensus:**
-- `irondag_getDagStats`, `irondag_getTps`, `irondag_getBlueScore`
-
-**Fairness & MEV:**
-- `irondag_getMevMetrics`, `irondag_getBlockFairness`
-- `irondag_setOrderingPolicy`, `irondag_getOrderingPolicy`
-- `irondag_getFairnessMetrics`
-
-**Security & Risk** (experimental):
-- `irondag_getRiskScore`, `irondag_getRiskLabels`
-- `irondag_getTransactionRisk`
-- `irondag_detectAnomalies`
-
-**Forensics** (experimental):
-- `irondag_traceFunds`, `irondag_getAddressSummary`
-- `irondag_findRelatedAddresses`
-
-**Post-Quantum:**
-- `irondag_getPqAccountType`
-
-**Policies** (experimental):
-- `irondag_addSecurityPolicy`, `irondag_removeSecurityPolicy`
-- `irondag_getSecurityPolicies`
-
-*69 methods in all, 48 of them `irondag_*`. See `wiki/API-Reference.md` for the rest.*
-
----
-
-**Document Version**: 1.1
-**Last Updated**: December 2026
-**Status**: Public testnet (era 4)
-
----
-
-*IronDAG: Building the Future of Decentralized Finance*
-
+The source is public under the [Business Source License 1.1](LICENSE) and turns into Apache 2.0 on 1 April 2030 or earlier. Most of the code and documentation was written with an AI coding assistant under the maintainer's direction, as the [README](README.md) explains.
