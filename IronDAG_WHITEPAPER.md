@@ -91,7 +91,7 @@ The base fee works like Ethereum's EIP-1559. It moves by up to 12.5% per block o
 
 A signature that costs more to check costs more gas. A plain transfer takes 21,000 gas with ML-DSA-65, 27,000 with ML-DSA-87, 75,000 with SLH-DSA and 811,000 with SQIsign.
 
-The order of transactions inside a block is the miner's choice. The node takes the best-paying ones first and lets its operator choose how to order what it took. Nothing in consensus enforces either, so a miner can still front-run. The node also has methods that report on ordering, risk scores and fund tracing. They are experimental, and the risk and tracing ones aren't fed chain data.
+The order of transactions inside a block is the miner's choice. The node takes the best-paying ones first and lets its operator choose how to order what it took. Nothing in consensus enforces either, so a miner can still front-run. The node has RPC methods that report how blocks were ordered.
 
 ## 7. Contracts
 
@@ -103,7 +103,7 @@ Contracts run on SputnikVM with Ethereum's Shanghai rules and precompiles 0x01 t
 | `BLOCKHASH` | Looks along the block's chain of selected parents. Numbers can skip there, and a skipped number returns zero. |
 | `PREVRANDAO` | Derived from the selected parent's hash. A miner can influence it, so don't use it as randomness. |
 | `SELFDESTRUCT` | Follows the later EIP-6780 rule and only removes a contract created in the same transaction. |
-| JSON-RPC | 69 methods: 19 `eth_*`, 2 `net_*` and 48 `irondag_*`. `eth_getLogs`, filters and WebSocket are missing. |
+| JSON-RPC | The common `eth_*` and `net_*` calls, and `irondag_*` methods for the DAG, mining and post-quantum transactions. `eth_getLogs`, filters and WebSocket are missing. |
 
 Transactions in a block run one after another. Their signatures are checked in parallel.
 
