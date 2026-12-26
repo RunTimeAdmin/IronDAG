@@ -1183,6 +1183,25 @@ fn test_block_json_reports_the_blocks_own_values() {
     assert_eq!(json["gasLimit"], "0x1c9c380");
 }
 
+/// The Merkle root of the transaction hashes, which is what gRPC v2 returns and part
+/// of what the proof of work covers.
+#[test]
+fn test_block_json_reports_the_merkle_root_of_the_transactions() {
+    let mut block = create_test_block(1, vec![Hash([0u8; 32])]);
+    for count in 0..4 {
+        block.transactions = (0..count)
+            .map(|nonce| Transaction::new(Address([1u8; 20]), Address([2u8; 20]), 1, 1, nonce))
+            .collect();
+        let hashes: Vec<Hash> = block.transactions.iter().map(|tx| tx.hash).collect();
+        let root = crate::pow::calculate_transactions_root(&hashes);
+        assert_eq!(
+            block_to_json(&block, 0)["transactionsRoot"],
+            format!("0x{}", hex::encode(root)),
+            "{count} transactions"
+        );
+    }
+}
+
 /// A block's gas is what its receipts say, in every method that reports it: an
 /// ML-DSA-87 transfer uses 27,000, not 21,000. Without a receipt the surcharge is
 /// still counted.

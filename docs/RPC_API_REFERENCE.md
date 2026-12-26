@@ -109,7 +109,7 @@ Returns block information by block number. Several blocks can share a number in 
 - `stateRoot`: what the header commits, which is the state its selected parent left, not the state after this block.
 - `totalDifficulty`: the same value as `cumulativeWork`.
 - `receiptsRoot`: zero. Blocks commit no receipts.
-- `transactionsRoot`: Keccak-256 over the transaction hashes, not a Merkle Patricia root and not the commitment the proof of work covers.
+- `transactionsRoot`: the Merkle root of the transaction hashes, as in gRPC v2. It is not an Ethereum trie root. The proof of work covers it together with a second root over the signatures and keys (SPEC.md, ENC-3 and ENC-4).
 - `gasUsed`: the sum of the receipts' `gasUsed`. A transaction with no stored receipt counts 21,000 plus its signature surcharge, or its whole gas limit if it has data.
 
 ```json

@@ -348,8 +348,8 @@ Returns a block by number, or `null` if it does not exist.
     "parentHashes": ["0x...", "0x..."],
     "streamType": "A",
     "miner": "0x...",
-    "difficulty": "0x0",
-    "totalDifficulty": "0x0",
+    "difficulty": "0x4d2",
+    "totalDifficulty": "0x1e8f4a0",
     "cumulativeWork": "0x1e8f4a0",
     "gasUsed": "0x5208",
     "timestamp": "0x...",
@@ -367,9 +367,11 @@ IronDAG-specific fields:
 
 Fields to treat with care:
 
-- `difficulty` and `totalDifficulty` are placeholders and always `0x0`. The consensus difficulty in the block header is not returned here.
+- `difficulty` is the block's own difficulty. `totalDifficulty` is the same value as `cumulativeWork`.
 - `miner` is the block's coinbase: the address every node pays the block reward and fee share to.
-- `stateRoot`, `receiptsRoot` and `transactionsRoot` are derived values, not Ethereum trie roots. `gasUsed` is estimated (21000 per plain transfer, the gas limit for calls).
+- `stateRoot` is what the header commits: the state its selected parent left. `receiptsRoot` is zero, because blocks commit no receipts.
+- `transactionsRoot` is the Merkle root of the transaction hashes, not an Ethereum trie root.
+- `gasUsed` is the sum of the receipts' `gasUsed`.
 
 ---
 
