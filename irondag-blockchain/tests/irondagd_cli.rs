@@ -93,11 +93,18 @@ fn a_bad_miner_address_in_the_config_file_stops_the_node() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("node.toml");
     std::fs::write(&config, "miner_address = \"0x1234\"\n").unwrap();
-    // validate_path only takes relative paths, so the test runs from the
-    // config's directory.
-    let (code, stderr) = run_in(dir.path(), &["--config", "node.toml", "--disable-mining"]);
-    assert_eq!(code, Some(1), "{}", stderr);
-    assert!(stderr.contains("miner address"), "{}", stderr);
+    // By name from the config's folder, and by full path from another one.
+    for path in ["node.toml", config.to_str().unwrap()] {
+        let from = tempfile::tempdir().unwrap();
+        let cwd = if path == "node.toml" {
+            dir.path()
+        } else {
+            from.path()
+        };
+        let (code, stderr) = run_in(cwd, &["--config", path, "--disable-mining"]);
+        assert_eq!(code, Some(1), "{}", stderr);
+        assert!(stderr.contains("miner address"), "{}", stderr);
+    }
 }
 
 #[test]

@@ -38,7 +38,7 @@ if (-not (Test-Path $nodeBin)) {
     Write-Host "Node binary not found: $nodeBin" -ForegroundColor Red
     exit 1
 }
-# --data-dir only accepts relative paths; nodes run from the repo root.
+# Nodes run from the repo root, so their data folders land there.
 
 # Node 1: miner, in its own window so you can see output
 Write-Host "`nStarting Node 1 (miner) in a new window..." -ForegroundColor Green

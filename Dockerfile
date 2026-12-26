@@ -45,7 +45,7 @@ WORKDIR /app
 
 COPY --from=builder /app/irondag-blockchain/target/release/irondagd /app/irondagd
 
-# --data-dir only accepts relative paths, so data lives in /app/data (mount a volume there).
+# The default data directory. Mount a volume here.
 RUN mkdir -p /app/data
 
 # P2P is QUIC over UDP; JSON-RPC (and /metrics) is TCP. Start the node with

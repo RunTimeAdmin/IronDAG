@@ -97,21 +97,17 @@ struct TomlConfig {
     quic_idle_timeout_secs: Option<u64>,
 }
 
-/// Validate a path for security (path traversal protection)
-/// This is a basic validation for relative paths - use validate_path_within for
-/// stronger containment checks when a base directory is known.
+/// Check a path given on the command line: not empty and without `..`. Relative and
+/// absolute paths are both fine, as in the config file. Use validate_path_within for
+/// containment checks when a base directory is known.
 fn validate_path(path: &str, label: &str) -> Result<std::path::PathBuf, String> {
-    let p = std::path::PathBuf::from(path);
     if path.trim().is_empty() {
         return Err(format!("{}: path cannot be empty", label));
     }
     if path.contains("..") {
         return Err(format!("{}: path traversal ('..') not allowed", label));
     }
-    if p.is_absolute() {
-        return Err(format!("{}: absolute paths not allowed", label));
-    }
-    Ok(p)
+    Ok(std::path::PathBuf::from(path))
 }
 
 /// Validate that a path resolves to a location within a base directory.
@@ -309,12 +305,8 @@ fn print_help() {
     println!("    --genesis-file <PATH>            Genesis file (JSON or TOML) with signed PQ allocations");
     println!("    --genesis-hash <HEX>             Expected genesis block hash; refuse to start on any other");
     println!("    --miner-address <HEX>            Miner reward address (40 hex chars, optional 0x prefix)");
-    println!(
-        "    --tls-cert <PATH>                TLS certificate file for HTTPS RPC (relative path)"
-    );
-    println!(
-        "    --tls-key <PATH>                 TLS private key file for HTTPS RPC (relative path)"
-    );
+    println!("    --tls-cert <PATH>                TLS certificate file for HTTPS RPC");
+    println!("    --tls-key <PATH>                 TLS private key file for HTTPS RPC");
     println!("    --disable-tls-warning            Disable TLS warning for non-localhost RPC (use behind reverse proxy)");
     println!("    --cors-origin <ORIGIN>           CORS origin for RPC (e.g., \"*\", \"http://localhost:3000\")");
     println!("    --disable-mining, --no-mining    Disable mining (RPC-only mode)");
@@ -1553,7 +1545,7 @@ mod tests {
             let err = validate_config(&config).unwrap_err();
             assert!(err.starts_with(name), "{err}");
         }
-        // An absolute path from the config file stays allowed.
+        // An absolute path is allowed.
         let absolute = NodeConfig {
             data_dir: std::env::temp_dir().to_string_lossy().into_owned(),
             ..good()
@@ -1625,7 +1617,7 @@ mod tests {
         assert!(err.contains("empty"));
     }
 
-    /// Test validate_path with absolute path -> Err (MED-01 added this check)
+    /// Test validate_path with absolute path -> Ok, unless it holds ".."
     /// Note: On Windows, Unix-style paths like "/etc/passwd" are NOT absolute.
     /// Windows absolute paths require drive letter prefixes (e.g., "C:\\").
     #[test]
@@ -1636,10 +1628,11 @@ mod tests {
         #[cfg(not(windows))]
         let abs_path = "/etc/passwd";
 
-        let result = validate_path(abs_path, "test_path");
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.contains("absolute"));
+        assert_eq!(
+            validate_path(abs_path, "test_path"),
+            Ok(PathBuf::from(abs_path))
+        );
+        assert!(validate_path(&format!("{abs_path}/../x"), "test_path").is_err());
     }
 
     /// Test validate_path_within with a path inside the base -> Ok
@@ -1726,16 +1719,6 @@ mod tests {
         let result = validate_path("./config.toml", "test_path");
         // Note: "./" does NOT contain "..", so it should be allowed
         assert!(result.is_ok());
-    }
-
-    /// Windows absolute path -> Err (Windows-specific test)
-    #[test]
-    #[cfg(windows)]
-    fn test_path_windows_absolute() {
-        let result = validate_path("C:\\Windows\\System32", "test_path");
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.contains("absolute"));
     }
 
     // =========================================================================

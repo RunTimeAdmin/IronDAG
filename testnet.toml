@@ -1,5 +1,5 @@
 # IronDAG testnet node configuration.
-# Usage (run from the folder that holds this file; paths must be relative):
+# Usage (run from the folder that holds this file):
 #   irondagd --config testnet.toml
 # Keys are top-level (no [sections]); CLI flags override them.
 # Set the RPC API key with the IRONDAG_API_KEY environment variable rather than
