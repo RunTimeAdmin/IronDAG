@@ -788,42 +788,6 @@ Returns a node summary.
 
 ---
 
-### irondag_getRiskScore
-
-> **Experimental.** The node builds these services but feeds them no chain data yet. The risk scorer and the forensic index start empty and stay empty, so scores come back at their defaults and traces find nothing. Their RPC replies carry `"experimental": true`. This covers the risk, forensics and security policy methods.
-
-Returns a risk score for an address.
-
-**Parameters:**
-1. `address` - Address to analyze
-
-**Request:**
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "irondag_getRiskScore",
-  "params": ["0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B"],
-  "id": 1
-}
-```
-
-**Response:**
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "result": {
-    "score": 0.15,
-    "confidence": 0.5,
-    "labels": []
-  }
-}
-```
-
-`score` and `confidence` range from 0.0 to 1.0. A higher score means higher risk.
-
----
-
 ### Disabled Methods
 
 These methods still exist but always return error `-32601`:

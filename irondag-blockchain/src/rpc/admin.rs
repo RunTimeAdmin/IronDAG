@@ -351,23 +351,13 @@ impl RpcServer {
         // Add block to blockchain
         let mut blockchain = self.blockchain.write().await;
         match blockchain.add_block_unchecked(block.clone()).await {
-            Ok(_) => {
-                // Update forensic analyzer if available
-                if let Some(forensic) = &self.forensic_analyzer {
-                    let mut analyzer = forensic.write().await;
-                    for tx in &block.transactions {
-                        analyzer.index_transaction(tx, block_number);
-                    }
-                }
-
-                Ok(serde_json::json!({
-                    "success": true,
-                    "block_hash": format!("0x{}", hex::encode(block.hash)),
-                    "block_number": block_number,
-                    "transaction_count": block.transactions.len(),
-                    "message": "Block added successfully"
-                }))
-            }
+            Ok(_) => Ok(serde_json::json!({
+                "success": true,
+                "block_hash": format!("0x{}", hex::encode(block.hash)),
+                "block_number": block_number,
+                "transaction_count": block.transactions.len(),
+                "message": "Block added successfully"
+            })),
             Err(e) => Err(JsonRpcError {
                 code: -32603,
                 message: format!("Failed to add block: {}", e),

@@ -419,50 +419,7 @@ Submits a transaction signed with a post-quantum key (ML-DSA-87, ML-DSA-65, SLH-
 
 **Rate limit**: 100 transactions/minute per IP
 
-### Security & Risk Methods
-
-> **Experimental.** The node builds these services but feeds them no chain data yet. The risk scorer and the forensic index start empty and stay empty, so scores come back at their defaults and traces find nothing. Their RPC replies carry `"experimental": true`. This covers the risk and forensics methods below.
-
-#### irondag_getRiskScore
-Returns risk score for an address.
-
-**Parameters**:
-- `address`: String
-
-**Returns**: `Object` with score and factors
-
-#### irondag_getRiskLabels
-Returns risk labels for an address.
-
-**Parameters**:
-- `address`: String
-
-**Returns**: `Array` - Risk labels
-
-#### irondag_getTransactionRisk
-Analyzes transaction risk.
-
-**Parameters**:
-- `txHash`: String
-
-**Returns**: `Object` - Risk analysis
-
-#### irondag_traceFunds
-Traces fund flow from an address.
-
-**Parameters**:
-- `address`: String
-- `depth`: Number (optional, default 3)
-
-**Returns**: `Object` - Fund trace results
-
-#### irondag_getAddressSummary
-Returns comprehensive address summary.
-
-**Parameters**:
-- `address`: String
-
-**Returns**: `Object` with balance, transaction count, risk score
+### Address History
 
 #### irondag_getAddressTransactions
 Returns transactions for an address.
@@ -527,53 +484,6 @@ Returns PQ account type.
 - `address`: String
 
 **Returns**: `String` - Account type or null
-
-### Security Policy Methods
-
-> **Experimental.** Policies are kept in the node's memory and lost on restart. The node checks a transaction against them only when `irondag_evaluateTransactionPolicy` asks, and never refuses a transaction because of one. Replies carry `"experimental": true`.
-
-#### irondag_addSecurityPolicy
-Adds a security policy.
-
-**Parameters**:
-- `policy`: Object with `type`, `condition`, `action`
-
-A node holds at most 1,000 policies; past that, adding one fails until one is removed.
-
-**Returns**: `Object` - Policy ID
-
-#### irondag_removeSecurityPolicy
-Removes a security policy.
-
-**Parameters**:
-- `policyId`: String
-
-**Returns**: `Object` - Success status
-
-#### irondag_getSecurityPolicies
-Lists security policies.
-
-**Parameters**:
-- `address`: String (optional, filter by address)
-
-**Returns**: `Array` - Policy objects
-
-#### irondag_setPolicyEnabled
-Enables/disables a policy.
-
-**Parameters**:
-- `policyId`: String
-- `enabled`: Boolean
-
-**Returns**: `Object` - Success status
-
-#### irondag_evaluateTransactionPolicy
-Evaluates a transaction against policies.
-
-**Parameters**:
-- `transaction`: Object
-
-**Returns**: `Object` - Evaluation results
 
 ### Multi-Signature Methods
 

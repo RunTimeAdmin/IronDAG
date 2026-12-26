@@ -246,7 +246,6 @@ IronDAG/
 │       ├── mining.rs           # BraidCore mining (Stream A + B)
 │       ├── pow.rs              # Blake3 and Argon2d proof of work
 │       ├── network/            # P2P networking (QUIC, TLS 1.3 ML-KEM-1024)
-│       ├── security/           # Rule-based fraud detection
 │       └── rpc/                # gRPC servers and RPC rate limiting (JSON-RPC is rpc.rs)
 ├── irondag-explorer-frontend/  # React + Vite block explorer
 ├── irondag-desktop/            # Tauri desktop wallet
