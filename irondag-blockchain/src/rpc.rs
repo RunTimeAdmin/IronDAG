@@ -1709,9 +1709,9 @@ fn block_to_json(b: &Block, gas_used: u64) -> Value {
         crate::types::StreamType::StreamC => "C",
     };
 
-    // Compute transactions_root from actual transaction data
-    // TODO: compute from actual data - use proper trie root calculation
-    let transactions_root = compute_transactions_root(&b.transactions);
+    // The Merkle root the proof of work covers, together with the witness root
+    let tx_hashes: Vec<Hash> = b.transactions.iter().map(|tx| tx.hash).collect();
+    let transactions_root = crate::pow::calculate_transactions_root(&tx_hashes);
 
     // The block's coinbase, which every node pays (D2)
     let miner_value = format!("0x{}", hex::encode(b.header.coinbase));
@@ -1730,7 +1730,7 @@ fn block_to_json(b: &Block, gas_used: u64) -> Value {
         "nonce": format!("0x{:016x}", b.header.nonce),
         "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
         "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-        "transactionsRoot": transactions_root,
+        "transactionsRoot": format!("0x{}", hex::encode(transactions_root)),
         // What the header commits (H-2): the state its selected parent left
         "stateRoot": format!("0x{}", hex::encode(b.header.state_root)),
         // Blocks commit no receipts
@@ -1749,25 +1749,6 @@ fn block_to_json(b: &Block, gas_used: u64) -> Value {
         "uncles": [],
         "transactionCount": b.transactions.len(),
     })
-}
-
-/// Compute transactions root from transaction list
-/// Uses a simple hash-based approach (Ethereum uses Merkle Patricia Trie)
-fn compute_transactions_root(transactions: &[Transaction]) -> String {
-    if transactions.is_empty() {
-        // Empty trie root (Ethereum's empty trie hash)
-        return "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421".to_string();
-    }
-
-    // Simple approach: hash all transaction hashes together
-    // TODO: compute from actual data - implement proper trie root calculation
-    use sha3::{Digest, Keccak256};
-    let mut hasher = Keccak256::new();
-    for tx in transactions {
-        hasher.update(&tx.hash);
-    }
-    let result = hasher.finalize();
-    format!("0x{}", hex::encode(result))
 }
 
 /// Convert transaction to JSON
