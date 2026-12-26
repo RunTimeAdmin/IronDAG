@@ -220,7 +220,7 @@ Run `irondagd --help` for the full reference.
 | Stream B mining (Argon2d) | ✅ 5 s target; memory-hard, not ASIC-proof (D7) |
 | Consensus difficulty (LWMA) | ✅ Set by consensus from each block's ancestry (D1) |
 | Fork choice | ✅ Blue work, Stream B weighted, committed in the header. Fork 3 k-cluster colouring (red blocks mint nothing), live on the testnet since 9 December 2026, with k = 24 from era 4 (set from the 24-hour 3-node run) |
-| EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, parallel execution, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
+| EVM (SputnikVM) | ⚠️ evm 0.41, Shanghai opcodes, precompiles 0x01 to 0x09; block-context opcodes differ from Ethereum |
 | P2P (QUIC, TLS 1.3 + ML-KEM-1024) | ⚠️ ML-KEM-1024 key exchange with AES-256-GCM (era 4) and ML-DSA-87 peer authentication (D5-2), no Ed25519 left on the wire (D5-5), and peers can be pinned to their node ID (D5-4) |
 | JSON-RPC API | ✅ 30+ methods, `irondag_` namespace, API key auth, optional TLS; faucet and server-side key generation disabled |
 | gRPC API | ⚠️ v1 binds loopback only; v2 experimental (`--enable-grpc-v2`) |
@@ -262,7 +262,7 @@ IronDAG/
 | Document | Description |
 |----------|-------------|
 | [Consensus specification](SPEC.md) | Every era-4 consensus rule, with its code, its test and known-answer vectors |
-| [Whitepaper](IronDAG_WHITEPAPER.md) | Original design; parts are being revised |
+| [Whitepaper](IronDAG_WHITEPAPER.md) | How the chain works today, what it costs and what isn't done |
 | [Getting Started](wiki/Getting-Started.md) | Building and running a node |
 | [API Reference](wiki/API-Reference.md) | JSON-RPC API (`eth_` and `irondag_` namespaces) |
 | [PQ Threat Model](docs/POST_QUANTUM_THREAT_MODEL.md) | Post-quantum coverage and open design items |
