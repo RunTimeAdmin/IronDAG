@@ -417,17 +417,6 @@ impl Node {
         // This enables block propagation when blocks are mined
         mining_manager.set_network(network_manager.clone()).await;
 
-        // Create security scorer for fraud detection
-        let security_scorer =
-            Arc::new(tokio::sync::RwLock::new(crate::security::RiskScorer::new()));
-        info!("Security scoring enabled (fraud detection)");
-
-        // Create forensic analyzer (will be indexed as blocks are added)
-        let forensic_analyzer = Arc::new(tokio::sync::RwLock::new(
-            crate::security::ForensicAnalyzer::new(),
-        ));
-        info!("Forensic analyzer initialized");
-
         // Create RPC server
         // Use the without_auth variant when rpc_no_auth is enabled (dev only)
         let mut rpc_server: RpcServer = if config.rpc_no_auth {
@@ -445,24 +434,11 @@ impl Node {
         rpc_server.set_miner_address(config.miner_address);
         rpc_server.set_trusted_proxy(config.rpc_trusted_proxy);
 
-        // Set security scorer in RPC server
-        rpc_server.set_security_scorer(security_scorer.clone());
-
         // Set mining manager in RPC server for fairness metrics
         rpc_server.set_mining_manager(mining_manager.clone());
 
-        // Set forensic analyzer in RPC server
-        rpc_server.set_forensic_analyzer(forensic_analyzer.clone());
-
         // Set network manager in RPC server for peer count
         rpc_server.set_network_manager(network_manager.clone());
-
-        // Create and set policy manager
-        let policy_manager = Arc::new(tokio::sync::RwLock::new(
-            crate::security::SecurityPolicyManager::new(),
-        ));
-        rpc_server.set_policy_manager(policy_manager.clone());
-        info!("Security policy manager initialized");
 
         // Configure per-IP rate limiter with configurable limits
         let rate_limit_tokens_per_second = config.rpc_rate_limit as f64 / 60.0;

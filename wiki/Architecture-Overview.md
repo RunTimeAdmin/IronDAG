@@ -244,11 +244,6 @@ A block's balances, nonces, contract code, contract storage, receipts and undo r
 │  - IP whitelist/blacklist               │
 │  - CORS origin list                     │
 ├─────────────────────────────────────────┤
-│         Risk Analysis (RPC only)        │
-│  - Pattern matching                     │
-│  - Risk scoring                         │
-│  - Anomaly detection                    │
-├─────────────────────────────────────────┤
 │        Transaction Validation           │
 │  - Post-quantum signature verification  │
 │  - Chain ID, balance and nonce checks   │

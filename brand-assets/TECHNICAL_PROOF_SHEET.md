@@ -103,15 +103,6 @@ Core Mining Tests: 17/17 passing (100%)
 -   **Node Identity**: Cryptographic node identification
 -   **Longevity Tracking**: Stake-weighted node reputation
 
-### Fraud Detection & Risk Scoring (experimental)
-
-The node builds these services but feeds them no chain data yet, and policies are not enforced.
-
--   **Fraud Detection**: Rule-based anomaly detection
--   **Forensics**: Fund tracing and address summaries
--   **Risk Scoring**: Address and transaction risk scores
--   **Policies**: Security policies checked on request
-
 * * *
 
 ## Network Architecture
@@ -186,16 +177,7 @@ The node builds these services but feeds them no chain data yet, and policies ar
 -   CPU stream for accessibility (GPU mining not implemented)
 -   No single hardware monopoly
 
-### 3. Fraud Detection & Risk Scoring (experimental)
-
-**Rule-based fraud detection, not yet fed chain data**
-
--   Fraud detection rules
--   Forensics (fund tracing, anomaly checks)
--   Risk scoring
--   Security policies, checked on request and not enforced
-
-### 4\. Horizontal Sharding
+### 3\. Horizontal Sharding
 
 **True scalability with parallel execution**
 
@@ -204,7 +186,7 @@ The node builds these services but feeds them no chain data yet, and policies ar
 -   Efficient state management
 -   Stateless client support
 
-### 5\. MEV-Aware Design
+### 4\. MEV-Aware Design
 
 **Built-in MEV protection mechanisms**
 

@@ -8,14 +8,14 @@
 //! This file holds the request and response types, `RpcServer` with its limits and
 //! API key check, the request router, and the helpers that read parameters and write
 //! replies. The methods themselves are in the modules below: `eth` for `eth_*` and
-//! `net_*`, `chain`, `security` and `admin` for `irondag_*`, `grpc` and `v2` for gRPC.
+//! `net_*`, `chain`, `ordering` and `admin` for `irondag_*`, `grpc` and `v2` for gRPC.
 
 mod admin;
 mod chain;
 mod eth;
 pub mod grpc;
+mod ordering;
 pub mod rate_limit;
-mod security;
 pub mod v2; // Binary-optimized gRPC v2 (3.3x faster)
 
 use crate::blockchain::{Block, Blockchain, Transaction};
@@ -75,35 +75,6 @@ pub(crate) fn suggested_gas_price(blockchain: &Blockchain) -> u128 {
         .map(|b| b.header.base_fee_per_gas)
         .unwrap_or(crate::mining::BASE_FEE_INITIAL);
     base_fee + 100_000_000u128
-}
-
-/// Methods of the risk scoring, forensics and security policy services. Nothing feeds
-/// them chain data: the risk scorer and the forensic index start empty and stay empty,
-/// and policies live in memory and are only evaluated when asked, never enforced. Their
-/// replies carry `"experimental": true`.
-const EXPERIMENTAL_METHODS: &[&str] = &[
-    "irondag_getRiskScore",
-    "irondag_getRiskLabels",
-    "irondag_getTransactionRisk",
-    "irondag_traceFunds",
-    "irondag_getAddressSummary",
-    "irondag_detectAnomalies",
-    "irondag_findRelatedAddresses",
-    "irondag_addSecurityPolicy",
-    "irondag_removeSecurityPolicy",
-    "irondag_getSecurityPolicies",
-    "irondag_setPolicyEnabled",
-    "irondag_evaluateTransactionPolicy",
-];
-
-/// Add `"experimental": true` to the reply of a method in `EXPERIMENTAL_METHODS`.
-fn mark_experimental(method: &str, mut value: Value) -> Value {
-    if EXPERIMENTAL_METHODS.contains(&method) {
-        if let Value::Object(fields) = &mut value {
-            fields.insert("experimental".to_string(), Value::Bool(true));
-        }
-    }
-    value
 }
 
 /// Slow request threshold for logging (5 seconds)
@@ -528,14 +499,8 @@ pub struct RpcServer {
     /// Per-IP rate limiter specifically for transaction submission (100 tx/min per IP)
     tx_submission_rate_limiter: Option<Arc<rate_limit::PerIpRateLimiter>>,
     metrics: Option<crate::metrics::MetricsHandle>,
-    /// Security scorer for risk analysis
-    security_scorer: Option<Arc<tokio::sync::RwLock<crate::security::RiskScorer>>>,
     /// Mining manager for fairness metrics
     mining_manager: Option<Arc<crate::mining::MiningManager>>,
-    /// Forensic analyzer for fund tracing and address analysis
-    forensic_analyzer: Option<Arc<tokio::sync::RwLock<crate::security::ForensicAnalyzer>>>,
-    /// Security policy manager for opt-in behavior gating
-    policy_manager: Option<Arc<tokio::sync::RwLock<crate::security::SecurityPolicyManager>>>,
     /// API key hash for authentication (only hash is stored; key never kept in memory). If None, auth disabled.
     api_key_hash: Option<blake3::Hash>,
     /// Allow unsigned eth_sendTransaction (dev only). When false, require signed tx or use eth_sendRawTransaction.
@@ -628,10 +593,7 @@ impl RpcServer {
             trusted_proxy: None,
             tx_submission_rate_limiter: None,
             metrics: None,
-            security_scorer: None,
             mining_manager: None,
-            forensic_analyzer: None,
-            policy_manager: None,
             api_key_hash: None,
             allow_unsigned_eth_send: false,
             chain_id,
@@ -714,10 +676,7 @@ impl RpcServer {
             trusted_proxy: None,
             tx_submission_rate_limiter: None,
             metrics: None,
-            security_scorer: None,
             mining_manager: None,
-            forensic_analyzer: None,
-            policy_manager: None,
             api_key_hash: None,
             allow_unsigned_eth_send: false,
             chain_id,
@@ -1243,22 +1202,13 @@ impl RpcServer {
             "eth_call" => self.eth_call(request.params).await,
             "eth_getStorageAt" => self.eth_get_storage_at(request.params).await,
             "eth_getTransactionReceipt" => self.eth_get_transaction_receipt(request.params).await,
-            "irondag_getRiskScore" => self.irondag_get_risk_score(request.params).await,
-            "irondag_getRiskLabels" => self.irondag_get_risk_labels(request.params).await,
-            "irondag_getTransactionRisk" => self.irondag_get_transaction_risk(request.params).await,
             "irondag_getFairnessMetrics" => self.irondag_get_fairness_metrics(request.params).await,
             "irondag_getOrderingPolicy" => self.irondag_get_ordering_policy().await,
             "irondag_setOrderingPolicy" => self.irondag_set_ordering_policy(request.params).await,
             "irondag_getMevMetrics" => self.irondag_get_mev_metrics(request.params).await,
             "irondag_getBlockFairness" => self.irondag_get_block_fairness(request.params).await,
-            "irondag_traceFunds" => self.irondag_trace_funds(request.params).await,
-            "irondag_getAddressSummary" => self.irondag_get_address_summary(request.params).await,
             "irondag_getAddressTransactions" => {
                 self.irondag_get_address_transactions(request.params).await
-            }
-            "irondag_detectAnomalies" => self.irondag_detect_anomalies(request.params).await,
-            "irondag_findRelatedAddresses" => {
-                self.irondag_find_related_addresses(request.params).await
             }
             // Removed: the node never holds account secrets. Keys are generated and
             // transactions signed client-side, then submitted as raw transactions.
@@ -1271,18 +1221,6 @@ impl RpcServer {
                 data: None,
             }),
             "irondag_getPqAccountType" => self.irondag_get_pq_account_type(request.params).await,
-            "irondag_addSecurityPolicy" => self.irondag_add_security_policy(request.params).await,
-            "irondag_removeSecurityPolicy" => {
-                self.irondag_remove_security_policy(request.params).await
-            }
-            "irondag_getSecurityPolicies" => {
-                self.irondag_get_security_policies(request.params).await
-            }
-            "irondag_setPolicyEnabled" => self.irondag_set_policy_enabled(request.params).await,
-            "irondag_evaluateTransactionPolicy" => {
-                self.irondag_evaluate_transaction_policy(request.params)
-                    .await
-            }
             #[cfg(test)]
             "irondag_addTestBlock" => self.irondag_add_test_block(request.params).await,
             #[cfg(not(test))]
@@ -1343,7 +1281,6 @@ impl RpcServer {
                 data: None,
             }),
         };
-        let result = result.map(|value| mark_experimental(&request.method, value));
 
         let response = match result {
             Ok(value) => JsonRpcResponse {
@@ -1381,25 +1318,9 @@ impl RpcServer {
     // They are used by tools like Metamask, ethers.js, and web3.py.
     // =========================================================================
 
-    /// Set security scorer
-    pub fn set_security_scorer(
-        &mut self,
-        scorer: Arc<tokio::sync::RwLock<crate::security::RiskScorer>>,
-    ) {
-        self.security_scorer = Some(scorer);
-    }
-
     /// Set mining manager for fairness metrics
     pub fn set_mining_manager(&mut self, mining_manager: Arc<crate::mining::MiningManager>) {
         self.mining_manager = Some(mining_manager);
-    }
-
-    /// Set forensic analyzer for fund tracing
-    pub fn set_forensic_analyzer(
-        &mut self,
-        forensic_analyzer: Arc<tokio::sync::RwLock<crate::security::ForensicAnalyzer>>,
-    ) {
-        self.forensic_analyzer = Some(forensic_analyzer);
     }
 
     /// Set network manager for peer info
@@ -1415,14 +1336,6 @@ impl RpcServer {
     /// Get total RPC errors (for metrics)
     pub fn get_rpc_errors_total(&self) -> u64 {
         self.rpc_errors_total.load(Ordering::Relaxed)
-    }
-
-    /// Set policy manager
-    pub fn set_policy_manager(
-        &mut self,
-        policy_manager: Arc<tokio::sync::RwLock<crate::security::SecurityPolicyManager>>,
-    ) {
-        self.policy_manager = Some(policy_manager);
     }
 }
 

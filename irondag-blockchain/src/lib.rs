@@ -49,6 +49,5 @@ pub mod pow;
 pub mod pqc;
 pub mod quic_transport;
 pub mod rpc;
-pub mod security;
 pub mod storage;
 pub mod types;

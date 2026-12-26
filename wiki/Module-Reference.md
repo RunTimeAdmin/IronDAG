@@ -296,36 +296,6 @@ The enum variants keep their old names for wire compatibility: `PqAccountType::D
 
 ---
 
-### `security` - Security
-
-**Location**: `src/security/`
-
-Rule-based security and fraud detection.
-
-> **Experimental.** The node builds these services but feeds them no chain data yet. The risk scorer and the forensic index start empty and stay empty, so scores come back at their defaults and traces find nothing. Their RPC replies carry `"experimental": true`. Policies live in memory and are checked only on request, never enforced.
-
-#### Components
-
-| Component | Purpose |
-|-----------|---------|
-| `FraudDetector` | Pattern-based fraud detection |
-| `RiskScorer` | Address and transaction risk scoring |
-| `ForensicAnalyzer` | Fund tracing and analysis |
-| `SecurityPolicyManager` | Dynamic security policies |
-
-#### Pattern Rules
-
-`FraudDetector` checks each transaction against `PatternRule` heuristics:
-
-| Rule | Matches |
-|------|---------|
-| `HoneypotPattern` | Contract deployment with small value |
-| `MixerPattern` | Round-value transfers with no data |
-| `PhishingPattern` | Zero-value calls with short data |
-| `SuspiciousValuePattern` | Zero or very large values |
-
----
-
 ### `rpc` - JSON-RPC and gRPC Servers
 
 **Location**: `src/rpc.rs`, `src/rpc/`

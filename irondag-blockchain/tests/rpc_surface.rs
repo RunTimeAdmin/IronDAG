@@ -37,8 +37,8 @@ const PUBLIC_METHODS: &[&str] = &[
 const WRITES_FILES: &[&str] = &["irondag_createSnapshot"];
 
 /// A floor that shows the dispatch table was parsed, not a target: the table has
-/// 91 methods after the roadmap 3.7 removals.
-const MIN_METHODS: usize = 60;
+/// 57 methods after the risk, forensics and policy ones went.
+const MIN_METHODS: usize = 50;
 
 /// Every method name in the dispatch table of `RpcServer::handle_request`.
 fn dispatched_methods() -> BTreeSet<String> {
