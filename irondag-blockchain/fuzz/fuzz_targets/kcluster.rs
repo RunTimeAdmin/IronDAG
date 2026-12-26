@@ -31,6 +31,7 @@ fuzz_target!(|data: &[u8]| {
             stream: StreamType::StreamA,
             difficulty: 1,
             timestamp: 0,
+            hash_version: 1,
         },
     );
     for (i, chunk) in body.chunks_exact(4).take(512).enumerate() {
@@ -52,6 +53,7 @@ fuzz_target!(|data: &[u8]| {
             },
             difficulty: 1 + (chunk[3] >> 1) as u64,
             timestamp: i as u64 + 1,
+            hash_version: 1,
         };
         let (predicted, _) = dag.classify(&node);
         let h = hash(i + 1);

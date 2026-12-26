@@ -3434,10 +3434,13 @@ mod tests {
 
         /// The child process of `a_killed_node_reopens_with_state_matching_its_log`:
         /// applies the crash test's blocks to the chain in `CRASH_DIR_ENV` until killed.
+        /// Without that variable (the nightly run of all ignored tests) it does nothing.
         #[test]
         #[ignore = "run only as the child of the crash test"]
         fn crash_test_child() {
-            let dir = std::path::PathBuf::from(std::env::var(CRASH_DIR_ENV).unwrap());
+            let Some(dir) = std::env::var_os(CRASH_DIR_ENV).map(std::path::PathBuf::from) else {
+                return;
+            };
             let (genesis, blocks): (Block, Vec<Block>) =
                 bincode::deserialize(&std::fs::read(dir.join(CRASH_BLOCKS_FILE)).unwrap()).unwrap();
             let mut chain = if dir.join("db").exists() {

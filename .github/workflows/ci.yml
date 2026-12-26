@@ -76,6 +76,10 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # The fuzz targets are a workspace of their own, which the steps above skip.
+      - name: check the fuzz targets
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --target-dir target
+
   # ── Unit tests: runs on EVERY push, no integration, no release build ───────
   test:
     name: Unit Tests
@@ -193,7 +197,7 @@ jobs:
           restore-keys: ${{ runner.os }}-nightly-
 
       - name: Slow tests
-        run: cargo test -- --ignored
+        run: cargo test --no-fail-fast -- --ignored
 
   # ── Nightly: fuzz each target for 5 minutes (roadmap 3.1) ─────────────────
   fuzz:
@@ -233,11 +237,17 @@ jobs:
       - name: Seed corpus
         run: cargo run --release --locked --bin seeds
 
+      # Every target runs, even after one fails.
       - name: Fuzz
         run: |
+          failed=""
           for target in network_message block transaction kcluster pq_signature; do
-            cargo +nightly fuzz run "$target" "corpus/$target" -- -max_total_time=300 -rss_limit_mb=4096
+            cargo +nightly fuzz run "$target" "corpus/$target" -- -max_total_time=300 -rss_limit_mb=4096 || failed="$failed $target"
           done
+          if [ -n "$failed" ]; then
+            echo "::error::Failed:$failed"
+            exit 1
+          fi
 
       - name: Keep crash inputs
         if: failure()
