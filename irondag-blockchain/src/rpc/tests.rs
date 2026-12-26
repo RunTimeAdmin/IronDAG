@@ -515,62 +515,6 @@ fn test_validate_block_param_unreasonably_high() {
 }
 
 // =========================================================================
-// Constant-time comparison tests (security)
-// =========================================================================
-
-#[test]
-fn test_constant_time_eq_equal() {
-    let a = b"secret_key_12345";
-    let b = b"secret_key_12345";
-    assert!(constant_time_eq(a, b));
-}
-
-#[test]
-fn test_constant_time_eq_different() {
-    let a = b"secret_key_12345";
-    let b = b"secret_key_54321";
-    assert!(!constant_time_eq(a, b));
-}
-
-#[test]
-fn test_constant_time_eq_different_lengths() {
-    let a = b"short";
-    let b = b"longer_string";
-    assert!(!constant_time_eq(a, b));
-}
-
-#[test]
-fn test_constant_time_eq_empty() {
-    assert!(constant_time_eq(b"", b""));
-    assert!(!constant_time_eq(b"", b"x"));
-}
-
-// =========================================================================
-// API key hashing tests
-// =========================================================================
-
-#[test]
-fn test_hash_api_key_deterministic() {
-    let key = "test_api_key_123";
-    let hash1 = hash_api_key(key);
-    let hash2 = hash_api_key(key);
-    assert_eq!(hash1, hash2);
-}
-
-#[test]
-fn test_hash_api_key_different_inputs() {
-    let hash1 = hash_api_key("key1");
-    let hash2 = hash_api_key("key2");
-    assert_ne!(hash1, hash2);
-}
-
-#[test]
-fn test_hash_api_key_produces_32_bytes() {
-    let hash = hash_api_key("any_key");
-    assert_eq!(hash.len(), 32);
-}
-
-// =========================================================================
 // Method classification tests
 // =========================================================================
 

@@ -5,30 +5,10 @@
 //! Copyright (c) 2024-2025 IronDAG Contributors
 //! Licensed under the BUSL-1.1 License (see LICENSE file)
 //!
-//! # Module Organization
-//!
-//! This module is organized into the following logical sections:
-//!
-//! - **Constants & Helpers** (lines 22-180): RPC constants, helper functions for hex parsing,
-//!   timing-safe comparisons, and API key utilities.
-//!
-//! - **Data Structures** (lines 191-380): JSON-RPC 2.0 request/response types and the main
-//!   `RpcServer` struct with all its state fields.
-//!
-//! - **Server Construction** (lines 460-860): Factory methods for creating RPC server instances
-//!   with various configurations (with/without auth, rate limiting, etc.).
-//!
-//! - **Request Handling Infrastructure** (lines 860-1100): Batch handling, timeouts, health
-//!   status, and the main request router.
-//!
-//! - **Ethereum Standard Methods** (lines 1480-2400): eth_getBalance, eth_getBlockByNumber,
-//!   eth_sendRawTransaction, etc. These provide Metamask/web3 compatibility.
-//!
-//! - **IronDAG Extension Methods** (lines 2400-8800): irondag_* methods for blockchain-specific
-//!   features: snapshots, mining, etc.
-//!
-//! - **Helper Functions** (parse_address, block_to_json, etc.): Utilities for parameter
-//!   extraction and response formatting.
+//! This file holds the request and response types, `RpcServer` with its limits and
+//! API key check, the request router, and the helpers that read parameters and write
+//! replies. The methods themselves are in the modules below: `eth` for `eth_*` and
+//! `net_*`, `chain`, `security` and `admin` for `irondag_*`, `grpc` and `v2` for gRPC.
 
 mod admin;
 mod chain;
@@ -139,7 +119,7 @@ const RPC_INFO_LOG_THRESHOLD_SECS: u64 = 1;
 const MAX_MEV_BLOCKS: u64 = 100;
 
 /// Check if a method is a read-only operation (for timeout selection)
-/// Read methods get shorter timeouts (5s) vs write methods (30s)
+/// Reads get `RPC_READ_TIMEOUT_SECS`, writes `RPC_DEFAULT_TIMEOUT_SECS`.
 #[inline]
 fn is_read_method(method: &str) -> bool {
     !is_state_changing_method(method)
@@ -182,26 +162,6 @@ fn is_public_method(method: &str) -> bool {
             | "irondag_getStreamCounts"
             | "irondag_getNetworkHealth"
     )
-}
-
-/// Constant-time byte comparison to avoid timing side channels (e.g. API key verification).
-#[inline(always)]
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Hash API key for storage (we store only the hash, never the plain key).
-#[inline(always)]
-fn hash_api_key(key: &str) -> [u8; 32] {
-    let h = blake3::hash(key.as_bytes());
-    *h.as_bytes()
 }
 
 /// Generate a random 32-byte API key as a hex string.
@@ -581,7 +541,7 @@ pub struct RpcServer {
     /// Security policy manager for opt-in behavior gating
     policy_manager: Option<Arc<tokio::sync::RwLock<crate::security::SecurityPolicyManager>>>,
     /// API key hash for authentication (only hash is stored; key never kept in memory). If None, auth disabled.
-    api_key_hash: Option<[u8; 32]>,
+    api_key_hash: Option<blake3::Hash>,
     /// Allow unsigned eth_sendTransaction (dev only). When false, require signed tx or use eth_sendRawTransaction.
     allow_unsigned_eth_send: bool,
     /// Chain ID for EIP-155 and network identification
@@ -629,7 +589,7 @@ impl RpcServer {
         println!("  via --rpc-api-key <KEY> or the IRONDAG_API_KEY env var.");
         println!("================================================================");
         info!("RPC API Key generated (use full key shown at startup)");
-        server.api_key_hash = Some(hash_api_key(&api_key));
+        server.api_key_hash = Some(blake3::hash(api_key.as_bytes()));
         server
     }
 
@@ -704,7 +664,7 @@ impl RpcServer {
         api_key: String,
     ) -> Self {
         let mut server = Self::with_chain_id(blockchain, chain_id);
-        server.api_key_hash = Some(hash_api_key(&api_key));
+        server.api_key_hash = Some(blake3::hash(api_key.as_bytes()));
         server
     }
 
@@ -786,13 +746,13 @@ impl RpcServer {
         api_key: String,
     ) -> Self {
         let mut server = Self::with_rate_limit(blockchain, max_tokens, tokens_per_second);
-        server.api_key_hash = Some(hash_api_key(&api_key));
+        server.api_key_hash = Some(blake3::hash(api_key.as_bytes()));
         server
     }
 
     /// Set API key by hashing it; plain key is not stored.
     pub fn set_api_key(&mut self, api_key: String) {
-        self.api_key_hash = Some(hash_api_key(&api_key));
+        self.api_key_hash = Some(blake3::hash(api_key.as_bytes()));
     }
 
     /// Allow unsigned eth_sendTransaction (dev only). When false, production-safe: require signed tx or use eth_sendRawTransaction.
@@ -898,8 +858,8 @@ impl RpcServer {
         let Some(header_key) = api_key_header else {
             return false;
         };
-        let provided_hash = hash_api_key(header_key);
-        constant_time_eq(&provided_hash[..], &stored_hash[..])
+        // blake3::Hash compares in constant time.
+        blake3::hash(header_key.as_bytes()) == *stored_hash
     }
 
     /// Set metrics handle
@@ -1012,7 +972,7 @@ impl RpcServer {
     }
 
     /// Handle a single JSON-RPC request with timeout protection
-    /// Read methods get 5s timeout, write methods get 30s timeout
+    /// Reads get `RPC_READ_TIMEOUT_SECS`, writes `RPC_DEFAULT_TIMEOUT_SECS`.
     pub async fn handle_request_with_timeout(
         &self,
         request: JsonRpcRequest,
