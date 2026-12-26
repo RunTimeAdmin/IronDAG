@@ -74,8 +74,8 @@ Stream B ensures **decentralized participation**:
 | Backend | Status | Description |
 |---------|--------|-------------|
 | CPU | ✅ Available | Multi-threaded CPU mining |
-| GPU | ❌ Not implemented | `--mining-backend gpu` is accepted but mines on the CPU |
-| Auto | ✅ Available | Uses the CPU until a GPU backend exists |
+| GPU | ❌ Not implemented | The node refuses to start with `--mining-backend gpu` |
+| Auto | ✅ Available | Same as `cpu` |
 
 ### CPU Mining
 
@@ -120,7 +120,7 @@ For running a node without mining:
 | **RAM** | 32 GB DDR4/DDR5 |
 | **Storage** | 500 GB NVMe SSD |
 | **Network** | 100 Mbps, low latency |
-| **GPU** | Optional (for future GPU mining) |
+| **GPU** | Not used |
 
 ### Single-Stream Mode (Stream A Only)
 
@@ -180,10 +180,7 @@ Example:
 # CPU mining (default)
 ./node --mining-backend cpu
 
-# GPU mining (when available)
-./node --mining-backend gpu
-
-# Auto-select
+# The same: the CPU is the only backend
 ./node --mining-backend auto
 ```
 
@@ -480,7 +477,7 @@ A: There is no minimum - rewards are credited directly to your miner address.
 A: Yes, but use different data directories and ports for each instance.
 
 **Q: Is GPU mining available?**
-A: CPU mining is available now. GPU mining is planned for a future release.
+A: No. The node mines on the CPU, and `--mining-backend gpu` stops it with an error.
 
 **Q: How do I calculate profitability?**
 A: Use the formula:
