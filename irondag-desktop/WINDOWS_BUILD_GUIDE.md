@@ -42,8 +42,7 @@
 4. Restart your terminal/PowerShell
 5. Verify installation:
    ```powershell
-   rustc --version  # Should show rustc 1.75.0 or later
-   cargo --version  # Should show cargo 1.75.0 or later
+   rustup --version
    ```
 
 ---
@@ -55,7 +54,7 @@
 ```powershell
 # Clone the IronDAG repository
 git clone https://github.com/RunTimeAdmin/IronDAG.git
-cd irondag/irondag-desktop
+cd IronDAG\irondag-desktop
 ```
 
 ### Step 2: Install Dependencies
@@ -125,13 +124,12 @@ irondag-desktop\src-tauri\target\release\irondag-desktop.exe
 **Open PowerShell:**
 ```powershell
 cd path\to\irondag\irondag-blockchain
-cargo run --release --bin node
+cargo run --release --bin irondagd
 ```
 
 **Wait for:**
 ```
-✅ JSON-RPC server listening on http://127.0.0.1:8546
-✅ Node initialization complete - ready to accept RPC requests
+Node initialization complete - ready to accept RPC requests
 ```
 
 ### Step 2: Launch the Desktop App
@@ -179,10 +177,10 @@ If not found, reinstall Visual Studio Build Tools with C++ components.
 
 **Solution:**
 ```powershell
-# Stop all Node/Cargo processes
-Get-Process | Where-Object {$_.Name -like "*node*" -or $_.Name -like "*cargo*"} | Stop-Process -Force
+# Stop the node, the app and any build
+Get-Process irondagd, irondag-desktop, cargo -ErrorAction SilentlyContinue | Stop-Process
 
-# Clean and rebuild
+# Rebuild
 npm run tauri build
 ```
 
@@ -195,7 +193,7 @@ npm run tauri build
 **Solution:**
 1. Verify node is running:
    ```powershell
-   Test-NetConnection -ComputerName 127.0.0.1 -Port 8545
+   Test-NetConnection -ComputerName 127.0.0.1 -Port 8546
    ```
    Should return: `TcpTestSucceeded: True`
 
@@ -206,23 +204,6 @@ npm run tauri build
    ```
    Should return: `{"jsonrpc":"2.0","result":"0x...","id":1}`
 
-3. Check Windows Firewall:
-   - Allow incoming connections on port 8546
-   - Add exception for `node.exe`
-
-#### "Connection timeout" or "UI freezes"
-
-**Problem:** Outdated version with lock contention issues
-
-**Solution:** Update to Phase 2 (v0.2.0+):
-```powershell
-cd path\to\irondag
-git pull origin master
-cd irondag-blockchain
-cargo clean
-cargo build --release --bin node
-```
-
 ---
 
 ## Development Mode (For Testing)
@@ -230,7 +211,7 @@ cargo build --release --bin node
 **Terminal 1 - Start Node:**
 ```powershell
 cd irondag-blockchain
-cargo run --release --bin node
+cargo run --release --bin irondagd
 ```
 
 **Terminal 2 - Start Desktop App (Dev Mode):**
@@ -264,26 +245,11 @@ npm run tauri dev
 
 ---
 
-## Version Information
-
-**Current Version:** 0.2.0 (Phase 2 Complete)
-
-**What's New in 0.2.0:**
-- ✅ Zero RPC timeout issues (fixed lock contention)
-- ✅ Responsive UI during mining
-- ✅ <100ms RPC response time (was 30+ seconds)
-- ✅ Concurrent operations (mining + RPC + UI)
-- ✅ Production tested with 1700+ blocks
-
-**Previous Version:** 0.1.0 (Initial Release)
-
----
-
 ## Build Artifacts
 
 After successful build, you'll have:
 
-1. **MSI Installer** (Signed, Installable)
+1. **MSI Installer**
    - Location: `src-tauri\target\release\bundle\msi\IronDAG-Desktop_0.2.2_x64_en-US.msi`
    - Size: ~15MB
    - Includes: Application + Dependencies
@@ -318,8 +284,3 @@ After successful build, you'll have:
 **Issues:** https://github.com/RunTimeAdmin/IronDAG/issues  
 **Documentation:** https://github.com/RunTimeAdmin/IronDAG/blob/main/wiki/Home.md  
 
----
-
-**Built on:** January 14, 2026  
-**Build System:** Tauri 2.0 + React 19 + Rust 1.75+  
-**Target:** Windows 10/11 x64

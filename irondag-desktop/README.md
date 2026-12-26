@@ -52,7 +52,7 @@ cd /path/to/irondag-blockchain
 cargo run --bin irondagd
 ```
 
-Wait for: `RPC server listening on 127.0.0.1:8546`
+Wait for: `Node initialization complete - ready to accept RPC requests`
 
 **Terminal 2 — Start the desktop app:**
 ```bash
@@ -160,7 +160,7 @@ Output: `src-tauri/target/release/bundle/dmg/IronDAG-Desktop_<version>_x64.dmg`
 ```bash
 npm run tauri build
 ```
-Output: `src-tauri/target/release/bundle/appimage/irondag-desktop_0.1.0_amd64.AppImage`
+Output: `src-tauri/target/release/bundle/appimage/IronDAG-Desktop_<version>_amd64.AppImage`
 
 ---
 
@@ -184,9 +184,9 @@ Output: `src-tauri/target/release/bundle/appimage/irondag-desktop_0.1.0_amd64.Ap
 1. **Ensure Node is Running**:
    ```bash
    cd /path/to/irondag-blockchain
-   cargo run --release --bin node
+   cargo run --release --bin irondagd
    ```
-   Wait for: `✅ JSON-RPC server listening on http://127.0.0.1:8546`
+   Wait for: `Node initialization complete - ready to accept RPC requests`
 
 2. **Check Node Health**:
    ```powershell
@@ -196,27 +196,14 @@ Output: `src-tauri/target/release/bundle/appimage/irondag-desktop_0.1.0_amd64.Ap
    Should return: `{"jsonrpc":"2.0","result":"0x...","id":1}`
 
 3. **Verify Port**: 
-   - Node RPC must be on port `8545`
-   - Desktop app expects `http://127.0.0.1:8546`
-   - Check firewall isn't blocking port 8546
+   - Desktop app expects `http://127.0.0.1:8546`, the node's default. Settings changes it
 
 4. **Check Logs**:
-   - Node logs: `irondag-blockchain/node.err`
+   - Node logs: `node.err` in the node's data directory
    - Desktop app console: Open DevTools (Ctrl+Shift+I)
 
-### "Connection hangs" or "UI freezes"
-**Problem**: Desktop app becomes unresponsive
-
-**Solution**: This was fixed in Phase 2 (January 2026). Update to latest version:
-```bash
-git pull origin master
-cd irondag-blockchain
-cargo build --release --bin node
-```
-The issue was lock contention - now resolved with fine-grained locking.
-
 ### "No key loaded"
-- Click "Create New Wallet" in the Send tab first
+- Create or import a key in the Send tab first
 
 ### "Invalid nonce"
 - Wait for pending transactions to be mined
@@ -231,7 +218,7 @@ The issue was lock contention - now resolved with fine-grained locking.
 ## Tech Stack
 
 - **Tauri 2.x** — Rust backend for native desktop
-- **React 18** — Frontend UI framework
+- **React 19**: Frontend UI framework
 - **TypeScript** — Type-safe JavaScript
 - **Vite** — Fast build tool
 - **ml-dsa / slh-dsa** (RustCrypto) — Post-quantum transaction signing
@@ -250,10 +237,5 @@ MIT License — See LICENSE file for details
 
 - **Website**: [irondag.io](https://irondag.io)
 - **Whitepaper**: [IronDAG Whitepaper](https://irondag.io/IronDAG_WHITEPAPER.html)
-- **Explorer**: [Live Blockchain Explorer](https://irondag.io/explorer/)
+- **Explorer**: [Live Blockchain Explorer](https://explorer.irondag.io)
 - **Main Repo**: [irondag-blockchain](https://github.com/RunTimeAdmin/IronDAG)
-
----
-
-**Built and operational today — not "coming soon".**
-

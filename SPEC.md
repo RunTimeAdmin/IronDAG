@@ -6,7 +6,7 @@ Every rule has an ID, the code that enforces it and at least one test. `irondag-
 
 Code paths are relative to `irondag-blockchain/src/`. "Keccak" is Keccak-256 (the Ethereum variant, not SHA3-256). `‖` is concatenation. Integers are unsigned and little-endian unless a rule says otherwise.
 
-[`V1_SPECIFICATION.md`](V1_SPECIFICATION.md) is older and out of date for consensus; this file replaces it for consensus rules. Design rationale is in the [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md), [D3C_FORK2_BUILD.md](docs/D3C_FORK2_BUILD.md) and [STREAM_B_ARGON2D.md](docs/STREAM_B_ARGON2D.md).
+Design rationale is in the [post-quantum threat model](docs/POST_QUANTUM_THREAT_MODEL.md), [D3C_FORK2_BUILD.md](docs/D3C_FORK2_BUILD.md) and [STREAM_B_ARGON2D.md](docs/STREAM_B_ARGON2D.md).
 
 ## 1. Versioning
 
