@@ -56,6 +56,24 @@ fn a_misspelled_flag_stops_the_node() {
     assert!(stderr.contains("--disble-mining"), "{}", stderr);
 }
 
+/// The node used to take `gpu` and mine on the CPU, and the config file took any name.
+#[test]
+fn a_mining_backend_the_node_does_not_have_stops_it() {
+    let (code, stderr) = run(&["--mining-backend", "gpu"]);
+    assert_eq!(code, Some(1), "{}", stderr);
+    assert!(stderr.contains("GPU mining is not implemented"), "{stderr}");
+
+    for name in ["gpu", "cpuu"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!("mining_backend = \"{name}\"\n");
+        std::fs::write(dir.path().join("node.toml"), config).unwrap();
+        let (code, stderr) = run_in(dir.path(), &["--config", "node.toml"]);
+        assert_eq!(code, Some(1), "{}", stderr);
+        assert!(stderr.contains("[config] Mining backend"), "{stderr}");
+        assert!(stderr.contains(name), "{stderr}");
+    }
+}
+
 #[test]
 fn a_flag_without_its_value_stops_the_node() {
     let (code, stderr) = run(&["--disable-mining", "--port"]);

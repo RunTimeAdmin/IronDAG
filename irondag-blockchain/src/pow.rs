@@ -2,7 +2,7 @@
 //!
 //! Implements actual cryptographic mining for BraidCore architecture:
 //! - Stream A: Blake3 hashing (ASIC-friendly)
-//! - Stream B: Argon2d, memory-hard (CPU; GPU via OpenCL planned)
+//! - Stream B: Argon2d, memory-hard (mined on the CPU)
 //! - Stream C: no proof of work; consensus refuses Stream C blocks
 //!
 //! ## Performance Optimizations
@@ -16,7 +16,7 @@ use crate::types::{Hash, StreamType};
 use blake3;
 use sha3::{Digest, Keccak256};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::warn;
 
 /// Target block times (in seconds)
 pub const STREAM_A_TARGET_TIME: u64 = 10;
@@ -746,7 +746,7 @@ pub fn transactions_commitment(transactions: &[crate::blockchain::Transaction]) 
     Hash(hasher.finalize().into())
 }
 
-/// Mining backend abstraction for runtime-switchable CPU/GPU mining (GPU not yet implemented)
+/// Mining backend for Stream B. The CPU is the only one.
 pub trait MiningBackend: Send + Sync {
     /// Mine a block by searching for a valid nonce
     /// Returns Some((nonce, hash)) if found, None if max_iterations exhausted
@@ -756,9 +756,6 @@ pub trait MiningBackend: Send + Sync {
         transactions_root: &Hash,
         max_iterations: Option<u64>,
     ) -> Option<(u64, Hash)>;
-
-    /// Backend name for logging
-    fn name(&self) -> &str;
 }
 
 /// CPU mining backend wrapping existing mine_block_parallel() logic
@@ -804,116 +801,6 @@ impl MiningBackend for CpuBackend {
             50,
             Some(1),
         )
-    }
-    fn name(&self) -> &str {
-        "CPU"
-    }
-}
-
-/// GPU mining backend (placeholder for OpenCL integration)
-/// When the `gpu` feature is enabled, this will use OpenCL for Stream B mining.
-/// Currently falls back to CPU mining.
-pub struct GpuBackend {
-    fallback: CpuBackend,
-    pub gpu_available: bool,
-}
-
-impl GpuBackend {
-    pub fn new() -> Self {
-        // Check for GPU availability
-        let gpu_available = Self::detect_gpu();
-        if gpu_available {
-            info!("GPU device detected - GPU mining backend initialized");
-        } else {
-            // Silently fall back to CPU (this is the normal case)
-        }
-        Self {
-            fallback: CpuBackend::new(),
-            gpu_available,
-        }
-    }
-
-    fn detect_gpu() -> bool {
-        // TODO: no GPU backend exists yet, so there is nothing to detect.
-        // QUA-010: Log warning that GPU detection is not implemented
-        warn!("GPU mining detection not implemented — always returns CPU fallback");
-        // For now, always return false (no GPU support yet)
-        false
-    }
-}
-
-impl Default for GpuBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MiningBackend for GpuBackend {
-    fn mine(
-        &self,
-        header_template: &BlockHeader,
-        transactions_root: &Hash,
-        max_iterations: Option<u64>,
-    ) -> Option<(u64, Hash)> {
-        if self.gpu_available {
-            // TODO: Launch OpenCL kernel for Stream B (Argon2d)
-            // 1. Upload header_data to GPU buffer
-            // 2. Launch kernel with nonce range [0..max_iterations]
-            // 3. Poll for result
-            // 4. Return nonce + hash if found
-            // For now, fall through to CPU
-        }
-        self.fallback
-            .mine(header_template, transactions_root, max_iterations)
-    }
-    fn name(&self) -> &str {
-        if self.gpu_available {
-            "GPU"
-        } else {
-            "GPU(fallback=CPU)"
-        }
-    }
-}
-
-/// Mining backend configuration
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MiningBackendConfig {
-    Cpu,
-    Gpu,
-    Auto,
-}
-
-impl MiningBackendConfig {
-    pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "gpu" => Self::Gpu,
-            "auto" => Self::Auto,
-            _ => Self::Cpu,
-        }
-    }
-}
-
-/// Factory function to create the appropriate mining backend
-pub fn create_mining_backend(config: MiningBackendConfig) -> Arc<dyn MiningBackend> {
-    match config {
-        MiningBackendConfig::Cpu => {
-            info!("Using CPU mining backend");
-            Arc::new(CpuBackend::new())
-        }
-        MiningBackendConfig::Gpu => {
-            info!("Using GPU mining backend");
-            Arc::new(GpuBackend::new())
-        }
-        MiningBackendConfig::Auto => {
-            let gpu = GpuBackend::new();
-            if gpu.gpu_available {
-                info!("Auto-detected GPU, using GPU mining backend");
-                Arc::new(gpu)
-            } else {
-                info!("No GPU detected, using CPU mining backend");
-                Arc::new(CpuBackend::new())
-            }
-        }
     }
 }
 

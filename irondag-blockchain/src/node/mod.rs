@@ -73,8 +73,6 @@ pub struct NodeConfig {
     pub rpc_api_key: Option<String>,
     /// Disable TLS warning for non-localhost RPC (for operators running behind reverse proxy)
     pub disable_tls_warning: bool,
-    /// Mining backend for Stream B: cpu, gpu, auto (default: cpu; GPU not yet implemented)
-    pub mining_backend: String,
     /// Pruning interval in seconds (default: 60)
     pub prune_interval_secs: u64,
     /// Keep red blocks in DAG (default: false, prune them)
@@ -142,7 +140,6 @@ impl Default for NodeConfig {
             rpc_no_auth: false, // Auth enabled by default (secure-by-default)
             rpc_api_key: std::env::var("IRONDAG_API_KEY").ok(),
             disable_tls_warning: false, // TLS warning enabled by default
-            mining_backend: "cpu".to_string(), // Default to CPU mining
             prune_interval_secs: 60,    // Default: prune every 60 seconds
             keep_red_blocks: false,     // Default: prune red blocks
             db_cache_mb: 256,           // Default: 256MB cache
@@ -326,10 +323,6 @@ impl Node {
         // Create mining manager
         let mut mining_manager = MiningManager::new(blockchain_arc.clone(), config.miner_address);
 
-        // Configure mining backend for Stream B
-        let backend_config = pow::MiningBackendConfig::from_str(&config.mining_backend);
-        let backend = pow::create_mining_backend(backend_config);
-        mining_manager.set_mining_backend(backend);
         if let Some(ref metrics) = metrics {
             mining_manager.set_metrics(metrics.clone());
         }

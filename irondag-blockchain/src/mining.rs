@@ -797,7 +797,7 @@ pub struct MiningManager {
     /// MiningBackend is shared across mining threads via Arc.
     /// Implementations must be Send + Sync. The trait is read-only
     /// during mining — state mutations go through the blockchain.
-    mining_backend: Arc<dyn pow::MiningBackend>, // Mining backend for Stream B (CPU-only; GPU planned)
+    mining_backend: Arc<dyn pow::MiningBackend>, // Mining backend for Stream B (the CPU)
     // Pruning configuration
     prune_interval_secs: u64,
     keep_red_blocks: bool,
@@ -953,11 +953,11 @@ impl MiningManager {
             metrics,
             block_sender,
             network, // Use the SAME Arc that was passed to spawned task
-            mining_backend: Arc::new(pow::CpuBackend::new()), // Default to CPU backend
+            mining_backend: Arc::new(pow::CpuBackend::new()),
             prune_interval_secs: 60, // Default: prune every 60 seconds
-            keep_red_blocks: false, // Default: prune red blocks
-            prune_batch_size: 200, // Default: 200 blocks per batch
-            ghostdag: None, // GhostDAG set via set_ghostdag() after construction
+            keep_red_blocks: false,  // Default: prune red blocks
+            prune_batch_size: 200,   // Default: 200 blocks per batch
+            ghostdag: None,          // GhostDAG set via set_ghostdag() after construction
             // BPR-004: Initialize shutdown token
             shutdown_token: Arc::new(AtomicBool::new(false)),
             // SYNC-001: Initialize syncing flag (not syncing by default)
@@ -998,12 +998,6 @@ impl MiningManager {
     /// Set metrics handle. Only the first call counts.
     pub fn set_metrics(&self, metrics: crate::metrics::MetricsHandle) {
         let _ = self.metrics.set(metrics);
-    }
-
-    /// Set mining backend for Stream B (CPU; GPU via OpenCL planned)
-    pub fn set_mining_backend(&mut self, backend: Arc<dyn pow::MiningBackend>) {
-        self.mining_backend = backend;
-        info!("Mining backend set to: {}", self.mining_backend.name());
     }
 
     /// Set pruning configuration

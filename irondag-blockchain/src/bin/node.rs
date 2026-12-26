@@ -227,6 +227,19 @@ fn parse_port(flag: &str, value: &str) -> Result<u16, String> {
         .map_err(|_| format!("Invalid {} value: {}", flag, value))
 }
 
+/// The node mines on the CPU, which is what both `cpu` and `auto` mean. `gpu` is
+/// refused, so nobody believes they mine on one.
+fn check_mining_backend(name: &str) -> Result<(), String> {
+    match name.to_lowercase().as_str() {
+        "cpu" | "auto" => Ok(()),
+        "gpu" => Err(
+            "Mining backend gpu: GPU mining is not implemented. Use cpu (the default) or auto"
+                .to_string(),
+        ),
+        _ => Err(format!("Mining backend {name}: must be cpu or auto")),
+    }
+}
+
 /// `--quic-idle-timeout`: 5 to 300 seconds.
 fn parse_quic_idle_timeout(value: &str) -> Result<u64, String> {
     value
@@ -308,7 +321,7 @@ fn print_help() {
     println!("    --single-stream                  Enable single-stream mining (Stream A only, ~66% less CPU)");
     println!("    --stream-b-workers <N>           Stream B hash workers, 64 MiB each for the node's life (1-16, default: one per CPU)");
     println!("    --quic-idle-timeout <SECS>       QUIC connection idle timeout in seconds (default: 30)");
-    println!("    --mining-backend <BACKEND>       Mining backend for Stream B: cpu, gpu, auto (default: cpu)");
+    println!("    --mining-backend <BACKEND>       Mining backend for Stream B: cpu or auto, both the CPU");
     println!("    --test-txs                       Enable test transaction generation (dev only)");
     println!("    --no-test-txs                    Disable test transactions (default)");
     println!("    --allow-unsigned-eth-send        Allow unsigned eth_sendTransaction (debug builds only)");
@@ -481,7 +494,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("[config] single_stream = true");
         }
         if let Some(ref mining_backend) = cfg.mining_backend {
-            config.mining_backend = mining_backend.clone();
+            or_exit(check_mining_backend(mining_backend).map_err(|e| format!("[config] {}", e)));
             info!("[config] mining_backend = {}", mining_backend);
         }
         if let Some(ref miner_addr) = cfg.miner_address {
@@ -872,17 +885,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // and peers reject its blocks, so the node no longer mines it.
             warn!("--enable-stream-c is ignored: Stream C is no longer mined");
         } else if arg == "--mining-backend" && idx + 1 < args.len() {
-            let backend = args[idx + 1].to_lowercase();
-            match backend.as_str() {
-                "cpu" | "gpu" | "auto" => {
-                    config.mining_backend = backend;
-                    info!("Mining backend: {}", config.mining_backend);
-                }
-                _ => {
-                    eprintln!("--mining-backend must be one of: cpu, gpu, auto");
-                    std::process::exit(1);
-                }
-            }
+            or_exit(check_mining_backend(&args[idx + 1]));
+            info!("Mining backend: {}", args[idx + 1]);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--no-test-txs" {
@@ -1770,6 +1774,16 @@ mod tests {
         "#;
         let cfg: TomlConfig = toml::from_str(toml_str).expect("Failed to parse TOML");
         assert_eq!(cfg.quic_idle_timeout_secs, Some(60));
+    }
+
+    #[test]
+    fn test_mining_backend_names() {
+        for name in ["cpu", "auto", "CPU"] {
+            assert_eq!(check_mining_backend(name), Ok(()), "{name}");
+        }
+        for name in ["gpu", "GPU", "", "opencl"] {
+            assert!(check_mining_backend(name).is_err(), "{name}");
+        }
     }
 
     /// Test TomlConfig with all optional fields set
