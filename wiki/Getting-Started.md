@@ -133,7 +133,7 @@ Run with config:
 cargo run --release --bin irondagd -- --config config.toml
 ```
 
-CLI flags override values from the file. Paths for `--config`, `--data-dir` and other file options must be relative and may not contain `..`. Paths in the config file itself are used as written, so an absolute `tls_cert` or `tls_key` goes there; an empty one stops the node at start, as does a `db_cache_mb` outside 1 to 65536.
+CLI flags override values from the file. Paths for `--config`, `--data-dir` and other file options may be full or relative, but may not contain `..`. Paths in the config file itself are used as written, so an absolute `tls_cert` or `tls_key` goes there; an empty one stops the node at start, as does a `db_cache_mb` outside 1 to 65536.
 
 ### Command Line Options
 

@@ -1,6 +1,6 @@
 # IronDAG Node Configuration
 # CLI flags override these values
-# Usage: irondagd --config path/to/config.toml   (relative paths only)
+# Usage: irondagd --config path/to/config.toml
 
 # Network
 port = 8080

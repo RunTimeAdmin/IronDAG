@@ -192,11 +192,11 @@ MetaMask can show balances and call view functions but cannot send transactions;
 - `--enable-stream-c`: ignored; Stream C had no proof of work and is no longer mined
 
 **Security and TLS:**
-- `--tls-cert <PATH>`: TLS certificate for HTTPS RPC (relative paths only, like `--data-dir`; the TOML config's `tls_cert` takes any path)
-- `--tls-key <PATH>`: TLS private key (relative paths only; the TOML config's `tls_key` takes any path)
+- `--tls-cert <PATH>`: TLS certificate for HTTPS RPC
+- `--tls-key <PATH>`: TLS private key
 - `--rpc-api-key <KEY>`: fixed RPC API key, at least 32 characters (also `IRONDAG_API_KEY`)
 - `--rpc-no-auth`: disable RPC authentication (development only; the node refuses to start with it on a non-loopback `--rpc-bind`)
-- `--data-dir <PATH>`: blockchain data directory (default: `data`; relative paths only)
+- `--data-dir <PATH>`: blockchain data directory (default: `data`). It may be a full path, but not one with `..`, as with every path option
 
 **Chain configuration:**
 - `--chain-id <ID>`: EIP-155 chain ID (default: 11569). A data directory keeps the chain ID it was first run with, and the node refuses to start on it with another
