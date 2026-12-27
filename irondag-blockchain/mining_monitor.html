@@ -398,7 +398,7 @@
                 // First test connection with health endpoint
                 const isConnected = await testConnection();
                 if (!isConnected) {
-                    throw new Error('Cannot connect to node. Make sure the node is running: cargo run --release --bin node');
+                    throw new Error('Cannot connect to node. Make sure the node is running: cargo run --release --bin irondagd');
                 }
                 
                 // Get node status

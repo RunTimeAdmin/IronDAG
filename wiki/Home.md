@@ -34,7 +34,7 @@ irondag-blockchain/
 │   ├── rpc.rs               # JSON-RPC server
 │   ├── rpc/                 # gRPC servers and rate limiting
 │   ├── pqc/                 # Post-quantum cryptography
-│   ├── storage.rs           # Persistent storage (sled)
+│   ├── storage.rs           # Persistent storage (redb)
 │   └── ...
 ├── tests/                   # Integration tests
 ├── examples/                # Example code

@@ -17,7 +17,7 @@ The core blockchain implementation with fine-grained locking for high concurrenc
 | Type | Description |
 |------|-------------|
 | `Blockchain` | Main blockchain struct with state management |
-| `Block` | Header, transactions, hash, optional `zk_proof` |
+| `Block` | Header, transactions, hash |
 | `BlockHeader` | Parent hashes, block number, stream, difficulty, timestamp, nonce, base fee, `coinbase`, `hash_version`, `miner_key_hash` (Keccak-256 of the miner's ML-DSA-87 key) and the miner's PQ signature |
 | `Transaction` | Transfer or contract call with a PQ signature (`pq_signature`); optional multisig and time lock |
 
@@ -82,13 +82,13 @@ GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
 |------|-------------|
 | `GhostDAG` | Main consensus engine |
 | `DAGStats` | Statistics about the DAG |
-| `HybridDagStorage` | Hot cache (1,000 blocks) + sled storage |
-| `DagStorageConfig` | Hot cache size and checkpoint depth (100 confirmations) |
+| `HybridDagStorage` | Hot cache (1,000 blocks) + redb storage |
+| `DagStorageConfig` | Hot cache size |
 | `order::CanonicalDag` | Canonical execution order computed from block headers (D3b-2) |
 
 #### Blue Score Calculation
 
-Fork 3: `CanonicalDag` classifies every block with `consensus::kcluster` (k = `KCLUSTER_K` = 16, depth bound `KCLUSTER_DEPTH` = 200). A block's selected parent is its parent with the most blue work. Its merge set (its past outside the selected parent's past) is taken by score then hash, and each block in it is blue only if at most k blues are in its anticone and no blue in that anticone already has k. A candidate whose check would read more than 200 heights below the selected parent is red, which bounds the cost per block. `--ghostdag-k` (default 4, range 1 to 64) caps the parents a miner names; it is not the k-cluster parameter.
+Fork 3: `CanonicalDag` classifies every block with `consensus::kcluster` (k = `KCLUSTER_K` = 24, depth bound `KCLUSTER_DEPTH` = 200). A block's selected parent is its parent with the most blue work. Its merge set (its past outside the selected parent's past) is taken by score then hash, and each block in it is blue only if at most k blues are in its anticone and no blue in that anticone already has k. A candidate whose check would read more than 200 heights below the selected parent is red, which bounds the cost per block. `--ghostdag-k` (default 4, range 1 to 64) caps the parents a miner names; it is not the k-cluster parameter.
 
 ```
 Score     = max(parent scores) + 1
@@ -103,7 +103,6 @@ Fork choice ranks by blue work (cumulative proof of work), then blue score, time
 
 - `add_block(block)` - Add block to DAG and recalculate consensus
 - `get_ordered_blocks()` - Get blocks in final consensus order
-- `get_blue_set()` - Get blue (selected) blocks
 - `get_blue_score(hash)` - Get blue score for a block
 - `get_blue_work(hash)` - Get cumulative work for a block
 - `is_blue(hash)` - Whether the block is blue in the best tip's view
@@ -170,7 +169,7 @@ pub fn call_contract(
 ) -> Result<ExecutionResult, String>
 ```
 
-Inside a block the executor runs through `execute_in_block`: it reads and writes the block's overlay (`evm::BlockState`) and never writes to sled itself. A revert or an execution error such as out of gas returns `success == false`; the block stays valid, the sender pays the fee and the receipt records the failure. `deploy_contract`, `call_contract`, `execute_transaction` and `execute_sputnik_raw` run outside a block and can write straight to the database, so they exist only under `cfg(test)` and the `test-support` feature.
+Inside a block the executor runs through `execute_in_block`: it reads and writes the block's overlay (`evm::BlockState`) and never writes to the database itself. A revert or an execution error such as out of gas returns `success == false`; the block stays valid, the sender pays the fee and the receipt records the failure. `deploy_contract`, `call_contract`, `execute_transaction` and `execute_sputnik_raw` run outside a block and can write straight to the database, so they exist only under `cfg(test)` and the `test-support` feature.
 
 Blocks are applied atomically (design item D3a), in the canonical DAG order of the best tip (D3b-3).
 
@@ -180,7 +179,7 @@ Blocks are applied atomically (design item D3a), in the canonical DAG order of t
 
 **Location**: `src/mining.rs`, `src/mining/`
 
-BraidCore mining with two proof-of-work streams and a third stream that is not accepted from peers.
+BraidCore mining with two proof-of-work streams and a third, removed stream whose blocks are refused.
 
 #### Mining Streams
 
@@ -236,7 +235,7 @@ The Merkle root is domain separated: interior nodes hash with prefix `0x01`, odd
 
 **Location**: `src/storage.rs`
 
-Persistent storage using the sled embedded database. Keys are binary `[version][type][entity]`; contract code above 512 bytes is zstd-compressed. An exclusive `db.lock` file prevents two processes opening the same database.
+Persistent storage using the redb embedded database (file `irondag.redb`; a sled database from an older version is converted at the first start). Keys are binary `[version][type][entity]`; contract code above 512 bytes is zstd-compressed. An exclusive `db.lock` file prevents two processes opening the same database.
 
 #### Key Types
 
@@ -247,7 +246,6 @@ Persistent storage using the sled embedded database. Keys are binary `[version][
 | `StateStore` | Account state storage |
 | `ParentChildStore` | DAG parent and child links |
 | `SnapshotManager` | zstd-compressed state snapshots |
-| `StorageMigrator` | Migrates legacy string keys to the binary format |
 
 #### Storage Operations
 

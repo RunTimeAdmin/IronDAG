@@ -9,7 +9,7 @@
 │                                                                         │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌────────────┐   │
 │  │  JSON-RPC    │  │  gRPC v1/v2  │  │  P2P (QUIC)  │  │  Metrics   │   │
-│  │  Server      │  │  127.0.0.1   │  │  + hybrid KEM│  │  /metrics  │   │
+│  │  Server      │  │  127.0.0.1   │  │  + ML-KEM    │  │  /metrics  │   │
 │  │  (8546)      │  │  (9546/9547) │  │  (8080/udp)  │  │  on 8546   │   │
 │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘  └────────────┘   │
 │         │                 │                 │                           │
@@ -17,7 +17,7 @@
 │                           │                                             │
 │  ┌────────────────────────▼──────────────────────────────────────────┐  │
 │  │                Transaction Pools (MiningManager)                  │  │
-│  │  - One pool per stream (A/B/C), 100,000 transactions max          │  │
+│  │  - One pool per stream (A: 60,000, B: 30,000 txs)                 │  │
 │  │  - Ordering policy (FIFO by default; fee-based and others)        │  │
 │  │  - EIP-1559 base fee                                              │  │
 │  └────────────────────────┬──────────────────────────────────────────┘  │
@@ -37,14 +37,14 @@
 │  │                     GhostDAG Consensus                            │  │
 │  │  - Blue/Red block classification (k-cluster, k = 24, era 4)       │  │
 │  │  - Block ordering by cumulative work (blue work)                  │  │
-│  │  - Hybrid storage (1,000-block hot cache + sled)                  │  │
+│  │  - Hybrid storage (1,000-block hot cache + redb)                  │  │
 │  └────────────────────────┬──────────────────────────────────────────┘  │
 │                           │                                             │
 │  ┌────────────────────────▼──────────────────────────────────────────┐  │
 │  │                      Blockchain Core                              │  │
 │  │  - Block validation (PoW, difficulty, PQ header signature)        │  │
 │  │  - Transaction processing (PQ signatures required)                │  │
-│  │  - State management (DashMap cache in front of sled)              │  │
+│  │  - State management (DashMap cache in front of redb)              │  │
 │  └────────────────────────┬──────────────────────────────────────────┘  │
 │                           │                                             │
 │  ┌────────────────────────▼──────────────────────────────────────────┐  │
@@ -55,7 +55,7 @@
 │  └────────────────────────┬──────────────────────────────────────────┘  │
 │                           │                                             │
 │  ┌────────────────────────▼──────────────────────────────────────────┐  │
-│  │                   Persistent Storage (sled)                       │  │
+│  │                   Persistent Storage (redb)                       │  │
 │  │  - Blocks        - Balances        - Contract code (zstd)         │  │
 │  │  - Transactions  - Nonces          - Contract storage             │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
@@ -75,46 +75,6 @@ Transaction → Pool → Mining → Block → Consensus → Blockchain → Stora
                               EVM
                                 ↓
                            State Changes
-```
-
-### Module Dependencies
-
-```
-                    ┌──────────────┐
-                    │     lib      │
-                    └──────┬───────┘
-                           │
-    ┌──────────────────────┼──────────────────────┐
-    │                      │                      │
-    ▼                      ▼                      ▼
-┌────────┐          ┌──────────┐           ┌──────────┐
-│ types  │          │  error   │           │  config  │
-└────┬───┘          └────┬─────┘           └────┬─────┘
-     │                   │                      │
-     └───────────────────┴──────────────────────┘
-                         │
-     ┌───────────────┬───┴───────────┬───────────────┐
-     │               │               │               │
-     ▼               ▼               ▼               ▼
-┌─────────┐    ┌──────────┐    ┌──────────┐    ┌──────────┐
-│ storage │    │blockchain│    │   pow    │    │   pqc    │
-└────┬────┘    └────┬─────┘    └────┬─────┘    └────┬─────┘
-     │              │               │               │
-     └──────────────┴───────┬───────┴───────────────┘
-                            │
-              ┌─────────────┼─────────────┐
-              │             │             │
-              ▼             ▼             ▼
-         ┌────────┐    ┌─────────┐    ┌────────┐
-         │  evm   │    │consensus│    │ mining │
-         └────────┘    └─────────┘    └────────┘
-                            │
-              ┌─────────────┼─────────────┐
-              │             │             │
-              ▼             ▼             ▼
-         ┌────────┐    ┌─────────┐    ┌────────┐
-         │security│    │ network │    │  rpc   │
-         └────────┘    └─────────┘    └────────┘
 ```
 
 ---
@@ -142,17 +102,17 @@ The blockchain uses a fine-grained locking strategy to maximize concurrency:
 | Data | Lock Type | Purpose |
 |------|-----------|---------|
 | Blocks | `tokio::sync::RwLock` | Coordinated block updates |
-| Accounts | `DashMap` | Lock-free concurrent reads (cache in front of sled) |
+| Accounts | `DashMap` | Lock-free concurrent reads (cache in front of redb) |
 | Block Height | `AtomicU64` | Lock-free height queries |
 | GhostDAG | `Arc<RwLock<GhostDAG>>` | Shared with `MiningManager` for parent selection; hot cache + disk |
 
 ### Lock-Free Operations
 
 ```rust
-// Account balance reads take no lock. With a database attached, sled is the
+// Account balance reads take no lock. With a database attached, redb is the
 // source of truth and the DashMap is refreshed from it.
 pub fn get_balance<A: Into<Address>>(&self, address: A) -> u128 {
-    // sled → DashMap cache → 0
+    // redb → DashMap cache → 0
 }
 
 // Block height is atomic (no lock needed)
@@ -174,8 +134,8 @@ pub fn latest_block_number(&self) -> u64 {
 │  - Account cache (DashMap)                          │
 │  - Pending transactions (per-stream pools)          │
 ├─────────────────────────────────────────────────────┤
-│                 Cold Storage (sled)                 │
-│  - Blocks checkpointed after 100 confirmations      │
+│                 Cold Storage (redb)                 │
+│  - Every block, in 4 KiB pieces                     │
 │  - Balances, nonces, receipts                       │
 │  - Contract code (zstd above 512 bytes) and storage │
 └─────────────────────────────────────────────────────┘
@@ -204,7 +164,7 @@ A stored block has an empty public key wherever the key is in the `0x13` records
 
 GhostDAG state (blue scores, blue set, ordering, checkpoint) uses its own prefixes `0x10` to `0x12` in `consensus::storage`.
 
-A block's balances, nonces, contract code, contract storage, receipts and undo record are written together with the block in one sled batch, after the whole block has executed. A block that fails writes nothing.
+A block's balances, nonces, contract code, contract storage, receipts and undo record are written together with the block in one redb transaction, after the whole block has executed. A block that fails writes nothing.
 
 ---
 
@@ -217,7 +177,7 @@ A block's balances, nonces, contract code, contract storage, receipts and undo r
 - **Encryption**: all P2P traffic, gossip and sync streams alike, is encrypted by the TLS 1.3 session, which stays confidential as long as ML-KEM-1024 holds. Because the exporter secret comes from that key exchange, the auth stream binding also holds against a quantum attacker. Gossip and sync messages carry no signatures of their own (D5-5). Planned: peer pinning (D5-4)
 - **Discovery**: bootstrap peers plus `RequestPeers` / `Peers` exchange; optional STUN lookup of the public IP. Private and loopback addresses are exchanged only between peers that are themselves on private addresses, so a node behind NAT does not spread an address that public peers cannot reach
 - **Gossip**: full blocks, compact blocks (6-byte short IDs), and transactions
-- **Sync**: block-range and by-hash requests, plus missing-parent requests for DAG gaps
+- **Sync**: the peer's applied order after the newest shared block (found from a locator), by-hash requests, and missing-parent requests for DAG gaps
 
 ### Ports
 
@@ -237,11 +197,9 @@ A block's balances, nonces, contract code, contract storage, receipts and undo r
 │           Rate Limiting                 │
 │  - Per-IP token bucket (1000/min,       │
 │    burst 50 by default)                 │
-│  - Auto-ban after repeated violations   │
 ├─────────────────────────────────────────┤
 │           Access Control                │
 │  - API-key auth on by default           │
-│  - IP whitelist/blacklist               │
 │  - CORS origin list                     │
 ├─────────────────────────────────────────┤
 │        Transaction Validation           │

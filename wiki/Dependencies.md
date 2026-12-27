@@ -20,8 +20,8 @@ Complete list of external crates and libraries used by IronDAG. "Requirement" is
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
-| `serde` | 1.0 | 1.0.229 | Serialization framework |
-| `serde_json` | 1.0 | 1.0.154 | JSON serialization |
+| `serde` | 1.0 | 1.0.230 | Serialization framework |
+| `serde_json` | 1.0 | 1.0.157 | JSON serialization |
 | `bincode` | 1.3 | 1.3.3 | Binary serialization |
 | `toml` | 0.8 | 0.8.23 | TOML configuration files |
 | `alloy-rlp` | 0.3 | 0.3.17 | RLP decoding for Ethereum-format transactions (replaced `rlp` 0.5) |
@@ -31,7 +31,7 @@ Complete list of external crates and libraries used by IronDAG. "Requirement" is
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `sha3` | 0.10 | 0.10.9 | Keccak256 hashing (Merkle root, addresses) |
-| `sha2` | 0.10 | 0.10.9 | SHA-256 (used by `benches/pq_verify_bench.rs`) |
+| `sha2` | 0.10 | 0.10.9 | SHA-256 (EVM precompile 0x02) |
 | `blake3` | 1.5 | 1.8.9 | Stream A proof of work |
 | `argon2` | 0.5 | 0.5.3 | Stream B proof of work (Argon2d, no default features) |
 | `zeroize` | 1 | 1.9.2 | Wiping key material from memory |
@@ -59,13 +59,16 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 |-------|-------------|--------|---------|
 | `evm` | 0.41 | 0.41.1 | SputnikVM, Rust EVM implementation (run with `Config::shanghai()`) |
 | `primitive-types` | 0.12 | 0.12.2 | H160, H256, U256 for SputnikVM |
-| `alloy-primitives` | 0.8 | 0.8.26 | Declared; no direct use in `src/` |
+| `ripemd` | 0.1 | 0.1.3 | Precompile 0x03 |
+| `aurora-engine-modexp` | 1.2 | 1.3.0 | Precompile 0x05 |
+| `substrate-bn` (as `bn`) | 0.6 | 0.6.0 | BN254 precompiles 0x06 to 0x08 |
 
 ### Storage
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
-| `sled` | 0.34 | 0.34.7 | Embedded database |
+| `redb` | =5.0.1 | 5.0.1 | Embedded database |
+| `sled` | 0.34 | 0.34.7 | Read once, to convert an older node's database to redb |
 | `zstd` | 0.13 | 0.13.6 | Compression for contract code and snapshots |
 | `fs2` | 0.4 | 0.4.3 | Exclusive database lock file |
 
@@ -76,7 +79,6 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | `dashmap` | 6.0 | 6.2.1 | Lock-free concurrent HashMap |
 | `parking_lot` | 0.12 | 0.12.5 | Block overlay lock |
 | `scopeguard` | 1.2 | 1.2.0 | Resume mining when sync exits on error |
-| `crossbeam-queue` | 0.3 | 0.3.14 | Declared; no direct use in `src/` |
 
 ### Networking (gRPC and HTTP)
 
@@ -84,13 +86,8 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 |-------|-------------|--------|---------|
 | `tonic` | 0.12 | 0.12.3 | gRPC framework |
 | `prost` | 0.13 | 0.13.5 | Protocol Buffers |
-| `prost-types` | 0.13 | 0.13.5 | Declared; no direct use in `src/` |
-| `hyper` | 1.0 | 1.13.0 | Declared; no direct use in `src/` |
-| `hyper-util` | 0.1 | 0.1.21 | Declared; no direct use in `src/` |
-| `h2` | 0.4 | 0.4.21 | HTTP/2 used by tonic (only h2 0.4 is in the lockfile) |
 | `rustls` | 0.23 (`aws_lc_rs` feature) | 0.23.47 | TLS for HTTPS RPC and QUIC; the `aws-lc-rs` provider supplies the ML-KEM-1024 P2P key exchange (RPC TLS prefers X25519MLKEM768) |
 | `tokio-rustls` | 0.26 | 0.26.6 | HTTPS for the JSON-RPC server |
-| `rustls-pki-types` | 1 | 1.16.0 | Certificate types (used through `rustls::pki_types`) |
 | `reqwest` | 0.12 | 0.12.28 | HTTP client for the `load_test` binary and examples |
 
 ### Networking (P2P)
@@ -98,15 +95,11 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `quinn` | 0.11 | 0.11.12 | QUIC transport |
+| `quinn-proto` | 0.11 | 0.11.19 | Keyed connection IDs, which `quinn` does not re-export |
 | `rcgen` | 0.13 | 0.13.2 | Self-signed node certificates |
 | `x509-parser` | 0.16 | 0.16.0 | Peer certificate parsing |
 | `time` | 0.3 | 0.3.55 | Certificate validity dates, error log timestamps |
 | `socket2` | 0.5 | 0.5.10 | `SO_REUSEADDR` on the UDP socket |
-
-### Mining
-
-| Crate | Requirement | Locked | Purpose |
-|-------|-------------|--------|---------|
 
 ### Observability
 
@@ -121,14 +114,12 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `thiserror` | 1.0 | 1.0.69 | Error derive macros |
-| `anyhow` | 1.0 | 1.0.105 | Declared; no direct use in `src/` |
 
 ### Utilities
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
 | `hex` | 0.4 | 0.4.3 | Hex encoding/decoding |
-| `config` | 0.14 | 0.14.1 | Declared; no direct use in `src/` (config is parsed with `toml`) |
 
 ---
 
@@ -136,7 +127,6 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 
 | Crate | Requirement | Locked | Purpose |
 |-------|-------------|--------|---------|
-| `prost-build` | 0.13 | 0.13.5 | Protobuf code generation |
 | `tonic-build` | 0.12 | 0.12.3 | gRPC server code generation from `proto/rpc.proto` and `proto/rpc_v2.proto` (also listed under `[dependencies]`) |
 
 ---
@@ -184,12 +174,11 @@ irondag-blockchain (crate name: irondag)
 ├── ml-dsa / slh-dsa (PQC, pure Rust)
 ├── quinn (QUIC P2P)
 │   └── rustls (aws-lc-rs provider, ML-KEM-1024)
-├── sled (storage)
+├── redb (storage)
 ├── zstd (value compression)
 ├── dashmap (concurrency)
 ├── tonic (gRPC)
-│   ├── prost
-│   └── h2 0.4
+│   └── prost
 └── tracing (logging)
 ```
 
@@ -212,7 +201,7 @@ test-support = []
 
 ### Rust Version
 
-- **Toolchain**: stable (CI uses `dtolnay/rust-toolchain@stable`; no `rust-version` is set in `Cargo.toml`)
+- **Toolchain**: 1.100.1, pinned in `rust-toolchain.toml`
 - **Edition**: 2021
 
 ### Build Tools
@@ -231,36 +220,6 @@ test-support = []
 
 ---
 
-## Cargo.toml
-
-The full manifest is `irondag-blockchain/Cargo.toml`; every dependency in it is listed in the tables above. Package, binaries and profiles:
-
-```toml
-[package]
-name = "irondag"
-version = "1.0.0"
-edition = "2021"
-authors = ["IronDAG Team"]
-description = "IronDAG Protocol ($IDAG) - Dual-stream GhostDAG blockchain with post-quantum P2P and EVM"
-license = "BUSL-1.1"
-
-[[bin]]
-name = "irondagd"
-path = "src/bin/node.rs"
-
-[[bin]]
-name = "load_test"
-path = "src/bin/load_test.rs"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-opt-level = 3
-strip = "symbols"
-```
-
----
-
 ## Security Considerations
 
 ### Cryptographic Libraries
@@ -275,7 +234,7 @@ strip = "symbols"
 
 - All dependencies from crates.io
 - `Cargo.lock` committed for both the node and the desktop wallet
-- `cargo audit` runs in CI (`.github/workflows/ci.yml`); accepted advisories and their reasons are listed in `irondag-blockchain/.cargo/audit.toml`
+- `cargo deny` runs in CI with the settings in `deny.toml`: known vulnerabilities, licences, banned crates and sources
 
 ---
 

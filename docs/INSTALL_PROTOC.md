@@ -35,7 +35,7 @@ use one of the options below.
 5. **Rebuild the node:**
    ```powershell
    cd irondag\irondag-blockchain
-   cargo build --release --bin node
+   cargo build --release --bin irondagd
    ```
 
 ---
@@ -49,7 +49,7 @@ If you prefer not to add protoc to PATH:
    ```powershell
    $env:PROTOC = "C:\protoc\bin\protoc.exe"
    ```
-3. Run `cargo build --release --bin node` in the same session.
+3. Run `cargo build --release --bin irondagd` in the same session.
 
 ---
 

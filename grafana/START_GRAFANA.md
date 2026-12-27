@@ -19,7 +19,7 @@
 ### Step 2: Start Grafana and Prometheus
 
 ```powershell
-cd D:\IronDAG\grafana
+cd grafana
 $env:GRAFANA_ADMIN_PASSWORD = "<choose a password>"
 docker-compose up -d
 ```
@@ -60,8 +60,8 @@ You should see:
 
 **Check 1:** Verify IronDAG node is running
 ```powershell
-# Check if node is running
-curl http://localhost:8546/metrics
+# A node with an API key answers only with that key
+curl.exe -H "X-API-Key: $env:IRONDAG_API_KEY" http://localhost:8546/metrics
 ```
 
 **Check 2:** Update Prometheus config
