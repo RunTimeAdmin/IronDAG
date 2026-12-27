@@ -1689,7 +1689,9 @@ impl<'a> BlockStore<'a> {
     }
 
     /// Delete a single block by hash, and its slim record in the same
-    /// transaction. Returns true if a block was deleted, false if not found
+    /// transaction. Returns true if a block was deleted, false if not found.
+    /// Tests only: the canonical order needs every stored block, red ones too.
+    #[cfg(test)]
     pub fn delete_block(&self, hash: &Hash) -> crate::error::BlockchainResult<bool> {
         let key = self.key_builder.borrow_mut().block_key(hash).to_vec();
         let Some(value) = self.db.block_bytes(&key)? else {

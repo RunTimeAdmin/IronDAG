@@ -6230,7 +6230,8 @@ mod tests {
 
             // If the store loses a slim block, readers report it missing. They
             // never hand out the slim copy.
-            assert!(chain.delete_block_from_storage(&blocks[3].hash).unwrap());
+            let db = chain.database().unwrap();
+            assert!(BlockStore::new(&db).delete_block(&blocks[3].hash).unwrap());
             assert!(chain.has_block_hash(&blocks[3].hash));
             assert!(chain.get_block_by_hash(&blocks[3].hash).is_none());
             assert!(chain.get_block_by_number(3).is_none());

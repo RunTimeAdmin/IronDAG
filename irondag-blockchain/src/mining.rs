@@ -784,7 +784,7 @@ pub struct MiningManager {
     // started with and exit once it changes, so a stop followed by a start leaves
     // one set of loops, not the old set running beside the new one.
     mining_generation: Arc<AtomicU64>,
-    // Mining loops (stream and pruning tasks) running now.
+    // Mining loops running now, one per stream.
     mining_tasks: Arc<AtomicUsize>,
     fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>, // Fairness metrics
     ordering_policy: Arc<RwLock<ordering::OrderingPolicy>>, // Transaction ordering policy
@@ -798,10 +798,6 @@ pub struct MiningManager {
     /// Implementations must be Send + Sync. The trait is read-only
     /// during mining — state mutations go through the blockchain.
     mining_backend: Arc<dyn pow::MiningBackend>, // Mining backend for Stream B (the CPU)
-    // Pruning configuration
-    prune_interval_secs: u64,
-    keep_red_blocks: bool,
-    prune_batch_size: usize,
     // GhostDAG consensus engine for parent selection
     ghostdag: Option<Arc<RwLock<GhostDAG>>>,
     // BPR-004: Shutdown token for graceful shutdown
@@ -954,10 +950,7 @@ impl MiningManager {
             block_sender,
             network, // Use the SAME Arc that was passed to spawned task
             mining_backend: Arc::new(pow::CpuBackend::new()),
-            prune_interval_secs: 60, // Default: prune every 60 seconds
-            keep_red_blocks: false,  // Default: prune red blocks
-            prune_batch_size: 200,   // Default: 200 blocks per batch
-            ghostdag: None,          // GhostDAG set via set_ghostdag() after construction
+            ghostdag: None, // GhostDAG set via set_ghostdag() after construction
             // BPR-004: Initialize shutdown token
             shutdown_token: Arc::new(AtomicBool::new(false)),
             // SYNC-001: Initialize syncing flag (not syncing by default)
@@ -1000,22 +993,6 @@ impl MiningManager {
         let _ = self.metrics.set(metrics);
     }
 
-    /// Set pruning configuration
-    pub fn set_pruning_config(
-        &mut self,
-        prune_interval_secs: u64,
-        keep_red_blocks: bool,
-        prune_batch_size: usize,
-    ) {
-        self.prune_interval_secs = prune_interval_secs;
-        self.keep_red_blocks = keep_red_blocks;
-        self.prune_batch_size = prune_batch_size;
-        info!(
-            "Pruning config: interval={}s, keep_red_blocks={}, batch_size={}",
-            prune_interval_secs, keep_red_blocks, prune_batch_size
-        );
-    }
-
     /// Set GhostDAG consensus engine for parent selection
     pub fn set_ghostdag(&mut self, ghostdag: Arc<RwLock<GhostDAG>>) {
         self.ghostdag = Some(ghostdag);
@@ -1051,10 +1028,7 @@ impl MiningManager {
             block_sender: self.block_sender.clone(), // Clone sender (receiver is shared)
             network: self.network.clone(),           // Clone network reference
             mining_backend: self.mining_backend.clone(), // Clone the mining backend
-            prune_interval_secs: self.prune_interval_secs,
-            keep_red_blocks: self.keep_red_blocks,
-            prune_batch_size: self.prune_batch_size,
-            ghostdag: self.ghostdag.clone(), // Clone GhostDAG reference
+            ghostdag: self.ghostdag.clone(),         // Clone GhostDAG reference
             // BPR-004: Clone shutdown token (shared across all mining streams)
             shutdown_token: self.shutdown_token.clone(),
             // SYNC-001: Clone syncing flag (shared across all mining streams)
@@ -1931,129 +1905,6 @@ impl MiningManager {
             warn!("Stream B disabled");
         }
 
-        // Spawn background pruning task
-        let blockchain_prune = self.blockchain.clone();
-        let is_mining_prune = self.is_mining.clone();
-        let generation_prune = self.mining_generation.clone();
-        let prune_interval = self.prune_interval_secs;
-        let keep_red = self.keep_red_blocks;
-        let batch_size = self.prune_batch_size;
-        let running = MiningTaskGuard::new(&self.mining_tasks);
-
-        tokio::spawn(async move {
-            let _running = running;
-            let mut interval = tokio::time::interval(Duration::from_secs(prune_interval));
-            let mut last_pruned_height: u64 = 0;
-
-            loop {
-                interval.tick().await;
-
-                // Check if mining is still active, and still this start's
-                if !*is_mining_prune.read().await
-                    || generation_prune.load(Ordering::Acquire) != generation
-                {
-                    break;
-                }
-
-                let start_time = std::time::Instant::now();
-                let mut blocks_pruned: usize = 0;
-                let mut bytes_freed: usize = 0;
-
-                // Step 1: Get finalized height and current height
-                let (finalized_height, current_height) = {
-                    let blockchain = blockchain_prune.read().await;
-                    let finalized = blockchain
-                        .get_finalized_block_number()
-                        .unwrap_or(None)
-                        .unwrap_or(0);
-                    let current = blockchain.latest_block_number();
-                    (finalized, current)
-                };
-
-                // Skip if no finalized blocks yet or no progress since last prune
-                if finalized_height == 0 || finalized_height <= last_pruned_height {
-                    debug!(
-                        "Pruning cycle: no new finalized blocks (finalized: {}, last_pruned: {})",
-                        finalized_height, last_pruned_height
-                    );
-                    continue;
-                }
-
-                // Step 2: evict old blocks from GhostDAG's storage cache (memory only)
-                if !keep_red {
-                    let blockchain = blockchain_prune.read().await;
-                    if let Some(dag) = blockchain.ghostdag() {
-                        if let Ok(mut dag) = dag.try_write() {
-                            dag.evict_old_cached_blocks(current_height);
-                        }
-                    }
-                }
-
-                // Step 3: Sled disk pruning - delete red blocks below finality
-                // Only if keep_red is false
-                if !keep_red {
-                    // Blocks between last_pruned_height and finalized_height that
-                    // GhostDAG marks red (never blue blocks that left its memory window)
-                    let red_blocks = {
-                        let blockchain = blockchain_prune.read().await;
-                        blockchain.red_blocks_to_prune(last_pruned_height, finalized_height)
-                    };
-
-                    for chunk in red_blocks.chunks(batch_size) {
-                        let hashes_to_delete = chunk.to_vec();
-
-                        // Delete in spawn_blocking to avoid starving tokio
-                        if !hashes_to_delete.is_empty() {
-                            let blockchain_clone = blockchain_prune.clone();
-                            let deleted = tokio::task::spawn_blocking(move || {
-                                let mut count = 0usize;
-                                let mut freed = 0usize;
-
-                                // Use block_in_place pattern for accessing blockchain from blocking context
-                                let rt = tokio::runtime::Handle::current();
-                                let blockchain = rt.block_on(blockchain_clone.read());
-
-                                for (hash, size) in &hashes_to_delete {
-                                    if blockchain.delete_block_from_storage(hash).unwrap_or(false) {
-                                        count += 1;
-                                        freed += size;
-                                    }
-                                }
-                                (count, freed)
-                            })
-                            .await
-                            .unwrap_or((0, 0));
-
-                            blocks_pruned += deleted.0;
-                            bytes_freed += deleted.1;
-                        }
-
-                        // Yield between batches
-                        tokio::task::yield_now().await;
-                    }
-                }
-
-                last_pruned_height = finalized_height;
-
-                let duration = start_time.elapsed();
-                if blocks_pruned > 0 {
-                    info!(
-                        "Pruning cycle: {} red blocks deleted, ~{} bytes freed, took {:?} (finalized height: {})",
-                        blocks_pruned, bytes_freed, duration, finalized_height
-                    );
-                } else {
-                    debug!(
-                        "Pruning cycle: no red blocks to prune (finalized height: {}, took {:?})",
-                        finalized_height, duration
-                    );
-                }
-            }
-        });
-
-        info!(
-            "Background pruning task started (interval: {}s, keep_red_blocks: {}, batch_size: {})",
-            prune_interval, keep_red, batch_size
-        );
         true
     }
 
@@ -2063,7 +1914,7 @@ impl MiningManager {
         *self.is_mining.read().await && self.mining_generation.load(Ordering::Acquire) == generation
     }
 
-    /// Mining loops (stream and pruning tasks) running now.
+    /// Mining loops running now, one per stream.
     #[cfg(test)]
     pub(crate) fn running_mining_tasks(&self) -> usize {
         self.mining_tasks.load(Ordering::Acquire)
@@ -4977,10 +4828,7 @@ pub(crate) mod mining_start_tests {
     /// A manager whose chain is not ready, so its mining loops wait without mining.
     pub(crate) fn idle_manager() -> MiningManager {
         let chain = Arc::new(RwLock::new(Blockchain::new()));
-        let mut manager = MiningManager::new(chain, Address([7u8; 20]));
-        // A pruner sees a stop on its next tick; a short interval makes that soon.
-        manager.set_pruning_config(1, true, 100);
-        manager
+        MiningManager::new(chain, Address([7u8; 20]))
     }
 
     /// Waits up to 10 s for the running mining loops to settle at `expected`.
@@ -4999,8 +4847,8 @@ pub(crate) mod mining_start_tests {
         let (one, two) = tokio::join!(start(manager.clone()), start(manager.clone()));
         one.unwrap();
         two.unwrap();
-        // Stream A, Stream B and the pruner, once.
-        assert_eq!(manager.running_mining_tasks(), 3);
+        // Stream A and Stream B, once.
+        assert_eq!(manager.running_mining_tasks(), 2);
 
         manager.stop_mining().await;
         wait_for_tasks(&manager, 0).await;
@@ -5011,8 +4859,8 @@ pub(crate) mod mining_start_tests {
         let manager = idle_manager();
         assert!(manager.start_mining_streams(true, false).await);
         assert!(!manager.start_mining_streams(true, true).await);
-        // Stream A and the pruner: no second set, and Stream B stays off.
-        assert_eq!(manager.running_mining_tasks(), 2);
+        // Stream A alone: no second set, and Stream B stays off.
+        assert_eq!(manager.running_mining_tasks(), 1);
         assert_eq!(manager.mining_streams.load(Ordering::Acquire), 0b01);
 
         manager.stop_mining().await;
@@ -5027,10 +4875,10 @@ pub(crate) mod mining_start_tests {
         // At once, before the first loops have looked at the flag again. They used
         // to see mining on and keep running beside the new set.
         assert!(manager.start_mining_streams(true, true).await);
-        wait_for_tasks(&manager, 3).await;
+        wait_for_tasks(&manager, 2).await;
         // Longer than the loops take to check again: still one set.
         sleep(Duration::from_millis(1500)).await;
-        assert_eq!(manager.running_mining_tasks(), 3);
+        assert_eq!(manager.running_mining_tasks(), 2);
 
         manager.stop_mining().await;
         wait_for_tasks(&manager, 0).await;
@@ -5043,7 +4891,7 @@ pub(crate) mod mining_start_tests {
         manager.stop_mining().await;
         assert!(manager.resume_mining().await);
         assert_eq!(manager.mining_streams.load(Ordering::Acquire), 0b01);
-        wait_for_tasks(&manager, 2).await;
+        wait_for_tasks(&manager, 1).await;
 
         manager.stop_mining().await;
         wait_for_tasks(&manager, 0).await;

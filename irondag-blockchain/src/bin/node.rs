@@ -68,11 +68,6 @@ struct TomlConfig {
     rpc_no_auth: Option<bool>,
     rpc_api_key: Option<String>,
 
-    // Pruning
-    prune_interval_secs: Option<u64>,
-    keep_red_blocks: Option<bool>,
-    prune_batch_size: Option<usize>,
-
     // Database
     db_cache_mb: Option<u64>,
     db_flush_ms: Option<u64>,
@@ -567,11 +562,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("[config] rpc_api_key = <set>");
         }
 
-        // A timer, a batch or a rate limiter of 0 stops the node later, or lets nothing
-        // through. The command line refuses 0 too.
+        // A rate limiter of 0 lets nothing through. The command line refuses 0 too.
         for (name, zero) in [
-            ("prune_interval_secs", cfg.prune_interval_secs == Some(0)),
-            ("prune_batch_size", cfg.prune_batch_size == Some(0)),
             ("rpc_rate_limit", cfg.rpc_rate_limit == Some(0)),
             ("rpc_burst_size", cfg.rpc_burst_size == Some(0)),
             ("rpc_tx_submit_limit", cfg.rpc_tx_submit_limit == Some(0)),
@@ -580,20 +572,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("[config] {} must be > 0", name);
                 std::process::exit(1);
             }
-        }
-
-        // Pruning config
-        if let Some(prune_interval) = cfg.prune_interval_secs {
-            config.prune_interval_secs = prune_interval;
-            info!("[config] prune_interval_secs = {}", prune_interval);
-        }
-        if let Some(keep_red) = cfg.keep_red_blocks {
-            config.keep_red_blocks = keep_red;
-            info!("[config] keep_red_blocks = {}", keep_red);
-        }
-        if let Some(batch_size) = cfg.prune_batch_size {
-            config.prune_batch_size = batch_size;
-            info!("[config] prune_batch_size = {}", batch_size);
         }
 
         // Database config
@@ -1821,8 +1799,8 @@ mod tests {
         );
         assert_eq!(cfg.disable_mining, Some(true));
         assert_eq!(cfg.single_stream, Some(true));
-        // `enable_stream_c` in the TOML above is a removed setting: an old config
-        // file that still has it loads.
+        // `enable_stream_c` and the three pruning settings in the TOML above are
+        // removed: an old config file that still has them loads.
         assert_eq!(cfg.mining_backend, Some("cpu".to_string()));
         assert_eq!(cfg.chain_id, Some(11567));
         assert_eq!(cfg.genesis_file, Some("genesis.json".to_string()));

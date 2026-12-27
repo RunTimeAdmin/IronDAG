@@ -34,7 +34,3 @@ chain_id = 11569
 
 # Test mode (dev only)
 # test_txs = false
-
-# Pruning
-# prune_interval_secs = 60
-# keep_red_blocks = false

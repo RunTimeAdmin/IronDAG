@@ -5285,41 +5285,9 @@ impl Blockchain {
             .map(|position| applied[position]))
     }
 
-    /// Get a reference to the database (for block deletion during pruning)
+    /// The node's database. None for a chain kept in memory.
     pub fn database(&self) -> Option<Arc<Database>> {
         self.database.clone()
-    }
-
-    /// Blocks numbered in `(after, up_to]` that red-block pruning may delete from
-    /// storage, each with an estimated size in bytes. Since D3b-3 there are none.
-    ///
-    /// Every stored block is part of the canonical order: its header decides the
-    /// order, an applied one has an applied-log entry the node checks at startup,
-    /// and one not applied yet executes when a later block merges it (miners build
-    /// on red tips too). GhostDAG's "red" only means it found no blue parent in its
-    /// retained window. Deleting block bodies needs a design that keeps what the
-    /// order needs; until then nothing is deleted.
-    pub fn red_blocks_to_prune(
-        &self,
-        _after: u64,
-        _up_to: u64,
-    ) -> Vec<(crate::types::Hash, usize)> {
-        Vec::new()
-    }
-
-    /// Delete a block from storage by hash (for red block pruning)
-    /// Returns Ok(true) if block was deleted, Ok(false) if not found
-    pub fn delete_block_from_storage(
-        &self,
-        hash: &crate::types::Hash,
-    ) -> crate::error::BlockchainResult<bool> {
-        if let Some(ref db) = self.database {
-            use crate::storage::BlockStore;
-            let block_store = BlockStore::new(db);
-            block_store.delete_block(hash)
-        } else {
-            Ok(false)
-        }
     }
 
     /// Retrieve a persisted transaction receipt from the database.

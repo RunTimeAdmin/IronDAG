@@ -900,14 +900,14 @@ async fn test_start_mining_while_mining_is_a_no_op() {
 
     let reply = server.irondag_start_mining(None).await.unwrap();
     assert_eq!(reply["status"], "already_running");
-    // Stream A and its pruner only.
-    assert_eq!(manager.running_mining_tasks(), 2);
+    // Stream A only.
+    assert_eq!(manager.running_mining_tasks(), 1);
 
     server.irondag_stop_mining(None).await.unwrap();
     wait_for_tasks(&manager, 0).await;
     let reply = server.irondag_start_mining(None).await.unwrap();
     assert_eq!(reply["status"], "started");
-    assert_eq!(manager.running_mining_tasks(), 2);
+    assert_eq!(manager.running_mining_tasks(), 1);
 
     manager.stop_mining().await;
     wait_for_tasks(&manager, 0).await;

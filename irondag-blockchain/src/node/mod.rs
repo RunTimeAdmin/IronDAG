@@ -73,10 +73,6 @@ pub struct NodeConfig {
     pub rpc_api_key: Option<String>,
     /// Disable TLS warning for non-localhost RPC (for operators running behind reverse proxy)
     pub disable_tls_warning: bool,
-    /// Pruning interval in seconds (default: 60)
-    pub prune_interval_secs: u64,
-    /// Keep red blocks in DAG (default: false, prune them)
-    pub keep_red_blocks: bool,
     /// Database page cache in megabytes (default: 256)
     pub db_cache_mb: u64,
     /// Stream B hash workers, each holding one 64 MiB buffer from startup (N-8).
@@ -96,8 +92,6 @@ pub struct NodeConfig {
     /// Reverse proxy whose `X-Real-IP` header names the client, for the per-IP
     /// limits (default: none)
     pub rpc_trusted_proxy: Option<std::net::IpAddr>,
-    /// Pruning batch size: number of blocks to process per pruning cycle (default: 200)
-    pub prune_batch_size: usize,
     /// Enable experimental gRPC v2 server
     pub enable_grpc_v2: bool,
     /// QUIC connection idle timeout in seconds (default: 30)
@@ -140,8 +134,6 @@ impl Default for NodeConfig {
             rpc_no_auth: false, // Auth enabled by default (secure-by-default)
             rpc_api_key: std::env::var("IRONDAG_API_KEY").ok(),
             disable_tls_warning: false, // TLS warning enabled by default
-            prune_interval_secs: 60,    // Default: prune every 60 seconds
-            keep_red_blocks: false,     // Default: prune red blocks
             db_cache_mb: 256,           // Default: 256MB cache
             stream_b_workers: None,     // Default: one per CPU, within the budget
             db_flush_ms: 200,           // 200ms for faster durability on crash
@@ -150,7 +142,6 @@ impl Default for NodeConfig {
             rpc_burst_size: 50,         // Default: 50 burst allowance
             rpc_tx_submit_limit: TX_SUBMIT_PER_MINUTE,
             rpc_trusted_proxy: None,
-            prune_batch_size: 200,      // Default: 200 blocks per pruning batch
             enable_grpc_v2: false,      // Default: disabled (experimental)
             quic_idle_timeout_secs: 30, // Default: 30 seconds
             public_ip: None,            // Default: use UDP discovery
@@ -326,13 +317,6 @@ impl Node {
         if let Some(ref metrics) = metrics {
             mining_manager.set_metrics(metrics.clone());
         }
-
-        // Configure pruning
-        mining_manager.set_pruning_config(
-            config.prune_interval_secs,
-            config.keep_red_blocks,
-            config.prune_batch_size,
-        );
 
         // Share GhostDAG between Blockchain and MiningManager for parent selection
         {
