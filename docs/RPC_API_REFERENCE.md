@@ -175,7 +175,38 @@ Returns the receipt for a transaction.
 **Parameters**:
 - `transactionHash`: String
 
-**Returns**: `Object` - Receipt data with `status`, `gasUsed`, `effectiveGasPrice`, `logs`, etc. `gasUsed` times `effectiveGasPrice` is the fee charged; the rest of the transaction's fee is not taken.
+**Returns**: `Object` - Receipt data with `status`, `gasUsed`, `effectiveGasPrice`, `logs`, etc. `gasUsed` times `effectiveGasPrice` is the fee charged; the rest of the transaction's fee is not taken. A log's `logIndex` counts over the whole block.
+
+### eth_getLogs
+Returns the events contracts emitted, by block range, contract address and topics. Needs the API key.
+
+**Parameters**:
+- `filter`: Object, every field optional:
+  - `fromBlock`, `toBlock`: String (hex, "earliest", "latest", "pending", "safe" or "finalized"). Both default to "latest".
+  - `blockHash`: String. Searches that one block, in place of `fromBlock` and `toBlock`.
+  - `address`: String or an array of them. Any contract if left out.
+  - `topics`: Array of up to four positions. Each is a topic, an array of topics of which one must match, or `null` for any topic.
+
+**Returns**: `Array` - The matching logs, by block number: `address`, `topics`, `data`, `blockNumber`, `blockHash`, `transactionHash`, `transactionIndex`, `logIndex` and `removed` (always `false`).
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "eth_getLogs",
+  "params": [{
+    "fromBlock": "0x4b000",
+    "toBlock": "latest",
+    "address": "0x0101010101010101010101010101010101010101"
+  }],
+  "id": 1
+}
+```
+
+Several blocks can share a number in the DAG, and the search covers every one that is applied. A transaction in two parallel blocks is listed once, under the block it applied in. `blockNumber` and `logIndex` alone therefore don't identify a log; use `blockHash` and `logIndex`.
+
+**Following new events**: a block can be merged after blocks with higher numbers, and its logs then appear at a number you have already searched. A branch switch can also move or remove recent logs. Search about the last 400 block numbers again each time, and drop the logs you already have.
+
+**Limits**: one call searches at most 10,000 block numbers (error `-32602` above that) and returns at most about 10 MB (`-32000`, "Too many logs for one reply"). A filter takes up to 1,000 addresses, and 1,000 topics per position. If the chain switches branches during the search, the node answers `-32000` and you can retry. A `blockHash` the node doesn't have, or "finalized" on a chain too short to have such a block, is `-32007`.
 
 ### eth_call
 Executes a read-only contract call.
@@ -582,7 +613,7 @@ Creates a test transaction.
 | -32004 | Invalid transaction | Transaction validation failed |
 | -32005 | Rate limit exceeded | Too many requests |
 | -32006 | Resource unavailable | Lock timeout, node busy |
-| -32007 | Block not found | Reserved; a missing block is currently a `null` result |
+| -32007 | Block not found | From `eth_getLogs`; elsewhere a missing block is a `null` result |
 
 ### Rate Limit Response
 

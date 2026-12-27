@@ -56,6 +56,11 @@ const MAX_TIME_LOCKED_RESULTS: usize = 1_000;
 /// Most transactions one `irondag_getAddressTransactions` call returns.
 const MAX_ADDRESS_TRANSACTIONS: usize = 500;
 
+/// Most block numbers one `eth_getLogs` call searches.
+const MAX_LOG_BLOCKS: u64 = 10_000;
+/// Most addresses, and most topics in each position, an `eth_getLogs` filter names.
+const MAX_LOG_FILTER_VALUES: usize = 1_000;
+
 /// Reply for the removed key-handling methods. The node never holds account secrets.
 const CLIENT_SIDE_KEYS_MESSAGE: &str = "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction";
 
@@ -159,8 +164,8 @@ pub const RPC_INTERNAL_ERROR: i32 = -32603;
 /// Missing or wrong API key. Nodes have always sent -32001 for this, and clients
 /// check for it, so it keeps the code.
 pub const RPC_UNAUTHORIZED: i32 = -32001;
-/// Block not found. It shared -32001 with unauthorized; no method sends it yet
-/// (a missing block is a `null` result), so it moved.
+/// Block not found, from `eth_getLogs`. It shared -32001 with unauthorized, so it
+/// moved. Other methods answer a missing block with a `null` result.
 pub const RPC_BLOCK_NOT_FOUND: i32 = -32007;
 /// Transaction not found
 pub const RPC_TX_NOT_FOUND: i32 = -32002;
@@ -1202,6 +1207,7 @@ impl RpcServer {
             "eth_call" => self.eth_call(request.params).await,
             "eth_getStorageAt" => self.eth_get_storage_at(request.params).await,
             "eth_getTransactionReceipt" => self.eth_get_transaction_receipt(request.params).await,
+            "eth_getLogs" => self.eth_get_logs(request.params).await,
             "irondag_getFairnessMetrics" => self.irondag_get_fairness_metrics(request.params).await,
             "irondag_getOrderingPolicy" => self.irondag_get_ordering_policy().await,
             "irondag_setOrderingPolicy" => self.irondag_set_ordering_policy(request.params).await,
@@ -1406,6 +1412,122 @@ fn block_for_param(
             _ => None,
         },
         number => blockchain.get_block_by_number(parse_hex_number(number)?),
+    })
+}
+
+/// The block number a block-range parameter names: a hex number or a tag, `latest`
+/// when it is left out. A hex number need not have a block.
+fn block_number_for_param(
+    blockchain: &Blockchain,
+    param: Option<&Value>,
+) -> Result<u64, JsonRpcError> {
+    let tag = match param {
+        None | Some(Value::Null) => "latest",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| invalid_param_error("block number"))?,
+    };
+    match tag {
+        "earliest" => Ok(0),
+        "latest" | "pending" | "finalized" | "safe" => block_for_param(blockchain, tag)?
+            .map(|block| block.header.block_number)
+            .ok_or_else(|| rpc_error(RPC_BLOCK_NOT_FOUND, &format!("No {tag} block yet"))),
+        number => parse_hex_number(number),
+    }
+}
+
+/// The block numbers an `eth_getLogs` call searches: `from` to `to`, up to the latest
+/// block. Empty when `from` is above that, since an app that polls asks for blocks
+/// that aren't here yet.
+fn log_range(from: u64, to: u64, latest: u64) -> Result<std::ops::Range<u64>, JsonRpcError> {
+    if from > latest {
+        return Ok(0..0);
+    }
+    if from > to {
+        return Err(rpc_error(RPC_INVALID_PARAMS, "fromBlock is above toBlock"));
+    }
+    let end = to.min(latest).saturating_add(1);
+    if end - from > MAX_LOG_BLOCKS {
+        let message = format!(
+            "The range holds {} block numbers; one call searches at most {MAX_LOG_BLOCKS}",
+            end - from
+        );
+        return Err(rpc_error(RPC_INVALID_PARAMS, &message));
+    }
+    Ok(from..end)
+}
+
+/// Which logs an `eth_getLogs` call asks for.
+struct LogFilter {
+    /// Contracts whose logs match. Empty matches every contract.
+    addresses: Vec<Address>,
+    /// For each topic position, the values that match. Empty matches any value, but
+    /// the log must have a topic there.
+    topics: Vec<Vec<Hash>>,
+}
+
+impl LogFilter {
+    fn parse(filter: &serde_json::Map<String, Value>) -> Result<Self, JsonRpcError> {
+        let topics = match filter.get("topics") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(positions)) if positions.len() <= 4 => positions
+                .iter()
+                .map(|position| one_or_many(Some(position), "topics", parse_hash))
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(invalid_param_error("topics")),
+        };
+        Ok(Self {
+            addresses: one_or_many(filter.get("address"), "address", parse_address)?,
+            topics,
+        })
+    }
+
+    fn matches(&self, log: &crate::evm::EvmLog) -> bool {
+        (self.addresses.is_empty() || self.addresses.contains(&log.address))
+            && self.topics.len() <= log.topics.len()
+            && self
+                .topics
+                .iter()
+                .zip(&log.topics)
+                .all(|(wanted, topic)| wanted.is_empty() || wanted.contains(&Hash(*topic)))
+    }
+}
+
+/// A filter field that is left out or null (no values), one string, or a list.
+fn one_or_many<T>(
+    value: Option<&Value>,
+    name: &str,
+    parse: fn(&str) -> Result<T, JsonRpcError>,
+) -> Result<Vec<T>, JsonRpcError> {
+    let values = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(values)) => values.as_slice(),
+        Some(value) => std::slice::from_ref(value),
+    };
+    if values.len() > MAX_LOG_FILTER_VALUES {
+        return Err(rpc_error(
+            RPC_INVALID_PARAMS,
+            &format!("Too many values in {name}: at most {MAX_LOG_FILTER_VALUES}"),
+        ));
+    }
+    values
+        .iter()
+        .map(|value| parse(value.as_str().ok_or_else(|| invalid_param_error(name))?))
+        .collect()
+}
+
+/// A log as `eth_getLogs` and `eth_getTransactionReceipt` return it.
+fn log_to_json(block_number: u64, block_hash: &Hash, log: &crate::blockchain::BlockLog) -> Value {
+    json!({
+        "address": format!("0x{}", hex::encode(log.log.address)),
+        "topics": log.log.topics.iter().map(|t| format!("0x{}", hex::encode(t))).collect::<Vec<_>>(),
+        "data": format!("0x{}", hex::encode(&log.log.data)),
+        "blockNumber": format!("0x{:x}", block_number),
+        "transactionHash": format!("0x{}", hex::encode(log.tx_hash)),
+        "transactionIndex": format!("0x{:x}", log.tx_index),
+        "blockHash": format!("0x{}", hex::encode(block_hash)),
+        "logIndex": format!("0x{:x}", log.log_index),
+        "removed": false,
     })
 }
 

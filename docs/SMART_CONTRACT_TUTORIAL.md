@@ -8,7 +8,7 @@ IronDAG runs Solidity contracts on an EVM with Shanghai opcodes. The chain accep
 | Read with ethers.js: balances, blocks, code, `eth_call` | Yes |
 | Deploy or send with MetaMask, ethers.js, Hardhat or Foundry | No. They sign with ECDSA, and the node answers `-32004` |
 | Deploy with the desktop wallet | No. It sends transfers only |
-| Query events with `eth_getLogs` (`queryFilter` and `contract.on` in ethers.js) | No. The node doesn't have that method |
+| Query events with `eth_getLogs` (`queryFilter` in ethers.js) | Yes, up to 10,000 block numbers a call |
 
 ## Network
 
@@ -44,7 +44,14 @@ const contract = new ethers.Contract(address, abi, provider);
 console.log(await contract.get());
 ```
 
-A contract's events are in the receipt of the transaction that emitted them (`eth_getTransactionReceipt`), so keep the hashes of the transactions you care about.
+Events work the same way. One call searches at most 10,000 block numbers, so give a range:
+
+```javascript
+const latest = await provider.getBlockNumber();
+const events = await contract.queryFilter('ValueSet', Math.max(0, latest - 9_999), latest);
+```
+
+To follow new events, search the last 400 or so block numbers again each time. A block merged late can add events at a number you have already searched ([details](RPC_API_REFERENCE.md#eth_getlogs)).
 
 ## Deploy a contract
 

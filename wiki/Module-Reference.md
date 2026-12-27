@@ -315,6 +315,7 @@ Ethereum-compatible JSON-RPC API, plus gRPC v1 (`rpc/grpc.rs`) and the optional 
 | `eth_getBlockByNumber` | Get block by number |
 | `eth_getBlockByHash` | Get block by hash |
 | `eth_getTransactionReceipt` | Get transaction receipt |
+| `eth_getLogs` | Find contract events |
 
 ---
 

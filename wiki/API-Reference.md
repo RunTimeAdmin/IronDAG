@@ -457,6 +457,25 @@ Returns a transaction receipt.
 
 ---
 
+### eth_getLogs
+
+Finds contract events by block range, contract address and topics, at most 10,000 block numbers a call. It needs the API key. Limits, and how to follow new events when blocks merge late, are in the [RPC API reference](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/RPC_API_REFERENCE.md#eth_getlogs).
+
+**Parameters:**
+1. `filter` - Object with optional `fromBlock`, `toBlock`, `blockHash`, `address` and `topics`
+
+**Request:**
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "eth_getLogs",
+  "params": [{ "fromBlock": "0x10", "toBlock": "latest", "address": "0x..." }],
+  "id": 1
+}
+```
+
+---
+
 ### eth_estimateGas
 
 Estimates gas for a transaction. Without `data` it returns `0x5208` (21000). With `data` it simulates the call in the EVM.
