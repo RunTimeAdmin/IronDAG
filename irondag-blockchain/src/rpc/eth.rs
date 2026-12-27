@@ -91,6 +91,67 @@ impl RpcServer {
         }))
     }
 
+    /// eth_getLogs: the contract events of a block range, or of one block, that match
+    /// an address and topic filter. Only applied blocks count, and every one with a
+    /// number in the range does, where `eth_getBlockByNumber` gives one of them.
+    ///
+    /// The chain lock is taken again for each block number, so a wide search does not
+    /// hold up new blocks, and the read timeout can end it in between.
+    pub(super) async fn eth_get_logs(&self, params: Option<Value>) -> Result<Value, JsonRpcError> {
+        let filter = params
+            .as_ref()
+            .and_then(|params| params.get(0))
+            .and_then(Value::as_object)
+            .ok_or_else(missing_params_error)?;
+        let wanted = LogFilter::parse(filter)?;
+        let given = |key: &str| filter.get(key).filter(|value| !value.is_null());
+        let mut found = Vec::new();
+        let mut size = 0;
+
+        let blockchain = self.acquire_blockchain_read().await?;
+        if let Some(hash) = given("blockHash") {
+            if given("fromBlock").or(given("toBlock")).is_some() {
+                return Err(rpc_error(
+                    RPC_INVALID_PARAMS,
+                    "Give blockHash, or fromBlock and toBlock, not both",
+                ));
+            }
+            let hash = parse_hash(hash.as_str().ok_or_else(|| invalid_param_error("hash"))?)?;
+            let block = blockchain
+                .get_block_by_hash(&hash)
+                .ok_or_else(|| rpc_error(RPC_BLOCK_NOT_FOUND, "Block not found"))?;
+            let number = block.header.block_number;
+            add_matching_logs(&blockchain, number, &hash, &wanted, &mut found, &mut size)?;
+            return Ok(Value::Array(found));
+        }
+
+        let latest = block_number_for_param(&blockchain, None)?;
+        let from = block_number_for_param(&blockchain, given("fromBlock"))?;
+        let to = block_number_for_param(&blockchain, given("toBlock"))?;
+        let tip = blockchain.last_applied_block().ok().flatten();
+        drop(blockchain);
+
+        for number in log_range(from, to, latest)? {
+            tokio::task::yield_now().await;
+            let blockchain = self.acquire_blockchain_read().await?;
+            // New blocks go on top and change nothing below. A branch switch does: a
+            // transaction can move to another block and be listed twice, or not at all.
+            let same_branch = tip.is_none_or(|(position, hash)| {
+                blockchain.applied_blocks().get(position as usize) == Some(&hash)
+            });
+            if !same_branch {
+                return Err(rpc_error(
+                    -32000,
+                    "The chain switched branches during the search, please retry",
+                ));
+            }
+            for hash in blockchain.applied_blocks_at(number) {
+                add_matching_logs(&blockchain, number, &hash, &wanted, &mut found, &mut size)?;
+            }
+        }
+        Ok(Value::Array(found))
+    }
+
     /// eth_getBlockByHash - Get block by hash
     pub(super) async fn eth_get_block_by_hash(
         &self,
@@ -1252,21 +1313,15 @@ impl RpcServer {
                 .unwrap_or(Value::Null);
 
             // Build logs array from receipt
-            let logs_json: Vec<Value> = receipt.as_ref().map(|r| {
-                r.logs.iter().enumerate().map(|(log_idx, log)| {
-                    json!({
-                        "address": format!("0x{}", hex::encode(log.address)),
-                        "topics": log.topics.iter().map(|t| format!("0x{}", hex::encode(t))).collect::<Vec<_>>(),
-                        "data": format!("0x{}", hex::encode(&log.data)),
-                        "blockNumber": format!("0x{:x}", block_number),
-                        "transactionHash": format!("0x{}", hex::encode(tx_hash)),
-                        "transactionIndex": format!("0x{:x}", index),
-                        "blockHash": format!("0x{}", hex::encode(block_hash)),
-                        "logIndex": format!("0x{:x}", log_idx),
-                        "removed": false,
-                    })
-                }).collect()
-            }).unwrap_or_default();
+            let logs_json: Vec<Value> = match &receipt {
+                Some(r) if !r.logs.is_empty() => blockchain_ref
+                    .block_logs(&block_hash)
+                    .iter()
+                    .filter(|log| log.tx_hash == tx_hash)
+                    .map(|log| log_to_json(block_number, &block_hash, log))
+                    .collect(),
+                _ => Vec::new(),
+            };
 
             // Cumulative gas: sum receipts for all txs up to this index in the block
             let mut cumulative_gas_used = 0u64;
@@ -1307,4 +1362,32 @@ impl RpcServer {
             Ok(Value::Null)
         }
     }
+}
+
+/// Add the block's logs that match to `found`. `size` counts the bytes they take in
+/// the reply, so a search stops at the reply limit instead of filling memory.
+fn add_matching_logs(
+    blockchain: &Blockchain,
+    number: u64,
+    hash: &Hash,
+    wanted: &LogFilter,
+    found: &mut Vec<Value>,
+    size: &mut usize,
+) -> Result<(), JsonRpcError> {
+    /// About what a log takes in the reply without its data, which is sent as hex.
+    const LOG_BYTES: usize = 650;
+    for log in blockchain.block_logs(hash) {
+        if !wanted.matches(&log.log) {
+            continue;
+        }
+        *size += LOG_BYTES + 2 * log.log.data.len();
+        if *size > RPC_MAX_RESPONSE_SIZE {
+            return Err(rpc_error(
+                -32000,
+                "Too many logs for one reply: ask for fewer blocks, or filter by address or topic",
+            ));
+        }
+        found.push(log_to_json(number, hash, &log));
+    }
+    Ok(())
 }

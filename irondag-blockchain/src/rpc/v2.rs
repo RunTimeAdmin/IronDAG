@@ -431,21 +431,19 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
                 .take(tx_index + 1)
                 .map(|earlier| bc.tx_gas_used(earlier))
                 .sum();
-            let logs = executed
-                .as_ref()
-                .map(|r| r.logs.as_slice())
-                .unwrap_or_default()
-                .iter()
-                .enumerate()
-                .map(|(log_index, log)| Log {
-                    address: log.address.to_vec(),
-                    topics: log.topics.iter().map(|topic| topic.to_vec()).collect(),
-                    data: log.data.clone(),
+            let logs = bc
+                .block_logs(&block.hash)
+                .into_iter()
+                .filter(|log| log.tx_hash == hash)
+                .map(|log| Log {
+                    address: log.log.address.to_vec(),
+                    topics: log.log.topics.iter().map(|t| t.to_vec()).collect(),
+                    data: log.log.data,
                     block_number: block.header.block_number,
                     block_hash: block.hash.to_vec(),
                     transaction_hash: tx.hash.to_vec(),
                     transaction_index: tx_index as u64,
-                    log_index: log_index as u64,
+                    log_index: log.log_index as u64,
                     removed: false,
                 })
                 .collect();

@@ -442,6 +442,16 @@ pub struct AddressTransaction {
     pub timestamp: u64,
 }
 
+/// A contract event and its place in its block (`Blockchain::block_logs`).
+#[derive(Debug, Clone)]
+pub struct BlockLog {
+    pub tx_hash: crate::types::Hash,
+    pub tx_index: usize,
+    /// Position among all the block's logs, as on Ethereum, not the transaction's.
+    pub log_index: usize,
+    pub log: crate::evm::EvmLog,
+}
+
 /// Blocks and metadata grouped together (locked as a unit)
 #[derive(Clone, Default)]
 struct BlocksData {
@@ -4594,6 +4604,49 @@ impl Blockchain {
                 (self.applied.position(&hash).unwrap_or(usize::MAX), hash)
             })?;
         self.full_block(&blocks_data, idx)
+    }
+
+    /// Every block with this number whose state is applied, in the applied order.
+    pub fn applied_blocks_at(&self, number: u64) -> Vec<crate::types::Hash> {
+        let data = self.blocks_read();
+        let mut blocks: Vec<_> = data
+            .by_number
+            .range((number, 0)..=(number, usize::MAX))
+            .filter_map(|&(_, idx)| {
+                let hash = data.blocks[idx].hash;
+                Some((self.applied.position(&hash)?, hash))
+            })
+            .collect();
+        blocks.sort_unstable();
+        blocks.into_iter().map(|(_, hash)| hash).collect()
+    }
+
+    /// The logs of the transactions that applied in this block, in order. A
+    /// transaction the block skipped has its receipt from another block, so its
+    /// logs are listed there.
+    pub fn block_logs(&self, block_hash: &crate::types::Hash) -> Vec<BlockLog> {
+        let data = self.blocks_read();
+        let mut logs = Vec::new();
+        let Some(&block_idx) = data.block_by_hash.get(block_hash) else {
+            return logs;
+        };
+        for (tx_index, tx) in data.blocks[block_idx].transactions.iter().enumerate() {
+            if data.tx_by_hash.get(&tx.hash) != Some(&(block_idx, tx_index)) {
+                continue;
+            }
+            let Some(receipt) = self.get_tx_receipt(&tx.hash) else {
+                continue;
+            };
+            for log in receipt.logs {
+                logs.push(BlockLog {
+                    tx_hash: tx.hash,
+                    tx_index,
+                    log_index: logs.len(),
+                    log,
+                });
+            }
+        }
+        logs
     }
 
     /// Get all blocks (safe to call from both async and sync contexts).

@@ -5691,6 +5691,182 @@ mod tests {
             assert_eq!(receipt["effectiveGasPrice"], format!("0x{:x}", PRICE));
         }
 
+        /// eth_getLogs over a real contract. Two parallel blocks share a number and a
+        /// transaction: both blocks' logs are found, the shared transaction's once, and
+        /// every log is the one its receipt gives.
+        #[test]
+        fn test_get_logs_covers_parallel_blocks_once() {
+            use serde_json::{json, Value};
+            // LOG1 with the call data's first word as topic and 32 zero bytes of data,
+            // then LOG2 with topics 1 and that word, and no data.
+            const LOGGER: [u8; 19] = [
+                0x60, 0x00, 0x35, 0x60, 0x20, 0x60, 0x00, 0xa1, 0x60, 0x00, 0x35, 0x60, 0x01, 0x60,
+                0x00, 0x60, 0x00, 0xa2, 0x00,
+            ];
+            let genesis = genesis_block();
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let (alice, carol) = (address_of(&ALICE), address_of(&CAROL));
+            chain.set_balance(alice, 100 * FEE).unwrap();
+            chain.set_balance(carol, 100 * FEE).unwrap();
+            let logger = chain
+                .evm_executor()
+                .unwrap()
+                .generate_contract_address(alice, 0);
+
+            let deploy = evm_transaction(&ALICE, Address::zero(), 0, 0, creation_code(&LOGGER));
+            let first = evm_transaction(&ALICE, logger, 0, 1, word(7));
+            let second = evm_transaction(&CAROL, logger, 0, 0, word(8));
+            let shared = evm_transaction(&ALICE, logger, 0, 2, word(9));
+            let other = evm_transaction(&CAROL, logger, 0, 1, word(10));
+            let one = block_on_top(genesis.hash, 1, vec![deploy, first.clone(), second.clone()]);
+            // The heavier of the two parallel blocks applies first, so the light one
+            // skips the shared transaction.
+            let mut heavy = block_on_top(one.hash, 2, vec![shared.clone()]);
+            heavy.header.difficulty = 64;
+            let heavy = built(heavy);
+            let light = block_on_top(one.hash, 2, vec![shared.clone(), other.clone()]);
+            let merge = block_on_parents(vec![heavy.hash, light.hash], 3, vec![]);
+            for block in [&one, &heavy, &light, &merge] {
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
+            }
+            assert_eq!(chain.applied_blocks_at(2), vec![heavy.hash, light.hash]);
+
+            let server =
+                crate::rpc::RpcServer::without_auth(Arc::new(tokio::sync::RwLock::new(chain)));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let call = |method: &str, params: Value| {
+                let request = crate::rpc::JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    method: method.to_string(),
+                    params: Some(params),
+                    id: Some(json!(1)),
+                };
+                runtime.block_on(server.handle_request(request, None, None))
+            };
+            let logs = |filter: Value| -> Vec<Value> {
+                let response = call("eth_getLogs", json!([filter]));
+                let found = response.result.expect("logs");
+                found.as_array().unwrap().clone()
+            };
+            // (block, transaction, position in it, position among the block's logs)
+            let places = |found: &[Value]| -> Vec<(String, String, String, String)> {
+                let text = |log: &Value, key: &str| log[key].as_str().unwrap().to_string();
+                found
+                    .iter()
+                    .map(|log| {
+                        (
+                            text(log, "blockHash"),
+                            text(log, "transactionHash"),
+                            text(log, "transactionIndex"),
+                            text(log, "logIndex"),
+                        )
+                    })
+                    .collect()
+            };
+            let place = |block: &Block, tx: &Transaction, tx_index: u8, log_index: u8| {
+                (
+                    block.hash.to_string(),
+                    tx.hash.to_string(),
+                    format!("0x{tx_index:x}"),
+                    format!("0x{log_index:x}"),
+                )
+            };
+
+            let all = logs(json!({ "fromBlock": "earliest", "toBlock": "latest" }));
+            assert_eq!(
+                places(&all),
+                vec![
+                    place(&one, &first, 1, 0),
+                    place(&one, &first, 1, 1),
+                    place(&one, &second, 2, 2),
+                    place(&one, &second, 2, 3),
+                    place(&heavy, &shared, 0, 0),
+                    place(&heavy, &shared, 0, 1),
+                    place(&light, &other, 1, 0),
+                    place(&light, &other, 1, 1),
+                ]
+            );
+            let hex_word = |value: u8| format!("0x{}", hex::encode(word(value)));
+            assert_eq!(
+                all[0]["address"],
+                json!(format!("0x{}", hex::encode(logger)))
+            );
+            assert_eq!(all[0]["blockNumber"], json!("0x1"));
+            assert_eq!(all[0]["topics"], json!([hex_word(7)]));
+            assert_eq!(all[0]["data"], json!(hex_word(0)));
+            assert_eq!(all[1]["topics"], json!([hex_word(1), hex_word(7)]));
+            assert_eq!(all[1]["data"], json!("0x"));
+            // The receipts give the same objects.
+            let mut in_receipts = Vec::new();
+            for tx in [&first, &second, &shared, &other] {
+                let receipt = call("eth_getTransactionReceipt", json!([tx.hash.to_string()]));
+                in_receipts.extend(receipt.result.unwrap()["logs"].as_array().unwrap().clone());
+            }
+            assert_eq!(in_receipts, all);
+
+            // Ranges, and one block by its hash.
+            assert_eq!(
+                logs(json!({ "fromBlock": "0x2", "toBlock": "0x2" })),
+                all[4..]
+            );
+            assert_eq!(
+                logs(json!({ "fromBlock": "0x0", "toBlock": "0x1" })),
+                all[..4]
+            );
+            assert_eq!(
+                logs(json!({ "blockHash": light.hash.to_string() })),
+                all[6..]
+            );
+            assert!(logs(json!({})).is_empty()); // the latest block only
+            assert!(logs(json!({ "fromBlock": "0x4", "toBlock": "0x9" })).is_empty());
+
+            // Address and topic filters.
+            let every = |mut filter: Value| {
+                filter["fromBlock"] = json!("0x0");
+                logs(filter)
+            };
+            let contract = format!("0x{}", hex::encode(logger));
+            let stranger = format!("0x{}", hex::encode(RECEIVER));
+            assert_eq!(every(json!({ "address": contract })), all);
+            assert_eq!(every(json!({ "address": [stranger, contract] })), all);
+            assert_eq!(every(json!({ "address": [], "topics": [] })), all);
+            assert!(every(json!({ "address": stranger })).is_empty());
+            assert_eq!(every(json!({ "topics": [hex_word(7)] })), all[..1]);
+            assert_eq!(
+                every(json!({ "topics": [[hex_word(7), hex_word(8)]] })),
+                vec![all[0].clone(), all[2].clone()]
+            );
+            // A position with no value matches any topic there, but there must be one.
+            assert_eq!(every(json!({ "topics": [null, hex_word(9)] })), all[5..6]);
+            assert_eq!(every(json!({ "topics": [[], null] })).len(), 4);
+
+            for bad in [
+                json!([]),
+                json!([{ "fromBlock": "0x2", "toBlock": "0x1" }]),
+                json!([{ "fromBlock": 1 }]),
+                json!([{ "blockHash": one.hash.to_string(), "fromBlock": "0x0" }]),
+                json!([{ "topics": hex_word(7) }]),
+                json!([{ "topics": [null, null, null, null, null] }]),
+                json!([{ "topics": ["0x07"] }]),
+                json!([{ "address": [7] }]),
+            ] {
+                let error = call("eth_getLogs", bad.clone()).error.expect("an error");
+                assert_eq!(error.code, crate::rpc::RPC_INVALID_PARAMS, "{bad}");
+            }
+            // The chain is too short to have a final block, and no block has this hash.
+            for missing in [
+                json!([{ "fromBlock": "0x0", "toBlock": "finalized" }]),
+                json!([{ "blockHash": first.hash.to_string() }]),
+            ] {
+                let error = call("eth_getLogs", missing).error.expect("an error");
+                assert_eq!(error.code, crate::rpc::RPC_BLOCK_NOT_FOUND);
+            }
+        }
+
         /// Native transfers and EVM calls in one block see each other's writes:
         /// balance, nonce, contract code and storage.
         #[test]

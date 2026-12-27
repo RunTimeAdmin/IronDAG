@@ -589,6 +589,7 @@ fn test_explorer_reads_are_public() {
         "irondag_faucet",
         "irondag_startMining",
         "irondag_getNodeStatus",
+        "eth_getLogs",
     ] {
         assert!(!is_public_method(m), "{} must need the key", m);
     }
@@ -1275,6 +1276,78 @@ async fn gas_estimates_include_the_signature_surcharge() {
         estimate(json!({ "to": to, "data": "0x01020304" })).await,
         with_input
     );
+}
+
+/// One eth_getLogs call searches at most `MAX_LOG_BLOCKS` numbers, counted up to the
+/// latest block, and a range that starts above it is empty.
+#[test]
+fn a_log_search_has_a_block_limit() {
+    let latest = 1_000_000;
+    let range = |from, to| log_range(from, to, latest).map_err(|e| e.code);
+    assert_eq!(range(5, 5), Ok(5..6));
+    assert_eq!(range(1, MAX_LOG_BLOCKS), Ok(1..MAX_LOG_BLOCKS + 1));
+    assert_eq!(range(0, MAX_LOG_BLOCKS), Err(RPC_INVALID_PARAMS));
+    assert_eq!(range(latest - 1, u64::MAX), Ok(latest - 1..latest + 1));
+    assert_eq!(range(latest + 1, latest), Ok(0..0));
+    assert_eq!(range(7, 6), Err(RPC_INVALID_PARAMS));
+    assert_eq!(
+        log_range(u64::MAX, u64::MAX, u64::MAX).map_err(|e| e.code),
+        Ok(u64::MAX..u64::MAX)
+    );
+}
+
+/// A search stops with an error once the logs it found would not fit in a reply, and
+/// a filter that names fewer of them still answers.
+#[tokio::test]
+async fn a_log_search_stops_at_the_reply_limit() {
+    use crate::storage::{key_prefix, make_key};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+    let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+    let genesis = create_test_block(0, vec![]);
+    chain.add_block_unchecked(genesis.clone()).await.unwrap();
+    let key = crate::pqc::PqAccount::new_dilithium3();
+    let fee = 100_000 * crate::mining::BASE_FEE_INITIAL;
+    let tx = Transaction::new(key.address(), Address([9u8; 20]), 1, fee, 0)
+        .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+        .sign_pq(&key)
+        .unwrap();
+    chain.set_balance(key.address(), 1 + fee).unwrap();
+    let mut block = create_test_block(1, vec![genesis.hash]);
+    block.header.cumulative_work = chain
+        .expected_cumulative_work(
+            &block.header.parent_hashes,
+            block.header.stream_type,
+            block.header.difficulty,
+        )
+        .unwrap();
+    let block = crate::blockchain::Block::new(block.header, vec![tx.clone()]);
+    chain.add_block_unchecked(block).await.unwrap();
+    // Two logs whose data, as hex, takes a little over half a reply each.
+    let log = |address: u8| crate::evm::EvmLog {
+        address: Address([address; 20]),
+        topics: vec![],
+        data: vec![0; RPC_MAX_RESPONSE_SIZE / 4],
+    };
+    let receipt = crate::blockchain::TxReceipt {
+        success: true,
+        gas_used: 21_000,
+        effective_gas_price: crate::mining::BASE_FEE_INITIAL,
+        logs: vec![log(1), log(2)],
+        contract_address: None,
+    };
+    db.insert_raw(
+        make_key(key_prefix::RECEIPT, &tx.hash.0),
+        bincode::serialize(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    let reply = call(&server, "eth_getLogs", json!([{ "fromBlock": "0x0" }])).await;
+    assert_eq!(reply.error.expect("too large").code, -32000);
+    let one = json!([{ "fromBlock": "0x0", "address": Address([2; 20]).to_string() }]);
+    let reply = call(&server, "eth_getLogs", one).await;
+    assert_eq!(reply.result.unwrap().as_array().unwrap().len(), 1);
 }
 
 // =========================================================================
