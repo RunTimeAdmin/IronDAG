@@ -1159,24 +1159,6 @@ impl RpcServer {
                 data: None,
             }),
             "irondag_getPqAccountType" => self.irondag_get_pq_account_type(request.params).await,
-            #[cfg(test)]
-            "irondag_addTestBlock" => self.irondag_add_test_block(request.params).await,
-            #[cfg(not(test))]
-            "irondag_addTestBlock" => Err(JsonRpcError {
-                code: -32601,
-                message: "Method not available in production build".to_string(),
-                data: None,
-            }),
-            #[cfg(test)]
-            "irondag_createTestTransaction" => {
-                self.irondag_create_test_transaction(request.params).await
-            }
-            #[cfg(not(test))]
-            "irondag_createTestTransaction" => Err(JsonRpcError {
-                code: -32601,
-                message: "Method not available in production build".to_string(),
-                data: None,
-            }),
             "irondag_startMining" => self.irondag_start_mining(request.params).await,
             "irondag_stopMining" => self.irondag_stop_mining(request.params).await,
             "irondag_getMiningStatus" => self.irondag_get_mining_status().await,

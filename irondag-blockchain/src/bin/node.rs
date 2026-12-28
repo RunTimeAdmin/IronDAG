@@ -61,9 +61,6 @@ struct TomlConfig {
     // TLS warning
     disable_tls_warning: Option<bool>,
 
-    // Test mode
-    test_txs: Option<bool>,
-
     // RPC Auth
     rpc_no_auth: Option<bool>,
     rpc_api_key: Option<String>,
@@ -331,8 +328,6 @@ fn print_help() {
     println!("    --stream-b-workers <N>           Stream B hash workers, 64 MiB each for the node's life (1-16, default: one per CPU)");
     println!("    --quic-idle-timeout <SECS>       QUIC connection idle timeout in seconds (default: 30)");
     println!("    --mining-backend <BACKEND>       Mining backend for Stream B: cpu or auto, both the CPU");
-    println!("    --test-txs                       Enable test transaction generation (dev only)");
-    println!("    --no-test-txs                    Disable test transactions (default)");
     println!("    --try-stun                       Enable STUN discovery for public IP");
     println!("    --rpc-no-auth                    Disable RPC authentication (dev only, NOT for production)");
     println!("    --rpc-api-key <KEY>              Set a static RPC API key, at least 32 characters (persists across restarts; also via IRONDAG_API_KEY env var)");
@@ -382,16 +377,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //   --http-api-port <port>          HTTP API port (default: derived from P2P port)
     //   --disable-mining, --no-mining   Disable mining (RPC-only mode)
     //   --single-stream                 Enable single-stream mining (Stream A only, ~66% less CPU)
-    //   --test-txs                      Enable test transaction generation (dev only)
-    //   --no-test-txs                   Disable test transactions (default)
     //   --data-dir <path>               Custom data directory
     //   --peer <addr>                   Connect to peer at startup
     //   --bootstrap-peer <addr>         Add bootstrap peer (can repeat); node connects on start
     //   --advertise <addr>              P2P handshake address (e.g. public IP:8080)
     //   --chain-id <N>              Chain ID for EIP-155 (default: 11569)
     let args: Vec<String> = std::env::args().collect();
-    #[cfg(debug_assertions)]
-    let mut generate_test_txs = false; // Disabled by default for production; use --test-txs to enable
     let mut skip_next = false;
     let mut http_api_port_set = false;
     let mut config_sets_placeholder_miner = false;
@@ -564,11 +555,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ref bind) = cfg.rpc_bind {
             config.rpc_bind = parse_rpc_bind(bind);
             info!("[config] rpc_bind = {}", config.rpc_bind);
-        }
-        #[cfg(debug_assertions)]
-        if let Some(true) = cfg.test_txs {
-            generate_test_txs = true;
-            info!("[config] test_txs = true");
         }
         if let Some(true) = cfg.rpc_no_auth {
             config.rpc_no_auth = true;
@@ -809,26 +795,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--no-test-txs" {
-            #[cfg(debug_assertions)]
-            {
-                generate_test_txs = false;
-                info!("Test transaction generation disabled");
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                // Silently ignored in release builds
-            }
-        } else if arg == "--test-txs" {
-            #[cfg(debug_assertions)]
-            {
-                generate_test_txs = true;
-                info!("Test transaction generation enabled (for development only)");
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                eprintln!("--test-txs is only available in debug builds. Test transaction generation is not supported in release builds.");
-                std::process::exit(1);
-            }
+            // Kept because the desktop wallet passes it. There are no test
+            // transactions to turn off.
         } else if arg == "--try-stun" {
             config.try_stun_discovery = true;
             info!("STUN discovery enabled (public IP for handshake when --advertise unset)");
@@ -1038,72 +1006,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(e) = node.connect_peer(peer_addr).await {
             warn!("Failed to connect to {}: {}", peer_addr, e);
         }
-    }
-
-    // Generate some test transactions (optional) - delayed to let RPC start
-    // Only available in debug builds - physically impossible in release builds
-    #[cfg(debug_assertions)]
-    if generate_test_txs {
-        let node_clone = node.clone();
-        tokio::spawn(async move {
-            // Wait 3 seconds to let RPC server fully initialize
-            sleep(Duration::from_secs(3)).await;
-
-            info!("Generating signed test transactions...");
-            let mining_manager = node_clone.mining_manager();
-
-            // Generate a random test keypair for Alice (Ed25519)
-            use ed25519_dalek::SigningKey;
-            use irondag::blockchain::Transaction;
-            use rand::rngs::OsRng;
-            use sha3::{Digest, Keccak256};
-
-            let signing_key = SigningKey::generate(&mut OsRng);
-            let alice_secret_key = signing_key.to_bytes();
-            let public_key = signing_key.verifying_key();
-            let mut hasher = Keccak256::new();
-            hasher.update(public_key.as_bytes());
-            let hash = hasher.finalize();
-            let mut alice = Address::zero();
-            alice.0.copy_from_slice(&hash[12..32]);
-
-            let bob = Address([3u8; 20]);
-
-            info!("Alice address: 0x{}", hex::encode(alice));
-
-            // WARNING: Direct balance injection bypasses consensus — test/dev only
-            // This code is gated behind #[cfg(debug_assertions)] so it cannot run in release builds.
-            // Direct balance manipulation will cause peer disagreements and should NEVER be used in production.
-            warn!("Test mode: directly injecting balance for test account — this bypasses consensus and will cause peer disagreements");
-
-            // Give Alice some initial balance
-            {
-                let blockchain = node_clone.blockchain();
-                let mut bc = blockchain.write().await;
-                bc.set_balance(alice, 1_000_000_000_000_000_000_000)
-                    .unwrap_or_else(|e| {
-                        warn!("Failed to set balance: {}", e);
-                    }); // 1000 tokens
-                info!("Alice balance: 1000 tokens");
-            }
-
-            // Add signed transactions to the pool
-            for i in 0..50 {
-                let tx = Transaction::new(
-                    alice,
-                    bob,
-                    10_000_000_000_000_000, // 0.01 tokens
-                    1_000_000_000_000_000,  // 0.001 token fee
-                    i,
-                )
-                .sign(&alice_secret_key); // Sign the transaction!
-
-                if mining_manager.add_transaction(tx).await.is_ok() && i % 10 == 0 {
-                    info!("Added signed transaction {}", i + 1);
-                }
-            }
-            info!("All 50 test transactions signed and added");
-        });
     }
 
     info!("Node is running!");
@@ -1610,6 +1512,7 @@ mod tests {
                 "sled_cache_mb",
                 "sled_flush_ms",
                 "sled_high_throughput",
+                "test_txs",
             ]
         );
         assert_eq!(cfg.mining_backend, Some("cpu".to_string()));

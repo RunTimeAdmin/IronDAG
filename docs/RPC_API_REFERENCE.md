@@ -528,39 +528,10 @@ Returns one snapshot's metadata and its ten largest accounts.
 **Returns**: `Object` - `metadata`, `topAccounts`, `storageEntryCount`
 
 #### irondag_restoreSnapshot
-Restores from a snapshot.
+Refused with error `-32000`: a node's state comes from executing blocks, so it can't be written from a snapshot. Sync from peers, or restore a copy of the data directory while the node is stopped.
 
-**Parameters**:
-- `snapshotId`: String
-
-**Returns**: `Object` - Success status
-
-### Test Methods (test builds only)
-
-#### irondag_faucet
+### irondag_faucet
 Disabled in every build. It returns error `-32601`: there is no faucet, and testnet IDAG comes from mining. The old faucet wrote balances directly, minting coins that other nodes never saw.
-
-#### irondag_addTestBlock
-Adds a test block.
-
-**Parameters**:
-- `transactions`: Array (optional)
-
-**Returns**: `Object` - Block hash
-
-**Note**: Only available in test builds
-
-#### irondag_createTestTransaction
-Creates a test transaction.
-
-**Parameters**:
-- `from`: String
-- `to`: String
-- `value`: String
-
-**Returns**: `Object` - Transaction hash
-
-**Note**: Only available in test builds
 
 ---
 

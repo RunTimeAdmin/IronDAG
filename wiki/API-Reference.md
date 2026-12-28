@@ -813,7 +813,6 @@ These methods still exist but always return error `-32601`:
 |--------|---------------|--------|
 | `irondag_faucet` | "Faucet minting is disabled. There is no faucet: testnet IDAG comes from mining" | The old faucet wrote balances directly, minting coins outside consensus that other nodes never saw |
 | `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey`, `irondag_createPqTransaction` | "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction" | The node never holds account secrets. Key generation discarded the secret (funds sent to the address were lost), and signing would have needed user keys on the node |
-| `irondag_addTestBlock`, `irondag_createTestTransaction` | "Method not available in production build" | Test-only |
 
 ---
 

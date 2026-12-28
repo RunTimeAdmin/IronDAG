@@ -31,6 +31,3 @@ chain_id = 11569
 
 # CORS
 # cors_origins = ["http://localhost:3000"]
-
-# Test mode (dev only)
-# test_txs = false
