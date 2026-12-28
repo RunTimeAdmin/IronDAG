@@ -71,10 +71,6 @@ struct TomlConfig {
     // Database
     db_cache_mb: Option<u64>,
     db_flush_ms: Option<u64>,
-    // Old names from the sled store, accepted with a warning for one release.
-    sled_cache_mb: Option<u64>,
-    sled_flush_ms: Option<u64>,
-    sled_high_throughput: Option<bool>,
 
     // Consensus
     ghostdag_k: Option<usize>,
@@ -90,6 +86,10 @@ struct TomlConfig {
 
     // QUIC
     quic_idle_timeout_secs: Option<u64>,
+
+    /// Every other key in the file: a typo, a removed setting or a `[section]`.
+    #[serde(flatten)]
+    unknown: std::collections::BTreeMap<String, toml::Value>,
 }
 
 /// Check a path given on the command line: not empty and without `..`. Relative and
@@ -438,6 +438,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Apply TOML config values as defaults (before CLI parsing)
     if let Some(ref cfg) = toml_config {
+        // Names only: a misspelled `rpc_api_key` still holds the key. A warning and
+        // not an error, so a file with a setting removed since still starts the node.
+        for name in cfg.unknown.keys() {
+            warn!(
+                "[config] ignoring '{}': the node has no such top-level key",
+                name
+            );
+        }
         // Conflict detection: port and p2p_port are aliases
         if cfg.port.is_some() && cfg.p2p_port.is_some() {
             eprintln!("Config file: 'port' and 'p2p_port' are aliases; specify only one");
@@ -575,17 +583,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Database config
-        if let Some(cache) = cfg.sled_cache_mb {
-            warn!("[config] sled_cache_mb is renamed db_cache_mb; the old name goes in a later release");
-            config.db_cache_mb = cache;
-        }
-        if let Some(flush) = cfg.sled_flush_ms {
-            warn!("[config] sled_flush_ms is renamed db_flush_ms; the old name goes in a later release");
-            config.db_flush_ms = flush;
-        }
-        if cfg.sled_high_throughput.is_some() {
-            warn!("[config] sled_high_throughput is ignored: the database has no such mode");
-        }
         if let Some(cache) = cfg.db_cache_mb {
             config.db_cache_mb = cache;
             info!("[config] db_cache_mb = {}", cache);
@@ -945,10 +942,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if arg == "--disable-tls-warning" {
             config.disable_tls_warning = true;
             info!("TLS warning disabled via --disable-tls-warning");
-        } else if (arg == "--db-cache-mb" || arg == "--sled-cache-mb") && idx + 1 < args.len() {
-            if arg == "--sled-cache-mb" {
-                warn!("--sled-cache-mb is renamed --db-cache-mb; the old name goes in a later release");
-            }
+        } else if arg == "--db-cache-mb" && idx + 1 < args.len() {
             if let Ok(cache_mb) = args[idx + 1].parse::<u64>() {
                 if cache_mb == 0 {
                     eprintln!("{} must be > 0", arg);
@@ -980,10 +974,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             skip_indices.insert(idx + 1);
             skip_next = true;
-        } else if (arg == "--db-flush-ms" || arg == "--sled-flush-ms") && idx + 1 < args.len() {
-            if arg == "--sled-flush-ms" {
-                warn!("--sled-flush-ms is renamed --db-flush-ms; the old name goes in a later release");
-            }
+        } else if arg == "--db-flush-ms" && idx + 1 < args.len() {
             if let Ok(flush_ms) = args[idx + 1].parse::<u64>() {
                 const MAX_DB_FLUSH_MS: u64 = 3_600_000; // 1 hour
                 if flush_ms > MAX_DB_FLUSH_MS {
@@ -1799,8 +1790,20 @@ mod tests {
         );
         assert_eq!(cfg.disable_mining, Some(true));
         assert_eq!(cfg.single_stream, Some(true));
-        // `enable_stream_c` and the three pruning settings in the TOML above are
-        // removed: an old config file that still has them loads.
+        // Removed settings: an old config file that still has them loads.
+        let unknown: Vec<&str> = cfg.unknown.keys().map(String::as_str).collect();
+        assert_eq!(
+            unknown,
+            [
+                "enable_stream_c",
+                "keep_red_blocks",
+                "prune_batch_size",
+                "prune_interval_secs",
+                "sled_cache_mb",
+                "sled_flush_ms",
+                "sled_high_throughput",
+            ]
+        );
         assert_eq!(cfg.mining_backend, Some("cpu".to_string()));
         assert_eq!(cfg.chain_id, Some(11567));
         assert_eq!(cfg.genesis_file, Some("genesis.json".to_string()));
@@ -1813,6 +1816,44 @@ mod tests {
     // =========================================================================
     // TEST-04: Port conflict detection
     // =========================================================================
+
+    #[test]
+    fn a_config_key_the_node_does_not_have_is_kept_by_name() {
+        let cfg: TomlConfig =
+            toml::from_str("rpc_port = 8546\nrpc_rate_limt = 5\n[network]\nport = 9000\n").unwrap();
+        assert_eq!(cfg.rpc_port, Some(8546));
+        assert_eq!(cfg.port, None);
+        assert_eq!(
+            cfg.unknown.keys().collect::<Vec<_>>(),
+            ["network", "rpc_rate_limt"]
+        );
+    }
+
+    /// The config files in the repository, with their commented-out settings turned on.
+    #[test]
+    fn the_sample_config_files_have_only_known_keys() {
+        for sample in [
+            include_str!("../../../testnet.toml"),
+            include_str!("../../../local_env/example-config.toml"),
+        ] {
+            let mut keys = 0;
+            for line in sample.lines() {
+                let line = line.trim_start_matches(['#', ' ']);
+                let Some((name, value)) = line.split_once(" = ") else {
+                    continue;
+                };
+                if name.contains(' ') || value.trim_end() == "[" {
+                    continue;
+                }
+                let cfg: TomlConfig = toml::from_str(line).expect(line);
+                assert!(cfg.unknown.is_empty(), "{line}");
+                keys += 1;
+            }
+            assert!(keys > 5, "{keys}");
+            let cfg: TomlConfig = toml::from_str(sample).unwrap();
+            assert!(cfg.unknown.is_empty(), "{:?}", cfg.unknown.keys());
+        }
+    }
 
     /// Test TomlConfig with both port and p2p_port set (conflict detectable)
     #[test]

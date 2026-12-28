@@ -116,7 +116,7 @@ At startup the node prints an RPC API key. Send it in the `X-API-Key` header for
 
 ### With Configuration
 
-Create `config.toml`. Keys sit at the top level (no sections) and use the same names as the CLI flags, with underscores:
+Create `config.toml`. Keys sit at the top level (no sections). Most have the name of a CLI flag, with underscores, but some flags have no key or a slightly different one (`cors_origins`, `bootstrap_peers`, `quic_idle_timeout_secs`). The node logs a warning for each key it doesn't know and ignores it, so look for `[config] ignoring` in the log after a change:
 
 ```toml
 data_dir = "data"

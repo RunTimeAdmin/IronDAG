@@ -209,6 +209,30 @@ fn a_node_without_a_configured_key_prints_the_one_it_made() {
     assert!(without.contains("Unauthorized"), "{without}");
 }
 
+/// The node used to drop such a key without a word. The warning names it and leaves out
+/// its value, which can be a secret.
+#[test]
+fn a_config_key_the_node_does_not_have_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("node.toml");
+    let secret = "value-of-a-misspelled-key-0123456789";
+    std::fs::write(
+        &config,
+        format!("max_peers = 7\nrpc_api_kye = \"{secret}\"\n[network]\nport = 1\n"),
+    )
+    .unwrap();
+    let (lines, _) = start_and_ask(&["--config", config.to_str().unwrap()], "not-the-key");
+    let ignored: Vec<_> = lines.iter().filter(|l| l.contains("ignoring")).collect();
+    assert_eq!(ignored.len(), 2, "{lines:?}");
+    assert!(ignored[0].contains("'network'"), "{ignored:?}");
+    assert!(ignored[1].contains("'rpc_api_kye'"), "{ignored:?}");
+    assert!(!lines.iter().any(|l| l.contains(secret)), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.contains("[config] max_peers = 7")),
+        "{lines:?}"
+    );
+}
+
 /// A bare IP:PORT is a peer to dial. Any other bare word is reported, and the value of
 /// a flag is neither.
 #[test]
