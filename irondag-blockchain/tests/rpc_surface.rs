@@ -37,7 +37,7 @@ const PUBLIC_METHODS: &[&str] = &[
 const WRITES_FILES: &[&str] = &["irondag_createSnapshot"];
 
 /// A floor that shows the dispatch table was parsed, not a target: the table has
-/// 57 methods after the risk, forensics and policy ones went.
+/// 56 methods.
 const MIN_METHODS: usize = 50;
 
 /// Every method name in the dispatch table of `RpcServer::handle_request`.
@@ -242,7 +242,9 @@ async fn test_no_method_panics_or_hangs_on_malformed_params() {
             }
         }
     }
-    assert!(calls > 1000, "only {calls} calls made");
+    // The same floor: each method but the ones that write files gets every input.
+    let expected = (MIN_METHODS - WRITES_FILES.len()) * malformed_params().len();
+    assert!(calls >= expected, "only {calls} calls made");
     assert!(
         failures.is_empty(),
         "{} failures:\n{}",
