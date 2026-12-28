@@ -100,7 +100,7 @@ Sources and method:
 
 **Chosen: GPUs on both streams, 1,000,000.** No ASIC can mine Stream A today: existing Blake3 ASICs hash Alephium's header format, so one for IronDAG would have to be built. The GPU range runs from 830,000 to 5.1 million; 1,000,000 sits near its low end, the case where Argon2d GPU miners reach the memory-bandwidth limit. The measurement on an RTX 3060 (roadmap 3.5) puts the same-card ratio at about 1.2 million with a first, untuned kernel and about 720,000 at that card's bandwidth limit. Both are within 2 times of 1,000,000, so the weight stays.
 
-An earlier value, 22,000, divided the CPU ratio by 5 for an assumed GPU gain on Argon2d (4x to 6x). It left Stream A at CPU cost. Per joule, a GPU gains about 50x over a CPU core on Blake3 and at most about 6x on Argon2d, and a Blake3 ASIC about 10,000x. The weight therefore moved the wrong way: Stream B counted for too little, and an attacker with GPUs on Stream A could outweigh honest Stream B miners cheaply. That is the single-stream security `docs/D3C_FORK_CHOICE_REVIEW.md` set out to remove.
+An earlier value, 22,000, divided the CPU ratio by 5 for an assumed GPU gain on Argon2d (4x to 6x). It left Stream A at CPU cost. Per joule, a GPU gains about 50x over a CPU core on Blake3 and at most about 6x on Argon2d, and a Blake3 ASIC about 10,000x. The weight therefore moved the wrong way: Stream B counted for too little, and an attacker with GPUs on Stream A could outweigh honest Stream B miners cheaply. That is the single-stream security the weight is there to prevent.
 
 ### When to check it again
 
