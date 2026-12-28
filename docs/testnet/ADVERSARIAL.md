@@ -12,7 +12,7 @@ Testnet coins have no value. There is no faucet: you get coins by mining on your
 
 ## Join
 
-1. Build the node from this repository (see the [README](../../README.md)) or build the Docker image with the repository's `Dockerfile`. Use the commit the always-on nodes run, which is in `deploy/public-testnet/compose-node-a.yml`.
+1. Download the newest `v0.` [release](https://github.com/RunTimeAdmin/IronDAG/releases), or build its tag from this repository (see the [README](../../README.md)) or with the repository's `Dockerfile`. The commit the always-on nodes run is in `deploy/public-testnet/compose-node-a.yml`. [Updating a node](../NODE_UPDATE.md) says which release each fork needs.
 2. Start it on the testnet:
 
    ```
