@@ -5,8 +5,9 @@
 use dashmap::DashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 
 /// Rate limiter using token bucket algorithm
 pub struct RateLimiter {
@@ -172,6 +173,8 @@ impl PerIpRateLimiter {
 
 #[cfg(test)]
 mod tests {
+    // A test that refills a bucket runs on tokio's paused clock, where only `sleep`
+    // moves time, so a slow machine can't hand it extra tokens.
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
@@ -260,7 +263,7 @@ mod tests {
     // Rate Limiter Tests (TEST-04)
     // =========================================================================
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_rate_limiter() {
         let limiter = RateLimiter::new(10, 1.0); // 10 tokens, 1 per second
 
@@ -288,7 +291,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_rate_limiter_exceeds_limit() {
         // Test that requests exceeding the limit are rejected
         let limiter = RateLimiter::new(3, 10.0); // 3 tokens, 10 per second refill
@@ -311,7 +314,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_rate_limiter_refill_after_window() {
         // Test that rate limit resets after window
         let limiter = RateLimiter::new(2, 5.0); // 2 tokens, 5 per second refill
@@ -331,7 +334,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_rate_limiter_burst_then_refill() {
         // Test burst capacity followed by refill
         let limiter = RateLimiter::new(5, 2.0); // 5 tokens, 2 per second refill
@@ -355,7 +358,7 @@ mod tests {
         assert!(!limiter.try_acquire().await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_rate_limiter_current_tokens() {
         let limiter = RateLimiter::new(10, 1.0);
 
@@ -377,7 +380,7 @@ mod tests {
         assert_eq!(limiter.current_tokens().await, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_rate_limiter_zero_refill_rate() {
         // Test with zero refill rate (pure burst bucket)
         let limiter = RateLimiter::new(3, 0.0); // 3 tokens, no refill
@@ -399,7 +402,7 @@ mod tests {
     // Per-IP Rate Limiter Tests (TEST-04)
     // =========================================================================
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_per_ip_rate_limiter_basic() {
         let limiter = PerIpRateLimiter::new(5, 1.0); // 5 tokens per IP
         let ip1 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
@@ -416,7 +419,7 @@ mod tests {
         assert!(!limiter.try_acquire(ip2).await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_per_ip_rate_limiter_isolation() {
         let limiter = PerIpRateLimiter::new(3, 10.0);
         let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -434,7 +437,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_per_ip_rate_limiter_refill() {
         let limiter = PerIpRateLimiter::new(2, 5.0); // 2 tokens, 5 per second
         let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
