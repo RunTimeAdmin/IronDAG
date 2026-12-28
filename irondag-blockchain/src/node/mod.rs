@@ -1114,6 +1114,16 @@ impl Node {
         });
     }
 
+    /// Wait until the database fails, and return the error. The node cannot go on
+    /// from there: it has to stop and open the database again.
+    pub async fn database_failed(&self) -> String {
+        let database = self.blockchain.read().await.database();
+        match database {
+            Some(database) => database.failed().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Shutdown the node gracefully
     pub async fn shutdown(&self) -> Result<(), String> {
         info!("Shutting down node gracefully...");

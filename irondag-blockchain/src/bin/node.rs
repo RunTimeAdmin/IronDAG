@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::signal;
 use tokio::time::{sleep, Duration};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// TOML configuration file structure
 /// All fields are Option<T> so unset values don't override CLI defaults
@@ -1187,8 +1187,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     info!("Example: curl -X POST -H 'Content-Type: application/json' --data '{{\"jsonrpc\":\"2.0\",\"method\":\"eth_blockNumber\",\"params\":[],\"id\":1}}' http://127.0.0.1:{}", config.rpc_port);
 
-    // Wait for shutdown signal
-    shutdown_notify.notified().await;
+    // Wait for shutdown signal, or for a database that can no longer be used
+    tokio::select! {
+        _ = shutdown_notify.notified() => {}
+        cause = node.database_failed() => {
+            error!("Stopping: the database failed. Check the disk, then start the node again.");
+            node.shutdown().await?;
+            return Err(format!("the database failed: {cause}").into());
+        }
+    }
     info!("Main loop exiting cleanly");
     Ok(())
 }
