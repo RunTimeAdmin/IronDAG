@@ -661,7 +661,10 @@ impl Node {
         info!("P2P Network started on port {}", self.config.port);
 
         // Saved peers (peer persistence) are dialled with the bootstrap peers below.
-        let saved_peers = load_peers(&self.config.data_dir).await.unwrap_or_default();
+        let saved_peers = load_peers(&self.config.data_dir).await.unwrap_or_else(|e| {
+            warn!("Starting without the saved peers: {}", e);
+            Vec::new()
+        });
         let mut saved_addrs = Vec::with_capacity(saved_peers.len());
         for (addr, node_id) in saved_peers {
             if let Some(node_id) = node_id {
@@ -2360,17 +2363,20 @@ async fn load_peers(
     data_dir: &str,
 ) -> Result<Vec<(SocketAddr, Option<crate::quic_transport::NodeId>)>, String> {
     let path = PathBuf::from(data_dir).join("peers.json");
-    if !path.exists() {
-        return Ok(vec![]);
+    let json = match tokio::fs::read_to_string(&path).await {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("cannot read {:?}: {}", path, e)),
+    };
+    let list: Vec<String> =
+        serde_json::from_str(&json).map_err(|e| format!("cannot read {:?}: {}", path, e))?;
+    let mut peers = Vec::with_capacity(list.len());
+    for entry in &list {
+        match crate::network::parse_peer(entry) {
+            Ok(peer) => peers.push(peer),
+            Err(e) => warn!("Skipping a saved peer in {:?}: {}", path, e),
+        }
     }
-    let json = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| e.to_string())?;
-    let list: Vec<String> = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    let peers: Vec<_> = list
-        .iter()
-        .filter_map(|s| crate::network::parse_peer(s).ok())
-        .collect();
     if !peers.is_empty() {
         info!("Loaded {} peer(s) from {:?}", peers.len(), path);
     }
@@ -2383,10 +2389,6 @@ async fn save_peers(network: &Arc<NetworkManager>, data_dir: &str) -> Result<(),
     if peers.is_empty() {
         return Ok(());
     }
-    let path = PathBuf::from(data_dir).join("peers.json");
-    if let Err(e) = tokio::fs::create_dir_all(data_dir).await {
-        return Err(e.to_string());
-    }
     let mut list = Vec::with_capacity(peers.len());
     for addr in peers {
         list.push(crate::network::format_peer(
@@ -2394,11 +2396,24 @@ async fn save_peers(network: &Arc<NetworkManager>, data_dir: &str) -> Result<(),
             network.peer_node_id(addr).await,
         ));
     }
-    let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    tokio::fs::write(&path, json)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    write_peers(&list, data_dir).await
+}
+
+/// Replace peers.json in one step: a crash part way leaves the old list, not half of
+/// the new one.
+async fn write_peers(list: &[String], data_dir: &str) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    let path = PathBuf::from(data_dir).join("peers.json");
+    let tmp_path = PathBuf::from(data_dir).join("peers.json.tmp");
+    let replace = async {
+        tokio::fs::create_dir_all(data_dir).await?;
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, json.as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&tmp_path, &path).await
+    };
+    replace.await.map_err(|e: std::io::Error| e.to_string())
 }
 
 /// JSON-RPC request type (single or batch)
@@ -3122,6 +3137,42 @@ mod sync_round_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the round never ended");
+    }
+}
+
+#[cfg(test)]
+mod saved_peers_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saved_peers_are_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data").to_string_lossy().into_owned();
+        assert_eq!(load_peers(&data_dir).await, Ok(vec![]), "no file yet");
+
+        let id = "ab".repeat(32);
+        let first = [format!("{id}@192.0.2.1:8080"), "192.0.2.2:8080".into()];
+        write_peers(&first, &data_dir).await.unwrap();
+        // A crash between the write and the rename leaves the old list in force.
+        let tmp_path = PathBuf::from(&data_dir).join("peers.json.tmp");
+        std::fs::write(&tmp_path, "[\"192.0").unwrap();
+        let peers = load_peers(&data_dir).await.unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(
+            crate::network::format_peer(peers[0].0, peers[0].1),
+            first[0]
+        );
+        assert_eq!(
+            crate::network::format_peer(peers[1].0, peers[1].1),
+            first[1]
+        );
+
+        // The next save replaces both files. A bad entry costs only itself.
+        let second = ["not a peer".to_string(), "192.0.2.3:8080".into()];
+        write_peers(&second, &data_dir).await.unwrap();
+        assert!(!tmp_path.exists());
+        let peers = load_peers(&data_dir).await.unwrap();
+        assert_eq!(peers, [("192.0.2.3:8080".parse().unwrap(), None)]);
     }
 }
 
