@@ -496,6 +496,7 @@ impl FutureTxs {
 
 /// The pools the stream loops draw from, each with its size counter. The block
 /// processor gives transactions back through it after a rejected block.
+#[derive(Clone)]
 struct StreamPools {
     a: (Arc<RwLock<TxPool>>, Arc<AtomicUsize>),
     b: (Arc<RwLock<TxPool>>, Arc<AtomicUsize>),
@@ -666,6 +667,21 @@ impl Drop for MiningTaskGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Run one of the miner's long-lived tasks until it returns. If it panics instead,
+/// log that, wait a second and return true, so the caller starts it again: a task
+/// that just died would leave a node that says it mines and adds no blocks. A block
+/// being applied when that happens leaves no state behind (`OverlayGuard`).
+async fn panicked(task: &str, work: impl std::future::Future<Output = ()>) -> bool {
+    use futures::FutureExt;
+    let run = std::panic::AssertUnwindSafe(work).catch_unwind();
+    if run.await.is_ok() {
+        return false;
+    }
+    error!("{} panicked; starting it again", task);
+    sleep(Duration::from_secs(1)).await;
+    true
 }
 
 /// How long a node with configured peers waits before mining, to connect and
@@ -848,7 +864,7 @@ impl MiningManager {
 
     pub fn new(blockchain: Arc<RwLock<Blockchain>>, miner_address: Address) -> Self {
         // Create channel for block submissions (serializes block additions)
-        let (block_sender, block_receiver) = mpsc::unbounded_channel();
+        let (block_sender, mut block_receiver) = mpsc::unbounded_channel();
 
         // Start block processor task
         let blockchain_processor = blockchain.clone();
@@ -900,18 +916,22 @@ impl MiningManager {
         };
 
         tokio::spawn(async move {
-            process_blocks(
-                block_receiver,
-                blockchain_processor,
-                metrics_processor,
-                network_processor,
-                parent_coordinator_processor,
-                in_flight_txs_processor,
-                pool_tx_hashes_processor,
-                future_txs_processor,
-                stream_pools_processor,
+            while panicked(
+                "The task that adds mined blocks",
+                process_blocks(
+                    &mut block_receiver,
+                    blockchain_processor.clone(),
+                    metrics_processor.clone(),
+                    network_processor.clone(),
+                    parent_coordinator_processor.clone(),
+                    in_flight_txs_processor.clone(),
+                    pool_tx_hashes_processor.clone(),
+                    future_txs_processor.clone(),
+                    stream_pools_processor.clone(),
+                ),
             )
-            .await;
+            .await
+            {}
         });
 
         Self {
@@ -1885,7 +1905,7 @@ impl MiningManager {
             let running = MiningTaskGuard::new(&self.mining_tasks);
             tokio::spawn(async move {
                 let _running = running;
-                self_a.mine_stream_a(generation).await;
+                while panicked("Stream A mining", self_a.mine_stream_a(generation)).await {}
             });
         } else {
             warn!("Stream A disabled");
@@ -1896,7 +1916,7 @@ impl MiningManager {
             let running = MiningTaskGuard::new(&self.mining_tasks);
             tokio::spawn(async move {
                 let _running = running;
-                self_b.mine_stream_b(generation).await;
+                while panicked("Stream B mining", self_b.mine_stream_b(generation)).await {}
             });
         } else {
             warn!("Stream B disabled");
@@ -2702,7 +2722,7 @@ impl MiningManager {
 
 /// Process blocks from channel - serializes block additions to prevent deadlock
 async fn process_blocks(
-    mut receiver: mpsc::UnboundedReceiver<BlockSubmission>,
+    receiver: &mut mpsc::UnboundedReceiver<BlockSubmission>,
     blockchain: Arc<RwLock<Blockchain>>,
     metrics: Arc<std::sync::OnceLock<crate::metrics::MetricsHandle>>,
     network: Arc<RwLock<Option<Arc<crate::network::NetworkManager>>>>,
@@ -4686,6 +4706,33 @@ mod block_gas_tests {
         let (fit, rest) = split_for_template(vec![short, with_gas(5, 21_000)], base_fee);
         assert_eq!(fit.iter().map(|tx| tx.nonce).collect::<Vec<_>>(), vec![5]);
         assert_eq!(rest.iter().map(|tx| tx.nonce).collect::<Vec<_>>(), vec![4]);
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::*;
+
+    /// A task that panics is started again and finds its queue as it was, less the
+    /// entry it was on. One that returns is not started again.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_panics_is_started_again() {
+        async fn work(queue: &mut mpsc::UnboundedReceiver<u32>, done: &mut Vec<u32>) {
+            while let Some(n) = queue.recv().await {
+                assert_ne!(n, 2, "a bug");
+                done.push(n);
+            }
+        }
+        let (sender, mut queue) = mpsc::unbounded_channel();
+        for n in [1, 2, 3] {
+            sender.send(n).unwrap();
+        }
+        drop(sender);
+        let (mut done, mut panics) = (Vec::new(), 0);
+        while panicked("A test task", work(&mut queue, &mut done)).await {
+            panics += 1;
+        }
+        assert_eq!((done, panics), (vec![1, 3], 1));
     }
 }
 
