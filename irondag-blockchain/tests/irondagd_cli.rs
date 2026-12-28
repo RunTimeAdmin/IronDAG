@@ -260,6 +260,21 @@ fn a_config_key_the_node_does_not_have_is_reported() {
     );
 }
 
+/// The node used to start without its saved peers and not say so.
+#[test]
+fn an_unreadable_peers_file_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("peers.json"), "[\n  \"192.0.2.1:80").unwrap();
+    let data_dir = dir.path().to_str().unwrap();
+    let (lines, _) = start_and_ask(&["--data-dir", data_dir], "not-the-key");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Starting without the saved peers") && l.contains("peers.json")),
+        "{lines:?}"
+    );
+}
+
 /// A bare IP:PORT is a peer to dial. Any other bare word is reported, and the value of
 /// a flag is neither.
 #[test]
