@@ -175,11 +175,65 @@ fn validate_config(config: &NodeConfig) -> Result<(), String> {
             return Err(format!("{name}: path cannot be empty"));
         }
     }
-    if !(1..=MAX_DB_CACHE_MB).contains(&config.db_cache_mb) {
-        return Err(format!(
-            "db_cache_mb must be between 1 and {MAX_DB_CACHE_MB}, got {}",
-            config.db_cache_mb
-        ));
+    let ranges = [
+        ("--chain-id", "chain_id", config.chain_id, 1..=u64::MAX),
+        (
+            "--max-peers",
+            "max_peers",
+            config.max_peers.into(),
+            0..=1000,
+        ),
+        (
+            "--quic-idle-timeout",
+            "quic_idle_timeout_secs",
+            config.quic_idle_timeout_secs,
+            5..=300,
+        ),
+        (
+            "--ghostdag-k",
+            "ghostdag_k",
+            config.ghostdag_k as u64,
+            1..=64,
+        ),
+        (
+            "--db-cache-mb",
+            "db_cache_mb",
+            config.db_cache_mb,
+            1..=MAX_DB_CACHE_MB,
+        ),
+        (
+            "--db-flush-ms",
+            "db_flush_ms",
+            config.db_flush_ms,
+            0..=3_600_000, // an hour
+        ),
+        (
+            "--rpc-rate-limit",
+            "rpc_rate_limit",
+            config.rpc_rate_limit.into(),
+            1..=100_000,
+        ),
+        (
+            "--rpc-burst-size",
+            "rpc_burst_size",
+            config.rpc_burst_size.into(),
+            1..=10_000,
+        ),
+        (
+            "--rpc-tx-submit-limit",
+            "rpc_tx_submit_limit",
+            config.rpc_tx_submit_limit.into(),
+            1..=100_000,
+        ),
+    ];
+    for (flag, key, value, range) in ranges {
+        if !range.contains(&value) {
+            return Err(format!(
+                "{flag} ({key} in the config file) must be from {} to {}, got {value}",
+                range.start(),
+                range.end()
+            ));
+        }
     }
     Ok(())
 }
@@ -210,12 +264,37 @@ fn parse_rpc_bind(value: &str) -> std::net::IpAddr {
     }
 }
 
-/// A port given on the command line. A value that isn't a port stops the node
-/// instead of leaving the default in place.
-fn parse_port(flag: &str, value: &str) -> Result<u16, String> {
+/// A number given on the command line. A value that isn't one stops the node instead
+/// of leaving the default in place. `validate_config` checks its range.
+fn parse_number<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
     value
-        .parse::<u16>()
+        .parse()
         .map_err(|_| format!("Invalid {} value: {}", flag, value))
+}
+
+/// A peer to dial: `IP:PORT` or `NODE_ID@IP:PORT`.
+fn parse_peer(name: &str, value: &str) -> Result<String, String> {
+    let (addr, id) = irondag::network::parse_peer(value).map_err(|e| {
+        format!("Invalid {name} '{value}': {e}. Expected IP:PORT or NODE_ID@IP:PORT")
+    })?;
+    Ok(irondag::network::format_peer(addr, id))
+}
+
+/// The address other peers should dial.
+fn parse_advertise(name: &str, value: &str) -> Result<String, String> {
+    let addr: std::net::SocketAddr = value.parse().map_err(|_| {
+        format!(
+            "Invalid {name} address '{value}'. Expected format: IP:PORT (e.g., 192.168.1.1:8080)"
+        )
+    })?;
+    Ok(addr.to_string())
+}
+
+/// This node's public IP address.
+fn parse_public_ip(name: &str, value: &str) -> Result<std::net::IpAddr, String> {
+    value
+        .parse()
+        .map_err(|_| format!("Invalid {name} value: {value}"))
 }
 
 /// The node mines on the CPU, which is what both `cpu` and `auto` mean. `gpu` is
@@ -229,20 +308,6 @@ fn check_mining_backend(name: &str) -> Result<(), String> {
         ),
         _ => Err(format!("Mining backend {name}: must be cpu or auto")),
     }
-}
-
-/// `--quic-idle-timeout`: 5 to 300 seconds.
-fn parse_quic_idle_timeout(value: &str) -> Result<u64, String> {
-    value
-        .parse()
-        .ok()
-        .filter(|secs| (5..=300).contains(secs))
-        .ok_or_else(|| {
-            format!(
-                "Invalid --quic-idle-timeout value: {}. Expected 5 to 300 seconds",
-                value
-            )
-        })
 }
 
 /// A miner address: 40 hex characters with an optional 0x prefix. The command
@@ -505,35 +570,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             info!("[config] genesis_file = {}", genesis_file);
         }
         if let Some(ref advertise) = cfg.advertise {
-            if let Ok(addr) = advertise.parse::<std::net::SocketAddr>() {
-                config.advertise_addr = Some(addr.to_string());
-                info!("[config] advertise = {}", advertise);
-            }
+            config.advertise_addr = Some(or_exit(parse_advertise("[config] advertise", advertise)));
+            info!("[config] advertise = {}", advertise);
         }
         if let Some(ref bootstrap_peers) = cfg.bootstrap_peers {
             for peer in bootstrap_peers {
-                match irondag::network::parse_peer(peer) {
-                    Ok((addr, id)) => {
-                        config
-                            .bootstrap_peers
-                            .push(irondag::network::format_peer(addr, id));
-                        info!("[config] bootstrap_peer = {}", peer);
-                    }
-                    Err(e) => warn!("[config] ignoring bootstrap_peer '{}': {}", peer, e),
-                }
+                config
+                    .bootstrap_peers
+                    .push(or_exit(parse_peer("[config] bootstrap_peers", peer)));
+                info!("[config] bootstrap_peer = {}", peer);
             }
         }
         if let Some(ref peers) = cfg.peers {
             for peer in peers {
-                match irondag::network::parse_peer(peer) {
-                    Ok((addr, id)) => {
-                        config
-                            .bootstrap_peers
-                            .push(irondag::network::format_peer(addr, id));
-                        info!("[config] peer = {}", peer);
-                    }
-                    Err(e) => warn!("[config] ignoring peer '{}': {}", peer, e),
-                }
+                config
+                    .bootstrap_peers
+                    .push(or_exit(parse_peer("[config] peers", peer)));
+                info!("[config] peer = {}", peer);
             }
         }
         if let Some(ref tls_cert) = cfg.tls_cert {
@@ -568,18 +621,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(key) = &cfg.rpc_api_key {
             config.rpc_api_key = Some(key.clone());
             info!("[config] rpc_api_key = <set>");
-        }
-
-        // A rate limiter of 0 lets nothing through. The command line refuses 0 too.
-        for (name, zero) in [
-            ("rpc_rate_limit", cfg.rpc_rate_limit == Some(0)),
-            ("rpc_burst_size", cfg.rpc_burst_size == Some(0)),
-            ("rpc_tx_submit_limit", cfg.rpc_tx_submit_limit == Some(0)),
-        ] {
-            if zero {
-                eprintln!("[config] {} must be > 0", name);
-                std::process::exit(1);
-            }
         }
 
         // Database config
@@ -620,12 +661,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Maps TOML `public_ip` field to NodeConfig::public_ip (Option<IpAddr>)
         // The advertise field maps to NodeConfig::advertise_addr (Option<String>)
         if let Some(ref public_ip) = cfg.public_ip {
-            if let Ok(ip) = public_ip.parse::<std::net::IpAddr>() {
-                config.public_ip = Some(ip);
-                info!("[config] public_ip = {}", public_ip);
-            } else {
-                warn!("[config] Invalid public_ip: {}", public_ip);
-            }
+            config.public_ip = Some(or_exit(parse_public_ip("[config] public_ip", public_ip)));
+            info!("[config] public_ip = {}", public_ip);
         }
 
         // QUIC idle timeout config
@@ -654,7 +691,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if (arg == "--port" || arg == "--p2p-port") && idx + 1 < args.len() {
-            let port = or_exit(parse_port(arg, &args[idx + 1]));
+            let port = or_exit(parse_number(arg, &args[idx + 1]));
             config.port = port;
             info!("Using P2P port: {}", port);
             if port < 1024 {
@@ -666,7 +703,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--rpc-port" && idx + 1 < args.len() {
-            let rpc_port = or_exit(parse_port(arg, &args[idx + 1]));
+            let rpc_port = or_exit(parse_number(arg, &args[idx + 1]));
             config.rpc_port = rpc_port;
             info!("Using RPC port: {}", rpc_port);
             if rpc_port < 1024 {
@@ -683,7 +720,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--http-api-port" && idx + 1 < args.len() {
-            let http_port = or_exit(parse_port(arg, &args[idx + 1]));
+            let http_port = or_exit(parse_number(arg, &args[idx + 1]));
             config.http_api_port = http_port;
             http_api_port_set = true;
             info!("Using HTTP API port: {}", http_port);
@@ -696,67 +733,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if (arg == "--peer" || arg == "--bootstrap-peer") && idx + 1 < args.len() {
-            let peer_str = args[idx + 1].clone();
-            match irondag::network::parse_peer(&peer_str) {
-                Ok((addr, id)) => {
-                    config
-                        .bootstrap_peers
-                        .push(irondag::network::format_peer(addr, id));
-                    info!("Bootstrap peer: {}", peer_str);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "Invalid {} '{}': {}. Expected IP:PORT or NODE_ID@IP:PORT",
-                        arg, peer_str, e
-                    );
-                    std::process::exit(1);
-                }
-            }
+            config
+                .bootstrap_peers
+                .push(or_exit(parse_peer(arg, &args[idx + 1])));
+            info!("Bootstrap peer: {}", args[idx + 1]);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--advertise" && idx + 1 < args.len() {
-            let addr_str = args[idx + 1].clone();
-            match addr_str.parse::<std::net::SocketAddr>() {
-                Ok(addr) => {
-                    config.advertise_addr = Some(addr.to_string());
-                    info!("Advertise address: {}", addr);
-                }
-                Err(_) => {
-                    eprintln!("Invalid --advertise address '{}'. Expected format: IP:PORT (e.g., 192.168.1.1:8080)", addr_str);
-                    std::process::exit(1);
-                }
-            }
+            let addr = or_exit(parse_advertise(arg, &args[idx + 1]));
+            info!("Advertise address: {}", addr);
+            config.advertise_addr = Some(addr);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--max-peers" && idx + 1 < args.len() {
-            if let Ok(n) = args[idx + 1].parse::<u32>() {
-                if n > 1000 {
-                    eprintln!(
-                        "--max-peers exceeds maximum allowed value of 1000, got {}",
-                        n
-                    );
-                    std::process::exit(1);
-                }
-                config.max_peers = n;
-                info!("Max peers: {}", n);
-            } else {
-                eprintln!("Invalid --max-peers value: {}", args[idx + 1]);
-                std::process::exit(1);
-            }
+            config.max_peers = or_exit(parse_number(arg, &args[idx + 1]));
+            info!("Max peers: {}", config.max_peers);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--chain-id" && idx + 1 < args.len() {
-            if let Ok(id) = args[idx + 1].parse::<u64>() {
-                if id == 0 {
-                    eprintln!("chain_id must be > 0");
-                    std::process::exit(1);
-                }
-                config.chain_id = id;
-                info!("Chain ID: {}", id);
-            } else {
-                eprintln!("Invalid chain ID: {}", args[idx + 1]);
-                std::process::exit(1);
-            }
+            config.chain_id = or_exit(parse_number(arg, &args[idx + 1]));
+            info!("Chain ID: {}", config.chain_id);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--fork5-height" && idx + 1 < args.len() {
@@ -843,7 +839,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.single_stream = true;
             info!("Single-stream mining enabled (Stream A only, ~66% less CPU)");
         } else if arg == "--quic-idle-timeout" && idx + 1 < args.len() {
-            quic_idle_timeout_secs = or_exit(parse_quic_idle_timeout(&args[idx + 1]));
+            quic_idle_timeout_secs = or_exit(parse_number(arg, &args[idx + 1]));
             info!("QUIC idle timeout: {} seconds", quic_idle_timeout_secs);
             skip_indices.insert(idx + 1);
             skip_next = true;
@@ -943,17 +939,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.disable_tls_warning = true;
             info!("TLS warning disabled via --disable-tls-warning");
         } else if arg == "--db-cache-mb" && idx + 1 < args.len() {
-            if let Ok(cache_mb) = args[idx + 1].parse::<u64>() {
-                if cache_mb == 0 {
-                    eprintln!("{} must be > 0", arg);
-                    std::process::exit(1);
-                }
-                config.db_cache_mb = cache_mb;
-                info!("Database cache: {}MB", cache_mb);
-            } else {
-                eprintln!("Invalid {} value: {}", arg, args[idx + 1]);
-                std::process::exit(1);
-            }
+            config.db_cache_mb = or_exit(parse_number(arg, &args[idx + 1]));
+            info!("Database cache: {}MB", config.db_cache_mb);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--stream-b-workers" && idx + 1 < args.len() {
@@ -975,21 +962,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--db-flush-ms" && idx + 1 < args.len() {
-            if let Ok(flush_ms) = args[idx + 1].parse::<u64>() {
-                const MAX_DB_FLUSH_MS: u64 = 3_600_000; // 1 hour
-                if flush_ms > MAX_DB_FLUSH_MS {
-                    eprintln!(
-                        "{} exceeds maximum allowed value of {} (1 hour), got {}",
-                        arg, MAX_DB_FLUSH_MS, flush_ms
-                    );
-                    std::process::exit(1);
-                }
-                config.db_flush_ms = flush_ms;
-                info!("Database flush interval: {}ms", flush_ms);
-            } else {
-                eprintln!("Invalid {} value: {}", arg, args[idx + 1]);
-                std::process::exit(1);
-            }
+            config.db_flush_ms = or_exit(parse_number(arg, &args[idx + 1]));
+            info!("Database flush interval: {}ms", config.db_flush_ms);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--miner-address" && idx + 1 < args.len() {
@@ -1001,77 +975,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--ghostdag-k" && idx + 1 < args.len() {
-            if let Ok(k) = args[idx + 1].parse::<usize>() {
-                if !(1..=64).contains(&k) {
-                    eprintln!("--ghostdag-k must be between 1 and 64, got {}", k);
-                    std::process::exit(1);
-                }
-                config.ghostdag_k = k;
-                info!("Mined blocks name up to {} parents", k);
-            } else {
-                eprintln!("Invalid --ghostdag-k value: {}", args[idx + 1]);
-                std::process::exit(1);
-            }
+            config.ghostdag_k = or_exit(parse_number(arg, &args[idx + 1]));
+            info!("Mined blocks name up to {} parents", config.ghostdag_k);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--rpc-rate-limit" && idx + 1 < args.len() {
-            if let Ok(limit) = args[idx + 1].parse::<u32>() {
-                if limit == 0 {
-                    eprintln!("--rpc-rate-limit must be > 0");
-                    std::process::exit(1);
-                }
-                const MAX_RPC_RATE_LIMIT: u32 = 100_000;
-                if limit > MAX_RPC_RATE_LIMIT {
-                    eprintln!(
-                        "--rpc-rate-limit exceeds maximum allowed value of {}, got {}",
-                        MAX_RPC_RATE_LIMIT, limit
-                    );
-                    std::process::exit(1);
-                }
-                config.rpc_rate_limit = limit;
-                info!("RPC rate limit: {} requests/minute per IP", limit);
-            } else {
-                eprintln!("Invalid --rpc-rate-limit value: {}", args[idx + 1]);
-                std::process::exit(1);
-            }
+            config.rpc_rate_limit = or_exit(parse_number(arg, &args[idx + 1]));
+            info!(
+                "RPC rate limit: {} requests/minute per IP",
+                config.rpc_rate_limit
+            );
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--rpc-burst-size" && idx + 1 < args.len() {
-            if let Ok(burst) = args[idx + 1].parse::<u32>() {
-                if burst == 0 {
-                    eprintln!("--rpc-burst-size must be > 0");
-                    std::process::exit(1);
-                }
-                const MAX_RPC_BURST_SIZE: u32 = 10_000;
-                if burst > MAX_RPC_BURST_SIZE {
-                    eprintln!(
-                        "--rpc-burst-size exceeds maximum allowed value of {}, got {}",
-                        MAX_RPC_BURST_SIZE, burst
-                    );
-                    std::process::exit(1);
-                }
-                config.rpc_burst_size = burst;
-                info!("RPC burst size: {}", burst);
-            } else {
-                eprintln!("Invalid --rpc-burst-size value: {}", args[idx + 1]);
-                std::process::exit(1);
-            }
+            config.rpc_burst_size = or_exit(parse_number(arg, &args[idx + 1]));
+            info!("RPC burst size: {}", config.rpc_burst_size);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--rpc-tx-submit-limit" && idx + 1 < args.len() {
-            match args[idx + 1].parse::<u32>() {
-                Ok(limit) if (1..=100_000).contains(&limit) => {
-                    config.rpc_tx_submit_limit = limit;
-                    info!("RPC transaction submissions: {} per minute per IP", limit);
-                }
-                _ => {
-                    eprintln!(
-                        "--rpc-tx-submit-limit must be from 1 to 100000, got {}",
-                        args[idx + 1]
-                    );
-                    std::process::exit(1);
-                }
-            }
+            config.rpc_tx_submit_limit = or_exit(parse_number(arg, &args[idx + 1]));
+            info!(
+                "RPC transaction submissions: {} per minute per IP",
+                config.rpc_tx_submit_limit
+            );
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--rpc-trusted-proxy" && idx + 1 < args.len() {
@@ -1091,17 +1017,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.enable_grpc_v2 = true;
             warn!("gRPC v2 server enabled (experimental)");
         } else if arg == "--public-ip" && idx + 1 < args.len() {
-            let ip_str = args[idx + 1].clone();
-            match ip_str.parse::<std::net::IpAddr>() {
-                Ok(ip) => {
-                    config.public_ip = Some(ip);
-                    info!("Public IP: {}", ip);
-                }
-                Err(_) => {
-                    eprintln!("Invalid --public-ip value: {}", ip_str);
-                    std::process::exit(1);
-                }
-            }
+            let ip = or_exit(parse_public_ip(arg, &args[idx + 1]));
+            config.public_ip = Some(ip);
+            info!("Public IP: {}", ip);
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--config" && idx + 1 < args.len() {
@@ -1427,9 +1345,9 @@ mod tests {
     /// A port that doesn't parse is an error, not a silent fall back to the default.
     #[test]
     fn a_bad_port_value_is_an_error() {
-        assert_eq!(parse_port("--port", "30480"), Ok(30480));
+        assert_eq!(parse_number::<u16>("--port", "30480"), Ok(30480));
         for bad in ["", "abc", "65536", "-1", "30480x"] {
-            let err = parse_port("--rpc-port", bad).unwrap_err();
+            let err = parse_number::<u16>("--rpc-port", bad).unwrap_err();
             assert!(err.contains("--rpc-port"), "{}", err);
         }
     }
@@ -1520,18 +1438,43 @@ mod tests {
             ..good()
         };
         assert_eq!(validate_config(&absolute), Ok(()));
-        for (cache, ok) in [
-            (0, false),
-            (1, true),
-            (MAX_DB_CACHE_MB, true),
-            (MAX_DB_CACHE_MB + 1, false),
-            (u64::MAX, false),
-        ] {
-            let config = NodeConfig {
-                db_cache_mb: cache,
-                ..good()
+        type Set = fn(&mut NodeConfig, u32);
+        let ranges: [(&str, Set, u32, u32); 9] = [
+            ("chain_id", |c, v| c.chain_id = v.into(), 1, u32::MAX),
+            ("max_peers", |c, v| c.max_peers = v, 0, 1000),
+            (
+                "quic_idle_timeout_secs",
+                |c, v| c.quic_idle_timeout_secs = v.into(),
+                5,
+                300,
+            ),
+            ("ghostdag_k", |c, v| c.ghostdag_k = v as usize, 1, 64),
+            ("db_cache_mb", |c, v| c.db_cache_mb = v.into(), 1, 65536),
+            ("db_flush_ms", |c, v| c.db_flush_ms = v.into(), 0, 3_600_000),
+            ("rpc_rate_limit", |c, v| c.rpc_rate_limit = v, 1, 100_000),
+            ("rpc_burst_size", |c, v| c.rpc_burst_size = v, 1, 10_000),
+            (
+                "rpc_tx_submit_limit",
+                |c, v| c.rpc_tx_submit_limit = v,
+                1,
+                100_000,
+            ),
+        ];
+        for (name, set, min, max) in ranges {
+            let check = |value| {
+                let mut config = good();
+                set(&mut config, value);
+                validate_config(&config)
             };
-            assert_eq!(validate_config(&config).is_ok(), ok, "{cache}");
+            assert_eq!(check(min), Ok(()), "{name}");
+            assert_eq!(check(max), Ok(()), "{name}");
+            for bad in [min.checked_sub(1), max.checked_add(1)]
+                .into_iter()
+                .flatten()
+            {
+                let err = check(bad).unwrap_err();
+                assert!(err.contains(name), "{name}: {err}");
+            }
         }
     }
 
