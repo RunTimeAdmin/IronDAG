@@ -20,7 +20,7 @@ Start a node with `--genesis-hash 0x71279f33ab3a423b3e5bc71dcf943219d148098c0a0c
 
 From the era-4 genesis on 2026-12-12, the testnet will not be reset on purpose. The chain, its balances and its history carry forward.
 
-- **Consensus changes ship as forks activated at a block height** announced in advance, not as a new genesis. A node that hasn't upgraded by then stops following the chain until it does.
+- **Consensus changes ship as forks activated at a block height** announced in advance, not as a new genesis. A node that hasn't upgraded by then stops following the chain until it does ([how to update](../NODE_UPDATE.md)).
 - **Node upgrades that don't change consensus** roll out one node at a time with the data kept. Each one is recorded in a pull request that updates `deploy/public-testnet/`.
 - **A reset is still possible** if the chain can't be recovered any other way: a bug that corrupts state on every node, or a consensus failure that a height-activated fork can't repair. It counts as a failure of this policy and gets a post-mortem.
 
