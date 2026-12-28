@@ -787,8 +787,10 @@ async fn test_peers_need_the_fork_bit_once_the_chain_reaches_it() {
     }
     // Peer 1 does not know the fork, peer 3 runs rules this node doesn't know.
     assert_eq!(node.peer_readiness().await, (1, 1));
+    // Without a height for Fork 5, peer 2 runs newer rules as well, though this
+    // node has the code for them.
     node.set_forks(ForkSchedule::default());
-    assert_eq!(node.peer_readiness().await, (0, 1));
+    assert_eq!(node.peer_readiness().await, (0, 2));
     node.set_forks(forks);
 
     let header = crate::blockchain::BlockHeader::new(

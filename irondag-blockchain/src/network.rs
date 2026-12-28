@@ -129,6 +129,16 @@ fn local_capabilities(forks: &ForkSchedule) -> u32 {
         .fold(LOCAL_CAPABILITIES, |caps, (bit, _)| caps | bit)
 }
 
+/// Whether these capabilities hold a bit for rules this node would not follow: one
+/// it has no name for, or a fork it has the code of but no height for.
+fn has_newer_rules(forks: &ForkSchedule, capabilities: u32) -> bool {
+    let without_height = fork_bits(forks)
+        .into_iter()
+        .filter(|(_, height)| height.is_none())
+        .fold(0, |bits, (bit, _)| bits | bit);
+    capabilities & (!KNOWN_CAPABILITIES | without_height) != 0
+}
+
 /// Check a peer's handshake and keep its capabilities. A peer of another era is
 /// refused, and so is one that does not know a fork this node's chain has reached:
 /// neither can follow the chain.
@@ -156,7 +166,7 @@ async fn admit_handshake(
         }
     }
     // Only a warning: any peer can claim any bit.
-    if capabilities & !KNOWN_CAPABILITIES != 0 {
+    if has_newer_rules(&ctx.forks, capabilities) {
         warn!(
             "Peer {} runs newer rules than this node knows. Check for a node update",
             addr
@@ -605,7 +615,7 @@ impl NetworkManager {
         (
             capabilities().filter(|c| c & expected != expected).count(),
             capabilities()
-                .filter(|c| c & !KNOWN_CAPABILITIES != 0)
+                .filter(|c| has_newer_rules(&self.ctx.forks, *c))
                 .count(),
         )
     }
