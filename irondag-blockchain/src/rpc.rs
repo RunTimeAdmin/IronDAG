@@ -220,24 +220,6 @@ fn invalid_param_error(param_name: &str) -> JsonRpcError {
     }
 }
 
-/// Create an internal server error.
-#[inline]
-#[allow(dead_code)]
-fn internal_error(message: &str) -> JsonRpcError {
-    rpc_error(RPC_INTERNAL_ERROR, message)
-}
-
-/// Create a method not found error.
-#[inline]
-#[allow(dead_code)]
-fn method_not_found_error(method: &str) -> JsonRpcError {
-    JsonRpcError {
-        code: RPC_METHOD_NOT_FOUND,
-        message: format!("Method not found: {}", method),
-        data: None,
-    }
-}
-
 // ============================================================================
 // Parameter Extraction Helpers (STYLE-03)
 // ============================================================================
@@ -250,18 +232,6 @@ fn method_not_found_error(method: &str) -> JsonRpcError {
 #[inline]
 fn extract_str_param(params: &[Value], index: usize) -> Option<&str> {
     params.get(index).and_then(|v| v.as_str())
-}
-
-/// Extract a hex parameter at the given index from a JSON array.
-/// Returns None if params is not an array, index out of bounds, or not a string.
-/// On success, returns the decoded bytes (without 0x prefix).
-#[inline]
-#[allow(dead_code)]
-fn extract_hex_param(params: &[Value], index: usize) -> Option<Vec<u8>> {
-    params.get(index).and_then(|v| v.as_str()).and_then(|s| {
-        let hex = if s.starts_with("0x") { &s[2..] } else { s };
-        hex::decode(hex).ok()
-    })
 }
 
 /// Extract an address parameter at the given index from a JSON array.
@@ -413,24 +383,6 @@ pub fn parse_hash(hash: &str) -> Result<Hash, JsonRpcError> {
 // JSON-RPC Types
 // ============================================================================
 
-/// Convert bytes to u128 (big-endian)
-#[allow(dead_code)]
-fn bytes_to_u128(bytes: &[u8]) -> Result<u128, JsonRpcError> {
-    if bytes.len() > 16 {
-        return Err(JsonRpcError {
-            code: -32602,
-            message: format!("Value too large: {} bytes (max 16)", bytes.len()),
-            data: None,
-        });
-    }
-
-    let mut result = 0u128;
-    for &byte in bytes {
-        result = (result << 8) | (byte as u128);
-    }
-    Ok(result)
-}
-
 /// JSON-RPC 2.0 Request
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
@@ -519,11 +471,6 @@ pub struct RpcServer {
     /// Response cache for read-only methods (TTL + block-based invalidation)
     response_cache:
         Arc<tokio::sync::RwLock<std::collections::HashMap<String, (Value, Instant, u64)>>>,
-    /// Last block number (for cache invalidation)
-    _last_block_number: Arc<AtomicU64>,
-    /// Cache TTL (milliseconds)
-    #[allow(dead_code)]
-    cache_ttl_ms: u64,
     /// Direct access to blockchain's cached block number (lock-free)
     blockchain_cached_block_number: Arc<AtomicU64>,
     /// Direct access to the accounts DashMap for lock-free balance/nonce queries.
@@ -605,8 +552,6 @@ impl RpcServer {
             snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
             miner_address: Address::zero(),
             response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            _last_block_number: Arc::new(AtomicU64::new(0)),
-            cache_ttl_ms: 100, // 100ms cache TTL (very short for blockchain data)
             blockchain_cached_block_number,
             accounts_cache,
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
@@ -688,8 +633,6 @@ impl RpcServer {
             snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
             miner_address: Address::zero(),
             response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-            _last_block_number: Arc::new(AtomicU64::new(0)),
-            cache_ttl_ms: 100, // 100ms cache TTL (very short for blockchain data)
             blockchain_cached_block_number,
             accounts_cache,
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
@@ -1311,12 +1254,6 @@ impl RpcServer {
         response
     }
 
-    /// Generate a new trace ID (atomic u64 counter)
-    #[allow(dead_code)]
-    fn next_trace_id(&self) -> u64 {
-        self.trace_id_counter.fetch_add(1, Ordering::Relaxed)
-    }
-
     // =========================================================================
     // === ETHEREUM STANDARD METHODS ==========================================
     // =========================================================================
@@ -1538,8 +1475,7 @@ fn parse_hex_number(s: &str) -> Result<u64, JsonRpcError> {
         // Would need blockchain access - for now return error
         return Err(JsonRpcError {
             code: -32602,
-            message: "latest/pending not yet supported - use parse_block_number instead"
-                .to_string(),
+            message: "Block tags (latest/pending) not supported for this parameter".to_string(),
             data: None,
         });
     }
@@ -1668,38 +1604,11 @@ fn call_data_param(call: &serde_json::Map<String, Value>) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
-/// Parse block number parameter with support for standard block tags
-/// Supports: "latest", "pending", "earliest", or hex-encoded block number
-#[allow(dead_code)]
-fn parse_block_number(value: &Value, latest_block: u64) -> Result<u64, JsonRpcError> {
-    match value.as_str() {
-        Some("latest") | Some("pending") => Ok(latest_block),
-        Some("earliest") => Ok(0),
-        Some(hex_str) => {
-            let hex_str = hex_str.strip_prefix("0x").unwrap_or(hex_str);
-            u64::from_str_radix(hex_str, 16).map_err(|_| JsonRpcError {
-                code: -32602,
-                message: "Invalid block number format".to_string(),
-                data: None,
-            })
-        }
-        None => {
-            // Try as numeric value (non-string)
-            value.as_u64().ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Invalid block number".to_string(),
-                data: None,
-            })
-        }
-    }
-}
-
 /// Why `eth_sendRawTransaction` refuses every transaction outside test builds.
 const ECDSA_REFUSED: &str = "IronDAG accepts only post-quantum signatures: sign with an IronDAG \
      wallet and send the transaction with irondag_sendRawTransaction";
 
 /// Parse hex number string to u128
-/// Note: For block numbers with tag support, use parse_block_number instead
 fn parse_hex_u128(s: &str) -> Result<u128, JsonRpcError> {
     let s = s.strip_prefix("0x").unwrap_or(s);
     if s == "latest" || s == "pending" {
@@ -1715,24 +1624,6 @@ fn parse_hex_u128(s: &str) -> Result<u128, JsonRpcError> {
         message: "Invalid number format".to_string(),
         data: None,
     })
-}
-
-#[allow(dead_code)]
-fn read_storage_slot0(executor: &crate::evm::EvmTransactionExecutor, address: Address) -> Vec<u8> {
-    let storage_key = [0u8; 32];
-    let mut storage_value = executor
-        .get_contract_storage(address, &storage_key)
-        .unwrap_or_else(|| vec![0u8; 32]);
-
-    if storage_value.len() < 32 {
-        let mut padded = vec![0u8; 32 - storage_value.len()];
-        padded.append(&mut storage_value);
-        storage_value = padded;
-    } else if storage_value.len() > 32 {
-        storage_value.truncate(32);
-    }
-
-    storage_value
 }
 
 /// Convert block to JSON

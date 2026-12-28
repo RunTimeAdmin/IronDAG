@@ -93,8 +93,7 @@ struct TomlConfig {
 }
 
 /// Check a path given on the command line: not empty and without `..`. Relative and
-/// absolute paths are both fine, as in the config file. Use validate_path_within for
-/// containment checks when a base directory is known.
+/// absolute paths are both fine, as in the config file.
 fn validate_path(path: &str, label: &str) -> Result<std::path::PathBuf, String> {
     if path.trim().is_empty() {
         return Err(format!("{}: path cannot be empty", label));
@@ -103,48 +102,6 @@ fn validate_path(path: &str, label: &str) -> Result<std::path::PathBuf, String> 
         return Err(format!("{}: path traversal ('..') not allowed", label));
     }
     Ok(std::path::PathBuf::from(path))
-}
-
-/// Validate that a path resolves to a location within a base directory.
-/// Uses canonicalization to resolve symlinks and normalize the path.
-/// Returns the canonicalized path if it's within the base directory.
-#[allow(dead_code)]
-fn validate_path_within(
-    path: &str,
-    base: &std::path::Path,
-    label: &str,
-) -> Result<std::path::PathBuf, String> {
-    // First apply basic validation
-    let _ = validate_path(path, label)?;
-
-    // Canonicalize the base directory
-    let canonical_base = base.canonicalize().map_err(|e| {
-        format!(
-            "{}: failed to canonicalize base directory '{}': {}",
-            label,
-            base.display(),
-            e
-        )
-    })?;
-
-    // Resolve the path relative to base (or as absolute if given)
-    let full_path = if std::path::Path::new(path).is_absolute() {
-        std::path::PathBuf::from(path)
-    } else {
-        canonical_base.join(path)
-    };
-
-    // Canonicalize the target path (this resolves .. and symlinks)
-    let canonical_path = full_path
-        .canonicalize()
-        .map_err(|e| format!("{}: failed to canonicalize path '{}': {}", label, path, e))?;
-
-    // Verify the path is within the base directory
-    if !canonical_path.starts_with(&canonical_base) {
-        return Err(format!("{}: path escapes base directory", label));
-    }
-
-    Ok(canonical_path)
 }
 
 /// Fewest characters a static RPC API key may have: 16 random bytes in hex.
@@ -1236,59 +1193,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Show real-time dashboard
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-fn show_dashboard(
-    blocks: u64,
-    txs: usize,
-    miner_balance: u128,
-    stream_a: u64,
-    stream_b: u64,
-    stream_c: u64,
-    dag_stats: irondag::consensus::DAGStats,
-    tps: f64,
-) {
-    // Screen clearing disabled to avoid wiping console output
-
-    let blue_ratio = if dag_stats.total_blocks > 0 {
-        (dag_stats.blue_blocks as f64 / dag_stats.total_blocks as f64) * 100.0
-    } else {
-        0.0
-    };
-
-    info!("IronDAG Blockchain - Mining Dashboard");
-    info!("Network Stats");
-    info!("Total Blocks: {}", blocks + 1);
-    info!("Total Transactions: {}", txs);
-    info!(
-        "Miner Balance: {} IDAG",
-        miner_balance / 1_000_000_000_000_000_000
-    );
-    info!("Mining Streams");
-    info!(
-        "Stream A (ASIC):     {:<4} blocks | 50 IDAG/block | 10s blocks",
-        stream_a
-    );
-    info!(
-        "Stream B (CPU): {:<4} blocks | 25 IDAG/block | 1s blocks (GPU planned)",
-        stream_b
-    );
-    info!("Stream C (refused):  {:<4} blocks", stream_c);
-    info!("GhostDAG Consensus");
-    info!(
-        "Blue Blocks: {:<4} | Red Blocks: {:<4} | Blue Ratio: {:.1}%",
-        dag_stats.blue_blocks, dag_stats.red_blocks, blue_ratio
-    );
-    info!("TPS (60s): {:.2}", tps);
-    info!(
-        "Avg Block Size: {:<4} bytes | Avg Txs/Block: {:.1}",
-        dag_stats.avg_block_size, dag_stats.avg_txs_per_block
-    );
-    info!("Press Ctrl+C to stop mining");
-    info!("Web Dashboard: Open irondag-explorer-frontend/index.html in browser");
-}
-
 // =============================================================================
 // UNIT TESTS
 // =============================================================================
@@ -1319,7 +1223,6 @@ fn mines_to_config_placeholder(config_sets_placeholder: bool, config: &NodeConfi
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use tempfile::TempDir;
 
     /// A config file's placeholder address stops a mining node, unless
     /// --miner-address replaced it or mining is off. The default address alone
@@ -1545,40 +1448,6 @@ mod tests {
             Ok(PathBuf::from(abs_path))
         );
         assert!(validate_path(&format!("{abs_path}/../x"), "test_path").is_err());
-    }
-
-    /// Test validate_path_within with a path inside the base -> Ok
-    #[test]
-    fn test_validate_path_within_inside_base() {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let base = temp_dir.path();
-
-        // Create a subdirectory inside the temp dir
-        let subdir = base.join("subdir");
-        std::fs::create_dir(&subdir).expect("Failed to create subdir");
-
-        // Create a file inside the subdir
-        let file_path = subdir.join("config.toml");
-        std::fs::write(&file_path, "test").expect("Failed to write file");
-
-        let result = validate_path_within("subdir/config.toml", base, "test_path");
-        assert!(result.is_ok());
-
-        // Verify the resolved path is correct
-        let resolved = result.unwrap();
-        assert_eq!(resolved, file_path.canonicalize().unwrap());
-    }
-
-    /// Test validate_path_within with a path escaping the base -> Err
-    #[test]
-    fn test_validate_path_within_escapes_base() {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let base = temp_dir.path();
-
-        // Note: validate_path already rejects ".." at the basic level,
-        // so validate_path_within will also reject it
-        let result = validate_path_within("../etc/passwd", base, "test_path");
-        assert!(result.is_err());
     }
 
     /// Test print_help() doesn't panic

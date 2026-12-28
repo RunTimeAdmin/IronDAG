@@ -576,12 +576,9 @@ async fn return_to_pool<'a>(
 }
 
 /// Block submission message for channel-based processing
-#[allow(dead_code)]
 struct BlockSubmission {
     block: Block,
     stream_type: StreamType,
-    reward: u128,
-    fees: u128,
 }
 
 /// Stream priority for competition rules (A > B > C by reward value)
@@ -2324,8 +2321,6 @@ impl MiningManager {
                     let _ = self.block_sender.send(BlockSubmission {
                         block,
                         stream_type: StreamType::StreamA,
-                        reward: STREAM_A_REWARD,
-                        fees: 0,
                     });
 
                     // Mining stream logging disabled
@@ -2675,8 +2670,6 @@ impl MiningManager {
                     let _ = self.block_sender.send(BlockSubmission {
                         block,
                         stream_type: StreamType::StreamB,
-                        reward: STREAM_B_REWARD,
-                        fees: 0,
                     });
 
                     // Mining stream logging disabled
@@ -2723,12 +2716,7 @@ async fn process_blocks(
     // become executable, go back to the stream pools (return_to_pool), never to the legacy tx_pool, which no stream loop reads.
 
     while let Some(submission) = receiver.recv().await {
-        let BlockSubmission {
-            block,
-            stream_type,
-            reward: _,
-            fees,
-        } = submission;
+        let BlockSubmission { block, stream_type } = submission;
         let block_number = block.header.block_number;
 
         // A block's number is its highest parent's plus one (consensus rule). The loop
@@ -2978,21 +2966,12 @@ async fn process_blocks(
             StreamType::StreamB => "B",
             StreamType::StreamC => "C",
         };
-        let reward_str = if fees > 0 {
-            format!("fees: {} IDAG", fees / 1_000_000_000_000_000_000)
-        } else {
-            format!(
-                "reward if blue: {} IDAG",
-                actual_reward / 1_000_000_000_000_000_000
-            )
-        };
-
         info!(
-            "Stream {}: Mined block #{} ({} txs) - {}",
+            "Stream {}: Mined block #{} ({} txs) - reward if blue: {} IDAG",
             stream_name,
             block_number,
             block.transactions.len(),
-            reward_str
+            actual_reward / 1_000_000_000_000_000_000
         );
     }
 
@@ -3358,8 +3337,6 @@ mod block_processor_tests {
             .send(BlockSubmission {
                 block: block.clone(),
                 stream_type: StreamType::StreamA,
-                reward: STREAM_A_REWARD,
-                fees: 0,
             })
             .unwrap();
         block
