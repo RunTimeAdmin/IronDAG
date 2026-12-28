@@ -138,36 +138,9 @@ Returns transaction information by hash.
 
 **Returns**: `Object` - Transaction data
 
-### eth_sendRawTransaction
-Accepts an RLP-encoded Ethereum transaction signed with ECDSA.
+### eth_sendRawTransaction and eth_sendTransaction
 
-**Not usable on IronDAG.** Since network era 4 the chain accepts only post-quantum signatures, so the node refuses these transactions at once with error `-32004` (invalid transaction). Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction).
-
-**Parameters**:
-- `signedTransaction`: String (RLP-encoded signed transaction hex)
-
-**Returns**: `String` - Transaction hash
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "eth_sendRawTransaction",
-  "params": ["0xf86c..."],
-  "id": 1
-}
-```
-
-**Rate limit**: 100 transactions/minute per IP
-
-### eth_sendTransaction
-Submits an unsigned transaction (requires node to sign - dev only).
-
-**Parameters**:
-- `transaction`: Object with `from`, `to`, `value`, `data`, `gas`, `gasPrice`
-
-**Returns**: `String` - Transaction hash
-
-**Note**: Disabled by default; enable with `--allow-unsigned-eth-send` in debug builds only.
+**Not usable on IronDAG.** `eth_sendRawTransaction` takes a transaction signed with ECDSA, and the chain accepts only post-quantum signatures. `eth_sendTransaction` asks the node to sign, and the node holds no keys. Both answer at once with error `-32004` (invalid transaction). Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction).
 
 ### eth_getTransactionReceipt
 Returns the receipt for a transaction.

@@ -200,16 +200,6 @@ fn missing_params_error() -> JsonRpcError {
     rpc_error(RPC_INVALID_PARAMS, "Invalid params")
 }
 
-/// Create an error for a missing named parameter.
-#[inline]
-fn missing_param_error(param_name: &str) -> JsonRpcError {
-    JsonRpcError {
-        code: RPC_INVALID_PARAMS,
-        message: format!("Missing {} parameter", param_name),
-        data: None,
-    }
-}
-
 /// Create an error for an invalid parameter value.
 #[inline]
 fn invalid_param_error(param_name: &str) -> JsonRpcError {
@@ -460,8 +450,6 @@ pub struct RpcServer {
     mining_manager: Option<Arc<crate::mining::MiningManager>>,
     /// API key hash for authentication (only hash is stored; key never kept in memory). If None, auth disabled.
     api_key_hash: Option<blake3::Hash>,
-    /// Allow unsigned eth_sendTransaction (dev only). When false, require signed tx or use eth_sendRawTransaction.
-    allow_unsigned_eth_send: bool,
     /// Chain ID for EIP-155 and network identification
     chain_id: u64,
     /// The only folder the snapshot methods read or write.
@@ -553,7 +541,6 @@ impl RpcServer {
             metrics: None,
             mining_manager: None,
             api_key_hash: None,
-            allow_unsigned_eth_send: false,
             chain_id,
             snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
             miner_address: Address::zero(),
@@ -639,7 +626,6 @@ impl RpcServer {
             metrics: None,
             mining_manager: None,
             api_key_hash: None,
-            allow_unsigned_eth_send: false,
             chain_id,
             snapshot_dir: std::path::PathBuf::from(SNAPSHOT_DIR),
             miner_address: Address::zero(),
@@ -670,16 +656,8 @@ impl RpcServer {
         self.api_key_hash = Some(blake3::hash(api_key.as_bytes()));
     }
 
-    /// Allow unsigned eth_sendTransaction (dev only). When false, production-safe: require signed tx or use eth_sendRawTransaction.
     pub fn set_miner_address(&mut self, address: Address) {
         self.miner_address = address;
-    }
-
-    pub fn set_allow_unsigned_eth_send(&mut self, allow: bool) {
-        self.allow_unsigned_eth_send = allow;
-        if allow {
-            warn!("DEVELOPMENT MODE: unsigned transactions are enabled - DO NOT use in production");
-        }
     }
 
     /// Take the client's address from `X-Real-IP` on connections from this proxy.
@@ -1137,8 +1115,7 @@ impl RpcServer {
             "eth_getBlockByNumber" => self.eth_get_block_by_number(request.params).await,
             "eth_getBlockByHash" => self.eth_get_block_by_hash(request.params).await,
             "eth_getTransactionByHash" => self.eth_get_transaction_by_hash(request.params).await,
-            "eth_sendTransaction" => self.eth_send_transaction(request.params).await,
-            "eth_sendRawTransaction" => self.eth_send_raw_transaction(request.params).await,
+            "eth_sendTransaction" | "eth_sendRawTransaction" => Err(ecdsa_refused()),
             "eth_blockNumber" => self.eth_block_number().await,
             "eth_getBlockTransactionCountByNumber" => {
                 self.eth_get_block_transaction_count_by_number(request.params)
@@ -1626,9 +1603,18 @@ fn call_data_param(call: &serde_json::Map<String, Value>) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
-/// Why `eth_sendRawTransaction` refuses every transaction outside test builds.
-const ECDSA_REFUSED: &str = "IronDAG accepts only post-quantum signatures: sign with an IronDAG \
-     wallet and send the transaction with irondag_sendRawTransaction";
+/// The answer to `eth_sendTransaction` and `eth_sendRawTransaction`, whatever they are
+/// given. The first asks the node to sign, and it holds no keys. The second carries an
+/// ECDSA signature, which the chain refuses.
+fn ecdsa_refused() -> JsonRpcError {
+    JsonRpcError {
+        code: RPC_INVALID_TX,
+        message: "IronDAG accepts only post-quantum signatures: sign with an IronDAG wallet \
+                  and send the transaction with irondag_sendRawTransaction"
+            .to_string(),
+        data: None,
+    }
+}
 
 /// Parse hex number string to u128
 fn parse_hex_u128(s: &str) -> Result<u128, JsonRpcError> {

@@ -493,8 +493,8 @@ impl RpcServer {
             });
         }
 
-        // Gossip it, as eth_sendRawTransaction does: without this a transaction
-        // reached a block only if this node mined one.
+        // Gossip it: without this a transaction reached a block only if this node
+        // mined one.
         if let Some(ref network_manager) = self.network_manager {
             let _ = network_manager.broadcast_transaction(&tx).await;
         }

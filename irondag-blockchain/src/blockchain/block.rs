@@ -526,85 +526,6 @@ impl Transaction {
         }
     }
 
-    /// Recover sender address from ECDSA signature (Ethereum/Metamask compatibility)
-    /// Returns Some(address) if recovery succeeds, None otherwise
-    pub fn recover_ecdsa_address(&self, ecdsa_sig: &EcdsaSignature) -> Option<Address> {
-        use alloy_rlp::{BytesMut, Encodable};
-        use k256::ecdsa::{RecoveryId, Signature as K256Signature, VerifyingKey};
-
-        // Extract chain ID and recovery ID from v
-        let (chain_id, recovery_id) = if ecdsa_sig.v >= 35 {
-            // EIP-155 format: v = chain_id * 2 + 35 + recovery_id
-            let chain_id = ((ecdsa_sig.v - 35) / 2) as u64;
-            let rec_id = ((ecdsa_sig.v - 35) % 2) as u8;
-            (Some(chain_id), rec_id)
-        } else if ecdsa_sig.v >= 27 {
-            // Legacy format: v = 27 or 28
-            let rec_id = (ecdsa_sig.v - 27) as u8;
-            (None, rec_id)
-        } else {
-            // Direct recovery ID
-            (None, ecdsa_sig.v as u8)
-        };
-
-        let recovery_id = RecoveryId::try_from(recovery_id).ok()?;
-
-        // EIP-155 signing hash. The chain ID must be set on the transaction, and a
-        // chain ID encoded in `v` must match it (audit SEC-12).
-        let cid = self.chain_id?;
-        if chain_id.is_some_and(|c| c != cid) {
-            return None;
-        }
-        let message_hash = {
-            let mut buf = BytesMut::new();
-            self.nonce.encode(&mut buf);
-            let gas_price = self.fee.checked_div(self.gas_limit as u128).unwrap_or(0);
-            gas_price.encode(&mut buf);
-            self.gas_limit.encode(&mut buf);
-            if self.to.is_zero() {
-                // Empty data for contract creation
-                let empty: &[u8] = &[];
-                empty.encode(&mut buf);
-            } else {
-                self.to.as_ref().encode(&mut buf);
-            }
-            self.value.encode(&mut buf);
-            self.data.encode(&mut buf);
-            cid.encode(&mut buf);
-            0u8.encode(&mut buf);
-            0u8.encode(&mut buf);
-
-            keccak256(&buf[..])
-        };
-
-        // Create signature from r and s
-        let mut sig_bytes = [0u8; 64];
-        sig_bytes[..32].copy_from_slice(&ecdsa_sig.r);
-        sig_bytes[32..].copy_from_slice(&ecdsa_sig.s);
-
-        let signature = K256Signature::try_from(&sig_bytes[..]).ok()?;
-
-        // Recover verifying key (public key) from the prehashed message
-        let verifying_key =
-            VerifyingKey::recover_from_prehash(&message_hash.0, &signature, recovery_id).ok()?;
-
-        // Get uncompressed public key (65 bytes: 0x04 + x[32] + y[32])
-        let public_key_point = verifying_key.to_encoded_point(false);
-        let public_key_bytes = public_key_point.as_bytes();
-
-        // Skip the 0x04 prefix (uncompressed format indicator)
-        let pub_key = if public_key_bytes.len() == 65 && public_key_bytes[0] == 0x04 {
-            &public_key_bytes[1..]
-        } else {
-            return None;
-        };
-
-        // Derive address from public key (Ethereum style: Keccak256(pub_key)[12:32])
-        let derived_address = derive_eth_address(pub_key);
-
-        Some(derived_address)
-    }
-
     /// Verify ECDSA signature (Ethereum/Metamask compatibility)
     ///
     /// Recovers public key from signature (r, s, v) and verifies it matches the from address
@@ -1015,12 +936,11 @@ mod tests {
         tx.ecdsa_signature = Some(ecdsa_sig.clone());
 
         // A legacy signature without a chain ID could be replayed on any chain, so
-        // it is refused (audit SEC-12), and no sender can be recovered from it.
+        // it is refused (audit SEC-12).
         assert!(
             !tx.verify_signature(1).unwrap(),
             "an ECDSA signature without a chain ID is refused"
         );
-        assert_eq!(tx.recover_ecdsa_address(&ecdsa_sig), None);
 
         // Test with wrong address (should fail)
         let mut tx_wrong = tx.clone();

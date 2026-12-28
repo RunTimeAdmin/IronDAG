@@ -210,13 +210,9 @@ Returns the nonce of an address.
 
 ---
 
-### eth_sendRawTransaction
+### eth_sendRawTransaction and eth_sendTransaction
 
-Accepts an RLP-encoded Ethereum transaction (legacy or EIP-1559) signed with ECDSA.
-
-**Not usable on IronDAG.** Consensus accepts only post-quantum signatures. An ECDSA-signed transaction that passes the node's nonce and balance checks is then rejected at mempool admission with error `-32603` "Failed to add transaction: Invalid transaction: Only post-quantum (ML-DSA-65, SLH-DSA or SQIsign) signatures are accepted". Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction) instead.
-
-`eth_sendTransaction` is also not usable. Release builds reject unsigned requests with error `-32602`, and a request carrying `r`, `s`, `v` is ECDSA and is rejected the same way as above.
+**Not usable on IronDAG.** `eth_sendRawTransaction` takes a transaction signed with ECDSA, and consensus accepts only post-quantum signatures. `eth_sendTransaction` asks the node to sign, and the node holds no keys. Both answer at once with error `-32004` and the message "IronDAG accepts only post-quantum signatures: sign with an IronDAG wallet and send the transaction with irondag_sendRawTransaction". Use [`irondag_sendRawTransaction`](#irondag_sendrawtransaction).
 
 ---
 
