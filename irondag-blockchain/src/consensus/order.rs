@@ -1852,7 +1852,7 @@ mod tests {
         );
     }
 
-    /// D3c review, section 8. A Stream A block mined on a stale template names
+    /// D3c. A Stream A block mined on a stale template names
     /// only the tip it saw, and misses the five Stream B blocks built since.
     ///
     /// Old rule (heaviest parent's work plus raw difficulty, both streams on one

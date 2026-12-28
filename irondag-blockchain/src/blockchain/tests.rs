@@ -1033,7 +1033,7 @@ mod tests {
         assert_eq!(with_red, all - 4, "one red block's work is left out");
     }
 
-    /// Emission hole (docs/D3C_FORK_CHOICE_REVIEW.md, section 2), closed by the
+    /// Emission hole: a private branch merged later would still be paid. Closed by the
     /// merge depth bound (D3c). A private branch forked from genesis cannot be merged
     /// once the honest chain is more than `MERGE_DEPTH` ahead, so it pays nothing. A
     /// branch forked within the depth still merges. From Fork 3 a branch forked more

@@ -8,7 +8,7 @@ PRs 1 and 2 of section 6 landed earlier: the tip set and the `max_parents` renam
 
 Decided on 2026-12-09:
 1. **Red by depth** (section 3.4) with D = 200 (`KCLUSTER_DEPTH`).
-2. **k = 16** (`KCLUSTER_K`) from the two readings. The 24-hour 3-node run (2026-12-11) raised it to 24, from era 4 (D3C section 6).
+2. **k = 16** (`KCLUSTER_K`) from the two readings. The 24-hour 3-node run (2026-12-11) raised it to 24, from era 4.
 3. **No `consensus_version`, ALPN or DB-version bump** (section 3.7). D-1 (PR 134) already gives era 3 its own chain ID, genesis, data-dir stamp and handshake capability, so era-2 blocks, data and peers are refused without them.
 4. **Binary `Hash`/`Address` encoding** (section 5): its own PR, same restart.
 
@@ -24,7 +24,7 @@ Tests: a reference classifier written from the definition (explicit past and ant
 
 Not done here: the reorg-pays-once test at the chain level (the transition test covers recolouring; undo already restores the coinbase and burned totals), and persisting the classification (it is rebuilt from stored blocks at start, cheap at testnet size).
 
-The rules of Fork 3 were decided in `docs/D3C_FORK_CHOICE_REVIEW.md` section 6 (PR 73): red blocks' transactions are applied, red blocks mint nothing, only blue work counts, classification is GHOSTDAG's full two-condition check, and a `consensus_version` header field defaults to 1. This document does not reopen those. It decides how to build them: where the classification lives, how a block's colour reaches the payout, how the check stays bounded, how k gets chosen, and the order of the PRs.
+The rules of Fork 3 were decided first (PR 73): red blocks' transactions are applied, red blocks mint nothing, only blue work counts, classification is GHOSTDAG's full two-condition check, and a `consensus_version` header field defaults to 1. This document does not reopen those. It decides how to build them: where the classification lives, how a block's colour reaches the payout, how the check stays bounded, how k gets chosen, and the order of the PRs.
 
 Claims are marked **verified** (read in the code at `65696ff`), **reasoned** (follows from the code, not run) or **open**.
 
@@ -40,7 +40,7 @@ Claims are marked **verified** (read in the code at `65696ff`), **reasoned** (fo
 ## 2. Goals and non-goals
 
 Goals:
-1. The Fork 3 rules from D3C section 6, with every accept path checking them.
+1. The Fork 3 rules above, with every accept path checking them.
 2. One implementation of classification and work, so no two structures can disagree.
 3. A per-block cost bound that is part of the rule, not a cap that silently skips blocks.
 4. k chosen from measured honest anticone sizes before the fork ships.
@@ -98,7 +98,7 @@ A child's work still exceeds each parent's: it is at least its selected parent's
 
 ### 3.6 Colour reaches the payout
 
-A block's colour is fixed by the chain block that merges it (D3C section 6). That chain block comes after the block in the order, so the colour has to travel with the order:
+A block's colour is fixed by the chain block that merges it. That chain block comes after the block in the order, so the colour has to travel with the order:
 
 - `CanonicalDag::order` and `Transition::apply` carry `(hash, blue)` instead of a bare hash.
 - `follow_transition` passes the flag to `execute_block`, which passes it to `credit_coinbase`.
@@ -123,12 +123,12 @@ The miner's "actual reward" log line (`mining.rs:2959`) assumes the block is pai
 
 ## 4. Choosing k and D
 
-Steps 1 and 2 are done: two readings from node B (2026-12-07 and 2026-12-08, roadmap 2.1a) are in `docs/fork2-shadow/`, and the proposed values (k = 16, D = 200) are in D3C section 6. Step 3 was done on 2026-12-11 (`docs/fork2-shadow/2026-12-11-testnet14.md`): k = 24, D = 200. Steps:
+Steps 1 and 2 are done: two readings from node B (2026-12-07 and 2026-12-08, roadmap 2.1a) are in `docs/fork2-shadow/`, which gave k = 16 and D = 200. Step 3 was done on 2026-12-11 (`docs/fork2-shadow/2026-12-11-testnet14.md`): k = 24, D = 200. Steps:
 
 1. **Extend `examples/ghostdag_shadow.rs`** to also print, per merged block, how deep the check walked (chain blocks and scores below SP). That measures D alongside k.
 2. **First reading, now.** Stop one testnet node for a few minutes, copy its data dir, restart it, and run the tool on the copy. About a day of 2-node data. This is cheap and shows whether the numbers are in the range the design assumes. Needs your OK (a node restart).
 3. **The 24-hour 3-node run** that D3C asks for, ideally with a third node on a different network, since anticones grow with latency. Needs your OK and a third machine.
-4. **Pick values.** k = p99.9 of the measured `needs_k` plus a margin, at least 8. D = the deepest measured walk times 2, at least `MERGE_DEPTH`. Write both into D3C section 6 with the data and the re-check triggers (more nodes, GPU or ASIC miners, D7).
+4. **Pick values.** k = p99.9 of the measured `needs_k` plus a margin, at least 8. D = the deepest measured walk times 2, at least `MERGE_DEPTH`. Record both with the data; the re-check triggers are listed at `KCLUSTER_K`.
 
 One measurement caveat stays open from D3C: k counts blocks while weight counts work, and Stream B blocks come twice as often. The tool reports `needs_k` by stream, so the run shows whether cheap Stream B blocks fill the k budget.
 
@@ -154,7 +154,7 @@ PR 3 is large. If review needs it smaller, it splits into 3a (classification and
 
 ## 7. Tests
 
-From D3C section 6, kept:
+Of the rules above:
 - k + 1 parallel blocks all stay blue; k + 2 make exactly one red.
 - The second-condition case: a candidate fine on its own that would push an existing blue past k turns red.
 - A red block's transactions apply; it mints nothing; its coinbase fee share is burned.

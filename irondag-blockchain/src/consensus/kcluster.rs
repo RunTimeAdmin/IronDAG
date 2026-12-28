@@ -32,8 +32,9 @@ pub const UNBOUNDED_DEPTH: u64 = u64::MAX;
 
 /// k of the consensus rule (Fork 3; 16 in era 3, 24 from era 4). Twice the highest k
 /// any merged block needed in steady state on the 24-hour 3-node run (12), from three
-/// shadow readings (`docs/D3C_FORK_CHOICE_REVIEW.md` section 6, `docs/fork2-shadow/`).
-/// Changing it is a hard fork. Re-check it on the triggers listed there.
+/// shadow readings (`docs/fork2-shadow/`). Changing it is a hard fork. Measure it again
+/// with more than about 5 miners, with GPU or ASIC miners on either stream, after a
+/// change to the parent limit, or when the p99 a merged block needs goes above 8.
 pub const KCLUSTER_K: usize = 24;
 
 /// Depth bound of the consensus rule (Fork 3): a candidate whose check reads more
