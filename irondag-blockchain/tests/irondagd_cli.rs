@@ -125,6 +125,33 @@ fn a_bad_idle_timeout_stops_the_node() {
     }
 }
 
+/// The command line refused all of these. The config file dropped a bad `advertise`
+/// without a word, skipped a bad peer or `public_ip` with a warning, and had no limits
+/// on most numbers.
+#[test]
+fn a_bad_value_in_the_config_file_stops_the_node() {
+    for (line, name) in [
+        ("advertise = \"node.example:8080\"", "advertise"),
+        ("public_ip = \"192.0.2\"", "public_ip"),
+        (
+            "bootstrap_peers = [\"node.example:8080\"]",
+            "bootstrap_peers",
+        ),
+        ("peers = [\"192.0.2.1\"]", "peers"),
+        ("max_peers = 1001", "max_peers"),
+        ("chain_id = 0", "chain_id"),
+        ("ghostdag_k = 0", "ghostdag_k"),
+        ("quic_idle_timeout_secs = 0", "quic_idle_timeout_secs"),
+        ("rpc_rate_limit = 0", "rpc_rate_limit"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("node.toml"), line).unwrap();
+        let (code, stderr) = run_in(dir.path(), &["--config", "node.toml", "--disable-mining"]);
+        assert_eq!(code, Some(1), "{line}: {stderr}");
+        assert!(stderr.contains(name), "{line}: {stderr}");
+    }
+}
+
 /// A running irondagd, stopped when dropped.
 struct Running(std::process::Child);
 
