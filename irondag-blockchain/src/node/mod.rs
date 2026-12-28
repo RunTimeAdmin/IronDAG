@@ -1575,6 +1575,27 @@ async fn bind_rpc(
     ))
 }
 
+/// The next connection `accept` returns. After an error it waits a second before it
+/// tries again: with no file handles left, every try fails at once, and the loop
+/// filled a core and the log. A client that hung up first costs no wait.
+async fn accept_next<T, F>(mut accept: impl FnMut() -> F) -> T
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(e) => {
+                warn!("Error accepting connection: {}", e);
+                if !matches!(e.kind(), ConnectionAborted | ConnectionReset) {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+}
+
 /// Serve JSON-RPC over HTTP on a listener `bind_rpc` opened.
 #[allow(clippy::too_many_arguments)]
 async fn start_rpc_server(
@@ -1625,14 +1646,7 @@ async fn start_rpc_server(
 
     loop {
         // Accept TCP connection
-        let accept_result = listener.accept().await;
-        let (tcp_stream, peer_addr) = match accept_result {
-            Ok((s, addr)) => (s, addr),
-            Err(e) => {
-                warn!("Error accepting connection: {}", e);
-                continue;
-            }
-        };
+        let (tcp_stream, peer_addr) = accept_next(|| listener.accept()).await;
 
         // Cap open connections per address, and in all, so slow or idle clients cannot
         // exhaust memory and sockets.
@@ -3147,6 +3161,28 @@ mod sync_round_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the round never ended");
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::*;
+
+    /// An error of the node's own, such as no file handles left, is waited out. A
+    /// client that hung up before it was accepted holds up nobody.
+    #[tokio::test(start_paused = true)]
+    async fn only_an_error_of_the_nodes_own_is_waited_out() {
+        use std::io::{Error, ErrorKind};
+        async fn waited(error: Error) -> std::time::Duration {
+            let start = tokio::time::Instant::now();
+            let mut results = vec![Ok("next"), Err(error)];
+            let connection = accept_next(|| std::future::ready(results.pop().unwrap())).await;
+            assert_eq!(connection, "next");
+            start.elapsed()
+        }
+        let second = std::time::Duration::from_secs(1);
+        assert!(waited(Error::from_raw_os_error(24)).await >= second);
+        assert!(waited(ErrorKind::ConnectionAborted.into()).await < second);
     }
 }
 
