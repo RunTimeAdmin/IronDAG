@@ -48,8 +48,6 @@ pub struct NodeConfig {
     pub advertise_addr: Option<String>,
     /// Max P2P peers (0 = no limit). Enforced when connecting.
     pub max_peers: u32,
-    /// Allow unsigned eth_sendTransaction (dev only). When false, eth_sendTransaction requires a signed tx; use eth_sendRawTransaction in production.
-    pub allow_unsigned_eth_send: bool,
     /// When true and advertise_addr is unset, try STUN (stun.l.google.com) to discover public IP for handshake.
     pub try_stun_discovery: bool,
     /// Genesis allocations for pre-funded addresses (loaded from --genesis-file)
@@ -118,7 +116,6 @@ impl Default for NodeConfig {
             bootstrap_peers: vec![],
             advertise_addr: None,
             max_peers: 50,
-            allow_unsigned_eth_send: false,
             try_stun_discovery: false,
             genesis_allocations: Vec::new(),
             genesis_file: None,
@@ -414,7 +411,6 @@ impl Node {
             RpcServer::new_with_chain_id(blockchain_arc.clone(), config.chain_id)
         };
 
-        rpc_server.set_allow_unsigned_eth_send(config.allow_unsigned_eth_send);
         rpc_server.set_miner_address(config.miner_address);
         rpc_server.set_trusted_proxy(config.rpc_trusted_proxy);
 

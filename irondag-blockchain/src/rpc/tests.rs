@@ -276,13 +276,6 @@ fn test_missing_params_error() {
 }
 
 #[test]
-fn test_missing_param_error() {
-    let error = missing_param_error("blockNumber");
-    assert_eq!(error.code, RPC_INVALID_PARAMS);
-    assert_eq!(error.message, "Missing blockNumber parameter");
-}
-
-#[test]
 fn test_invalid_param_error() {
     let error = invalid_param_error("address");
     assert_eq!(error.code, RPC_INVALID_PARAMS);
@@ -1450,24 +1443,31 @@ async fn a_call_gets_the_chain_lock_before_a_later_writer() {
     later_writer.abort();
 }
 
-/// An ECDSA-signed transaction gets a clear refusal before it is decoded,
-/// whatever its bytes, and a test build that allows classical signatures still
-/// decodes it.
+/// Ethereum's two send methods can never work here, so whatever they are given they
+/// name the method that does.
 #[tokio::test]
-async fn ecdsa_raw_transactions_are_refused_up_front() {
-    let blockchain = create_test_blockchain();
-    let server = RpcServer::without_auth(blockchain.clone());
-    let response = call(&server, "eth_sendRawTransaction", json!(["0xf86c"])).await;
-    let error = response.error.unwrap();
-    assert_eq!(error.code, RPC_INVALID_TX);
-    assert_eq!(error.message, ECDSA_REFUSED);
-
-    blockchain
-        .write()
-        .await
-        .set_allow_classical_signatures(true);
-    let response = call(&server, "eth_sendRawTransaction", json!(["0xf86c"])).await;
-    assert_ne!(response.error.unwrap().message, ECDSA_REFUSED);
+async fn ethereum_send_methods_point_to_the_irondag_one() {
+    let server = RpcServer::without_auth(create_test_blockchain());
+    for (method, params) in [
+        ("eth_sendRawTransaction", json!(["0xf86c"])),
+        ("eth_sendRawTransaction", json!([])),
+        (
+            "eth_sendTransaction",
+            json!([{"from": "0x01", "value": "0x1"}]),
+        ),
+        (
+            "eth_sendTransaction",
+            json!([{"from": "0x01", "r": "0x1", "s": "0x1", "v": 27}]),
+        ),
+    ] {
+        let error = call(&server, method, params).await.error.unwrap();
+        assert_eq!(error.code, RPC_INVALID_TX, "{method}");
+        assert!(
+            error.message.contains("irondag_sendRawTransaction"),
+            "{method}: {}",
+            error.message
+        );
+    }
 }
 
 /// After a restart the chain's account cache holds only the accounts touched
@@ -1508,9 +1508,8 @@ async fn account_reads_survive_a_restart() {
     assert_eq!(nonce.result, Some(json!("0x3")), "{:?}", nonce.error);
 }
 
-/// irondag_sendRawTransaction gossips the transaction, as eth_sendRawTransaction
-/// does. It used to only queue it locally, so it reached a block only if this
-/// node mined one.
+/// irondag_sendRawTransaction gossips the transaction. It used to only queue it
+/// locally, so it reached a block only if this node mined one.
 #[tokio::test]
 async fn irondag_send_raw_transaction_broadcasts() {
     let key = crate::pqc::PqAccount::new_dilithium3();

@@ -333,7 +333,6 @@ fn print_help() {
     println!("    --mining-backend <BACKEND>       Mining backend for Stream B: cpu or auto, both the CPU");
     println!("    --test-txs                       Enable test transaction generation (dev only)");
     println!("    --no-test-txs                    Disable test transactions (default)");
-    println!("    --allow-unsigned-eth-send        Allow unsigned eth_sendTransaction (debug builds only)");
     println!("    --try-stun                       Enable STUN discovery for public IP");
     println!("    --rpc-no-auth                    Disable RPC authentication (dev only, NOT for production)");
     println!("    --rpc-api-key <KEY>              Set a static RPC API key, at least 32 characters (persists across restarts; also via IRONDAG_API_KEY env var)");
@@ -829,16 +828,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 eprintln!("--test-txs is only available in debug builds. Test transaction generation is not supported in release builds.");
                 std::process::exit(1);
-            }
-        } else if arg == "--allow-unsigned-eth-send" {
-            #[cfg(debug_assertions)]
-            {
-                config.allow_unsigned_eth_send = true;
-                info!("Allow unsigned eth_sendTransaction (dev only)");
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                warn!("--allow-unsigned-eth-send is ignored in release builds. Use debug builds for development.");
             }
         } else if arg == "--try-stun" {
             config.try_stun_discovery = true;

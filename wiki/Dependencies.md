@@ -24,7 +24,7 @@ Complete list of external crates and libraries used by IronDAG. "Requirement" is
 | `serde_json` | 1.0 | 1.0.157 | JSON serialization |
 | `bincode` | 1.3 | 1.3.3 | Binary serialization |
 | `toml` | 0.8 | 0.8.23 | TOML configuration files |
-| `alloy-rlp` | 0.3 | 0.3.17 | RLP decoding for Ethereum-format transactions (replaced `rlp` 0.5) |
+| `alloy-rlp` | 0.3 | 0.3.17 | RLP encoding for contract addresses and ECDSA signing hashes (replaced `rlp` 0.5) |
 
 ### Cryptography
 
