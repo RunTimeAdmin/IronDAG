@@ -476,6 +476,8 @@ pub struct RpcServer {
     /// Direct access to the accounts DashMap for lock-free balance/nonce queries.
     /// Shared Arc — always reflects the latest committed state.
     accounts_cache: Arc<dashmap::DashMap<Address, crate::blockchain::AccountState>>,
+    /// The chain's database, asked after each call whether it failed.
+    database: Option<Arc<crate::storage::Database>>,
     /// RPC request counter for metrics (total requests processed)
     rpc_requests_total: Arc<AtomicU64>,
     /// RPC error counter for metrics (total errors)
@@ -520,7 +522,7 @@ impl RpcServer {
 
     pub fn with_chain_id(blockchain: Arc<RwLock<Blockchain>>, chain_id: u64) -> Self {
         // Get direct reference to blockchain's cached block number (one-time lock acquisition)
-        let (blockchain_cached_block_number, accounts_cache) = {
+        let (blockchain_cached_block_number, accounts_cache, database) = {
             let bc = match blockchain.try_read() {
                 Ok(guard) => guard,
                 Err(e) => {
@@ -534,7 +536,11 @@ impl RpcServer {
                     );
                 }
             };
-            (bc.get_cached_block_number_arc(), bc.accounts_arc())
+            (
+                bc.get_cached_block_number_arc(),
+                bc.accounts_arc(),
+                bc.database(),
+            )
         };
 
         Self {
@@ -554,6 +560,7 @@ impl RpcServer {
             response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             blockchain_cached_block_number,
             accounts_cache,
+            database,
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
             rpc_errors_total: Arc::new(AtomicU64::new(0)),
             trace_id_counter: Arc::new(AtomicU64::new(0)),
@@ -598,7 +605,7 @@ impl RpcServer {
         tokens_per_second: f64,
     ) -> Self {
         // Get direct reference to blockchain's cached block number BEFORE moving blockchain
-        let (blockchain_cached_block_number, accounts_cache) = {
+        let (blockchain_cached_block_number, accounts_cache, database) = {
             let bc = match blockchain.try_read() {
                 Ok(guard) => guard,
                 Err(e) => {
@@ -612,7 +619,11 @@ impl RpcServer {
                     );
                 }
             };
-            (bc.get_cached_block_number_arc(), bc.accounts_arc())
+            (
+                bc.get_cached_block_number_arc(),
+                bc.accounts_arc(),
+                bc.database(),
+            )
         };
 
         Self {
@@ -635,6 +646,7 @@ impl RpcServer {
             response_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             blockchain_cached_block_number,
             accounts_cache,
+            database,
             rpc_requests_total: Arc::new(AtomicU64::new(0)),
             rpc_errors_total: Arc::new(AtomicU64::new(0)),
             trace_id_counter: Arc::new(AtomicU64::new(0)),
@@ -1229,6 +1241,16 @@ impl RpcServer {
                 message: format!("Method not found: {}", request.method),
                 data: None,
             }),
+        };
+
+        // A failed read can look like an empty account, so no answer from a failed
+        // database goes out. The node is stopping.
+        let result = match self.database.as_ref().and_then(|db| db.failure()) {
+            Some(_) => Err(rpc_error(
+                RPC_RESOURCE_UNAVAILABLE,
+                "The node's database failed",
+            )),
+            None => result,
         };
 
         let response = match result {

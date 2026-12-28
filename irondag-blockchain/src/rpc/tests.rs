@@ -18,6 +18,33 @@ async fn client_address_comes_from_the_trusted_proxy_only() {
     assert_eq!(server.client_ip(direct, Some("203.0.113.9")), direct);
 }
 
+/// An account whose balance can't be read is not an empty one: once the database
+/// fails, calls get an error instead of a balance of 0.
+#[tokio::test]
+async fn no_balance_is_served_from_a_failed_database() {
+    use std::sync::atomic::Ordering;
+    let (db, broken) = crate::storage::tests::failing_database();
+    let db = Arc::new(db);
+    let chain = Blockchain::with_storage(db.clone()).unwrap();
+    let (first, second) = (Address([7u8; 20]), Address([8u8; 20]));
+    for address in [&first, &second] {
+        crate::storage::StateStore::new(&db)
+            .put_balance(address, 5)
+            .unwrap();
+    }
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    let balance = |address: Address| {
+        let params = json!([format!("0x{}", hex::encode(address)), "latest"]);
+        call(&server, "eth_getBalance", params)
+    };
+    assert_eq!(balance(first).await.result, Some(json!("0x5")));
+
+    broken.store(true, Ordering::SeqCst);
+    let reply = balance(second).await;
+    assert_eq!(reply.result, None);
+    assert_eq!(reply.error.unwrap().code, RPC_RESOURCE_UNAVAILABLE);
+}
+
 /// `eth_call` runs outside the chain lock: while a long call runs, a block can
 /// take the write lock at once instead of waiting for the call to end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

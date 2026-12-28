@@ -18,7 +18,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 // ============================================================================
 // DATABASE FILE
@@ -1016,9 +1016,33 @@ struct Store {
     dirty: AtomicBool,
     /// No flush interval: every commit is durable before it returns.
     always_durable: bool,
+    /// The first error in reading or writing the file, once there is one.
+    failure: tokio::sync::watch::Sender<Option<String>>,
 }
 
 impl Store {
+    /// Convert a redb error, and remember one that means the file can no longer be
+    /// read or written. redb refuses everything after an I/O error until it is
+    /// opened again, and callers may have taken the failed read for a missing entry.
+    fn fail(&self, e: impl Into<redb::Error>) -> crate::error::BlockchainError {
+        use redb::Error::{Backend, Corrupted, Io, LockPoisoned, PreviousIo};
+        let e = e.into();
+        if matches!(
+            e,
+            Io(_) | Backend(_) | Corrupted(_) | LockPoisoned(_) | PreviousIo
+        ) {
+            self.failure.send_if_modified(|failure| {
+                let first = failure.is_none();
+                if first {
+                    error!("The database failed: {}", e);
+                    *failure = Some(e.to_string());
+                }
+                first
+            });
+        }
+        crate::error::BlockchainError::Storage(e.to_string())
+    }
+
     /// One write transaction. Commits are not durable on their own: the flusher
     /// thread (or `flush`) makes them durable in order, so a crash keeps a prefix.
     fn write(
@@ -1027,19 +1051,27 @@ impl Store {
             &mut redb::Table<'_, &'static [u8], &'static [u8]>,
         ) -> Result<(), redb::StorageError>,
     ) -> crate::error::BlockchainResult<()> {
-        let mut tx = self.db.begin_write().map_err(db_err)?;
+        // What this write holds may rest on a read that failed.
+        if let Some(cause) = self.failure.borrow().as_deref() {
+            return Err(crate::error::BlockchainError::Storage(format!(
+                "The database failed earlier: {}",
+                cause
+            )));
+        }
+        let mut tx = self.db.begin_write().map_err(|e| self.fail(e))?;
         // Quick repair keeps the reopen after a crash under a second; two-phase
         // commit is the setting its crash fixes were checked against.
         tx.set_two_phase_commit(true);
         tx.set_quick_repair(true);
         if !self.always_durable {
-            tx.set_durability(redb::Durability::None).map_err(db_err)?;
+            tx.set_durability(redb::Durability::None)
+                .map_err(|e| self.fail(e))?;
         }
         {
-            let mut table = tx.open_table(KV).map_err(db_err)?;
-            f(&mut table).map_err(db_err)?;
+            let mut table = tx.open_table(KV).map_err(|e| self.fail(e))?;
+            f(&mut table).map_err(|e| self.fail(e))?;
         }
-        tx.commit().map_err(db_err)?;
+        tx.commit().map_err(|e| self.fail(e))?;
         if !self.always_durable {
             self.dirty.store(true, Ordering::SeqCst);
         }
@@ -1052,10 +1084,10 @@ impl Store {
             return Ok(());
         }
         let result = (|| {
-            let mut tx = self.db.begin_write().map_err(db_err)?;
+            let mut tx = self.db.begin_write().map_err(|e| self.fail(e))?;
             tx.set_two_phase_commit(true);
             tx.set_quick_repair(true);
-            tx.commit().map_err(db_err)
+            tx.commit().map_err(|e| self.fail(e))
         })();
         if result.is_err() {
             self.dirty.store(true, Ordering::SeqCst);
@@ -1249,10 +1281,20 @@ impl Database {
                     e
                 ))
             })?;
+        Self::start(db, &config, lock_file)
+    }
+
+    /// Start the flusher over an open redb handle and check what the file holds.
+    fn start(
+        db: redb::Database,
+        config: &StorageConfig,
+        lock_file: File,
+    ) -> crate::error::BlockchainResult<Self> {
         let store = Arc::new(Store {
             db,
             dirty: AtomicBool::new(false),
             always_durable: config.flush_every_ms.is_none(),
+            failure: tokio::sync::watch::Sender::new(None),
         });
         // Create the table, so reads never meet a missing one.
         store.write(|_| Ok(()))?;
@@ -1279,6 +1321,9 @@ impl Database {
                                 }
                                 if let Err(e) = store.persist() {
                                     warn!("Database flush failed: {}", e);
+                                    if store.failure.borrow().is_some() {
+                                        break;
+                                    }
                                 }
                             }
                         })
@@ -1313,6 +1358,25 @@ impl Database {
 
     fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    /// The first error in reading or writing the database file, if there was one.
+    /// Every write after it is refused, and only opening the database again helps.
+    pub fn failure(&self) -> Option<String> {
+        self.store().failure.borrow().clone()
+    }
+
+    /// Wait until the database fails, and return the error (see `failure`).
+    pub async fn failed(&self) -> String {
+        let mut failure = self.store().failure.subscribe();
+        loop {
+            if let Some(cause) = failure.borrow_and_update().clone() {
+                return cause;
+            }
+            if failure.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     /// The storage slots `address` holds on disk (Fork 4: SELFDESTRUCT clears them).
@@ -1352,31 +1416,36 @@ impl Database {
     ) -> crate::error::BlockchainResult<
         impl Iterator<Item = crate::error::BlockchainResult<(Vec<u8>, Vec<u8>)>> + '_,
     > {
-        let tx = self.store().db.begin_read().map_err(db_err)?;
-        let table = tx.open_table(KV).map_err(db_err)?;
-        let range = table.range_owned(prefix..).map_err(db_err)?;
+        let store = self.store();
+        let tx = store.db.begin_read().map_err(|e| store.fail(e))?;
+        let table = tx.open_table(KV).map_err(|e| store.fail(e))?;
+        let range = table.range_owned(prefix..).map_err(|e| store.fail(e))?;
         let prefix = prefix.to_vec();
         Ok(range.map_while(move |entry| match entry {
             Ok((key, value)) => key
                 .value()
                 .starts_with(&prefix)
                 .then(|| Ok((key.value().to_vec(), value.value().to_vec()))),
-            Err(e) => Some(Err(db_err(e))),
+            Err(e) => Some(Err(store.fail(e))),
         }))
     }
 
     /// The bytes of the stored block whose `BLOCK` record is at `key`, its pieces
     /// and record read from one snapshot. A block from before format 4 has no pieces.
     fn block_bytes(&self, key: &[u8]) -> crate::error::BlockchainResult<Option<Vec<u8>>> {
-        let tx = self.store().db.begin_read().map_err(db_err)?;
-        let table = tx.open_table(KV).map_err(db_err)?;
-        let Some(rest) = table.get(key).map_err(db_err)? else {
+        let store = self.store();
+        let tx = store.db.begin_read().map_err(|e| store.fail(e))?;
+        let table = tx.open_table(KV).map_err(|e| store.fail(e))?;
+        let Some(rest) = table.get(key).map_err(|e| store.fail(e))? else {
             return Ok(None);
         };
         let prefix = make_key(key_prefix::BLOCK_PIECE, &key[2..]);
         let mut bytes = Vec::new();
-        for entry in table.range(prefix.as_slice()..).map_err(db_err)? {
-            let (key, piece) = entry.map_err(db_err)?;
+        for entry in table
+            .range(prefix.as_slice()..)
+            .map_err(|e| store.fail(e))?
+        {
+            let (key, piece) = entry.map_err(|e| store.fail(e))?;
             if !key.value().starts_with(&prefix) {
                 break;
             }
@@ -1388,9 +1457,10 @@ impl Database {
 
     /// Whether the database holds no keys at all.
     fn is_empty(&self) -> crate::error::BlockchainResult<bool> {
-        let tx = self.store().db.begin_read().map_err(db_err)?;
-        let table = tx.open_table(KV).map_err(db_err)?;
-        table.is_empty().map_err(db_err)
+        let store = self.store();
+        let tx = store.db.begin_read().map_err(|e| store.fail(e))?;
+        let table = tx.open_table(KV).map_err(|e| store.fail(e))?;
+        table.is_empty().map_err(|e| store.fail(e))
     }
 
     /// Begin a batch operation
@@ -1453,7 +1523,10 @@ impl Database {
             let value = table.get(key)?.map(|v| v.value().to_vec());
             Ok(value)
         };
-        get().map_err(|e| crate::error::BlockchainError::Storage(format!("Get failed: {}", e)))
+        get().map_err(|e| {
+            let e = self.store().fail(e);
+            crate::error::BlockchainError::Storage(format!("Get failed: {}", e))
+        })
     }
 
     /// Remove a raw key. True if it was there.
@@ -2446,7 +2519,7 @@ impl<'a> SnapshotManager<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::Hash;
     use tempfile::TempDir;
@@ -2485,6 +2558,93 @@ mod tests {
         // Without errors the answers are as before.
         assert!(only_markers(std::iter::empty()).unwrap());
         assert!(!any_block(std::iter::empty()).unwrap());
+    }
+
+    /// A file in memory whose reads and writes fail while `broken` is set.
+    #[derive(Debug, Default)]
+    struct FailingDisk {
+        file: redb::backends::InMemoryBackend,
+        broken: Arc<AtomicBool>,
+    }
+
+    impl FailingDisk {
+        fn check(&self) -> Result<(), redb::BackendError> {
+            if self.broken.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("the disk is gone").into());
+            }
+            Ok(())
+        }
+    }
+
+    impl redb::StorageBackend for FailingDisk {
+        fn len(&self) -> Result<u64, redb::BackendError> {
+            self.check()?;
+            self.file.len()
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+            self.check()?;
+            self.file.read(offset, out)
+        }
+        fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+            self.check()?;
+            self.file.set_len(len)
+        }
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
+            self.check()?;
+            self.file.sync_data()
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+            self.check()?;
+            self.file.write(offset, data)
+        }
+    }
+
+    /// A database on a disk that fails when the returned switch is set. Without a
+    /// page cache every read goes to the disk.
+    pub(crate) fn failing_database() -> (Database, Arc<AtomicBool>) {
+        let disk = FailingDisk::default();
+        let broken = disk.broken.clone();
+        let db = redb::Builder::new()
+            .set_cache_size(0)
+            .create_with_backend(disk)
+            .unwrap();
+        let config = StorageConfig {
+            flush_every_ms: None,
+            ..Default::default()
+        };
+        let lock_file = tempfile::tempfile().unwrap();
+        (Database::start(db, &config, lock_file).unwrap(), broken)
+    }
+
+    /// One failed read is enough: callers can take it for a missing entry, so
+    /// nothing is written after it, even when the disk answers again.
+    #[tokio::test]
+    async fn a_failed_read_stops_every_later_write() {
+        let (db, broken) = failing_database();
+        db.insert_raw(b"key".to_vec(), b"value".to_vec()).unwrap();
+        assert_eq!(db.get_raw(b"key").unwrap().unwrap(), b"value");
+        assert_eq!(db.get_raw(b"no such key").unwrap(), None);
+        assert_eq!(db.failure(), None);
+
+        broken.store(true, Ordering::SeqCst);
+        assert!(db.get_raw(b"key").is_err());
+        let cause = db.failed().await;
+        assert!(cause.contains("the disk is gone"), "{cause}");
+
+        broken.store(false, Ordering::SeqCst);
+        let refused = db.insert_raw(b"key".to_vec(), b"other".to_vec());
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("failed earlier"), "{refused}");
+        assert_eq!(db.failure(), Some(cause), "the first error is kept");
+    }
+
+    /// A write to a full or missing disk counts too.
+    #[test]
+    fn a_failed_write_is_remembered() {
+        let (db, broken) = failing_database();
+        broken.store(true, Ordering::SeqCst);
+        assert!(db.insert_raw(b"key".to_vec(), b"value".to_vec()).is_err());
+        assert!(db.failure().is_some());
     }
 
     #[test]
