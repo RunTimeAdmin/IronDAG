@@ -423,13 +423,7 @@ sudo taskset -c 0-7 ./node
    db_cache_mb = 128
    ```
 
-2. Enable more aggressive pruning:
-   ```toml
-   prune_interval_secs = 30
-   keep_red_blocks = false
-   ```
-
-3. Add more RAM or enable swap
+2. Add more RAM or enable swap
 
 ### Network Connection Issues
 

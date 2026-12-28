@@ -31,15 +31,6 @@ pub struct DagStorageConfig {
     pub finalized_depth: usize,
 }
 
-/// Statistics for DAG pruning operations
-#[derive(Debug, Clone, Default)]
-pub struct PruningStats {
-    pub hot_block_count: usize,
-    pub finalized_count: usize,
-    pub red_blocks_pruned: usize,
-    pub last_prune_height: u64,
-}
-
 impl Default for DagStorageConfig {
     fn default() -> Self {
         Self {
@@ -279,20 +270,6 @@ impl HybridDagStorage {
         self.finalized_blocks.contains(hash)
     }
 
-    /// Prune specific blocks (checkpoint): remove from hot cache and mark finalized.
-    /// Used when consensus marks blocks as finalized after N confirmations.
-    pub fn prune_blocks_by_hash(&mut self, hashes: &[Hash]) {
-        let set: HashSet<Hash> = hashes.iter().copied().collect();
-        for h in hashes {
-            self.hot_blocks.remove(h);
-            self.hot_children.remove(h);
-            self.hot_blue_set.remove(h);
-            self.hot_blue_scores.remove(h);
-            self.finalized_blocks.insert(*h);
-        }
-        self.hot_blocks_order.retain(|h| !set.contains(h));
-    }
-
     /// Evict hot-cache entries numbered more than `finality_depth` below
     /// `current_height`, to bound memory. Only the cache: with a database the
     /// blocks stay on disk and are read from there. This has nothing to do with
@@ -333,16 +310,6 @@ impl HybridDagStorage {
         }
 
         pruned_count
-    }
-
-    /// Get pruning statistics for monitoring
-    pub fn get_pruning_stats(&self) -> PruningStats {
-        PruningStats {
-            hot_block_count: self.hot_blocks.len(),
-            finalized_count: self.finalized_blocks.len(),
-            red_blocks_pruned: 0, // caller tracks cumulative
-            last_prune_height: 0, // caller tracks
-        }
     }
 
     /// Clear all storage (used during full resync)

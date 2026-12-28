@@ -145,7 +145,7 @@ D3b-3, execute in that order (done):
 - Transactions an undone block applied and the new branch did not are handed to the miner, which puts them back in its pool on its next block. The miner also puts back the transactions of its own block if that block lands on a losing branch.
 - Undo now removes the block's transactions from the index and count. BLOCKHASH no longer uses a ring of applied blocks (roadmap 1.7): it reads the executing block's selected-parent chain from the DAG, so a switch leaves no trace in it.
 - Each block is undone or applied atomically. If a transition fails part way (a storage error) the block is still accepted, since it is valid and stored, and the next block repairs state by comparing the applied order with the whole canonical order (`CanonicalDag::resync`). The same check runs at startup, so a crash between two blocks of a transition is repaired too.
-- Red-block pruning deletes nothing any more: every stored block is part of the order, an applied one is needed at startup, and a red one can still be merged and executed. Deleting block bodies needs a design that keeps what the order needs.
+- No block is ever deleted from the store: every stored block is part of the order, an applied one is needed at startup, and a red one can still be merged and executed. Deleting block bodies needs a design that keeps what the order needs.
 - A database written before D3b-3 (blocks but no applied-block log) is refused at startup: re-executing it on top of its state would pay every block reward again. The node has to start from a fresh one (the testnet relaunch).
 - Transactions an undone block applied are queued as it is undone, so an error cannot lose them; the queue keeps the newest 10,000, for nodes that do not mine.
 
