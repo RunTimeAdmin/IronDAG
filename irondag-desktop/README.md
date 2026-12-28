@@ -2,9 +2,7 @@
 
 **All-in-One Blockchain Experience** — Node control, wallet, mining, explorer, and metrics in one desktop application.
 
-## Status
-
-Testnet software, still being worked on. Use it with the IronDAG testnet or a private chain, not with funds that matter.
+Use it with the IronDAG testnet or a private chain. Testnet coins have no value.
 
 ---
 

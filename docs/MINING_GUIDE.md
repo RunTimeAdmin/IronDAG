@@ -2,7 +2,7 @@
 
 ## Overview of BraidCore Mining
 
-IronDAG implements a unique **BraidCore Mining** architecture that runs three parallel proof-of-work streams simultaneously. This design provides:
+IronDAG implements a unique **BraidCore Mining** architecture that runs two parallel proof-of-work streams. This design provides:
 
 - **ASIC-friendly** mining (Stream A) for network security
 - **CPU** mining (Stream B) for decentralization

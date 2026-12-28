@@ -57,7 +57,17 @@ By participating in this project, you agree to abide by our Code of Conduct:
 
 ### Development Setup
 
-See [README.md](README.md) for setup instructions.
+See [README.md](README.md) for the prerequisites.
+
+After cloning, run the setup script to enable the git hooks (the pre-commit hook blocks IP addresses in staged Markdown files):
+
+```bash
+# Linux/macOS
+bash scripts/setup-dev.sh
+
+# Windows (PowerShell)
+.\scripts\setup-dev.ps1
+```
 
 ### Testing
 
@@ -70,6 +80,16 @@ See [README.md](README.md) for setup instructions.
 - Update relevant documentation
 - Add code comments for complex logic
 - Update README if needed
+
+## How this code is written
+
+Most of IronDAG's code and documentation is written with an AI coding assistant, Claude Code (Anthropic), working under the maintainer's direction. Of the 202 non-merge commits on `main` up to 9 December 2026, 192 carry a `Co-Authored-By: Claude ...` trailer naming the model that helped. Every AI-assisted commit keeps that trailer.
+
+What that means for anyone relying on the code:
+
+- **One maintainer.** One person chooses each change and merges every pull request. A second maintainer is a roadmap item (4.6) and not in place yet.
+- **Tests, not trust.** AI-written code can be wrong in confident ways. The rule for consensus, cryptography and networking changes is a test that pins the new behaviour, and CI runs formatting, clippy and the test suite on every pull request.
+- **No outside audit yet.** Treat the node as unaudited testnet software. Report problems as described in [SECURITY.md](SECURITY.md).
 
 ## Contributor License Agreement
 

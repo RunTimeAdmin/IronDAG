@@ -108,7 +108,7 @@ Transaction processing metrics:
 ### 5. IronDAG Adversarial Testnet
 **File:** `dashboards/irondag-adversarial.json`
 
-What peers are doing to the node, for the [adversarial testnet program](../docs/testnet/ADVERSARIAL.md) (roadmap 4.3):
+What peers are doing to the node, for the [adversarial testnet program](../docs/testnet/ADVERSARIAL.md):
 - Blocks refused, by reason (proof of work per stream, unchecked Stream B, signature, parents, timestamp, size, commitment, reorg too deep)
 - Orphan pool size, orphans stored and evicted
 - Reorgs, blocks undone and the deepest reorg since the node started
