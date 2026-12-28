@@ -153,12 +153,6 @@ fn sputnik_to_native_address(address: H160) -> Address {
     Address(bytes)
 }
 
-/// Convert 32-byte storage key/value to H256
-#[allow(dead_code)]
-fn bytes32_to_h256(bytes: &[u8; 32]) -> H256 {
-    H256::from(bytes)
-}
-
 /// Convert H256 to 32-byte array
 fn h256_to_bytes32(h: H256) -> [u8; 32] {
     let mut arr = [0u8; 32];

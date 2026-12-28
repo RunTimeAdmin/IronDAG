@@ -463,7 +463,7 @@ impl PeerScore {
     }
 
     /// Calculate freshness ratio (fresh / total) for logging/monitoring
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn freshness_ratio(&self) -> f64 {
         let total = self.stale_blocks.saturating_add(self.fresh_blocks);
         if total == 0 {
@@ -484,7 +484,7 @@ impl PeerScore {
     }
 
     /// Check if peer has concerning stale block ratio (>50%)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn has_high_stale_ratio(&self) -> bool {
         let total = self.stale_blocks.saturating_add(self.fresh_blocks);
         if total < FRESHNESS_MIN_SAMPLE_SIZE {
@@ -495,7 +495,7 @@ impl PeerScore {
     }
 
     /// Check if peer has low novelty ratio (<10%)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn has_low_novelty_ratio(&self) -> bool {
         let total = self.novel_blocks.saturating_add(self.duplicate_blocks);
         if total < NOVELTY_MIN_SAMPLE_SIZE {
@@ -736,7 +736,6 @@ pub(super) fn is_peer_banned(peer_scores: &PeerScores, addr: &SocketAddr) -> boo
 
 /// Reason for penalizing a peer
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(super) enum PenaltyReason {
     InvalidBlock,
     /// A hash that is not the block's, or that misses its difficulty or the floor.
@@ -744,8 +743,6 @@ pub(super) enum PenaltyReason {
     InvalidProofOfWork,
     InvalidTransaction,
     InvalidMessage,
-    Spam,
-    Timeout,
     MalformedMessage,
 }
 
@@ -756,8 +753,6 @@ impl PenaltyReason {
             PenaltyReason::InvalidProofOfWork => "invalid_proof_of_work",
             PenaltyReason::InvalidTransaction => "invalid_transaction",
             PenaltyReason::InvalidMessage => "invalid_message",
-            PenaltyReason::Spam => "spam",
-            PenaltyReason::Timeout => "timeout",
             PenaltyReason::MalformedMessage => "malformed_message",
         }
     }
@@ -780,7 +775,7 @@ pub(super) fn penalize_peer(
             // Invalid message (timestamp out of range, malformed, etc.)
             score.invalid_messages = score.invalid_messages.saturating_add(1);
             (
-                Some(format!("{} invalid messages", score.invalid_messages)),
+                format!("{} invalid messages", score.invalid_messages),
                 score.invalid_messages >= MAX_INVALID_MESSAGES,
             )
         }
@@ -791,38 +786,29 @@ pub(super) fn penalize_peer(
                 1
             };
             (
-                Some(format!("{} invalid blocks", score.invalid_blocks)),
+                format!("{} invalid blocks", score.invalid_blocks),
                 score.invalid_blocks >= MAX_INVALID_BLOCKS,
             )
         }
         PenaltyReason::InvalidTransaction => {
             score.invalid_txs += 1;
             (
-                Some(format!("{} invalid transactions", score.invalid_txs)),
+                format!("{} invalid transactions", score.invalid_txs),
                 score.invalid_txs >= MAX_INVALID_TXS,
             )
         }
-        _ => {
-            // Generic penalty - increment failure count
-            score.failure_count = score.failure_count.saturating_add(1);
-            (None, false)
-        }
     };
-    match (detail, ban) {
-        (Some(detail), true) => {
-            let (ban_duration, offense) = peer_scores.ban(addr, detail.clone(), now);
-            warn!(
-                "Banned peer {} for {} (offense #{}): {} ({})",
-                addr,
-                format_duration(ban_duration),
-                offense,
-                reason_str,
-                detail
-            );
-        }
-        (Some(detail), false) => {
-            warn!("Peer {} penalized for: {} ({})", addr, reason_str, detail);
-        }
-        (None, _) => warn!("Peer {} penalized for: {}", addr, reason_str),
+    if ban {
+        let (ban_duration, offense) = peer_scores.ban(addr, detail.clone(), now);
+        warn!(
+            "Banned peer {} for {} (offense #{}): {} ({})",
+            addr,
+            format_duration(ban_duration),
+            offense,
+            reason_str,
+            detail
+        );
+    } else {
+        warn!("Peer {} penalized for: {} ({})", addr, reason_str, detail);
     }
 }

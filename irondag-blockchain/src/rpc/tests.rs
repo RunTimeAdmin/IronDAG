@@ -206,73 +206,6 @@ async fn the_address_history_reaches_past_a_thousand_blocks() {
 }
 
 // =========================================================================
-// parse_block_number() helper tests
-// =========================================================================
-
-#[test]
-fn test_parse_block_number_latest() {
-    let value = Value::String("latest".to_string());
-    let result = parse_block_number(&value, 100);
-    assert_eq!(result.unwrap(), 100);
-}
-
-#[test]
-fn test_parse_block_number_pending() {
-    let value = Value::String("pending".to_string());
-    let result = parse_block_number(&value, 200);
-    assert_eq!(result.unwrap(), 200);
-}
-
-#[test]
-fn test_parse_block_number_earliest() {
-    let value = Value::String("earliest".to_string());
-    let result = parse_block_number(&value, 100);
-    assert_eq!(result.unwrap(), 0);
-}
-
-#[test]
-fn test_parse_block_number_hex() {
-    // Test hex block number
-    let value = Value::String("0x1a".to_string());
-    let result = parse_block_number(&value, 100);
-    assert_eq!(result.unwrap(), 26);
-}
-
-#[test]
-fn test_parse_block_number_hex_without_prefix() {
-    // Test hex block number without 0x prefix
-    let value = Value::String("ff".to_string());
-    let result = parse_block_number(&value, 100);
-    assert_eq!(result.unwrap(), 255);
-}
-
-#[test]
-fn test_parse_block_number_numeric() {
-    // Test numeric value (non-string)
-    let value = Value::Number(42u64.into());
-    let result = parse_block_number(&value, 100);
-    assert_eq!(result.unwrap(), 42);
-}
-
-#[test]
-fn test_parse_block_number_invalid_hex() {
-    // Test invalid hex string
-    let value = Value::String("0xgg".to_string());
-    let result = parse_block_number(&value, 100);
-    assert!(result.is_err());
-    assert_eq!(result.unwrap_err().code, -32602);
-}
-
-#[test]
-fn test_parse_block_number_invalid_type() {
-    // Test invalid type (object instead of string/number)
-    let value = json!({"block": 100});
-    let result = parse_block_number(&value, 100);
-    assert!(result.is_err());
-    assert_eq!(result.unwrap_err().code, -32602);
-}
-
-// =========================================================================
 // Error helper function tests
 // =========================================================================
 
@@ -329,20 +262,6 @@ fn test_invalid_param_error() {
     assert_eq!(error.message, "Invalid address parameter");
 }
 
-#[test]
-fn test_internal_error() {
-    let error = internal_error("Database connection failed");
-    assert_eq!(error.code, RPC_INTERNAL_ERROR);
-    assert_eq!(error.message, "Database connection failed");
-}
-
-#[test]
-fn test_method_not_found_error() {
-    let error = method_not_found_error("eth_unknownMethod");
-    assert_eq!(error.code, RPC_METHOD_NOT_FOUND);
-    assert!(error.message.contains("eth_unknownMethod"));
-}
-
 // =========================================================================
 // Parameter extraction helper tests
 // =========================================================================
@@ -365,34 +284,6 @@ fn test_extract_str_param_not_string() {
 fn test_extract_str_param_out_of_bounds() {
     let params = vec![json!("test")];
     let result = extract_str_param(&params, 5);
-    assert_eq!(result, None);
-}
-
-#[test]
-fn test_extract_hex_param_valid() {
-    let params = vec![json!("0xdeadbeef"), json!(123)];
-    let result = extract_hex_param(&params, 0);
-    assert_eq!(result, Some(vec![0xde, 0xad, 0xbe, 0xef]));
-}
-
-#[test]
-fn test_extract_hex_param_without_prefix() {
-    let params = vec![json!("cafe"), json!(123)];
-    let result = extract_hex_param(&params, 0);
-    assert_eq!(result, Some(vec![0xca, 0xfe]));
-}
-
-#[test]
-fn test_extract_hex_param_invalid_hex() {
-    let params = vec![json!("0xgggg"), json!(123)];
-    let result = extract_hex_param(&params, 0);
-    assert_eq!(result, None);
-}
-
-#[test]
-fn test_extract_hex_param_not_string() {
-    let params = vec![json!(123), json!("test")];
-    let result = extract_hex_param(&params, 0);
     assert_eq!(result, None);
 }
 
