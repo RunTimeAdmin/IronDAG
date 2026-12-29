@@ -97,7 +97,6 @@ All pure Rust (RustCrypto, plus SQIsign). No `pqcrypto-*` crates remain.
 | `quinn` | 0.11 | 0.11.12 | QUIC transport |
 | `quinn-proto` | 0.11 | 0.11.19 | Keyed connection IDs, which `quinn` does not re-export |
 | `rcgen` | 0.13 | 0.13.2 | Self-signed node certificates |
-| `x509-parser` | 0.16 | 0.16.0 | Peer certificate parsing |
 | `time` | 0.3 | 0.3.55 | Certificate validity dates, error log timestamps |
 | `socket2` | 0.5 | 0.5.10 | `SO_REUSEADDR` on the UDP socket |
 
