@@ -148,7 +148,12 @@ CLI flags override values from the file. Paths for `--config`, `--data-dir` and 
 | `--single-stream` | Mine Stream A only | off |
 | `--miner-address` | Coinbase for mined blocks: every node pays rewards here, so use your wallet's post-quantum address (40 hex chars) | placeholder `0x0101...01`, which no one controls |
 | `--bootstrap-peer` | Peer to connect to at startup (IP:PORT, repeatable) | none |
+| `--advertise` | Address other nodes should dial (IP:PORT) | the machine's own IP and the P2P port |
+| `--public-ip` | The same, given as an IP alone; the P2P port is added | none |
+| `--try-stun` | Without `--advertise`, asks Google's STUN server for the machine's public IP at startup | off |
 | `--rpc-api-key` | Fixed RPC API key (at least 32 characters) | random per start |
+| `--db-cache-mb` | Database cache in MB, 1 to 65536 | 256 |
+| `--db-flush-ms` | How often writes are made durable, in ms; a crash can lose what came after the last one | 200 |
 
 Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG` environment variable (default `irondag=info`).
 
@@ -205,7 +210,7 @@ Other methods need the API key:
 curl -X POST http://localhost:8546 \
   -H "Content-Type: application/json" \
   -H "X-API-Key: <key printed at startup>" \
-  -d '{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":1}'
+  -d '{"jsonrpc":"2.0","method":"irondag_getNodeStatus","params":[],"id":1}'
 ```
 
 ---
