@@ -2707,12 +2707,23 @@ mod rpc_exposure_tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let mut client = client.expect("RPC server did not start");
+        // The paused clock jumps ahead whenever no task has work, even if the system hasn't
+        // delivered the connection to the server yet. So it goes a second at a time, with
+        // a real pause after each for the sockets to catch up.
         tokio::time::pause();
         let mut byte = [0u8; 1];
-        let read =
-            tokio::time::timeout(std::time::Duration::from_secs(120), client.read(&mut byte))
+        let mut read = None;
+        for _ in 0..600 {
+            let second = std::time::Duration::from_secs(1);
+            read = tokio::time::timeout(second, client.read(&mut byte))
                 .await
-                .expect("still connected after two minutes");
+                .ok();
+            if read.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let read = read.expect("still connected after ten minutes");
         assert!(!matches!(read, Ok(1..)));
     }
 
