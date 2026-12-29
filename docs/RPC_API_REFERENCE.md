@@ -27,7 +27,7 @@ Public methods (no auth required). They are reads served from an index or the ac
 - `eth_getBalance`, `eth_getTransactionCount`
 - `irondag_getDagStats`, `irondag_getTps`, `irondag_getBlocksByStream`, `irondag_getStreamCounts`, `irondag_getNetworkHealth`
 
-Everything else, including sending transactions, the faucet and node control, needs the key.
+Everything else, including sending transactions and node control, needs the key.
 
 On the same port, `GET /health` and `GET /ready` need no key. `GET /metrics` (Prometheus text) needs it when the node has one, sent as `X-API-Key` or as `Authorization: Bearer <key>`; the Prometheus configs under `grafana/prometheus/` send it from a Compose secret.
 
@@ -351,7 +351,7 @@ Returns the blue score for a block.
 **Parameters**:
 - `blockHash`: String
 
-**Returns**: `String` - Hex blue score
+**Returns**: `String` - Hex blue score, `"0x0"` for a block the node doesn't have
 
 #### irondag_getTps
 Returns transactions per second over a duration.
@@ -359,7 +359,7 @@ Returns transactions per second over a duration.
 **Parameters**:
 - `durationSeconds`: Number (default: 60, at most 3600)
 
-**Returns**: `Number` - TPS value
+**Returns**: `String` - TPS as a decimal, such as `"1.25"`
 
 #### irondag_getBlocksByStream
 Returns blocks filtered by stream type.
@@ -391,23 +391,23 @@ Stops mining.
 
 **Parameters**: None
 
-**Returns**: `Object` - Success status
+**Returns**: `Object` - `status` is `"stopped"`
 
 #### irondag_getMiningDashboard
 Returns mining statistics over the last 100 blocks.
 
 **Parameters**: None
 
-**Returns**: `Object` with `total_blocks`, `recent_sample_size`, `sample_span_seconds`, `miner_address` (null when the node does not mine) and, per stream, `blocks_in_sample`, `blocks_mined` (blocks that paid this node's miner address), `earnings` (their block reward; red blocks pay nothing and fee shares are not included), `hashrate_estimate_blocks_per_hour` (blocks per hour over the sample), `block_time_seconds` and `reward_per_block`
+**Returns**: `Object` with `total_blocks`, `recent_sample_size`, `sample_span_seconds`, `miner_address` (the node's reward address, also set when it does not mine) and, per stream, `blocks_in_sample`, `blocks_mined` (blocks that paid this node's miner address), `earnings` (their block reward; red blocks pay nothing and fee shares are not included), `hashrate_estimate_blocks_per_hour` (blocks per hour over the sample), `block_time_seconds` and `reward_per_block`
 
 ### Node Methods
 
 #### irondag_getNodeStatus
-Returns comprehensive node status.
+Returns a node summary.
 
 **Parameters**: None
 
-**Returns**: `Object` with version, uptime, peers, mining status
+**Returns**: `Object` - `height`, `tx_count`, `peer_count`, `is_mining`
 
 #### irondag_sendRawTransaction
 Submits a transaction signed with a post-quantum key (ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III). Keys are generated and transactions signed on the client. The node checks the signature, the nonce and the balance, adds the transaction to its mempool and relays it to its peers, so any node can take it into a block.
@@ -434,60 +434,58 @@ Returns transactions for an address.
 
 Looks through the whole chain, newest first. A transaction is listed once, under the block it applied in; one that did not apply is left out.
 
-**Returns**: `Array` - Transaction objects
+**Returns**: `Object` - `address`, `total` (the number returned), `limit` and `transactions`, each with `hash`, `from`, `to`, `value`, `fee`, `nonce`, `block_number`, `block_hash`, `timestamp` and `direction` (`"incoming"` or `"outgoing"`)
 
 ### MEV & Fairness Methods
 
 #### irondag_getMevMetrics
-Returns MEV protection metrics.
+Adds up what the node's MEV check found in its newest blocks.
 
 **Parameters**:
-- `blockNumber`: Number or "latest"
+- `blockCount`: Number of blocks (optional, default 10, at most 100)
 
-**Returns**: `Object` - MEV metrics
+**Returns**: `Object` - `blocks_analyzed`, `total_sandwich_attacks`, `total_backrun_attacks`, `total_frontrun_attacks`, `total_mev_value` (hex), `average_fairness_score`, `mev_detected`
 
 #### irondag_getBlockFairness
-Returns block fairness analysis.
+Returns the fairness metrics of one block. The order and age figures use the times this node first saw the transactions, so two nodes can give different answers.
 
 **Parameters**:
 - `blockHash`: String
 
-**Returns**: `Object` - Fairness metrics
+**Returns**: `Object` - `block_hash`, `block_number`, `reordering_distance`, `sandwich_detections`, `backrun_detections`, `frontrun_detections`, `estimated_mev_value` (hex), `fairness_score`, `transaction_count`, `avg_transaction_age` (seconds) and `fee_concentration`
 
 #### irondag_getFairnessMetrics
-Returns overall fairness metrics.
+The same as `irondag_getBlockFairness`, without `block_hash` and `block_number`.
 
 **Parameters**:
-- `durationBlocks`: Number (optional)
-
-**Returns**: `Object` - Fairness statistics
+- `blockHash`: String
 
 #### irondag_getOrderingPolicy
-Returns current transaction ordering policy.
+Returns the order in which this node puts transactions into the blocks it mines.
 
 **Parameters**: None
 
-**Returns**: `String` - Policy name ("time_boost", "fcfs", "priority")
+**Returns**: `Object` - `policy` (`"FIFO"`, `"Random"`, `"Fee-Based"`, `"Hybrid"` or `"Time-Weighted"`) and `description`
 
 #### irondag_setOrderingPolicy
-Sets transaction ordering policy (governance only).
+Sets that order for this node, until it restarts.
 
 **Parameters**:
-- `policy`: String ("time_boost", "fcfs", "priority")
+- `policy`: String (`"fifo"`, `"random"`, `"feebased"`, `"hybrid"` or `"timeweighted"`)
 
-**Returns**: `Object` - Success status
+**Returns**: `Object` - `success` and `policy`
 
 ### Post-Quantum Account Methods
 
 The node does not generate, store, export, import or sign with account keys. `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey` and `irondag_createPqTransaction` return error `-32601`. Generate keys and sign in the IronDAG desktop wallet, then submit with `irondag_sendRawTransaction`.
 
 #### irondag_getPqAccountType
-Returns PQ account type.
+Returns the signature scheme of a transaction.
 
 **Parameters**:
-- `address`: String
+- `transactionHash`: String
 
-**Returns**: `String` - Account type or null
+**Returns**: `String` - The scheme's name, or `null` for an unknown transaction
 
 ### Multi-Signature Methods
 
@@ -593,15 +591,15 @@ Transaction submission rate limit (100 `eth_sendRawTransaction` or `irondag_send
 
 In addition to JSON-RPC, IronDAG supports gRPC for high-performance binary communication.
 
-### gRPC v1 (Port 50051)
+### gRPC v1
+- Listens on 127.0.0.1 only, at the RPC port plus 1000 (9546 by default)
 - HTTP/2 with binary protobuf
-- Same methods as JSON-RPC
+- The methods listed below, except `GetStorageAt` and `GetBlocksBatch`
 
 ### gRPC v2 (Binary Optimized)
-- 3.3x faster than v1
 - Direct binary types (no hex encoding)
 - Native uint64 fields
-- Off unless the node runs with `--enable-grpc-v2`; listens on 127.0.0.1 only
+- Off unless the node runs with `--enable-grpc-v2`; listens on 127.0.0.1 only, at the RPC port plus 1001 (9547 by default)
 - When the node has an API key, every v2 call needs it in the `x-api-key` metadata (v2 has no public methods)
 - Amounts (`value`) are big-endian, up to 32 bytes
 - `GetGasPrice` gives the same price as `eth_gasPrice`. Block gas used and a receipt's gas, cumulative gas and logs come from the stored receipts

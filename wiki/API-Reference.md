@@ -2,7 +2,7 @@
 
 IronDAG implements an Ethereum-style JSON-RPC 2.0 API over HTTP on port 8546. Reads work with standard Ethereum tooling. Transactions must carry a post-quantum signature, so Ethereum wallets cannot send them (see [Sending Transactions](#sending-transactions)).
 
-There is no public RPC endpoint while the testnet is being relaunched. All examples assume a node running on your own machine.
+The public testnet answers the methods that need no key at `https://explorer.irondag.io/rpc`. The examples assume a node running on your own machine.
 
 ---
 
@@ -44,7 +44,7 @@ Request limits:
 |------|-------------|
 | `GET /health` | Returns `{"status":"healthy","timestamp":...}` |
 | `GET /ready` | Readiness check. Returns HTTP 503 until the node has finished starting |
-| `GET /metrics` | Prometheus metrics |
+| `GET /metrics` | Prometheus metrics. Needs the API key when the node has one, as `X-API-Key` or `Authorization: Bearer <key>` |
 
 Until the node is ready, JSON-RPC calls get HTTP 503 with error `-32000` "Node is initializing, please try again in a few seconds".
 
@@ -73,8 +73,15 @@ These methods are public and never need a key:
 
 - `eth_blockNumber`
 - `eth_chainId`
-- `net_version`
 - `eth_syncing`
+- `net_version`
+- `net_peerCount`
+- `eth_getBlockByNumber`
+- `eth_getBlockByHash`
+- `eth_getTransactionByHash`
+- `eth_getTransactionReceipt`
+- `eth_getBalance`
+- `eth_getTransactionCount`
 - `irondag_getDagStats`
 - `irondag_getTps`
 - `irondag_getBlocksByStream`
@@ -805,6 +812,29 @@ Returns a node summary.
 
 ---
 
+### More Methods
+
+All of these need the API key. Parameters and results are in the [RPC API reference](../docs/RPC_API_REFERENCE.md).
+
+| Method | What it does |
+|--------|--------------|
+| [`irondag_getBlueScore`](../docs/RPC_API_REFERENCE.md#irondag_getbluescore) | Blue score of a block |
+| [`irondag_getAddressTransactions`](../docs/RPC_API_REFERENCE.md#irondag_getaddresstransactions) | Transactions to and from an address, newest first |
+| [`irondag_getPqAccountType`](../docs/RPC_API_REFERENCE.md#irondag_getpqaccounttype) | Signature scheme of a transaction |
+| [`irondag_startMining`](../docs/RPC_API_REFERENCE.md#irondag_startmining) | Starts mining |
+| [`irondag_stopMining`](../docs/RPC_API_REFERENCE.md#irondag_stopmining) | Stops mining |
+| [`irondag_getMiningDashboard`](../docs/RPC_API_REFERENCE.md#irondag_getminingdashboard) | Blocks mined and earnings per stream over the last 100 blocks |
+| [`irondag_getOrderingPolicy`](../docs/RPC_API_REFERENCE.md#irondag_getorderingpolicy) | Order in which this node puts transactions into its blocks |
+| [`irondag_setOrderingPolicy`](../docs/RPC_API_REFERENCE.md#irondag_setorderingpolicy) | Sets that order until the node restarts |
+| [`irondag_getBlockFairness`](../docs/RPC_API_REFERENCE.md#irondag_getblockfairness) | Fairness metrics of one block, with its hash and number |
+| [`irondag_getFairnessMetrics`](../docs/RPC_API_REFERENCE.md#irondag_getfairnessmetrics) | The same metrics without the hash and number |
+| [`irondag_getMevMetrics`](../docs/RPC_API_REFERENCE.md#irondag_getmevmetrics) | MEV patterns found in the newest blocks |
+| [`irondag_createSnapshot`](../docs/RPC_API_REFERENCE.md#irondag_createsnapshot) | Saves the state and the last 100 blocks to a file |
+| [`irondag_listSnapshots`](../docs/RPC_API_REFERENCE.md#irondag_listsnapshots) | Lists the saved snapshots |
+| [`irondag_getSnapshotInfo`](../docs/RPC_API_REFERENCE.md#irondag_getsnapshotinfo) | Details of one snapshot |
+
+---
+
 ### Disabled Methods
 
 These methods still exist but always return error `-32601`:
@@ -813,6 +843,7 @@ These methods still exist but always return error `-32601`:
 |--------|---------------|--------|
 | `irondag_faucet` | "Faucet minting is disabled. There is no faucet: testnet IDAG comes from mining" | The old faucet wrote balances directly, minting coins outside consensus that other nodes never saw |
 | `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey`, `irondag_createPqTransaction` | "Keys are generated and transactions signed client-side (IronDAG desktop wallet); submit signed transactions with irondag_sendRawTransaction" | The node never holds account secrets. Key generation discarded the secret (funds sent to the address were lost), and signing would have needed user keys on the node |
+| `irondag_createMultisigTransaction`, `irondag_addMultisigSignature`, `irondag_getPendingMultisigTransactions`, `irondag_validateMultisigTransaction` | "Multisig is not supported pending a post-quantum design" | Blocks can't contain a transaction with multisig signatures |
 
 ---
 
@@ -838,7 +869,7 @@ The node also serves gRPC (tonic 0.12, HTTP/2, protobuf). Both servers bind to `
 | Service | Port | Enabled | Auth |
 |---------|------|---------|------|
 | `irondag.rpc.BlockchainService` (`rpc.proto`) | RPC port + 1000 (9546 by default) | Always | Same API key, sent as `x-api-key` metadata, and the same rate limit |
-| `irondag.rpc.v2.BlockchainServiceV2` (`rpc_v2.proto`) | RPC port + 1001 (9547 by default) | Only with `--enable-grpc-v2` (experimental) | None |
+| `irondag.rpc.v2.BlockchainServiceV2` (`rpc_v2.proto`) | RPC port + 1001 (9547 by default) | Only with `--enable-grpc-v2` (experimental) | Same API key; no method is public |
 
 v1 forwards each call to the matching JSON-RPC method, so its `SendRawTransaction` goes through `eth_sendRawTransaction` and cannot submit transactions. v2 `SendRawTransaction` takes the JSON-encoded signed transaction as bytes. v2 adds `GetStorageAt` and `GetBlocksBatch` (at most 100 blocks per call).
 
