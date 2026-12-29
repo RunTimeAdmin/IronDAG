@@ -12,10 +12,10 @@
 
 ## Running
 
-Needs the nightly toolchain and cargo-fuzz:
+Needs cargo-fuzz and the nightly toolchain CI uses (a newer one may not compile every dependency):
 
 ```
-rustup toolchain install nightly --profile minimal
+rustup toolchain install nightly-2026-12-28 --profile minimal
 cargo install cargo-fuzz --version 0.13.2 --locked
 ```
 
@@ -23,14 +23,14 @@ From `irondag-blockchain/fuzz`, write the starting corpus (real signed transacti
 
 ```
 cargo run --release --bin seeds
-cargo +nightly fuzz run block corpus/block -- -max_total_time=600 -rss_limit_mb=4096
+cargo +nightly-2026-12-28 fuzz run block corpus/block -- -max_total_time=600 -rss_limit_mb=4096
 ```
 
 On Windows, libFuzzer did not link with the MSVC 14.44 toolset the node builds with (its coverage symbols and the AddressSanitizer runtime are missing). Fuzz under WSL or Linux instead.
 
 A Stream B block makes `precheck_block` recompute an Argon2d hash, which takes up to about a second under AddressSanitizer. Under WSL, libFuzzer's timer can also misfire after a clock jump ("working on the last Unit for -1 seconds"). Replay a reported timeout on its own before treating it as a bug.
 
-A crash leaves its input in `artifacts/<target>/`. Replay it with `cargo +nightly fuzz run <target> <file>`. `corpus/`, `artifacts/` and `target/` are not committed.
+A crash leaves its input in `artifacts/<target>/`. Replay it with `cargo +nightly-2026-12-28 fuzz run <target> <file>`. `corpus/`, `artifacts/` and `target/` are not committed.
 
 CI runs every target for 5 minutes each night (the `Nightly Fuzz` job) and keeps any crash inputs as a build artifact.
 

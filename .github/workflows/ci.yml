@@ -208,9 +208,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # A dated nightly, because a new one can refuse a dependency: the one of
+      # 29 December 2026 doesn't compile asn1-rs 0.6.2. The Fuzz step below and
+      # docs/FUZZING.md name the same date.
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28
 
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
@@ -237,7 +240,7 @@ jobs:
         run: |
           failed=""
           for target in network_message block transaction kcluster pq_signature; do
-            cargo +nightly fuzz run "$target" "corpus/$target" -- -max_total_time=300 -rss_limit_mb=4096 || failed="$failed $target"
+            cargo +nightly-2026-12-28 fuzz run "$target" "corpus/$target" -- -max_total_time=300 -rss_limit_mb=4096 || failed="$failed $target"
           done
           if [ -n "$failed" ]; then
             echo "::error::Failed:$failed"

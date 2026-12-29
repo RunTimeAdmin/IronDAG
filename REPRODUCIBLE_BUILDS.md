@@ -60,7 +60,7 @@ The attestation names the workflow, commit and tag that built the file.
 Change these together in one pull request:
 
 1. `channel` in `rust-toolchain.toml`.
-2. Every `toolchain:` input in `.github/workflows` (the nightly fuzz job stays on nightly).
+2. Every `toolchain:` input in `.github/workflows` (the nightly fuzz job stays on its dated nightly).
 3. The `FROM rust:` line in the Dockerfile, with the new image's digest
    (`docker buildx imagetools inspect rust:<version>-slim-bookworm`).
 4. `DEBIAN_SNAPSHOT`, if the Debian packages should move too.
