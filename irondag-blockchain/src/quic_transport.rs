@@ -419,9 +419,9 @@ fn build_endpoint(
     transport_config.keep_alive_interval(Some(Duration::from_secs(10)));
     quinn_server_config.transport_config(Arc::new(transport_config));
 
-    // Create a UDP socket with SO_REUSEADDR to allow rapid restart on the same port
-    // This is important for tests that restart nodes on the same port
-    let socket = create_reuse_addr_socket(listen_addr)?;
+    // Without SO_REUSEADDR or SO_REUSEPORT: with them two nodes can hold the same port
+    // and split its traffic. UDP has no TIME_WAIT, so a restart doesn't need them.
+    let socket = std::net::UdpSocket::bind(listen_addr)?;
 
     // Get the default async runtime
     let runtime = quinn::default_runtime()
@@ -435,46 +435,6 @@ fn build_endpoint(
     // The endpoint is created with server config, and client config is used per-connection
 
     Ok(endpoint)
-}
-
-/// Create a UDP socket with SO_REUSEADDR option set to allow rapid port reuse.
-///
-/// This is essential for integration tests that restart nodes on the same port,
-/// as it prevents "Address already in use" errors during the TIME_WAIT period.
-///
-/// # Arguments
-/// * `listen_addr` - The socket address to bind the socket to
-///
-/// # Returns
-/// A configured `std::net::UdpSocket` with SO_REUSEADDR set
-fn create_reuse_addr_socket(
-    listen_addr: SocketAddr,
-) -> Result<std::net::UdpSocket, Box<dyn std::error::Error>> {
-    use socket2::{Domain, Socket, Type};
-
-    let domain = if listen_addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-
-    let socket = Socket::new(domain, Type::DGRAM, None)?;
-
-    // Set SO_REUSEADDR to allow rapid restart on the same port
-    socket.set_reuse_address(true)?;
-
-    // On Unix systems, also set SO_REUSEPORT for better load distribution
-    // (this is a no-op on Windows)
-    #[cfg(unix)]
-    {
-        socket.set_reuse_port(true)?;
-    }
-
-    // Bind the socket to the address
-    socket.bind(&listen_addr.into())?;
-
-    // Convert to std::net::UdpSocket
-    Ok(socket.into())
 }
 
 /// Accept inbound connections and authenticate each one in its own task (D5-2).
@@ -751,6 +711,25 @@ mod tests {
     fn test_endpoint() -> Endpoint {
         init_crypto_provider();
         create_endpoint("127.0.0.1:0".parse().unwrap(), 30).expect("endpoint")
+    }
+
+    /// Two nodes on one port would each get part of the other's traffic, so the second
+    /// one is refused. The port is free again once the first one is gone.
+    #[tokio::test]
+    async fn test_a_port_in_use_is_refused() {
+        let first = test_endpoint();
+        let addr = first.local_addr().unwrap();
+        let error = create_endpoint(addr, 30).expect_err("the port is taken");
+        assert!(error.is::<std::io::Error>(), "{error}");
+
+        drop(first);
+        for _ in 0..50 {
+            if create_endpoint(addr, 30).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the port was not released");
     }
 
     /// A raw QUIC connection from `dialer` to `listener`, both ends, with no auth.

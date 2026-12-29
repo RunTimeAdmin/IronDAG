@@ -87,8 +87,6 @@ quinn = { version = "0.11", features = ["rustls"] }
 # HashedConnectionIdGenerator::from_key, which quinn does not re-export (stateless resets across restarts)
 quinn-proto = { version = "0.11", default-features = false }
 rcgen = "0.13"
-# Socket options for SO_REUSEADDR support
-socket2 = "0.5"
 time = "0.3"
 # CPU count for mining thread configuration
 num_cpus = "1.16"

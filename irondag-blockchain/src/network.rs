@@ -1152,9 +1152,8 @@ impl NetworkManager {
     /// Shuts down the network layer gracefully. Every connection is closed and the
     /// QUIC endpoint released: peers drop this node at once instead of holding a
     /// dead connection until it times out, and the port is free for a node started
-    /// again in the same process. Without this, the old socket stayed bound (the
-    /// socket allows address reuse), so a node restarted in-process shared its port
-    /// with the dead one, missed its handshake replies and could not reconnect.
+    /// again in the same process. Without this the old socket stays bound, and that
+    /// node can't start.
     pub async fn shutdown(&self) {
         info!("Network shutdown requested");
         let _ = self.shutdown_tx.send(true);
