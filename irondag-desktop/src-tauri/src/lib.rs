@@ -512,7 +512,6 @@ struct NodeProcessInfo {
     pid: u32,
     p2p_port: u16,
     rpc_port: u16,
-    http_port: Option<u16>,
     data_dir: Option<String>,
     enable_mining: bool,
     peers: Vec<String>,
@@ -1023,7 +1022,6 @@ fn get_node_processes(manager: State<'_, Arc<Mutex<NodeProcessManager>>>) -> Res
 fn node_args(
     p2p_port: u16,
     rpc_port: u16,
-    http_port: Option<u16>,
     data_root: &Path,
     data_dir: Option<&str>,
     enable_mining: bool,
@@ -1037,9 +1035,6 @@ fn node_args(
         "--rpc-port".to_string(),
         rpc_port.to_string(),
     ];
-    if let Some(port) = http_port {
-        args.extend(["--http-api-port".to_string(), port.to_string()]);
-    }
     if let Some(dir) = data_dir {
         let relative = resolve_data_dir(data_root, dir)?;
         args.extend(["--data-dir".to_string(), relative.to_string_lossy().into_owned()]);
@@ -1074,7 +1069,6 @@ fn start_node(
     node_id: String,
     p2p_port: u16,
     rpc_port: u16,
-    http_port: Option<u16>,
     data_dir: Option<String>,
     enable_mining: bool,
     peers: Option<Vec<String>>,
@@ -1108,7 +1102,6 @@ fn start_node(
         .args(node_args(
             p2p_port,
             rpc_port,
-            http_port,
             &home.data_root,
             data_dir.as_deref(),
             enable_mining,
@@ -1140,7 +1133,6 @@ fn start_node(
         pid,
         p2p_port,
         rpc_port,
-        http_port,
         data_dir,
         enable_mining,
         peers: peer_list,
@@ -2622,22 +2614,20 @@ mod input_tests {
         let peers = ["127.0.0.1:8082".to_string()];
         let root = Path::new("irondag-blockchain");
         let args =
-            node_args(8080, 9090, Some(8081), root, Some("data-node1"), false, None, true, &peers)
-                .unwrap();
+            node_args(8080, 9090, root, Some("data-node1"), false, None, true, &peers).unwrap();
         let dir = root.join("data-node1");
         assert_eq!(
             args,
             [
-                "--port", "8080", "--rpc-port", "9090", "--http-api-port", "8081", "--data-dir",
-                dir.to_str().unwrap(), "--disable-mining", "--no-test-txs", "--peer",
-                "127.0.0.1:8082",
+                "--port", "8080", "--rpc-port", "9090", "--data-dir", dir.to_str().unwrap(),
+                "--disable-mining", "--no-test-txs", "--peer", "127.0.0.1:8082",
             ]
         );
         let wallet = Some([0xab; 20]);
         let here = Path::new("");
-        assert!(node_args(1, 2, None, here, Some("../x"), true, wallet, false, &[]).is_err());
+        assert!(node_args(1, 2, here, Some("../x"), true, wallet, false, &[]).is_err());
         let no_auth = ["--rpc-no-auth".to_string()];
-        assert!(node_args(1, 2, None, here, None, true, wallet, false, &no_auth).is_err());
+        assert!(node_args(1, 2, here, None, true, wallet, false, &no_auth).is_err());
     }
 
     /// A mining node pays the loaded wallet. With no wallet it isn't started, because the
@@ -2645,15 +2635,15 @@ mod input_tests {
     #[test]
     fn a_mining_node_pays_the_loaded_wallet() {
         let here = Path::new("");
-        let args = node_args(1, 2, None, here, None, true, Some([0xab; 20]), false, &[]).unwrap();
+        let args = node_args(1, 2, here, None, true, Some([0xab; 20]), false, &[]).unwrap();
         let at = args.iter().position(|a| a == "--miner-address").expect("no --miner-address");
         assert_eq!(args[at + 1], format!("0x{}", "ab".repeat(20)));
         assert!(!args.contains(&"--disable-mining".to_string()));
 
-        let err = node_args(1, 2, None, here, None, true, None, false, &[]).unwrap_err();
+        let err = node_args(1, 2, here, None, true, None, false, &[]).unwrap_err();
         assert!(err.contains("wallet"), "{}", err);
 
-        let args = node_args(1, 2, None, here, None, false, None, false, &[]).unwrap();
+        let args = node_args(1, 2, here, None, false, None, false, &[]).unwrap();
         assert!(args.contains(&"--disable-mining".to_string()));
         assert!(!args.contains(&"--miner-address".to_string()));
     }

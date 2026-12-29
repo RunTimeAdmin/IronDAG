@@ -641,7 +641,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--http-api-port" && idx + 1 < args.len() {
-            // Kept because the desktop wallet can pass it. No server ever used the port.
+            // Kept because desktop wallets up to 0.2.2 can pass it. No server ever used the port.
             warn!("--http-api-port is ignored: the node has no HTTP API server");
             skip_indices.insert(idx + 1);
             skip_next = true;

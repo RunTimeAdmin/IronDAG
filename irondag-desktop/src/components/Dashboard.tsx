@@ -27,8 +27,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [nodeId, setNodeId] = useState<string>("node1");
   const [p2pPort, setP2pPort] = useState<string>("8080");
   const [rpcPort, setRpcPort] = useState<string>("8546");
-  // The node has no HTTP API server and ignores this port.
-  const [httpPort, setHttpPort] = useState<string>("");
   const [dataDir, setDataDir] = useState<string>("data-node1");
   const [enableMining, setEnableMining] = useState<boolean>(true);
   const [noTestTxs, setNoTestTxs] = useState<boolean>(true);
@@ -117,7 +115,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
         nodeId,
         p2pPort: Number(p2pPort),
         rpcPort: Number(rpcPort),
-        httpPort: httpPort ? Number(httpPort) : null,
         dataDir: dataDir || null,
         enableMining,
         peers: peers.length > 0 ? peers : null,
@@ -527,23 +524,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
             />
           </div>
           <div>
-            <label style={{ color: "#94a3b8", display: "block", marginBottom: "0.4rem" }}>HTTP Port</label>
-            <input
-              value={httpPort}
-              onChange={(e) => setHttpPort(e.target.value)}
-              placeholder="from P2P port"
-              aria-label="HTTP port number"
-              style={{
-                width: "100%",
-                padding: "0.65rem",
-                borderRadius: 8,
-                border: "1px solid rgba(59, 130, 246, 0.3)",
-                background: "rgba(2, 6, 23, 0.6)",
-                color: "#e5e7eb",
-              }}
-            />
-          </div>
-          <div>
             <label style={{ color: "#94a3b8", display: "block", marginBottom: "0.4rem" }}>Data Dir</label>
             <input
               value={dataDir}
@@ -708,7 +688,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 >
                   <div style={{ color: "#e2e8f0" }}>
                     <strong>{node.id}</strong> (pid {node.pid}) · P2P {node.p2p_port} · RPC {node.rpc_port}
-                    {node.http_port ? ` · HTTP ${node.http_port}` : ""}
                     {node.data_dir ? ` · ${node.data_dir}` : ""}
                   </div>
                   <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>

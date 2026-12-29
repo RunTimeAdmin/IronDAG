@@ -41,7 +41,6 @@ export type NodeProcessInfo = {
   pid: number;
   p2p_port: number;
   rpc_port: number;
-  http_port?: number | null;
   data_dir?: string | null;
   enable_mining: boolean;
   peers: string[];
