@@ -1585,7 +1585,6 @@ dependencies = [
  "siphasher",
  "sled",
  "slh-dsa",
- "socket2 0.5.10",
  "sqisign-rs",
  "sqisign-verify",
  "substrate-bn",
