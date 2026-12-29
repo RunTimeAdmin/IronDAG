@@ -166,12 +166,12 @@ impl Drop for Running {
 /// answers, and returns what it printed by then and its replies to `eth_gasPrice`, which
 /// needs the key: without a key, then with `key`.
 fn start_and_ask(args: &[&str], key: &str) -> (Vec<String>, [String; 2]) {
-    let ports = [(); 3].map(|_| free_port().to_string());
+    let ports = [(); 2].map(|_| free_port().to_string());
     let dir = tempfile::tempdir().unwrap();
     let mut node = Running(
         Command::new(env!("CARGO_BIN_EXE_irondagd"))
             .args(["--chain-id", "1", "--disable-mining", "--port", &ports[0]])
-            .args(["--rpc-port", &ports[1], "--http-api-port", &ports[2]])
+            .args(["--rpc-port", &ports[1]])
             .args(args)
             .env_remove("IRONDAG_API_KEY")
             .current_dir(dir.path())
@@ -276,17 +276,17 @@ fn an_unreadable_peers_file_is_reported() {
 }
 
 /// A bare IP:PORT is a peer to dial. Any other bare word is reported, and the value of
-/// a flag is neither.
+/// a flag is neither. `--http-api-port` does nothing, but a start command with it works.
 #[test]
 fn a_bare_address_is_dialed_as_a_peer() {
     let dir = tempfile::tempdir().unwrap();
-    let ports = [(); 3].map(|_| free_port().to_string());
+    let ports = [(); 2].map(|_| free_port().to_string());
     let mut node = Running(
         Command::new(env!("CARGO_BIN_EXE_irondagd"))
             .args(["--chain-id", "1", "--disable-mining", "--port", &ports[0]])
-            .args(["--rpc-port", &ports[1], "--http-api-port", &ports[2]])
+            .args(["--rpc-port", &ports[1]])
             .args(["127.0.0.1:9", "stray", "--public-ip", "192.0.2.1"])
-            .args(["--quic-idle-timeout", "60"])
+            .args(["--quic-idle-timeout", "60", "--http-api-port", "8081"])
             .current_dir(dir.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -301,16 +301,21 @@ fn a_bare_address_is_dialed_as_a_peer() {
         }
     });
     let mut warned = Vec::new();
+    let mut ignored = Vec::new();
     loop {
         let line = lines
             .recv_timeout(Duration::from_secs(60))
             .expect("the address must be dialed");
         if line.contains("Unrecognized positional argument") {
             warned.push(line);
+        } else if line.contains("is ignored") {
+            ignored.push(line);
         } else if line.contains("Connecting to peer: 127.0.0.1:9") {
             break;
         }
     }
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(warned[0].contains("'stray'"), "{warned:?}");
+    assert_eq!(ignored.len(), 1, "{ignored:?}");
+    assert!(ignored[0].contains("--http-api-port"), "{ignored:?}");
 }

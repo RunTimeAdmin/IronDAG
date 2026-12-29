@@ -92,7 +92,6 @@ impl Proc {
             .current_dir(&self.dir)
             .args(["--port", &port.to_string()])
             .args(["--rpc-port", &(port + 1000).to_string()])
-            .args(["--http-api-port", &(port + 2000).to_string()])
             .args(["--chain-id", &CHAIN_ID.to_string()])
             .args(["--data-dir", "data"])
             .args(["--single-stream", "--stream-b-workers", "1"])
@@ -648,7 +647,6 @@ async fn run(args: &Args, report: &mut Report) -> Res<()> {
         node: Node::new(NodeConfig {
             port: p2p_port(4),
             rpc_port: p2p_port(4) + 1000,
-            http_api_port: p2p_port(4) + 2000,
             miner_address: bank.address(),
             data_dir: args.dir.join("inside").display().to_string(),
             chain_id: CHAIN_ID,
@@ -1136,7 +1134,6 @@ async fn run_fork6(args: &Args, report: &mut Report, fork6: u64) -> Res<()> {
         node: Node::new(NodeConfig {
             port: p2p_port(4),
             rpc_port: p2p_port(4) + 1000,
-            http_api_port: p2p_port(4) + 2000,
             miner_address: bank.address(),
             data_dir: args.dir.join("inside").display().to_string(),
             chain_id: CHAIN_ID,

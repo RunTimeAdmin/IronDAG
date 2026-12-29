@@ -4,7 +4,6 @@
 //!
 //! Features:
 //! - Real-time console dashboard
-//! - HTTP API server (port 8080)
 //! - Web dashboard support
 //!
 //! Copyright (c) 2024-2025 IronDAG Contributors
@@ -30,7 +29,6 @@ struct TomlConfig {
     rpc_port: Option<u16>,
     rpc_bind: Option<String>,
     p2p_port: Option<u16>,
-    http_api_port: Option<u16>,
     max_peers: Option<u32>,
 
     // Mining
@@ -192,16 +190,6 @@ fn validate_config(config: &NodeConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// The HTTP API port when none is set: the P2P port plus 10 (9090 gives 9100).
-fn derived_http_api_port(p2p_port: u16) -> Result<u16, String> {
-    p2p_port.checked_add(10).ok_or_else(|| {
-        format!(
-            "--port {p2p_port} is too high to derive the HTTP API port (port plus 10); \
-             set --http-api-port"
-        )
-    })
-}
-
 /// Print help text to stdout
 /// Parse an RPC listen address, exiting on a bad value rather than falling back
 /// to a different exposure than the operator asked for.
@@ -302,7 +290,6 @@ fn print_help() {
     println!("    --p2p-port <PORT>                Alias for --port");
     println!("    --rpc-port <PORT>                JSON-RPC port (default: 8546)");
     println!("    --rpc-bind <IP>                  JSON-RPC listen address (default: 127.0.0.1; 0.0.0.0 exposes it)");
-    println!("    --http-api-port <PORT>           HTTP API port (default: derived from P2P port)");
     println!("    --data-dir <PATH>                Blockchain data directory");
     println!("    --peer <ADDR>                    Connect to peer at startup (IP:PORT, or NODE_ID@IP:PORT to pin it)");
     println!(
@@ -369,12 +356,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // === CLI ARGUMENT PARSING ===
     // Usage: node [--port <p2p>] [--rpc-port <rpc>] [--data-dir <path>] [--no-mining] [--single-stream] [peer_addr] ...
-    // Legacy: node [p2p_port] [rpc_port] [http_api_port] [peer_addr] ...
     // Flags:
     //   --port <port>                   P2P network port (default: 8080)
     //   --p2p-port <port>               Alias for --port
     //   --rpc-port <port>               JSON-RPC port (default: 8545)
-    //   --http-api-port <port>          HTTP API port (default: derived from P2P port)
     //   --disable-mining, --no-mining   Disable mining (RPC-only mode)
     //   --single-stream                 Enable single-stream mining (Stream A only, ~66% less CPU)
     //   --data-dir <path>               Custom data directory
@@ -384,7 +369,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //   --chain-id <N>              Chain ID for EIP-155 (default: 11569)
     let args: Vec<String> = std::env::args().collect();
     let mut skip_next = false;
-    let mut http_api_port_set = false;
     let mut config_sets_placeholder_miner = false;
     let mut quic_idle_timeout_secs: u64 = 30; // Default 30 seconds
     let mut skip_indices: HashSet<usize> = HashSet::new(); // Track consumed flag value indices
@@ -474,11 +458,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(rpc_port) = cfg.rpc_port {
             config.rpc_port = rpc_port;
             info!("[config] rpc_port = {}", rpc_port);
-        }
-        if let Some(http_api_port) = cfg.http_api_port {
-            config.http_api_port = http_api_port;
-            http_api_port_set = true;
-            info!("[config] http_api_port = {}", http_api_port);
         }
         if let Some(max_peers) = cfg.max_peers {
             config.max_peers = max_peers;
@@ -662,16 +641,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if arg == "--http-api-port" && idx + 1 < args.len() {
-            let http_port = or_exit(parse_number(arg, &args[idx + 1]));
-            config.http_api_port = http_port;
-            http_api_port_set = true;
-            info!("Using HTTP API port: {}", http_port);
-            if http_port < 1024 {
-                warn!(
-                    "port {} is in the privileged range (< 1024), may require elevated permissions",
-                    http_port
-                );
-            }
+            // Kept because the desktop wallet can pass it. No server ever used the port.
+            warn!("--http-api-port is ignored: the node has no HTTP API server");
             skip_indices.insert(idx + 1);
             skip_next = true;
         } else if (arg == "--peer" || arg == "--bootstrap-peer") && idx + 1 < args.len() {
@@ -974,12 +945,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("TLS enabled for RPC server (HTTPS)");
     }
 
-    // Auto-derive HTTP API port from P2P port if not explicitly set
-    if !http_api_port_set && config.port != 8080 {
-        config.http_api_port = or_exit(derived_http_api_port(config.port));
-        info!("HTTP API port auto-derived: {}", config.http_api_port);
-    }
-
     // Apply QUIC idle timeout from CLI to config
     config.quic_idle_timeout_secs = quic_idle_timeout_secs;
     or_exit(validate_config(&config));
@@ -1151,17 +1116,6 @@ mod tests {
             let err = parse_number::<u16>("--rpc-port", bad).unwrap_err();
             assert!(err.contains("--rpc-port"), "{}", err);
         }
-    }
-
-    /// The HTTP API port derived from a P2P port near the top of the range is an
-    /// error, not a wrapped or panicking sum.
-    #[test]
-    fn a_derived_http_port_must_fit() {
-        assert_eq!(derived_http_api_port(9090), Ok(9100));
-        assert_eq!(derived_http_api_port(65525), Ok(65535));
-        assert!(derived_http_api_port(65526)
-            .unwrap_err()
-            .contains("--http-api-port"));
     }
 
     /// The final config is refused with a short static API key, an empty path or
@@ -1492,7 +1446,6 @@ mod tests {
         assert_eq!(cfg.port, Some(8080));
         assert_eq!(cfg.rpc_port, Some(8546));
         assert_eq!(cfg.p2p_port, Some(9090));
-        assert_eq!(cfg.http_api_port, Some(8090));
         assert_eq!(cfg.max_peers, Some(100));
         assert_eq!(
             cfg.miner_address,
@@ -1506,6 +1459,7 @@ mod tests {
             unknown,
             [
                 "enable_stream_c",
+                "http_api_port",
                 "keep_red_blocks",
                 "prune_batch_size",
                 "prune_interval_secs",
