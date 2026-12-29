@@ -101,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **P2P certificates are valid for ten years, from a day before they are made.** A node running longer than a year, or a peer with a slow clock, could fail the handshake. STUN replies must match the request.
 
 ### Removed
+- **The date check on a peer's TLS certificate, and the `x509-parser` crate.** Each node makes its own certificate, so the dates in it prove nothing, and reading them was all the crate was for. A nightly Rust from 29 December 2026 refuses to compile `asn1-rs`, which that crate needs. A certificate that can't be parsed or whose key didn't sign the handshake is still refused, and peers still prove their ML-DSA-87 node key on each connection.
 - **Desktop wallet: the HTTP Port box.** Its number went to `--http-api-port`, which does nothing on the node (see below). The wallet no longer passes that option or shows an HTTP port beside a running node.
 - **The HTTP API port, for a server the node doesn't have.** `irondagd` still accepts `--http-api-port`, because desktop wallets up to 0.2.2 can pass it, and logs that it is ignored. `http_api_port` in a config file is ignored with a warning too. A node without the option refused any P2P port above 65525, because it added 10 to get this port. It now takes every port up to 65535.
 - **The `--allow-unsigned-eth-send` option.** It did nothing: an unsigned `eth_sendTransaction` was refused with or without it. A node started with it now stops with "Unknown flag", so take it out of your start command.
