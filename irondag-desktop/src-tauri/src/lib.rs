@@ -569,14 +569,21 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     log_buffer: Arc<Mutex<LogBuffer>>,
     prefix: &'static str,
 ) {
-    thread::spawn(move || {
-        let buf_reader = BufReader::new(reader);
-        for line in buf_reader.lines().flatten() {
-            if let Ok(mut buffer) = log_buffer.lock() {
-                buffer.push_line(format!("[{}] {}", prefix, line));
-            }
+    thread::spawn(move || read_log(reader, &log_buffer, prefix));
+}
+
+/// Copies `reader` into the log line by line until it ends or fails. Bytes that aren't
+/// UTF-8 are replaced, so one bad line doesn't end the log.
+fn read_log<R: std::io::Read>(reader: R, log_buffer: &Mutex<LogBuffer>, prefix: &str) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
+        if let Ok(mut buffer) = log_buffer.lock() {
+            let text = String::from_utf8_lossy(&line);
+            buffer.push_line(format!("[{}] {}", prefix, text.trim_end_matches(['\r', '\n'])));
         }
-    });
+        line.clear();
+    }
 }
 
 /// Only a debug build looks for a repository checkout. A release build would otherwise run
@@ -1067,6 +1074,7 @@ fn node_args(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn start_node(
     manager: State<'_, Arc<Mutex<NodeProcessManager>>>,
     rpc_config: State<'_, RpcConfig>,
@@ -2656,6 +2664,47 @@ mod input_tests {
         let args = node_args(1, 2, None, here, None, false, None, false, &[]).unwrap();
         assert!(args.contains(&"--disable-mining".to_string()));
         assert!(!args.contains(&"--miner-address".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod node_log_tests {
+    use super::*;
+
+    /// Hands out `data`, then fails every read.
+    struct BrokenPipe {
+        data: &'static [u8],
+        failed: bool,
+    }
+
+    impl std::io::Read for BrokenPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.data.is_empty() {
+                assert!(!self.failed, "read again after an error");
+                self.failed = true;
+                return Err(std::io::Error::other("broken pipe"));
+            }
+            self.data.read(buf)
+        }
+    }
+
+    fn logged(reader: impl std::io::Read) -> Vec<String> {
+        let log = Mutex::new(LogBuffer::new(true, 10));
+        read_log(reader, &log, "stdout");
+        log.into_inner().unwrap().lines.into()
+    }
+
+    /// The reader has to keep emptying the node's output, or the node blocks when it fills up.
+    #[test]
+    fn a_line_that_is_not_utf8_is_kept() {
+        let lines = logged(&b"one\r\ntw\xffo\n\nlast"[..]);
+        assert_eq!(lines, ["[stdout] one", "[stdout] tw\u{fffd}o", "[stdout] ", "[stdout] last"]);
+    }
+
+    #[test]
+    fn a_failed_read_ends_the_log() {
+        let lines = logged(BrokenPipe { data: b"one\ntwo\n", failed: false });
+        assert_eq!(lines, ["[stdout] one", "[stdout] two"]);
     }
 }
 

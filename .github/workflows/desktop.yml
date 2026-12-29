@@ -43,6 +43,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.100.1"
+          components: clippy
 
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
@@ -67,10 +68,14 @@ jobs:
         working-directory: irondag-desktop
         run: npm ci
 
-      # Before the tests: compiling the Tauri crate needs the built frontend.
+      # Before clippy and the tests: compiling the Tauri crate needs the built frontend.
       - name: Type check and build the frontend
         working-directory: irondag-desktop
         run: npm run build
+
+      - name: clippy
+        working-directory: irondag-desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Wallet tests
         working-directory: irondag-desktop/src-tauri
