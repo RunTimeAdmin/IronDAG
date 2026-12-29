@@ -27,7 +27,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [nodeId, setNodeId] = useState<string>("node1");
   const [p2pPort, setP2pPort] = useState<string>("8080");
   const [rpcPort, setRpcPort] = useState<string>("8546");
-  // Empty: the node derives its HTTP API port from the P2P port.
+  // The node has no HTTP API server and ignores this port.
   const [httpPort, setHttpPort] = useState<string>("");
   const [dataDir, setDataDir] = useState<string>("data-node1");
   const [enableMining, setEnableMining] = useState<boolean>(true);

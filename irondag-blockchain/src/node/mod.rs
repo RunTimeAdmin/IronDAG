@@ -24,7 +24,6 @@ pub struct NodeConfig {
     /// Address the JSON-RPC server listens on. Loopback by default; set to 0.0.0.0
     /// (or a specific interface) only to expose RPC, ideally behind TLS or a reverse proxy.
     pub rpc_bind: std::net::IpAddr,
-    pub http_api_port: u16,
     pub miner_address: Address,
     pub data_dir: String,
     /// Chain ID for network identification and EIP-155
@@ -104,7 +103,6 @@ impl Default for NodeConfig {
             port: 8080,
             rpc_port: 8546,
             rpc_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            http_api_port: 8081,
             miner_address: Address([1u8; 20]), // Default miner address
             data_dir: "data".to_string(),
             chain_id: DEFAULT_CHAIN_ID, // Changed from 1337 to force MetaMask reset
