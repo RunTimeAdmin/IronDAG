@@ -469,6 +469,46 @@ fn restart_test_config(port: u16, data_dir: &std::path::Path, miner: u8) -> Node
     }
 }
 
+/// A node that does not mine drops a transaction from its pool once the chain has
+/// applied it. Only the mining loops used to, so its pool grew until it was full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_node_without_mining_drops_applied_transactions() {
+    let dir = TempDir::new().unwrap();
+    let node = Node::new(restart_test_config(free_port(), dir.path(), 49)).await;
+    node.start().await.expect("node starts");
+    let sender = irondag::pqc::PqAccount::new_dilithium3();
+    let gas_limit = 60_000u64;
+    let fee = gas_limit as u128 * irondag::blockchain::MIN_BASE_FEE_PER_GAS;
+    let to = Address([9u8; 20]);
+    let tx = Transaction::with_data(sender.address(), to, 1_000, fee, 0, vec![], gas_limit)
+        .with_chain_id(irondag::types::DEFAULT_CHAIN_ID)
+        .sign_pq(&sender)
+        .unwrap();
+    let chain = node.blockchain();
+    chain
+        .write()
+        .await
+        .set_balance(sender.address(), 10u128.pow(18))
+        .unwrap();
+    let pool = node.mining_manager();
+    pool.add_transaction(tx).await.expect("the pool takes it");
+
+    // Longer than one round of the cleanup: what nothing applied stays.
+    sleep(Duration::from_secs(11)).await;
+    assert_eq!(pool.pending_count().await, 1);
+
+    // As a peer's block with the transaction leaves the sender.
+    chain.write().await.set_nonce(sender.address(), 1).unwrap();
+    let dropped = timeout(Duration::from_secs(20), async {
+        while pool.pending_count().await > 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let _ = node.shutdown().await;
+    assert!(dropped.is_ok(), "the applied transaction is still pooled");
+}
+
 /// A node shut down in-process, its object still alive, must release its port and
 /// tell its peers at once. Before shutdown closed the QUIC endpoint, the socket
 /// stayed bound (it allows address reuse), so a node started again on that port

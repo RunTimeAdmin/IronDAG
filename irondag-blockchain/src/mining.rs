@@ -1114,7 +1114,7 @@ impl MiningManager {
     /// block already applied them (a peer's, or one of ours that was on a side
     /// branch when mined and went back to the pool). Mined again, a copy is skipped
     /// when its block applies and only takes block space. A branch switch that undoes
-    /// one gives it back through `Node::return_reorged_transactions`.
+    /// one gives it back through `Node::tend_pools`.
     async fn drop_applied(
         &self,
         txs: Vec<Transaction>,
@@ -1197,6 +1197,40 @@ impl MiningManager {
             &self.in_flight_txs,
         )
         .await;
+    }
+
+    /// Drop the transactions no block can take any more: those that expired, and those
+    /// the chain already applied. The stream loops drop what they meet as they draw a
+    /// template, so on a node that does not mine nothing else does.
+    /// `Node::tend_pools` calls this on every node.
+    pub async fn clean_pools(&self) {
+        self.evict_expired_transactions().await;
+        for (pool, size) in [
+            (&self.stream_a_pool, &self.stream_a_pool_size),
+            (&self.stream_b_pool, &self.stream_b_pool_size),
+        ] {
+            let senders: HashSet<Address> = pool.read().await.iter().map(|p| p.tx.from).collect();
+            if senders.is_empty() {
+                continue;
+            }
+            let nonces: HashMap<Address, u64> = {
+                let chain = self.blockchain.read().await;
+                senders
+                    .into_iter()
+                    .map(|sender| (sender, chain.get_nonce(sender)))
+                    .collect()
+            };
+            let mut pool = pool.write().await;
+            let mut hashes = self.pool_tx_hashes.write().await;
+            pool.retain(|p| {
+                let applied = nonces.get(&p.tx.from).is_some_and(|&n| p.tx.nonce < n);
+                if applied {
+                    hashes.remove(&p.tx.hash);
+                    size.fetch_sub(1, Ordering::Release);
+                }
+                !applied
+            });
+        }
     }
 
     /// ARC-008: Evict expired transactions from all pools based on TTL
@@ -2860,7 +2894,7 @@ async fn process_blocks(
         // D3b-3: this block's transactions go back to the pool if it is on a losing
         // branch: it is stored and applies once a later block merges it, and a copy
         // mined before then is skipped there. (Transactions a branch switch undid
-        // are returned by the node's own task, `Node::return_reorged_transactions`.)
+        // are returned by the node's own task, `Node::tend_pools`.)
         let block_applied = blockchain.read().await.is_block_applied(&block.hash);
         if !block_applied && !block.transactions.is_empty() {
             return_to_pool(
@@ -3758,6 +3792,47 @@ mod block_processor_tests {
             .read()
             .await
             .contains_key(&applied.hash));
+    }
+
+    /// A node that does not mine draws no templates, so this is what empties its pool:
+    /// the transaction a peer's block applied goes, and the sender's next one stays.
+    /// The pool used to keep both until it was full.
+    #[tokio::test]
+    async fn test_clean_pools_drops_applied_transactions() {
+        let sender = PqAccount::new_dilithium3();
+        let (blockchain, genesis) = funded_chain(&[(&sender, FUNDS)]).await;
+        // Not started, and both streams get transactions, as on a node with mining off.
+        let manager = MiningManager::new(blockchain.clone(), Address([9u8; 20]));
+        let (applied, next) = (signed(&sender, 0), signed(&sender, 1));
+        manager.add_transaction(applied.clone()).await.unwrap();
+        manager.clean_pools().await;
+        assert_eq!(manager.pending_count().await, 1, "nothing applied it yet");
+
+        {
+            let mut chain = blockchain.write().await;
+            let mut header =
+                BlockHeader::new(vec![genesis], 1, StreamType::StreamA, 10, 1_000_000_000);
+            header.cumulative_work = chain
+                .expected_cumulative_work(&[genesis], StreamType::StreamA, 10)
+                .expect("parent known");
+            chain
+                .add_block_unchecked(Block::new(header, vec![applied.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(chain.get_nonce(sender.address()), 1);
+        }
+        manager.add_transaction(next.clone()).await.unwrap();
+        assert_eq!(manager.pending_count().await, 2);
+
+        manager.clean_pools().await;
+
+        assert_eq!(manager.pending_count().await, 1);
+        assert_eq!(
+            manager.get_mempool_hashes().await,
+            HashSet::from([next.hash])
+        );
+        let known = manager.pooled_among([applied.hash, next.hash]).await;
+        assert_eq!(known, HashSet::from([next.hash]));
     }
 
     /// A transaction in a side block that the next block merges is left out of it:
