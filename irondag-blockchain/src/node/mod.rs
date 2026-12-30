@@ -459,15 +459,22 @@ impl Node {
     /// Start the node
     /// Every two seconds, put the transactions a branch switch undid back in the
     /// pool (D3b-4), whatever caused the switch: a mined block, a peer's block or a
-    /// sync batch. The pool's admission checks drop the ones that no longer fit, and
-    /// it runs on nodes that do not mine too.
-    fn return_reorged_transactions(&self) {
+    /// sync batch. The pool's admission checks drop the ones that no longer fit.
+    /// Every ten seconds, also drop the ones that expired or that the chain applied.
+    /// Both run on nodes that do not mine too.
+    fn tend_pools(&self) {
         let blockchain = self.blockchain.clone();
         let mining_manager = self.mining_manager.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(2));
+            let mut round = 0u64;
             loop {
                 interval.tick().await;
+                // Before the undone ones go back, so one undone meanwhile is not lost.
+                if round.is_multiple_of(5) {
+                    mining_manager.clean_pools().await;
+                }
+                round += 1;
                 let reorged = blockchain.write().await.take_reorged_transactions();
                 for tx in reorged {
                     let hash = tx.hash;
@@ -887,7 +894,7 @@ impl Node {
             info!("Mining disabled (RPC-only mode)");
         }
 
-        self.return_reorged_transactions();
+        self.tend_pools();
         self.sync_with_peers();
 
         // Blocks this node mines are broadcast by the miner when they commit
