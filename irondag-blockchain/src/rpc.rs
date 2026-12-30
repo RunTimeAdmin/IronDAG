@@ -1616,8 +1616,32 @@ fn parse_hex_u128(s: &str) -> Result<u128, JsonRpcError> {
     })
 }
 
+/// The bloom filter of some logs, as Ethereum builds it: for each contract address and
+/// topic, three of 2,048 bits, picked by its keccak256. Indexers use it to skip blocks
+/// and receipts that can't hold the logs they want.
+fn logs_bloom<'a>(logs: impl IntoIterator<Item = &'a crate::evm::EvmLog>) -> String {
+    let mut bloom = [0u8; 256];
+    for log in logs {
+        let topics = log.topics.iter().map(|topic| topic.as_slice());
+        for item in topics.chain([log.address.as_ref()]) {
+            let hash = crate::types::keccak256(item);
+            for i in [0, 2, 4] {
+                let bit = usize::from(u16::from_be_bytes([hash.0[i], hash.0[i + 1]])) % 2048;
+                bloom[255 - bit / 8] |= 1 << (bit % 8);
+            }
+        }
+    }
+    format!("0x{}", hex::encode(bloom))
+}
+
+/// A stored block as JSON, with the gas and logs its receipts give.
+fn stored_block_to_json(blockchain: &Blockchain, b: &Block) -> Value {
+    let logs = blockchain.block_logs(&b.hash);
+    block_to_json(b, blockchain.block_gas_used(b), &logs)
+}
+
 /// Convert block to JSON
-fn block_to_json(b: &Block, gas_used: u64) -> Value {
+fn block_to_json(b: &Block, gas_used: u64, logs: &[crate::blockchain::BlockLog]) -> Value {
     // Map stream type to string
     let stream_type_str = match b.header.stream_type {
         crate::types::StreamType::StreamA => "A",
@@ -1645,7 +1669,7 @@ fn block_to_json(b: &Block, gas_used: u64) -> Value {
         "streamType": stream_type_str,
         "nonce": format!("0x{:016x}", b.header.nonce),
         "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
-        "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "logsBloom": logs_bloom(logs.iter().map(|log| &log.log)),
         "transactionsRoot": format!("0x{}", hex::encode(transactions_root)),
         // What the header commits (H-2): the state its selected parent left
         "stateRoot": format!("0x{}", hex::encode(b.header.state_root)),

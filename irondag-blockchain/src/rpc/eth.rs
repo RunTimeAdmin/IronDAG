@@ -86,9 +86,7 @@ impl RpcServer {
 
         let block = block_for_param(&blockchain, block_num_str)?;
 
-        Ok(block.map_or(Value::Null, |b| {
-            block_to_json(&b, blockchain.block_gas_used(&b))
-        }))
+        Ok(block.map_or(Value::Null, |b| stored_block_to_json(&blockchain, &b)))
     }
 
     /// eth_getLogs: the contract events of a block range, or of one block, that match
@@ -165,9 +163,7 @@ impl RpcServer {
         let blockchain = self.acquire_blockchain_read().await?;
         let block = blockchain.get_block_by_hash(&hash);
 
-        Ok(block.map_or(Value::Null, |b| {
-            block_to_json(&b, blockchain.block_gas_used(&b))
-        }))
+        Ok(block.map_or(Value::Null, |b| stored_block_to_json(&blockchain, &b)))
     }
 
     /// eth_getTransactionByHash - Get transaction by hash
@@ -794,7 +790,7 @@ impl RpcServer {
                 "contractAddress": contract_address,
                 "logs": logs_json,
                 "status": status,
-                "logsBloom": format!("0x{}", "0".repeat(512)),
+                "logsBloom": logs_bloom(receipt.iter().flat_map(|r| &r.logs)),
             }))
         } else {
             Ok(Value::Null)

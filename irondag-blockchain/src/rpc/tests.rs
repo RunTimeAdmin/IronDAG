@@ -1067,7 +1067,7 @@ fn test_block_json_carries_cumulative_work() {
     let mut block = create_test_block(1, vec![Hash([0u8; 32])]);
     // Above 64 bits: the JSON value is a hex string, not a number.
     block.header.cumulative_work = (1u128 << 64) + 0xab;
-    let json = block_to_json(&block, 0);
+    let json = block_to_json(&block, 0, &[]);
     assert_eq!(json["cumulativeWork"], "0x100000000000000ab");
 }
 
@@ -1087,7 +1087,7 @@ fn test_block_json_reports_the_blocks_own_values() {
     let size = bincode::serialize(&block).unwrap().len();
     assert!(size > 5_000, "an ML-DSA-65 transfer alone is over 5 KB");
 
-    let json = block_to_json(&block, 0);
+    let json = block_to_json(&block, 0, &[]);
     assert_eq!(json["nonce"], "0x0000000000000abc");
     assert_eq!(json["difficulty"], "0x4d2");
     assert_eq!(json["stateRoot"], format!("0x{}", "07".repeat(32)));
@@ -1107,7 +1107,7 @@ fn test_block_json_reports_the_merkle_root_of_the_transactions() {
         let hashes: Vec<Hash> = block.transactions.iter().map(|tx| tx.hash).collect();
         let root = crate::pow::calculate_transactions_root(&hashes);
         assert_eq!(
-            block_to_json(&block, 0)["transactionsRoot"],
+            block_to_json(&block, 0, &[])["transactionsRoot"],
             format!("0x{}", hex::encode(root)),
             "{count} transactions"
         );
@@ -1189,6 +1189,32 @@ async fn gas_estimates_include_the_signature_surcharge() {
     );
 }
 
+/// The bloom filter matches the one Ethereum's own libraries test with (the `ethbloom`
+/// crate's vector: one address and one topic).
+#[test]
+fn the_logs_bloom_is_ethereums() {
+    let address = hex::decode("ef2d6d194084c2de36e0dabfce45d046b37d1106").unwrap();
+    let topic = "02c69be41d0b7e40352fc85be1cd65eb03d40ef8427a0ca4596b1ead9a00e9fc";
+    let log = crate::evm::EvmLog {
+        address: Address(address.try_into().unwrap()),
+        topics: vec![hex::decode(topic).unwrap().try_into().unwrap()],
+        data: vec![1, 2, 3],
+    };
+    assert_eq!(
+        logs_bloom([&log]),
+        "0x\
+         0000000000000000000000000000000000000000100000000000000000000000\
+         0000000000000000000000000000000000000000000000000000000000000000\
+         0000000000000000000000000000000000000000000000000000000000000000\
+         0000000202000000000000000000000000000000000000000000000800000000\
+         1000000000000000000000000000000000000000000000000000001000000000\
+         0000000000000000000000000000000000000000000000000000000000000000\
+         0000000000000000000000000000000000000000000000000000000000000000\
+         0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    assert_eq!(logs_bloom([]), format!("0x{}", "0".repeat(512)));
+}
+
 /// One eth_getLogs call searches at most `MAX_LOG_BLOCKS` numbers, counted up to the
 /// latest block, and a range that starts above it is empty.
 #[test]
@@ -1233,6 +1259,7 @@ async fn a_log_search_stops_at_the_reply_limit() {
         )
         .unwrap();
     let block = crate::blockchain::Block::new(block.header, vec![tx.clone()]);
+    let block_hash = format!("0x{}", hex::encode(block.hash));
     chain.add_block_unchecked(block).await.unwrap();
     // Two logs whose data, as hex, takes a little over half a reply each.
     let log = |address: u8| crate::evm::EvmLog {
@@ -1259,6 +1286,22 @@ async fn a_log_search_stops_at_the_reply_limit() {
     let one = json!([{ "fromBlock": "0x0", "address": Address([2; 20]).to_string() }]);
     let reply = call(&server, "eth_getLogs", one).await;
     assert_eq!(reply.result.unwrap().as_array().unwrap().len(), 1);
+
+    // The block and the receipt name both contracts in their bloom filter.
+    let bloom = logs_bloom(&receipt.logs);
+    for (method, params) in [
+        ("eth_getBlockByNumber", json!(["0x1", false])),
+        ("eth_getBlockByHash", json!([block_hash, false])),
+        ("irondag_getBlocksByStream", json!(["A", 1])),
+    ] {
+        let reply = call(&server, method, params).await.result.expect(method);
+        let reply = if reply.is_array() { &reply[0] } else { &reply };
+        assert_eq!(reply["logsBloom"], bloom, "{method}");
+    }
+    // The receipt is over the reply limit with these logs, so skip the handler.
+    let hash = format!("0x{}", hex::encode(tx.hash));
+    let reply = server.eth_get_transaction_receipt(Some(json!([hash])));
+    assert_eq!(reply.await.unwrap()["logsBloom"], bloom);
 }
 
 // =========================================================================
