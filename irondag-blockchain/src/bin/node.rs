@@ -278,10 +278,10 @@ fn or_exit<T>(result: Result<T, String>) -> T {
 }
 
 fn print_help() {
-    println!("IronDAG Blockchain Node v0.1.0");
+    println!("IronDAG Blockchain Node v{}", env!("CARGO_PKG_VERSION"));
     println!();
     println!("USAGE:");
-    println!("    irondag-node [OPTIONS]");
+    println!("    irondagd [OPTIONS]");
     println!();
     println!("OPTIONS:");
     println!("    -h, --help                       Show this help message");
