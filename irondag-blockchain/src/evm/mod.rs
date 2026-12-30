@@ -130,12 +130,27 @@ pub trait BlockState {
 }
 
 /// Why a SputnikVM run did not succeed.
-struct SputnikFailure {
-    message: String,
+#[derive(Debug)]
+pub struct SputnikFailure {
+    pub message: String,
     gas_used: u64,
+    /// What the contract returned, if it reverted.
+    pub revert: Option<Vec<u8>>,
     /// True for a fault in the VM or backend. False when the transaction itself
     /// reverted or hit an execution error such as out of gas.
     fatal: bool,
+}
+
+impl SputnikFailure {
+    /// A call refused before it ran.
+    pub(crate) fn refused(message: String) -> Self {
+        Self {
+            message,
+            gas_used: 0,
+            revert: None,
+            fatal: false,
+        }
+    }
 }
 
 // ============================================================================
@@ -995,6 +1010,7 @@ impl EvmTransactionExecutor {
                         hex::encode(&output)
                     ),
                     gas_used: used_gas,
+                    revert: Some(output),
                     fatal: false,
                 })
             }
@@ -1006,6 +1022,7 @@ impl EvmTransactionExecutor {
                 Err(SputnikFailure {
                     message: format!("SputnikVM fatal error: {:?}", fatal_reason),
                     gas_used: used_gas,
+                    revert: None,
                     fatal: true,
                 })
             }
@@ -1017,6 +1034,7 @@ impl EvmTransactionExecutor {
                 Err(SputnikFailure {
                     message: format!("SputnikVM error: {:?}", error_reason),
                     gas_used: used_gas,
+                    revert: None,
                     fatal: false,
                 })
             }
@@ -1112,9 +1130,9 @@ impl EvmTransactionExecutor {
         tx: &Transaction,
         env: &BlockEnv,
         fork5: bool,
-    ) -> Result<ExecutionResult, String> {
+    ) -> Result<ExecutionResult, SputnikFailure> {
         if tx.data.is_empty() && !fork5 {
-            return Err("Not an EVM call".to_string());
+            return Err(SputnikFailure::refused("Not an EVM call".to_string()));
         }
         if !fork5 && tx.to != Address::zero() {
             let code = self.get_contract_code(tx.to).unwrap_or_else(|| {
@@ -1125,14 +1143,13 @@ impl EvmTransactionExecutor {
                 Vec::new()
             });
             if code.is_empty() {
-                return Err(format!(
+                return Err(SputnikFailure::refused(format!(
                     "No contract code found at address 0x{}",
                     hex::encode(tx.to)
-                ));
+                )));
             }
         }
         self.execute_sputnik(tx, env, false, None)
-            .map_err(|failure| failure.message)
     }
 
     /// Executes a contract deployment or call as part of a block (design item D3a).

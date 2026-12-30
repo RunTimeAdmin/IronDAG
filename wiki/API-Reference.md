@@ -228,7 +228,7 @@ Returns the nonce of an address.
 Executes a read-only contract call against the latest state.
 
 **Parameters:**
-1. `transaction` - Call object (`from`, `to`, `value`, `data`; quantities as hex strings)
+1. `transaction` - Call object (`from`, `to`, `value`, `data` or `input`; quantities as hex strings)
 2. `block` - Ignored
 
 **Request:**
@@ -254,7 +254,7 @@ Executes a read-only contract call against the latest state.
 }
 ```
 
-If execution fails, the error is `-32000` "Contract call failed: ...".
+If the contract reverts, the error is code `3` "execution reverted", with the bytes the contract returned in `data`. Any other failure is `-32000` "Contract call failed: ...".
 
 ---
 
@@ -481,7 +481,7 @@ Finds contract events by block range, contract address and topics, at most 10,00
 
 ### eth_estimateGas
 
-Estimates gas for a transaction. Without `data` it returns `0x5208` (21000). With `data` it simulates the call in the EVM.
+Estimates gas for a transaction. A plain transfer gets `0x6978` (27,000): 21,000 plus 6,000 for checking an ML-DSA-87 signature. With `data` (or `input`) the node simulates the call in the EVM, and a call that reverts gets the same error as from `eth_call`.
 
 **Parameters:**
 1. `transaction` - Transaction object
@@ -494,8 +494,7 @@ Estimates gas for a transaction. Without `data` it returns `0x5208` (21000). Wit
   "params": [{
     "from": "0x742d35Cc6634C0532925a3b844Bc9e7595f8dE1B",
     "to": "0x1234567890123456789012345678901234567890",
-    "value": "0x0",
-    "data": "0x..."
+    "value": "0x1"
   }],
   "id": 1
 }
@@ -506,7 +505,7 @@ Estimates gas for a transaction. Without `data` it returns `0x5208` (21000). Wit
 {
   "jsonrpc": "2.0",
   "id": 1,
-  "result": "0x5208"
+  "result": "0x6978"
 }
 ```
 
@@ -856,6 +855,7 @@ These methods still exist but always return error `-32601`:
 | -32601 | Method not found | Unknown method, or a disabled method |
 | -32602 | Invalid params | Missing or malformed parameters |
 | -32603 | Internal error | For example "Failed to add transaction: ..." or "EVM is not enabled" |
+| 3 | execution reverted | A contract reverted in `eth_call` or `eth_estimateGas`; `data` holds what it returned |
 | -32000 | Server error | Invalid nonce, insufficient balance, failed contract call, node still initializing, or "Node busy (mining in progress), please retry" |
 | -32001 | Unauthorized: Invalid or missing API key | Auth is on and `X-API-Key` is missing or wrong |
 | -32005 | Rate limit exceeded | Per-IP rate limit hit |

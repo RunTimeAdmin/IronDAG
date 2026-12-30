@@ -25,9 +25,9 @@ fn auth_from_request<T>(req: &Request<T>) -> (Option<String>, Option<std::net::I
 /// JSON-RPC client does.
 fn rpc_status(error: &crate::rpc::JsonRpcError) -> Status {
     use crate::rpc::{
-        RPC_BLOCK_NOT_FOUND, RPC_INVALID_ADDRESS, RPC_INVALID_PARAMS, RPC_INVALID_REQUEST,
-        RPC_INVALID_TX, RPC_METHOD_NOT_FOUND, RPC_RATE_LIMITED, RPC_RESOURCE_UNAVAILABLE,
-        RPC_TX_NOT_FOUND, RPC_UNAUTHORIZED,
+        RPC_BLOCK_NOT_FOUND, RPC_EXECUTION_REVERTED, RPC_INVALID_ADDRESS, RPC_INVALID_PARAMS,
+        RPC_INVALID_REQUEST, RPC_INVALID_TX, RPC_METHOD_NOT_FOUND, RPC_RATE_LIMITED,
+        RPC_RESOURCE_UNAVAILABLE, RPC_TX_NOT_FOUND, RPC_UNAUTHORIZED,
     };
     let message = error.message.clone();
     match error.code {
@@ -39,8 +39,34 @@ fn rpc_status(error: &crate::rpc::JsonRpcError) -> Status {
         RPC_BLOCK_NOT_FOUND | RPC_TX_NOT_FOUND => Status::not_found(message),
         RPC_RATE_LIMITED => Status::resource_exhausted(message),
         RPC_RESOURCE_UNAVAILABLE => Status::unavailable(message),
+        // A gRPC status has no field for the contract's data, so the message carries it.
+        RPC_EXECUTION_REVERTED => {
+            let data = error.data.as_ref().and_then(|data| data.as_str());
+            Status::failed_precondition(format!("{message}: {}", data.unwrap_or("0x")))
+        }
         _ => Status::internal(message),
     }
+}
+
+/// The JSON-RPC call object of a gRPC call, without the fields the caller left empty.
+fn call_object(call: TransactionCall) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    for (key, value) in [
+        ("from", call.from),
+        ("to", call.to),
+        ("value", call.value),
+        ("data", call.data),
+        ("gasPrice", call.gas_price),
+    ] {
+        if !value.is_empty() {
+            object.insert(key.to_string(), value.into());
+        }
+    }
+    if call.gas_limit > 0 {
+        let gas = format!("0x{:x}", call.gas_limit);
+        object.insert("gas".to_string(), gas.into());
+    }
+    object.into()
 }
 
 /// A JSON-RPC string result, or its error as a gRPC status. These methods used to
@@ -464,19 +490,10 @@ impl BlockchainService for BlockchainServiceImpl {
             req.block_number
         };
 
-        let call_obj = serde_json::json!({
-            "from": call.from,
-            "to": call.to,
-            "value": call.value,
-            "data": call.data,
-            "gasPrice": call.gas_price,
-            "gas": if call.gas_limit > 0 { Some(call.gas_limit) } else { None },
-        });
-
         let json_request = crate::rpc::JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             method: "eth_call".to_string(),
-            params: Some(serde_json::json!([call_obj, block_number])),
+            params: Some(serde_json::json!([call_object(call), block_number])),
             id: Some(serde_json::Value::Number(1.into())),
         };
 
@@ -509,19 +526,10 @@ impl BlockchainService for BlockchainServiceImpl {
             .call
             .ok_or_else(|| Status::invalid_argument("Missing call object"))?;
 
-        let call_obj = serde_json::json!({
-            "from": call.from,
-            "to": call.to,
-            "value": call.value,
-            "data": call.data,
-            "gasPrice": call.gas_price,
-            "gas": if call.gas_limit > 0 { Some(call.gas_limit) } else { None },
-        });
-
         let json_request = crate::rpc::JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             method: "eth_estimateGas".to_string(),
-            params: Some(serde_json::json!([call_obj])),
+            params: Some(serde_json::json!([call_object(call)])),
             id: Some(serde_json::Value::Number(1.into())),
         };
 
@@ -799,6 +807,39 @@ mod tests {
             None => RpcServer::without_auth(blockchain),
         };
         (BlockchainServiceImpl::new(Arc::new(rpc)), hash)
+    }
+
+    /// The optional fields of a call may be left out, and its gas limit is used.
+    #[tokio::test]
+    async fn a_call_may_leave_out_its_optional_fields() {
+        let mut chain = Blockchain::new();
+        let executor = crate::evm::EvmTransactionExecutor::new();
+        let contract = crate::types::Address([7u8; 20]);
+        // GAS, then return it as a 32-byte word.
+        executor
+            .state()
+            .store_contract(contract, hex::decode("5a60005260206000f3").unwrap());
+        chain.evm_enabled = true;
+        chain.evm_executor = Some(executor);
+        let rpc = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+        let service = BlockchainServiceImpl::new(Arc::new(rpc));
+        let call = TransactionCall {
+            to: format!("0x{}", hex::encode(contract)),
+            data: "0x00".to_string(),
+            gas_limit: 50_000,
+            ..Default::default()
+        };
+        let request = CallRequest {
+            call: Some(call.clone()),
+            block_number: String::new(),
+        };
+        let reply = service.call(Request::new(request)).await.unwrap();
+        let left = reply.into_inner().result;
+        let left = u128::from_str_radix(left.trim_start_matches("0x"), 16).unwrap();
+        assert!(left < 50_000, "{left}");
+
+        let request = EstimateGasRequest { call: Some(call) };
+        assert!(service.estimate_gas(Request::new(request)).await.is_ok());
     }
 
     fn with_key<T>(message: T, header: &str, key: &str) -> Request<T> {

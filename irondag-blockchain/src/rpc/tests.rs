@@ -172,6 +172,60 @@ async fn a_call_sees_the_node_chain_id() {
     );
 }
 
+/// A node whose contract at the returned address has `code` (hex).
+fn server_with_contract(code: &str) -> (RpcServer, String) {
+    let mut chain = Blockchain::new();
+    let executor = crate::evm::EvmTransactionExecutor::new();
+    let contract = Address([7u8; 20]);
+    executor
+        .state()
+        .store_contract(contract, hex::decode(code).unwrap());
+    chain.evm_enabled = true;
+    chain.evm_executor = Some(executor);
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    (server, format!("0x{}", hex::encode(contract)))
+}
+
+/// `eth_call` reads the call data from `input` as well as `data`, as
+/// `eth_estimateGas` does, and a null `input` leaves `data` in force.
+#[tokio::test]
+async fn a_call_reads_input_as_well_as_data() {
+    // CALLDATALOAD 0, then return it as a 32-byte word.
+    let (server, to) = server_with_contract("60003560005260206000f3");
+    let word = format!("0x{}", "ab".repeat(32));
+    for call_obj in [
+        json!({ "to": to, "data": word }),
+        json!({ "to": to, "input": word }),
+        json!({ "to": to, "input": null, "data": word }),
+    ] {
+        let response = call(&server, "eth_call", json!([call_obj, "latest"])).await;
+        assert_eq!(response.result, Some(json!(word)), "{call_obj}");
+    }
+}
+
+/// A revert is error 3 with the bytes the contract returned in `data`, as Ethereum
+/// clients expect, from `eth_call` and from `eth_estimateGas`. Any other failure
+/// keeps -32000, and the estimate falls back to its guess.
+#[tokio::test]
+async fn a_revert_returns_the_contracts_data() {
+    // PUSH1 0xab, MSTORE8 at 0, REVERT with that one byte.
+    let (server, to) = server_with_contract("60ab60005360016000fd");
+    for method in ["eth_call", "eth_estimateGas"] {
+        let params = json!([{ "to": to, "data": "0x01" }]);
+        let error = call(&server, method, params).await.error.expect(method);
+        assert_eq!(error.code, RPC_EXECUTION_REVERTED, "{method}");
+        assert_eq!(error.message, "execution reverted", "{method}");
+        assert_eq!(error.data, Some(json!("0xab")), "{method}");
+    }
+
+    let (server, to) = server_with_contract("fe"); // INVALID
+    let params = json!([{ "to": to, "data": "0x01" }]);
+    let error = call(&server, "eth_call", params.clone()).await.error;
+    assert_eq!(error.unwrap().code, -32000);
+    let estimate = call(&server, "eth_estimateGas", params).await;
+    assert!(estimate.result.is_some());
+}
+
 /// `irondag_getAddressTransactions` returns at most `MAX_ADDRESS_TRANSACTIONS`,
 /// whatever limit the request asks for.
 #[tokio::test]
