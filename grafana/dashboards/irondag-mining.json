@@ -14,6 +14,7 @@
         "targets": [
           {
             "expr": "irondag_blocks_mined_stream_a_total",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -38,6 +39,7 @@
         "targets": [
           {
             "expr": "irondag_blocks_mined_stream_b_total",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -62,6 +64,7 @@
         "targets": [
           {
             "expr": "irondag_blocks_mined_stream_c_total",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -86,6 +89,7 @@
         "targets": [
           {
             "expr": "irondag_mining_rewards_total / 1000000000000000000",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -106,57 +110,44 @@
       {
         "id": 5,
         "title": "Blocks Mined by Stream",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4},
         "targets": [
           {
             "expr": "rate(irondag_blocks_mined_stream_a_total[5m])",
-            "legendFormat": "Stream A",
+            "legendFormat": "Stream A {{instance}}",
             "refId": "A"
           },
           {
             "expr": "rate(irondag_blocks_mined_stream_b_total[5m])",
-            "legendFormat": "Stream B",
+            "legendFormat": "Stream B {{instance}}",
             "refId": "B"
           },
           {
             "expr": "rate(irondag_blocks_mined_stream_c_total[5m])",
-            "legendFormat": "Stream C",
+            "legendFormat": "Stream C {{instance}}",
             "refId": "C"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Blocks/sec",
-            "format": "short"
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"custom": {"axisLabel": "Blocks/sec"}}
+        }
       },
       {
         "id": 6,
         "title": "Mining Rewards Over Time",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
         "targets": [
           {
             "expr": "rate(irondag_mining_rewards_total[5m]) / 1000000000000000000",
-            "legendFormat": "Rewards (tokens/sec)",
+            "legendFormat": "Rewards (tokens/sec) {{instance}}",
             "refId": "A"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Tokens/sec",
-            "format": "short",
-            "decimals": 4
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"decimals": 4, "custom": {"axisLabel": "Tokens/sec"}}
+        }
       },
       {
         "id": 7,
@@ -165,17 +156,17 @@
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 12},
         "targets": [
           {
-            "expr": "irondag_blocks_mined_stream_a_total",
+            "expr": "sum(irondag_blocks_mined_stream_a_total)",
             "legendFormat": "Stream A",
             "refId": "A"
           },
           {
-            "expr": "irondag_blocks_mined_stream_b_total",
+            "expr": "sum(irondag_blocks_mined_stream_b_total)",
             "legendFormat": "Stream B",
             "refId": "B"
           },
           {
-            "expr": "irondag_blocks_mined_stream_c_total",
+            "expr": "sum(irondag_blocks_mined_stream_c_total)",
             "legendFormat": "Stream C",
             "refId": "C"
           }
@@ -184,25 +175,18 @@
       {
         "id": 8,
         "title": "Block Mining Rate",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
         "targets": [
           {
             "expr": "rate(irondag_blocks_mined_total[1m]) * 60",
-            "legendFormat": "Blocks/min",
+            "legendFormat": "Blocks/min {{instance}}",
             "refId": "A"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Blocks/min",
-            "format": "short",
-            "decimals": 2
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"decimals": 2, "custom": {"axisLabel": "Blocks/min"}}
+        }
       }
     ],
   "time": {
