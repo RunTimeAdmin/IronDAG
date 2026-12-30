@@ -238,7 +238,7 @@ IronDAG accepts only post-quantum transaction signatures (ML-DSA, SLH-DSA or SQI
 
 Consensus rejects ECDSA and Ed25519 transaction signatures. Tools that sign with secp256k1 keys (ethers.js wallets, Foundry `--private-key`, MetaMask) can call view functions through `eth_call`, but their transactions are rejected.
 
-Sign transactions with the desktop wallet in `irondag-desktop/`. It signs with ML-DSA-87 by default, ML-DSA-65, SLH-DSA, or experimentally SQIsign level III, and stores keys in an encrypted keystore (format v2): 32-byte seeds, or SQIsign's 417-byte secret key, and talks to a local node on RPC port 8546 by default.
+Sign transactions with the desktop wallet in `irondag-desktop/`. It signs with ML-DSA-87 by default, ML-DSA-65, SLH-DSA, or experimentally SQIsign level III, and stores keys in an encrypted keystore (format 3): 32-byte seeds, or SQIsign's 417-byte secret key, and talks to a local node on RPC port 8546 by default.
 
 The node does not generate, store or sign with your keys: `irondag_generatePqAccount`, `irondag_exportPqKey`, `irondag_importPqKey` and `irondag_createPqTransaction` are disabled, and so is the faucet.
 
@@ -265,7 +265,7 @@ cargo test --test integration_test
 
 ### Prometheus Metrics
 
-Metrics are served on the RPC port at `http://localhost:8546/metrics`.
+Metrics are served on the RPC port at `http://localhost:8546/metrics`. They need the node's API key, as an `X-API-Key` header or as `Authorization: Bearer <key>`.
 
 ### Grafana Dashboards
 
@@ -275,13 +275,16 @@ Pre-built dashboards in `grafana/dashboards/`:
 - `irondag-mining.json` - Mining stats
 - `irondag-network.json` - Network stats
 - `irondag-transactions.json` - Transaction metrics
+- `irondag-adversarial.json` - Refused blocks, orphans, reorgs and banned peers
+
+Start the node with `--rpc-bind 0.0.0.0` and a fixed API key, so Prometheus can read it from its container. Keep TCP port 8546 closed to other machines in your firewall. Then:
 
 ```bash
 cd grafana
-docker-compose up -d
+IRONDAG_API_KEY=<node API key> GRAFANA_ADMIN_PASSWORD=<choose a password> docker compose up -d
 ```
 
-Access Grafana at `http://localhost:3001` and Prometheus at `http://localhost:9090`.
+Access Grafana at `http://localhost:3001` and Prometheus at `http://localhost:9090`. The [Grafana guide](https://github.com/RunTimeAdmin/IronDAG/blob/main/grafana/README.md) has the PowerShell commands and what to do when a panel is empty.
 
 ---
 
@@ -289,7 +292,7 @@ Access Grafana at `http://localhost:3001` and Prometheus at `http://localhost:90
 
 ### Port Already in Use
 
-The node tries alternative RPC ports if the default is occupied (see [Ports](#ports)).
+The node stops if its P2P or RPC port is taken. Another node still running is the usual reason. Stop it, or give this one other ports with `--port` and `--rpc-port`.
 
 Check what's using a port:
 ```bash
@@ -311,16 +314,21 @@ lsof -i :8546
    pkill irondagd
    ```
 
-2. **Clear data:**
-   ```bash
-   rm -rf ./data
-   ```
+2. **Read the last lines of the log.** They usually name the problem, such as a port in use or a bad option.
 
 3. **Rebuild:**
    ```bash
    cargo clean
    cargo build --release
    ```
+
+4. **Sync again from nothing.** Only if the log says the database is damaged. Rename the data directory, don't delete it: `node_pq_key` in it is the node's identity, and other nodes may expect that ID.
+   ```bash
+   mv data data.old
+   mkdir -m 700 data
+   cp -p data.old/node_pq_key data/
+   ```
+   The node downloads the chain from its peers. A chain that only this node had is gone unless you go back to `data.old`.
 
 ### RPC Timeout
 

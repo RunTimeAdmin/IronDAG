@@ -1,256 +1,113 @@
-# IronDAG Grafana Dashboards
+# Grafana dashboards
 
-This directory contains Grafana dashboard configurations for monitoring the IronDAG blockchain node.
+Five dashboards for an IronDAG node, with a Compose file that runs Prometheus and Grafana next to it.
 
-## Quick Start
+## Start it with Docker
 
-### Option 1: Docker Compose (Recommended)
+The node needs two settings:
 
-1. **Start the monitoring stack:**
-   ```bash
-   cd grafana
-   GRAFANA_ADMIN_PASSWORD=<choose a password> docker-compose up -d
-   ```
+- A fixed RPC API key, from `IRONDAG_API_KEY` or `--rpc-api-key` (at least 32 characters). `/metrics` answers only with the key, and without a fixed one the node makes a new key at every start.
+- `--rpc-bind 0.0.0.0`. A node that listens on `127.0.0.1` answers only requests made to this machine by that address or as `localhost`, and Prometheus asks from inside a container. This opens TCP port 8546 to your network, so keep it closed to other machines in your firewall.
 
-2. **Access Grafana:**
-   - Open http://localhost:3001 (Note: Port 3001 is used if 3000 is already in use)
-   - Login with: `admin` and the `GRAFANA_ADMIN_PASSWORD` you set
-   - Dashboards will be automatically loaded
+Then start Prometheus and Grafana with the same key:
 
-3. **Access Prometheus:**
-   - Open http://localhost:9090
-   - Verify that `irondag-node` target is UP
-
-### Option 2: Manual Setup
-
-#### Prerequisites
-- Prometheus installed and running
-- Grafana installed and running
-
-#### Setup Prometheus
-
-1. **Copy `prometheus/prometheus.yml` to your Prometheus config directory**
-
-2. **Update the target URL** in `prometheus.yml`:
-   ```yaml
-   - targets: ['localhost:8546']  # Change to your node's RPC port
-   ```
-
-3. **Start Prometheus:**
-   ```bash
-   prometheus --config.file=prometheus.yml
-   ```
-
-#### Setup Grafana
-
-1. **Add Prometheus as a data source:**
-   - Go to Configuration → Data Sources
-   - Add Prometheus
-   - URL: `http://localhost:9090`
-   - Save & Test
-
-2. **Import Dashboards:**
-   - Go to Dashboards → Import
-   - Upload each JSON file from `dashboards/` directory:
-     - `irondag-overview.json`
-     - `irondag-mining.json`
-     - `irondag-network.json`
-     - `irondag-transactions.json`
-
-## Available Dashboards
-
-### 1. IronDAG Blockchain Overview
-**File:** `dashboards/irondag-overview.json`
-
-Comprehensive overview dashboard showing:
-- Total blocks mined
-- Transactions processed
-- Peers connected
-- Transactions per second
-- Block mining rate
-- Transaction pool size
-- Block size distribution
-- Network message rates
-
-### 2. IronDAG Mining Metrics
-**File:** `dashboards/irondag-mining.json`
-
-BraidCore Mining specific metrics:
-- Blocks mined per stream (A, B, C)
-- Total mining rewards
-- Mining rate by stream
-- Rewards over time
-- Stream distribution (pie chart)
-- Block mining rate
-
-### 3. IronDAG Network Metrics
-**File:** `dashboards/irondag-network.json`
-
-P2P network metrics:
-- Connected peers
-- Messages sent/received totals
-- Message rate
-- Network throughput
-- Peer connection status
-- Message send/receive ratio
-
-### 4. IronDAG Transaction Metrics
-**File:** `dashboards/irondag-transactions.json`
-
-Transaction processing metrics:
-- Total transactions processed
-- Transaction pool size
-- Transactions per second
-- Transaction processing rate
-- Transactions per block
-- Throughput efficiency
-
-### 5. IronDAG Adversarial Testnet
-**File:** `dashboards/irondag-adversarial.json`
-
-What peers are doing to the node, for the [adversarial testnet program](../docs/testnet/ADVERSARIAL.md):
-- Blocks refused, by reason (proof of work per stream, unchecked Stream B, signature, parents, timestamp, size, commitment, reorg too deep)
-- Orphan pool size, orphans stored and evicted
-- Reorgs, blocks undone and the deepest reorg since the node started
-- Red share of the DAG
-- Peers connected and banned
-
-## Metrics Endpoint
-
-The IronDAG node exposes metrics at:
-```
-http://localhost:8546/metrics
+```bash
+cd grafana
+IRONDAG_API_KEY=<node API key> GRAFANA_ADMIN_PASSWORD=<choose a password> docker compose up -d
 ```
 
-Make sure your Prometheus configuration points to this endpoint. A node with an API key (every node started with `IRONDAG_API_KEY` or `--rpc-api-key`) answers `/metrics` only with that key, as an `X-API-Key` header or as `Authorization: Bearer <key>`. The bundled Prometheus configs send it from the `irondag_api_key` Compose secret, which reads `IRONDAG_API_KEY`.
+In PowerShell:
 
-## Customization
-
-### Adding New Panels
-
-1. Open Grafana
-2. Edit the dashboard
-3. Add new panel
-4. Use Prometheus queries like:
-   ```promql
-   irondag_blocks_mined_total
-   rate(irondag_transactions_processed_total[5m])
-   ```
-
-### Modifying Refresh Intervals
-
-Edit the `refresh` field in each dashboard JSON:
-```json
-"refresh": "10s"  // Change to desired interval
+```powershell
+cd grafana
+$env:IRONDAG_API_KEY = "<node API key>"
+$env:GRAFANA_ADMIN_PASSWORD = "<choose a password>"
+docker compose up -d
 ```
 
-### Time Range
+Every `docker compose` command below needs both variables too. To set them once, put them in a `.env` file in this folder, and never commit it.
 
-Edit the `time` field in each dashboard JSON:
-```json
-"time": {
-  "from": "now-1h",  // Change default time range
-  "to": "now"
-}
+Then open:
+
+- Grafana at http://localhost:3001. Log in as `admin` with the password you chose. The five dashboards are under Dashboards.
+- Prometheus at http://localhost:9090/targets. The `irondag-node` target should be UP.
+
+Both listen on this machine only. `docker compose down` stops them and keeps the data.
+
+### A node on another port or machine
+
+Change the target in `prometheus/prometheus.yml`, then run `docker compose restart prometheus`:
+
+```yaml
+- targets: ['host.docker.internal:8546']
 ```
 
-## Troubleshooting
+`localhost` doesn't work there, because inside the container it means the container.
 
-### Prometheus Can't Scrape Metrics
+## Use your own Prometheus and Grafana
 
-1. **Check if metrics endpoint is accessible:**
-   ```bash
-   curl -H "X-API-Key: $IRONDAG_API_KEY" http://localhost:8546/metrics
-   ```
+Add this job to your Prometheus config:
 
-2. **Verify Prometheus target status:**
-   - Go to http://localhost:9090/targets
-   - Check if `irondag-node` is UP
+```yaml
+scrape_configs:
+  - job_name: 'irondag-node'
+    metrics_path: '/metrics'
+    authorization:
+      credentials_file: /path/to/a/file/with/the/api/key
+    static_configs:
+      - targets: ['localhost:8546']
+```
 
-3. **Check firewall/network:**
-   - Ensure port 8546 is accessible
-   - For Docker, use `host.docker.internal` instead of `localhost`
+In Grafana, add Prometheus as the default data source, then import the JSON files from `dashboards/`.
 
-### Grafana Shows "No Data"
+## Dashboards
 
-1. **Verify data source connection:**
-   - Go to Configuration → Data Sources
-   - Test the Prometheus connection
+| File | Shows |
+|------|-------|
+| `irondag-overview.json` | Blocks, transactions, peers, pool size, block sizes, message rates |
+| `irondag-mining.json` | Blocks this node mined per stream (A, B, C) and its rewards |
+| `irondag-network.json` | Peers, and messages sent and received |
+| `irondag-transactions.json` | Transactions processed, pool size, transactions per second and per block |
+| `irondag-adversarial.json` | Refused blocks by reason, orphans, reorgs, red blocks and banned peers, for the [adversarial testnet program](../docs/testnet/ADVERSARIAL.md) |
 
-2. **Check time range:**
-   - Ensure you're viewing a time range where data exists
-   - Try "Last 5 minutes" or "Last 1 hour"
+## When a panel is empty
 
-3. **Verify metrics are being collected:**
-   - Go to Prometheus → Graph
-   - Query: `irondag_blocks_mined_total`
-   - Should return a value if metrics are working
+Ask the node first:
 
-### Docker Network Issues
+```bash
+curl -H "X-API-Key: $IRONDAG_API_KEY" http://localhost:8546/metrics
+```
 
-If using Docker and metrics aren't accessible:
+In PowerShell:
 
-1. **For Windows/Mac:**
-   - Use `host.docker.internal:8546` in Prometheus config
+```powershell
+curl.exe -H "X-API-Key: $env:IRONDAG_API_KEY" http://localhost:8546/metrics
+```
 
-2. **For Linux:**
-   - Use `host.docker.internal:8546` or add `network_mode: host` to docker-compose
+A `401` means the key is wrong. If that call works, look at the target's error in Prometheus:
 
-## Metrics Reference
+- `401`: Prometheus was started with another key. Set the right one and run `docker compose up -d --force-recreate`.
+- `403`: the node listens on `127.0.0.1`. Start it with `--rpc-bind 0.0.0.0`.
+- `connection refused`: the node isn't running, listens on another port, or (on Linux) listens on `127.0.0.1`.
 
-### Block Metrics
-- `irondag_blocks_mined_total` - Total blocks mined
-- `irondag_blocks_received_total` - Blocks from peers added to the chain
-- `irondag_block_size_bytes` - Size of the blocks this node mined
+A node that has just started also has little to show. Panels that use a rate need a few minutes of data.
 
-### Transaction Metrics
-- `irondag_transactions_processed_total` - Transactions in the chain
-- `irondag_transaction_pool_size` - Transactions waiting in the pools
-- `irondag_transactions_per_second` - Transactions per second over the last minute
+`docker compose logs prometheus` and `docker compose logs grafana` show the rest.
 
-### Network Metrics
-- `irondag_peers_connected` - Number of connected peers
-- `irondag_messages_sent_total` - Messages sent to peers
-- `irondag_messages_received_total` - Messages received from peers
+## Metrics
 
-### Mining Metrics
-- `irondag_blocks_mined_stream_a_total` - Stream A blocks
-- `irondag_blocks_mined_stream_b_total` - Stream B blocks
-- `irondag_blocks_mined_stream_c_total` - Stream C blocks
-- `irondag_mining_rewards_total` - Total mining rewards (in smallest unit)
+| Metric | Meaning |
+|--------|---------|
+| `irondag_block_height` | Height of the chain |
+| `irondag_blocks_mined_total` | Blocks this node mined |
+| `irondag_blocks_mined_stream_a_total` (also `_b_`, `_c_`) | The same, per stream |
+| `irondag_mining_rewards_total` | Rewards for those blocks, in base units (1 IDAG = 10^18) |
+| `irondag_blocks_received_total` | Blocks from peers added to the chain |
+| `irondag_block_size_bytes` | Size of the blocks this node mined |
+| `irondag_transactions_processed_total` | Transactions in the chain |
+| `irondag_transaction_pool_size` | Transactions waiting in the pools |
+| `irondag_transactions_per_second` | Transactions per second over the last minute |
+| `irondag_peers_connected` | Connected peers |
+| `irondag_messages_sent_total`, `irondag_messages_received_total` | Messages to and from peers |
 
-## Advanced Usage
-
-### Alerting
-
-You can set up alerts in Grafana based on these metrics:
-
-**Example Alert Rules:**
-- Transaction pool size > 100,000
-- Peers connected = 0
-- TPS < 1 for 5 minutes
-- Block mining rate = 0 for 10 minutes
-
-### Exporting Dashboards
-
-To export a dashboard:
-1. Open the dashboard in Grafana
-2. Click the gear icon (Settings)
-3. Click "JSON Model"
-4. Copy the JSON
-5. Save to a file
-
-### Sharing Dashboards
-
-Dashboards can be shared via:
-- Grafana Cloud
-- Export as JSON
-- Grafana snapshot URLs
-
-## Support
-
-For issues or questions:
-1. Check the IronDAG documentation
-2. Review Prometheus logs: `docker-compose logs prometheus`
-3. Review Grafana logs: `docker-compose logs grafana`
-
+The node's `/metrics` page lists all of them, each with a line saying what it counts.

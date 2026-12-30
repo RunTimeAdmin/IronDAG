@@ -1,5 +1,5 @@
-# GRAFANA_ADMIN_PASSWORD=<password> IRONDAG_API_KEY=<the node's API key> docker compose up -d
-# Or put it in a .env file next to this one (never commit it).
+# GRAFANA_ADMIN_PASSWORD=<password> IRONDAG_API_KEY=<node API key> docker compose up -d
+# Or put them in a .env file next to this one (never commit it).
 # Both services listen on 127.0.0.1 only.
 
 services:
@@ -14,6 +14,9 @@ services:
       - prometheus-data:/prometheus
     secrets:
       - irondag_api_key
+    # Docker on Linux knows this name only if it is given here.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
