@@ -32,6 +32,8 @@ Then open:
 - Grafana at http://localhost:3001. Log in as `admin` with the password you chose. The five dashboards are under Dashboards.
 - Prometheus at http://localhost:9090/targets. The `irondag-node` target should be UP.
 
+The first start can take several minutes on a slow disk, while Grafana creates its database. Until then its page does not open.
+
 Both listen on this machine only. `docker compose down` stops them and keeps the data.
 
 ### A node on another port or machine

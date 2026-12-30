@@ -14,6 +14,7 @@
         "targets": [
           {
             "expr": "irondag_transactions_processed_total",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -38,6 +39,7 @@
         "targets": [
           {
             "expr": "irondag_transaction_pool_size",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -65,6 +67,7 @@
         "targets": [
           {
             "expr": "irondag_transactions_per_second",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -74,9 +77,7 @@
             "thresholds": {
               "mode": "absolute",
               "steps": [
-                {"value": 0, "color": "red"},
-                {"value": 10, "color": "yellow"},
-                {"value": 100, "color": "green"}
+                {"value": 0, "color": "green"}
               ]
             },
             "unit": "tps",
@@ -92,6 +93,7 @@
         "targets": [
           {
             "expr": "rate(irondag_transactions_processed_total[5m])",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -101,9 +103,7 @@
             "thresholds": {
               "mode": "absolute",
               "steps": [
-                {"value": 0, "color": "red"},
-                {"value": 10, "color": "yellow"},
-                {"value": 100, "color": "green"}
+                {"value": 0, "color": "green"}
               ]
             },
             "unit": "ops",
@@ -114,129 +114,55 @@
       {
         "id": 5,
         "title": "Transaction Processing Rate",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4},
         "targets": [
           {
             "expr": "rate(irondag_transactions_processed_total[5m])",
-            "legendFormat": "TX Processing Rate",
+            "legendFormat": "TX Processing Rate {{instance}}",
             "refId": "A"
           },
           {
             "expr": "irondag_transactions_per_second",
-            "legendFormat": "Current TPS",
+            "legendFormat": "Current TPS {{instance}}",
             "refId": "B"
           }
         ],
-        "yaxes": [
-          {
-            "label": "TX/sec",
-            "format": "short",
-            "decimals": 2
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"decimals": 2, "custom": {"axisLabel": "TX/sec"}}
+        }
       },
       {
         "id": 6,
         "title": "Transaction Pool Size Over Time",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
         "targets": [
           {
             "expr": "irondag_transaction_pool_size",
-            "legendFormat": "Pool Size",
+            "legendFormat": "Pool Size {{instance}}",
             "refId": "A"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Transactions",
-            "format": "short",
-            "min": 0
-          },
-          {
-            "format": "short"
-          }
-        ],
-        "alert": {
-          "conditions": [
-            {
-              "evaluator": {
-                "params": [100000],
-                "type": "gt"
-              },
-              "operator": {
-                "type": "and"
-              },
-              "query": {
-                "params": ["A", "5m", "now"]
-              },
-              "reducer": {
-                "params": [],
-                "type": "last"
-              },
-              "type": "query"
-            }
-          ],
-          "executionErrorState": "alerting",
-          "for": "5m",
-          "frequency": "10s",
-          "handler": 1,
-          "name": "Transaction Pool Size Alert",
-          "noDataState": "no_data",
-          "notifications": []
+        "fieldConfig": {
+          "defaults": {"min": 0, "custom": {"axisLabel": "Transactions"}}
         }
       },
       {
         "id": 7,
         "title": "Transactions Per Block",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 12},
+        "type": "timeseries",
+        "gridPos": {"h": 8, "w": 24, "x": 0, "y": 12},
         "targets": [
           {
-            "expr": "rate(irondag_transactions_processed_total[5m]) / rate(irondag_blocks_mined_total[5m])",
-            "legendFormat": "TX per Block",
+            "expr": "rate(irondag_transactions_processed_total[5m]) / (rate(irondag_blocks_mined_total[5m]) + rate(irondag_blocks_received_total[5m]))",
+            "legendFormat": "TX per Block {{instance}}",
             "refId": "A"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Transactions",
-            "format": "short",
-            "decimals": 0,
-            "min": 0
-          },
-          {
-            "format": "short"
-          }
-        ]
-      },
-      {
-        "id": 8,
-        "title": "Transaction Throughput Efficiency",
-        "type": "graph",
-        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
-        "targets": [
-          {
-            "expr": "irondag_transactions_per_second / irondag_transaction_pool_size * 100",
-            "legendFormat": "Throughput Efficiency %",
-            "refId": "A"
-          }
-        ],
-        "yaxes": [
-          {
-            "label": "Efficiency %",
-            "format": "percent",
-            "min": 0,
-            "max": 100
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"decimals": 2, "min": 0, "custom": {"axisLabel": "Transactions"}}
+        }
       }
     ],
   "time": {

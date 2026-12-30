@@ -14,6 +14,7 @@
         "targets": [
           {
             "expr": "irondag_blocks_mined_total",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -23,9 +24,7 @@
             "thresholds": {
               "mode": "absolute",
               "steps": [
-                {"value": 0, "color": "green"},
-                {"value": 100, "color": "yellow"},
-                {"value": 1000, "color": "red"}
+                {"value": 0, "color": "green"}
               ]
             },
             "unit": "short"
@@ -40,6 +39,7 @@
         "targets": [
           {
             "expr": "irondag_transactions_processed_total",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -49,9 +49,7 @@
             "thresholds": {
               "mode": "absolute",
               "steps": [
-                {"value": 0, "color": "green"},
-                {"value": 1000, "color": "yellow"},
-                {"value": 10000, "color": "red"}
+                {"value": 0, "color": "green"}
               ]
             },
             "unit": "short"
@@ -66,6 +64,7 @@
         "targets": [
           {
             "expr": "irondag_peers_connected",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -92,6 +91,7 @@
         "targets": [
           {
             "expr": "irondag_transactions_per_second",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -101,9 +101,7 @@
             "thresholds": {
               "mode": "absolute",
               "steps": [
-                {"value": 0, "color": "red"},
-                {"value": 10, "color": "yellow"},
-                {"value": 100, "color": "green"}
+                {"value": 0, "color": "green"}
               ]
             },
             "unit": "tps",
@@ -114,110 +112,86 @@
       {
         "id": 5,
         "title": "Blocks Mined Over Time",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4},
         "targets": [
           {
             "expr": "rate(irondag_blocks_mined_total[5m])",
-            "legendFormat": "Blocks Mined (rate)",
+            "legendFormat": "Blocks Mined (rate) {{instance}}",
             "refId": "A"
           },
           {
             "expr": "rate(irondag_blocks_received_total[5m])",
-            "legendFormat": "Blocks Received (rate)",
+            "legendFormat": "Blocks Received (rate) {{instance}}",
             "refId": "B"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Blocks/sec",
-            "format": "short"
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"custom": {"axisLabel": "Blocks/sec"}}
+        }
       },
       {
         "id": 6,
         "title": "Transaction Pool Size",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
         "targets": [
           {
             "expr": "irondag_transaction_pool_size",
-            "legendFormat": "Pool Size",
+            "legendFormat": "Pool Size {{instance}}",
             "refId": "A"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Transactions",
-            "format": "short"
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"custom": {"axisLabel": "Transactions"}}
+        }
       },
       {
         "id": 7,
         "title": "Block Size Distribution",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 12},
         "targets": [
           {
             "expr": "histogram_quantile(0.50, rate(irondag_block_size_bytes_bucket[5m]))",
-            "legendFormat": "p50",
+            "legendFormat": "p50 {{instance}}",
             "refId": "A"
           },
           {
             "expr": "histogram_quantile(0.95, rate(irondag_block_size_bytes_bucket[5m]))",
-            "legendFormat": "p95",
+            "legendFormat": "p95 {{instance}}",
             "refId": "B"
           },
           {
             "expr": "histogram_quantile(0.99, rate(irondag_block_size_bytes_bucket[5m]))",
-            "legendFormat": "p99",
+            "legendFormat": "p99 {{instance}}",
             "refId": "C"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Bytes",
-            "format": "bytes"
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"unit": "bytes", "custom": {"axisLabel": "Bytes"}}
+        }
       },
       {
         "id": 8,
         "title": "Network Messages",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
         "targets": [
           {
             "expr": "rate(irondag_messages_sent_total[5m])",
-            "legendFormat": "Messages Sent",
+            "legendFormat": "Messages Sent {{instance}}",
             "refId": "A"
           },
           {
             "expr": "rate(irondag_messages_received_total[5m])",
-            "legendFormat": "Messages Received",
+            "legendFormat": "Messages Received {{instance}}",
             "refId": "B"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Messages/sec",
-            "format": "short"
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"custom": {"axisLabel": "Messages/sec"}}
+        }
       }
     ],
   "time": {

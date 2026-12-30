@@ -14,6 +14,7 @@
         "targets": [
           {
             "expr": "irondag_peers_connected",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -40,6 +41,7 @@
         "targets": [
           {
             "expr": "irondag_messages_sent_total",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -64,6 +66,7 @@
         "targets": [
           {
             "expr": "irondag_messages_received_total",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -88,6 +91,7 @@
         "targets": [
           {
             "expr": "rate(irondag_messages_sent_total[5m]) + rate(irondag_messages_received_total[5m])",
+            "legendFormat": "{{instance}}",
             "refId": "A"
           }
         ],
@@ -108,105 +112,76 @@
       {
         "id": 5,
         "title": "Network Message Rate",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4},
         "targets": [
           {
             "expr": "rate(irondag_messages_sent_total[5m])",
-            "legendFormat": "Messages Sent",
+            "legendFormat": "Messages Sent {{instance}}",
             "refId": "A"
           },
           {
             "expr": "rate(irondag_messages_received_total[5m])",
-            "legendFormat": "Messages Received",
+            "legendFormat": "Messages Received {{instance}}",
             "refId": "B"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Messages/sec",
-            "format": "short",
-            "decimals": 2
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"decimals": 2, "custom": {"axisLabel": "Messages/sec"}}
+        }
       },
       {
         "id": 6,
         "title": "Peer Connection Status",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
         "targets": [
           {
             "expr": "irondag_peers_connected",
-            "legendFormat": "Connected Peers",
+            "legendFormat": "Connected Peers {{instance}}",
             "refId": "A"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Peers",
-            "format": "short",
-            "min": 0
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"min": 0, "custom": {"axisLabel": "Peers"}}
+        }
       },
       {
         "id": 7,
         "title": "Network Throughput",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 0, "y": 12},
         "targets": [
           {
             "expr": "rate(irondag_messages_sent_total[1m])",
-            "legendFormat": "Outbound (msg/sec)",
+            "legendFormat": "Outbound (msg/sec) {{instance}}",
             "refId": "A"
           },
           {
             "expr": "rate(irondag_messages_received_total[1m])",
-            "legendFormat": "Inbound (msg/sec)",
+            "legendFormat": "Inbound (msg/sec) {{instance}}",
             "refId": "B"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Messages/sec",
-            "format": "short",
-            "decimals": 2
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"decimals": 2, "custom": {"axisLabel": "Messages/sec"}}
+        }
       },
       {
         "id": 8,
         "title": "Message Ratio (Sent/Received)",
-        "type": "graph",
+        "type": "timeseries",
         "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
         "targets": [
           {
             "expr": "rate(irondag_messages_sent_total[5m]) / rate(irondag_messages_received_total[5m])",
-            "legendFormat": "Send/Receive Ratio",
+            "legendFormat": "Send/Receive Ratio {{instance}}",
             "refId": "A"
           }
         ],
-        "yaxes": [
-          {
-            "label": "Ratio",
-            "format": "short",
-            "decimals": 2,
-            "min": 0
-          },
-          {
-            "format": "short"
-          }
-        ]
+        "fieldConfig": {
+          "defaults": {"decimals": 2, "min": 0, "custom": {"axisLabel": "Ratio"}}
+        }
       }
     ],
   "time": {
