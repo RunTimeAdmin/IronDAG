@@ -702,9 +702,30 @@ fn resolve_data_dir(data_root: &Path, data_dir: &str) -> Result<PathBuf, String>
 }
 
 #[tauri::command]
-fn reset_data_dir(data_dir: String) -> Result<(), String> {
+fn reset_data_dir(
+    manager: State<'_, Arc<Mutex<NodeProcessManager>>>,
+    data_dir: String,
+) -> Result<(), String> {
     let home = node_home()?;
-    let resolved = home.cwd.join(resolve_data_dir(&home.data_root, &data_dir)?);
+    remove_data_dir(&manager, &home.cwd.join(home.data_root), &data_dir)
+}
+
+/// Delete the node data folder `data_dir` in `data_root`, unless a node this app started is
+/// using it. The lock is held until the end, so none starts in it meanwhile.
+fn remove_data_dir(
+    manager: &Mutex<NodeProcessManager>,
+    data_root: &Path,
+    data_dir: &str,
+) -> Result<(), String> {
+    let resolved = resolve_data_dir(data_root, data_dir)?;
+    let mut manager = manager.lock().map_err(|e| e.to_string())?;
+    for NodeProcessEntry { child, info, .. } in manager.processes.values_mut() {
+        // Windows and macOS ignore case in folder names
+        let uses_it = info.data_dir.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(data_dir));
+        if uses_it && !matches!(child.try_wait(), Ok(Some(_))) {
+            return Err(format!("Node {} is using {}. Stop it first.", info.id, data_dir));
+        }
+    }
     if resolved.exists() {
         fs::remove_dir_all(&resolved).map_err(|e| format!("Failed to remove data dir: {}", e))?;
     }
@@ -2504,6 +2525,59 @@ mod node_compat_tests {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    /// A running node keeps its files open: deleting them takes its chain away on Linux and
+    /// stops halfway on Windows.
+    #[test]
+    fn a_running_nodes_data_is_not_deleted() {
+        let root = std::env::temp_dir().join(format!("irondag-reset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let file = root.join("data-node1").join("irondag.redb");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "blocks").unwrap();
+
+        // Any program that runs for a while stands in for the node
+        let mut command = if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") };
+        if cfg!(windows) {
+            command.args(["-n", "60", "127.0.0.1"]);
+        } else {
+            command.arg("60");
+        }
+        let child = command.stdout(Stdio::null()).spawn().unwrap();
+        let info = NodeProcessInfo {
+            id: "node1".to_string(),
+            pid: child.id(),
+            p2p_port: 8080,
+            rpc_port: 8546,
+            data_dir: Some("data-node1".to_string()),
+            enable_mining: false,
+            peers: vec![],
+            log_streaming: false,
+            exit_code: None,
+        };
+        let log_buffer = Arc::new(Mutex::new(LogBuffer::new(false, 1)));
+        let manager = Mutex::new(NodeProcessManager::new());
+        let entry = NodeProcessEntry { child, info, log_buffer };
+        manager.lock().unwrap().processes.insert("node1".to_string(), entry);
+        let reset = |data_dir| remove_data_dir(&manager, &root, data_dir);
+
+        let running = reset("data-node1");
+        let running_other_case = reset("data-NODE1");
+        let kept = file.exists();
+        assert!(reset("data-node2").is_ok(), "no node uses that one");
+        // Stopped outside the app, it is still in the list
+        let mut nodes = manager.lock().unwrap();
+        let child = &mut nodes.processes.get_mut("node1").unwrap().child;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(nodes);
+
+        assert!(kept && running.is_err(), "deleted a running node's data");
+        assert!(running_other_case.is_err(), "Windows and macOS ignore case in names");
+        assert!(reset("data-node1").is_ok());
+        assert!(!file.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn amounts_are_exact() {
