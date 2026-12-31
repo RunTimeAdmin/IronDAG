@@ -25,12 +25,13 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
       let filename: string;
       
       if (format === 'csv') {
-        const headers = 'Hash,From,To,Value,BlockNumber,Timestamp,Direction\n';
+        const headers = 'Hash,From,To,Value,BlockNumber,Timestamp,Direction,Status\n';
         const rows = txHistory.map(tx => {
           const timestamp = parseInt(tx.timestamp, 16);
           const date = new Date(timestamp * 1000).toISOString();
           const valueIDAG = formatIdag(BigInt(tx.value));
-          return [tx.hash, tx.from, tx.to, valueIDAG, parseInt(tx.block_number, 16), date, tx.direction || '']
+          const status = tx.status === undefined ? '' : tx.status === '0x0' ? 'failed' : 'success';
+          return [tx.hash, tx.from, tx.to, valueIDAG, parseInt(tx.block_number, 16), date, tx.direction || '', status]
             .map(csvField)
             .join(',');
         }).join('\n');
@@ -240,6 +241,8 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
             <div style={{ overflowX: "auto", overflowY: "auto", maxHeight: "600px" }}>
               {txHistory.map((tx) => {
                 const isIncoming = tx.direction === "incoming";
+                const failed = tx.status === "0x0";
+                const color = failed ? "#94a3b8" : isIncoming ? "#10b981" : "#ef4444";
                 const timestamp = parseInt(tx.timestamp, 16);
                 const date = new Date(timestamp * 1000);
                 const value = BigInt(tx.value);
@@ -252,12 +255,16 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
                       padding: "1rem",
                       marginBottom: "0.75rem",
                       borderRadius: 10,
-                      background: isIncoming
-                        ? "rgba(16, 185, 129, 0.1)"
-                        : "rgba(239, 68, 68, 0.1)",
-                      border: isIncoming
-                        ? "1px solid rgba(16, 185, 129, 0.3)"
-                        : "1px solid rgba(239, 68, 68, 0.3)",
+                      background: failed
+                        ? "rgba(148, 163, 184, 0.1)"
+                        : isIncoming
+                          ? "rgba(16, 185, 129, 0.1)"
+                          : "rgba(239, 68, 68, 0.1)",
+                      border: failed
+                        ? "1px solid rgba(148, 163, 184, 0.3)"
+                        : isIncoming
+                          ? "1px solid rgba(16, 185, 129, 0.3)"
+                          : "1px solid rgba(239, 68, 68, 0.3)",
                     }}
                   >
                     <div style={{
@@ -269,18 +276,24 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
                       <div style={{
                         fontSize: "1.1rem",
                         fontWeight: "600",
-                        color: isIncoming ? "#10b981" : "#ef4444"
+                        color
                       }}>
-                        {isIncoming ? "⬇️ Received" : "⬆️ Sent"}
+                        {failed ? "⚠️ Failed" : isIncoming ? "⬇️ Received" : "⬆️ Sent"}
                       </div>
                       <div style={{
                         fontSize: "1.2rem",
                         fontWeight: "700",
-                        color: isIncoming ? "#10b981" : "#ef4444"
+                        color
                       }}>
-                        {isIncoming ? "+" : "-"}{valueIDAG} IDAG
+                        {failed ? "" : isIncoming ? "+" : "-"}{valueIDAG} IDAG
                       </div>
                     </div>
+
+                    {failed && (
+                      <p style={{ fontSize: "0.85rem", color: "#fbbf24", margin: "0 0 0.5rem" }}>
+                        This amount did not move.{!isIncoming && " The fee was still paid."}
+                      </p>
+                    )}
 
                     <div style={{ fontSize: "0.85rem", color: "#94a3b8", marginBottom: "0.5rem" }}>
                       <strong>From:</strong>{" "}

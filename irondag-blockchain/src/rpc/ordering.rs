@@ -322,6 +322,7 @@ impl RpcServer {
                     "block_number": format!("0x{:x}", tx.block_number),
                     "block_hash": format!("0x{}", hex::encode(tx.block_hash)),
                     "timestamp": format!("0x{:x}", tx.timestamp),
+                    "status": if tx.success { "0x1" } else { "0x0" },
                     "direction": if tx.from == address { "outgoing" } else { "incoming" },
                 })
             })

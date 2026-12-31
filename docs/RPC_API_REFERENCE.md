@@ -436,7 +436,7 @@ Returns transactions for an address.
 
 Looks through the whole chain, newest first. A transaction is listed once, under the block it applied in; one that did not apply is left out.
 
-**Returns**: `Object` - `address`, `total` (the number returned), `limit` and `transactions`, each with `hash`, `from`, `to`, `value`, `fee`, `nonce`, `block_number`, `block_hash`, `timestamp` and `direction` (`"incoming"` or `"outgoing"`)
+**Returns**: `Object` - `address`, `total` (the number returned), `limit` and `transactions`, each with `hash`, `from`, `to`, `value`, `fee`, `nonce`, `block_number`, `block_hash`, `timestamp`, `status` and `direction` (`"incoming"` or `"outgoing"`). `status` is `"0x1"`, or `"0x0"` for a transaction that failed: its sender paid the fee, but `value` did not move
 
 ### MEV & Fairness Methods
 
