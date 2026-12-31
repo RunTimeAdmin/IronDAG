@@ -18,6 +18,8 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
 
   // Address Book state
   const [contacts, setContacts] = useState<Contact[]>([]);
+  /** Why the list could not be read, such as a locked keystore. */
+  const [contactsError, setContactsError] = useState<string | null>(null);
   const [showAddContact, setShowAddContact] = useState(false);
   const [contactName, setContactName] = useState("");
   const [contactAddress, setContactAddress] = useState("");
@@ -25,6 +27,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
 
   // Multi-Account state
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountsError, setAccountsError] = useState<string | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [accountName, setAccountName] = useState("");
   const [accountAddress, setAccountAddress] = useState("");
@@ -68,8 +71,10 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
     try {
       const result = await invoke<Contact[]>("get_contacts");
       setContacts(result);
+      setContactsError(null);
     } catch (e: any) {
-      setError(e?.toString?.() ?? "Failed to load contacts");
+      setContacts([]);
+      setContactsError(e?.toString?.() ?? "Failed to load contacts");
     }
   };
 
@@ -121,11 +126,13 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
     try {
       const result = await invoke<Account[]>("get_accounts");
       setAccounts(result);
+      setAccountsError(null);
       if (result.length > 0 && !selectedAccount) {
         setSelectedAccount(result[0].address);
       }
     } catch (e: any) {
-      setError(e?.toString?.() ?? "Failed to load accounts");
+      setAccounts([]);
+      setAccountsError(e?.toString?.() ?? "Failed to load accounts");
     }
   };
 
@@ -407,7 +414,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
 
         {contacts.length === 0 ? (
           <div style={{ padding: "1.5rem", textAlign: "center", color: "#94a3b8", fontStyle: "italic" }}>
-            No contacts yet. Add your first contact!
+            {contactsError ?? "No contacts yet. Add your first contact!"}
           </div>
         ) : (
           <div style={{ display: "grid", gap: "0.75rem" }}>
@@ -574,7 +581,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
 
         {accounts.length === 0 ? (
           <div style={{ padding: "1.5rem", textAlign: "center", color: "#94a3b8", fontStyle: "italic" }}>
-            No accounts added. Create or add your first account!
+            {accountsError ?? "No accounts added. Create or add your first account!"}
           </div>
         ) : (
           <div style={{ display: "grid", gap: "0.75rem" }}>
