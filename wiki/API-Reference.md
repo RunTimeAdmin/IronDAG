@@ -540,7 +540,7 @@ Returns the latest block's base fee plus a fixed 0.1 Gwei priority fee. At the i
 
 | Method | Behavior |
 |--------|----------|
-| `eth_syncing` | Always returns `false` |
+| `eth_syncing` | `false`, or while the node catches up from a peer an object with `startingBlock`, `currentBlock` and `highestBlock` |
 | `eth_maxPriorityFeePerGas` | Always returns `0x5f5e100` (0.1 Gwei) |
 | `eth_feeHistory` | Base fees and gas-used ratios for the last 10 blocks. Parameters are ignored |
 | `eth_getBlockTransactionCountByNumber` | Number of transactions in a block |

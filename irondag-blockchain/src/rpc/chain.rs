@@ -190,13 +190,19 @@ impl RpcServer {
         let filtered: Vec<_> = blockchain
             .latest_stream_blocks(stream, count)
             .into_iter()
-            .map(|b| (blockchain.block_gas_used(&b), b))
+            .map(|b| {
+                (
+                    blockchain.block_gas_used(&b),
+                    blockchain.block_logs(&b.hash),
+                    b,
+                )
+            })
             .collect();
         drop(blockchain);
 
         let blocks_json: Vec<Value> = filtered
             .into_iter()
-            .map(|(gas_used, b)| block_to_json(&b, gas_used))
+            .map(|(gas_used, logs, b)| block_to_json(&b, gas_used, &logs))
             .collect();
 
         Ok(Value::Array(blocks_json))

@@ -110,6 +110,7 @@ Returns block information by block number. Several blocks can share a number in 
 - `totalDifficulty`: the same value as `cumulativeWork`.
 - `receiptsRoot`: zero. Blocks commit no receipts.
 - `transactionsRoot`: the Merkle root of the transaction hashes, as in gRPC v2. It is not an Ethereum trie root. The proof of work covers it together with a second root over the signatures and keys (SPEC.md, ENC-3 and ENC-4).
+- `logsBloom`: Ethereum's bloom filter over the logs `eth_getLogs` lists for the block. The header doesn't commit it.
 - `gasUsed`: the sum of the receipts' `gasUsed`. A transaction with no stored receipt counts 21,000 plus its signature surcharge, or its whole gas limit if it has data.
 
 ```json
@@ -237,7 +238,7 @@ Returns contract bytecode at an address.
 
 **Parameters**:
 - `address`: String (hex address)
-- `blockNumber`: String (block tag or hex)
+- `blockNumber`: String (block tag or hex). Accepted but ignored: the node answers from the newest state it has applied.
 
 **Returns**: `String` - Bytecode hex
 
@@ -247,7 +248,7 @@ Returns storage value at a slot.
 **Parameters**:
 - `address`: String (hex address)
 - `slot`: String (hex slot, 0x + 64 chars)
-- `blockNumber`: String (block tag or hex)
+- `blockNumber`: String (block tag or hex). Accepted but ignored: the node answers from the newest state it has applied.
 
 **Returns**: `String` - Storage value hex (32 bytes)
 
@@ -260,21 +261,18 @@ Returns transaction count in a block.
 **Returns**: `String` - Hex transaction count
 
 ### eth_feeHistory
-Returns fee history (stub for MetaMask compatibility).
+Returns the base fees and gas-used ratios of the last 10 blocks the node has, of both streams.
 
-**Parameters**:
-- `blockCount`: Number or hex
-- `newestBlock`: String (block tag or hex)
-- `rewardPercentiles`: Array of numbers (optional)
+**Parameters**: Ignored.
 
-**Returns**: `Object` - Fee history data
+**Returns**: `Object` - `oldestBlock`, `baseFeePerGas`, `gasUsedRatio` and `reward`, which is always 0.1 gwei
 
 ### eth_maxPriorityFeePerGas
-Returns max priority fee per gas (Fee-priority ordering compatibility (full EIP-1559 dynamic base fee planned for future protocol upgrade)).
+Returns the suggested tip per gas.
 
 **Parameters**: None
 
-**Returns**: `String` - Hex value (default: 0x0)
+**Returns**: `String` - Always `0x5f5e100` (0.1 gwei)
 
 ---
 
