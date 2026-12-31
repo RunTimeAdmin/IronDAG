@@ -1606,6 +1606,22 @@ fn call_data_param(call: &serde_json::Map<String, Value>) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+/// The bytes of a call object's data, given as hex with or without 0x.
+fn parse_call_data(data: &str) -> Result<Vec<u8>, JsonRpcError> {
+    hex::decode(data.strip_prefix("0x").unwrap_or(data)).map_err(|e| JsonRpcError {
+        code: -32602,
+        message: format!("Invalid data hex: {}", e),
+        data: None,
+    })
+}
+
+/// The gas limit to suggest for a call that ran, before the signature surcharge: what
+/// it used plus a tenth, for state that changes before the block, and at least a transfer's.
+fn gas_with_margin(result: &crate::evm::ExecutionResult) -> u64 {
+    let used = result.gas_before_refund;
+    used.saturating_add(used / 10).max(21_000)
+}
+
 /// The error for a simulated call that failed. A revert has Ethereum's code and the
 /// contract's own data, which client libraries decode into the reason.
 fn call_failed(failure: crate::evm::SputnikFailure) -> JsonRpcError {

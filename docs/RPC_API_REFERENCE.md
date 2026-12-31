@@ -205,7 +205,7 @@ Estimates gas for a transaction.
 
 **Returns**: `String` - Hex gas estimate
 
-A transfer is 21,000; a call is simulated and gets the gas it used plus a tenth. Every estimate then adds 6,000 for the signature check of ML-DSA-87, the desktop wallet's default scheme. ML-DSA-65 needs no surcharge, and gas is charged only as used, so the extra 6,000 costs nothing. An SLH-DSA-SHA2-192s sender must add another 48,000 and a SQIsign sender another 784,000, or the node refuses the transaction for too low a gas limit.
+A transfer is 21,000; a call is simulated and gets the gas it used plus a tenth. Clearing storage earns a refund, but only when the call ends, so the estimate counts the gas before the refund and the receipt can show less. Every estimate then adds 6,000 for the signature check of ML-DSA-87, the desktop wallet's default scheme. ML-DSA-65 needs no surcharge, and gas is charged only as used, so the extra 6,000 costs nothing. An SLH-DSA-SHA2-192s sender must add another 48,000 and a SQIsign sender another 784,000, or the node refuses the transaction for too low a gas limit.
 
 A call that reverts gets the same error as from `eth_call` instead of an estimate, since the transaction would fail in a block and still pay its fee.
 
@@ -607,7 +607,7 @@ In addition to JSON-RPC, IronDAG supports gRPC for high-performance binary commu
 - Amounts (`value`) are big-endian, up to 32 bytes
 - `GetGasPrice` gives the same price as `eth_gasPrice`. Block gas used and a receipt's gas, cumulative gas and logs come from the stored receipts
 - `SendRawTransaction` applies the pool's checks (post-quantum signature only) and passes an accepted transaction on to peers
-- `EstimateGas` simulates a call to an address and adds a tenth; a transfer is 21,000, and a deployment gets 21,000 plus 16 per data byte plus 32,000. Every estimate then adds ML-DSA-87's 6,000 signature surcharge, as `eth_estimateGas` does
+- `EstimateGas` simulates a call to an address and adds a tenth to the gas it used before any refund; a transfer is 21,000, and a deployment gets 21,000 plus 16 per data byte plus 32,000. Every estimate then adds ML-DSA-87's 6,000 signature surcharge, as `eth_estimateGas` does
 
 ### gRPC Methods
 

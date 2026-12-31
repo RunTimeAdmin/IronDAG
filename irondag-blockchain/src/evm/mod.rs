@@ -872,7 +872,7 @@ impl EvmTransactionExecutor {
         commit: bool,
         block: Option<&dyn BlockState>,
     ) -> Result<ExecutionResult, SputnikFailure> {
-        use evm::executor::stack::{StackExecutor, StackSubstateMetadata};
+        use evm::executor::stack::{StackExecutor, StackState, StackSubstateMetadata};
         use evm::Config;
 
         tracing::debug!(target: "evm::sputnik",
@@ -947,6 +947,7 @@ impl EvmTransactionExecutor {
         // Gas used after the refund, capped at a fifth of the gas used (EIP-3529), as
         // Ethereum's receipts report it and the sender pays for it.
         let used_gas = executor.used_gas();
+        let gas_before_refund = executor.state().metadata().gasometer().total_used_gas();
 
         tracing::debug!(target: "evm::sputnik",
             exit_reason = ?exit_reason,
@@ -991,6 +992,7 @@ impl EvmTransactionExecutor {
                 Ok(ExecutionResult {
                     success: true,
                     gas_used: used_gas,
+                    gas_before_refund,
                     output: output_bytes,
                     logs: evm_logs,
                 })
@@ -1088,6 +1090,7 @@ impl EvmTransactionExecutor {
             return Ok(ExecutionResult {
                 success: true,
                 gas_used: 21000,
+                gas_before_refund: 21000,
                 output: vec![],
                 logs: vec![],
             });
@@ -1188,6 +1191,7 @@ impl EvmTransactionExecutor {
             Err(failure) if !failure.fatal => Ok(ExecutionResult {
                 success: false,
                 gas_used: failure.gas_used,
+                gas_before_refund: failure.gas_used,
                 output: Vec::new(),
                 logs: Vec::new(),
             }),
@@ -1421,8 +1425,10 @@ pub struct EvmLog {
 pub struct ExecutionResult {
     /// Whether execution was successful
     pub success: bool,
-    /// Gas used during execution
+    /// Gas the sender pays for: what the run used, less its refund
     pub gas_used: u64,
+    /// Gas the run used. The refund comes when it ends, so a gas limit has to cover this.
+    pub gas_before_refund: u64,
     /// Output data (return value or contract address)
     pub output: Vec<u8>,
     /// EVM event logs emitted during execution
