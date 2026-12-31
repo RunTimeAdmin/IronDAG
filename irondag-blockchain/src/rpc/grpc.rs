@@ -257,7 +257,8 @@ impl BlockchainService for BlockchainServiceImpl {
             total_transactions: stats["total_transactions"].as_u64().unwrap_or(0),
             total_size_bytes: stats["total_size_bytes"].as_u64().unwrap_or(0),
             avg_block_size: stats["avg_block_size"].as_u64().unwrap_or(0),
-            avg_txs_per_block: stats["avg_txs_per_block"].as_u64().unwrap_or(0),
+            // A decimal number, rounded down as in gRPC v2
+            avg_txs_per_block: stats["avg_txs_per_block"].as_f64().unwrap_or(0.0) as u64,
         }))
     }
 
@@ -610,7 +611,12 @@ fn map_block_from_json(json: &serde_json::Value) -> Result<Block, Status> {
         .unwrap_or(0);
     let nonce = json["nonce"].as_str().unwrap_or("0x0").to_string();
     let transactions_root = json["transactionsRoot"].as_str().unwrap_or("").to_string();
-    let stream_type = json["streamType"].as_u64().unwrap_or(0) as u32;
+    let stream_type = match json["streamType"].as_str() {
+        Some("A") => 0,
+        Some("B") => 1,
+        Some("C") => 2,
+        other => return Err(Status::internal(format!("bad stream type {other:?}"))),
+    };
 
     // Map transactions - handle both transaction hashes (strings) and full transaction objects
     let transactions: Vec<Transaction> = json["transactions"]
@@ -914,6 +920,21 @@ mod tests {
             let found = reply.unwrap().into_inner().transaction.unwrap();
             assert_eq!(found.data, data);
             assert_eq!(found.to, to.as_str().unwrap_or_default());
+        }
+
+        // Two transactions in two blocks. JSON-RPC gives the average as a decimal number.
+        let stats = service.get_dag_stats(Request::new(GetDagStatsRequest {}));
+        assert_eq!(stats.await.unwrap().into_inner().avg_txs_per_block, 1);
+    }
+
+    /// JSON-RPC names the stream by letter, gRPC by number.
+    #[test]
+    fn a_block_keeps_its_stream() {
+        use crate::types::StreamType::{StreamA, StreamB, StreamC};
+        for (number, stream) in [(0, StreamA), (1, StreamB), (2, StreamC)] {
+            let header = BlockHeader::new(vec![], 0, stream, 4, crate::mining::BASE_FEE_INITIAL);
+            let json = crate::rpc::block_to_json(&Block::new(header, vec![]), 0, &[]);
+            assert_eq!(map_block_from_json(&json).unwrap().stream_type, number);
         }
     }
 
