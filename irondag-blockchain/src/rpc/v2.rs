@@ -548,8 +548,8 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
     }
 
     /// Estimate gas - native u64. A call to an address is simulated, as
-    /// eth_estimateGas does, and the estimate is the gas it used plus a tenth, at
-    /// least 21,000. A plain transfer is 21,000, unless from Fork 6 on it goes to a
+    /// eth_estimateGas does, and the estimate is the gas it used before
+    /// any refund plus a tenth, at least 21,000. A plain transfer is 21,000, unless from Fork 6 on it goes to a
     /// contract, whose code then runs (EVM-6) and is simulated. A deployment, or a call the EVM
     /// refuses, gets the byte-count guess: 21,000, 16 per data byte, and 32,000 for
     /// a deployment. Every estimate then adds ML-DSA-87's signature surcharge
@@ -582,10 +582,7 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
         }
         let tx = Self::call_transaction(&call)?;
         let gas_estimate = match self.simulate(&tx).await {
-            Ok(Ok(result)) => result
-                .gas_used
-                .saturating_add(result.gas_used / 10)
-                .max(21_000),
+            Ok(Ok(result)) => crate::rpc::gas_with_margin(&result),
             Err(crate::rpc::SimulateError::Busy) => {
                 return Err(Status::unavailable("Node busy (mining), retry later"))
             }
@@ -1244,6 +1241,40 @@ mod tests {
             gas(estimate(vec![0x44; 20], vec![1; 4]).await),
             21_000 + 64 + s
         );
+    }
+
+    /// The estimate covers gas that is refunded only when the call ends, as
+    /// `eth_estimateGas` does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gas_estimate_covers_the_gas_later_refunded() {
+        let mut chain = Blockchain::new();
+        let executor = crate::evm::EvmTransactionExecutor::new();
+        // SSTORE 1 at slot 0, SSTORE 0 at slot 0.
+        executor.state().store_contract(
+            Address([7u8; 20]),
+            hex::decode("60016000556000600055").unwrap(),
+        );
+        chain.evm_enabled = true;
+        chain.evm_executor = Some(executor);
+        let service = BlockchainServiceV2Impl::new(Arc::new(RwLock::new(chain)));
+        let call = TransactionCall {
+            from: vec![0x33; 20],
+            to: vec![7u8; 20],
+            value: vec![],
+            data: vec![1],
+            gas_price: 0,
+            gas_limit: 0,
+        };
+        let request = EstimateGasRequest {
+            call: Some(call.clone()),
+        };
+        let estimate = service.estimate_gas(Request::new(request)).await.unwrap();
+        let mut tx = BlockchainServiceV2Impl::call_transaction(&call).unwrap();
+        // A block gives the EVM what the signature check leaves.
+        tx.gas_limit =
+            estimate.into_inner().gas_estimate - crate::blockchain::estimate_signature_surcharge();
+        let ran = service.simulate(&tx).await;
+        assert!(matches!(ran, Ok(Ok(_))), "{} gas: {ran:?}", tx.gas_limit);
     }
 
     /// Empty, non-JSON, unsigned and Ed25519-signed transactions are refused:

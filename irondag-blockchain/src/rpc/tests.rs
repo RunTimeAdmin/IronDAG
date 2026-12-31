@@ -1361,6 +1361,37 @@ async fn gas_estimates_include_the_signature_surcharge() {
     );
 }
 
+/// A contract that sets a storage slot and clears it, as a re-entrancy lock does, gets a
+/// refund when it ends. It needs the full amount until then, so the estimate counts it.
+#[tokio::test]
+async fn a_gas_estimate_covers_the_gas_later_refunded() {
+    // SSTORE 1 at slot 0, SSTORE 0 at slot 0.
+    let (server, to) = server_with_contract("60016000556000600055");
+    let call_obj = json!({ "to": to, "data": "0x01" });
+    let estimate = call(&server, "eth_estimateGas", json!([call_obj])).await;
+    let estimate = estimate.result.unwrap();
+    let estimate = u64::from_str_radix(estimate.as_str().unwrap().trim_start_matches("0x"), 16);
+    // A block gives the EVM what the signature check leaves.
+    let gas = estimate.unwrap() - crate::blockchain::estimate_signature_surcharge();
+    let call_obj = json!({ "to": to, "data": "0x01", "gas": format!("0x{gas:x}") });
+    let ran = call(&server, "eth_call", json!([call_obj])).await;
+    assert!(ran.error.is_none(), "{gas} gas: {:?}", ran.error);
+}
+
+/// Data that isn't hex is refused, as `eth_call` refuses it. The estimate used to be for
+/// a call with no data.
+#[tokio::test]
+async fn a_gas_estimate_refuses_data_that_is_not_hex() {
+    let (server, to) = server_with_contract("00");
+    for data in ["0x0g", "0x123", "zz"] {
+        for method in ["eth_call", "eth_estimateGas"] {
+            let params = json!([{ "to": to, "data": data }]);
+            let error = call(&server, method, params).await.error;
+            assert_eq!(error.map(|e| e.code), Some(-32602), "{method} {data}");
+        }
+    }
+}
+
 /// The bloom filter matches the one Ethereum's own libraries test with (the `ethbloom`
 /// crate's vector: one address and one topic).
 #[test]

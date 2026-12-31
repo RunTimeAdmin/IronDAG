@@ -403,11 +403,7 @@ impl RpcServer {
             .transpose()?
             .unwrap_or(0);
         let data_str = call_data.unwrap_or("0x");
-        let data = if data_str.starts_with("0x") {
-            hex::decode(&data_str[2..]).unwrap_or_default()
-        } else {
-            hex::decode(data_str).unwrap_or_default()
-        };
+        let data = parse_call_data(data_str)?;
         let gas_limit = call_obj
             .get("gas")
             .or_else(|| call_obj.get("gasLimit"))
@@ -429,12 +425,7 @@ impl RpcServer {
         .await;
         match simulated {
             Ok(Ok(result)) => {
-                // Add 10% safety buffer on top of actual gas used
-                let estimate = result
-                    .gas_used
-                    .saturating_add(result.gas_used / 10)
-                    .max(21_000)
-                    .saturating_add(surcharge);
+                let estimate = gas_with_margin(&result).saturating_add(surcharge);
                 return Ok(Value::String(format!("0x{:x}", estimate)));
             }
             Err(SimulateError::Busy) => {
@@ -503,19 +494,7 @@ impl RpcServer {
         let to = parse_address(to_str)?;
 
         let data_str = call_data_param(call_obj).unwrap_or("0x");
-        let data = if data_str.starts_with("0x") {
-            hex::decode(&data_str[2..]).map_err(|e| JsonRpcError {
-                code: -32602,
-                message: format!("Invalid data hex: {}", e),
-                data: None,
-            })?
-        } else {
-            hex::decode(data_str).map_err(|e| JsonRpcError {
-                code: -32602,
-                message: format!("Invalid data hex: {}", e),
-                data: None,
-            })?
-        };
+        let data = parse_call_data(data_str)?;
 
         let from = call_obj
             .get("from")
