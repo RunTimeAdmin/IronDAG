@@ -37,7 +37,7 @@ export function TxDetailPage() {
   const gas = hexToDecimal(tx.gas)
   const nonce = hexToDecimal(tx.nonce)
   const blockNum = tx.blockNumber ? hexToDecimal(tx.blockNumber) : null
-  // The transaction itself carries no block hash; its receipt does. Until the receipt
+  // An older node sends the block hash only in the receipt. Until the receipt
   // loads, the link goes by number, which opens the first block at that height.
   const blockHash = typeof receipt?.blockHash === 'string' ? receipt.blockHash : tx.blockHash
   const blockLink = blockHash ? `/block/${blockHash}` : `/block/${blockNum}`

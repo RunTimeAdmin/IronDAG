@@ -183,8 +183,8 @@ impl RpcServer {
 
         let blockchain = self.acquire_blockchain_read().await?;
 
-        if let Some((block, tx, _idx)) = blockchain.get_transaction_by_hash(&hash) {
-            return Ok(tx_to_json(&tx, block.header.block_number));
+        if let Some((block, tx, index)) = blockchain.get_transaction_by_hash(&hash) {
+            return Ok(tx_to_json(&tx, &block, index));
         }
 
         Ok(Value::Null)
@@ -778,7 +778,7 @@ impl RpcServer {
                 "blockNumber": format!("0x{:x}", block_number),
                 "blockHash": format!("0x{}", hex::encode(block_hash)),
                 "from": format!("0x{}", hex::encode(tx.from)),
-                "to": if tx.to.is_zero() { Value::Null } else { Value::String(format!("0x{}", hex::encode(tx.to))) },
+                "to": recipient_to_json(&tx),
                 "gasUsed": format!("0x{:x}", gas_used),
                 "cumulativeGasUsed": format!("0x{:x}", cumulative_gas_used),
                 "effectiveGasPrice": format!("0x{:x}", effective_gas_price),

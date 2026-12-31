@@ -1874,12 +1874,15 @@ async fn test_snapshot_create_list_and_info() {
 fn transaction_json_gives_the_price_per_unit_of_gas() {
     let mut tx = Transaction::new(Address([1u8; 20]), Address([2u8; 20]), 5, 42_000_000, 0);
     tx.gas_limit = 21_000;
-    let json = tx_to_json(&tx, 7);
+    let stream = crate::types::StreamType::StreamA;
+    let header = crate::blockchain::BlockHeader::new(vec![], 7, stream, 4, 1);
+    let block = Block::new(header, vec![]);
+    let json = tx_to_json(&tx, &block, 0);
     assert_eq!(json["gasPrice"], json!("0x7d0"));
     assert_eq!(json["gas"], json!("0x5208"));
     tx.gas_limit = 0;
     assert_eq!(
-        tx_to_json(&tx, 7)["gasPrice"],
+        tx_to_json(&tx, &block, 0)["gasPrice"],
         json!(format!("0x{:x}", 42_000_000u128))
     );
 }

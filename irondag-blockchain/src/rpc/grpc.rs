@@ -664,7 +664,7 @@ fn map_transaction_from_json(json: &serde_json::Value) -> Result<Transaction, St
         from: json["from"].as_str().unwrap_or("").to_string(),
         to: json["to"].as_str().unwrap_or("").to_string(),
         value: json["value"].as_str().unwrap_or("0x0").to_string(),
-        data: json["data"].as_str().unwrap_or("0x").to_string(),
+        data: json["input"].as_str().unwrap_or("0x").to_string(),
         nonce: json["nonce"]
             .as_str()
             .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
@@ -840,6 +840,81 @@ mod tests {
 
         let request = EstimateGasRequest { call: Some(call) };
         assert!(service.estimate_gas(Request::new(request)).await.is_ok());
+    }
+
+    /// A transaction's reply names its block and its place there, and has no recipient
+    /// only if it creates a contract. gRPC gives its data, as JSON-RPC does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transaction_says_where_it_is_and_what_it_carries() {
+        let (service, genesis) = service(None).await;
+        let account = crate::pqc::PqAccount::new_dilithium3();
+        let fee = 100_000 * crate::mining::BASE_FEE_INITIAL;
+        let sign = |nonce, data: &[u8]| {
+            let nobody = [0u8; 20];
+            let tx = crate::blockchain::Transaction::with_data(
+                account.address(),
+                nobody,
+                0,
+                fee,
+                nonce,
+                data.to_vec(),
+                100_000,
+            );
+            tx.with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign_pq(&account)
+                .unwrap()
+        };
+        // Init code that stops at once, and a plain transfer to the zero address.
+        let (create, burn) = (sign(0, &[0x00]), sign(1, &[]));
+        let block = {
+            let mut chain = service.rpc_server.blockchain.write().await;
+            chain.evm_enabled = true;
+            chain.evm_executor = Some(crate::evm::EvmTransactionExecutor::new());
+            chain.set_balance(account.address(), 2 * fee).unwrap();
+            let genesis = crate::rpc::parse_hash(&genesis).unwrap();
+            let mut header = BlockHeader::new(
+                vec![genesis],
+                1,
+                crate::types::StreamType::StreamA,
+                4,
+                crate::mining::BASE_FEE_INITIAL,
+            );
+            header.cumulative_work = chain
+                .expected_cumulative_work(&header.parent_hashes, header.stream_type, 4)
+                .unwrap();
+            let block = Block::new(header, vec![create.clone(), burn.clone()]);
+            chain.add_block_unchecked(block.clone()).await.unwrap();
+            format!("0x{}", hex::encode(block.hash))
+        };
+
+        let zero = format!("0x{}", "00".repeat(20));
+        let cases = [
+            (&create, "0x0", "0x00", serde_json::Value::Null),
+            (&burn, "0x1", "0x", serde_json::json!(zero)),
+        ];
+        for (tx, index, data, to) in cases {
+            let hash = format!("0x{}", hex::encode(tx.hash));
+            for method in ["eth_getTransactionByHash", "eth_getTransactionReceipt"] {
+                let request = crate::rpc::JsonRpcRequest {
+                    jsonrpc: "2.0".to_string(),
+                    method: method.to_string(),
+                    params: Some(serde_json::json!([hash])),
+                    id: Some(serde_json::json!(1)),
+                };
+                let reply = service.rpc_server.handle_request(request, None, None).await;
+                let reply = reply.result.expect(method);
+                assert_eq!(reply["blockHash"], block.as_str(), "{method}");
+                assert_eq!(reply["transactionIndex"], index, "{method}");
+                assert_eq!(reply["blockNumber"], "0x1", "{method}");
+                assert_eq!(reply["to"], to, "{method}");
+            }
+
+            let request = GetTransactionByHashRequest { hash };
+            let reply = service.get_transaction_by_hash(Request::new(request)).await;
+            let found = reply.unwrap().into_inner().transaction.unwrap();
+            assert_eq!(found.data, data);
+            assert_eq!(found.to, to.as_str().unwrap_or_default());
+        }
     }
 
     fn with_key<T>(message: T, header: &str, key: &str) -> Request<T> {
