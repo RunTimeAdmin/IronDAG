@@ -368,6 +368,15 @@ fn convert_data_files(paths: [&Path; 2], key: &FileKey, encrypt: bool) -> Result
     Ok(())
 }
 
+/// Whether a saved address is `address`. Older versions saved it as it was typed.
+fn is_address(saved: &str, address: &str) -> bool {
+    validate_address(saved).is_ok_and(|saved| saved == address)
+}
+
+fn already_saved(name: &str) -> String {
+    format!("This address is already saved as \"{name}\". Remove that entry first to change it.")
+}
+
 /// Contacts by address. The file is read for every call, so a change never starts from a
 /// list that could not be read and overwrites it.
 struct AddressBook {
@@ -375,8 +384,12 @@ struct AddressBook {
 }
 
 impl AddressBook {
-    fn add_contact(&self, contact: Contact, key: Option<&FileKey>) -> Result<(), String> {
+    fn add_contact(&self, mut contact: Contact, key: Option<&FileKey>) -> Result<(), String> {
+        contact.address = validate_address(&contact.address)?;
         let mut contacts: HashMap<String, Contact> = load_data_file(&self.storage_path, key)?;
+        if let Some(saved) = contacts.values().find(|c| is_address(&c.address, &contact.address)) {
+            return Err(already_saved(&saved.name));
+        }
         contacts.insert(contact.address.clone(), contact);
         save_data_file(&self.storage_path, &contacts, key)
     }
@@ -413,14 +426,14 @@ struct Accounts {
 }
 
 impl Accounts {
-    fn add_account(&self, account: Account, key: Option<&FileKey>) -> Result<(), String> {
+    fn add_account(&self, mut account: Account, key: Option<&FileKey>) -> Result<(), String> {
+        account.address = validate_address(&account.address)?;
         let mut accounts: Vec<Account> = load_data_file(&self.storage_path, key)?;
-        // Check for duplicates
-        if !accounts.iter().any(|a| a.address == account.address) {
-            accounts.push(account);
-            save_data_file(&self.storage_path, &accounts, key)?;
+        if let Some(saved) = accounts.iter().find(|a| is_address(&a.address, &account.address)) {
+            return Err(already_saved(&saved.name));
         }
-        Ok(())
+        accounts.push(account);
+        save_data_file(&self.storage_path, &accounts, key)
     }
 
     fn remove_account(&self, address: &str, key: Option<&FileKey>) -> Result<(), String> {
@@ -1667,7 +1680,6 @@ fn add_contact(
     address: String,
     notes: Option<String>,
 ) -> Result<(), String> {
-    validate_address(&address)?;
     let encryption_key = data_file_key(&keystore, &get_keystore_path()?)?;
     let book = address_book.lock().map_err(|e| e.to_string())?;
     book.add_contact(Contact { name, address, notes }, encryption_key.as_ref())
@@ -1705,7 +1717,6 @@ fn add_account(
     name: String,
     address: String,
 ) -> Result<(), String> {
-    validate_address(&address)?;
     let encryption_key = data_file_key(&keystore, &get_keystore_path()?)?;
     let accts = accounts.lock().map_err(|e| e.to_string())?;
     accts.add_account(Account { name, address }, encryption_key.as_ref())
@@ -3074,9 +3085,10 @@ mod keystore_password_tests {
             notes: None,
         };
         let (first, second) = (FileKey::new([1; 32]), FileKey::new([2; 32]));
+        let (alice, bob) = (format!("0x{:040x}", 1), format!("0x{:040x}", 2));
 
         // Added before there is a keystore, then encrypted with it
-        book.add_contact(contact("Alice", "0x1"), None).unwrap();
+        book.add_contact(contact("Alice", &alice), None).unwrap();
         convert_data_files(paths, &first, true).unwrap();
         assert!(!fs::read_to_string(&book.storage_path).unwrap().contains("Alice"));
         assert_eq!(book.get_contacts(Some(&first)).unwrap().len(), 1);
@@ -3084,8 +3096,8 @@ mod keystore_password_tests {
         // Locked, or under another key: that is said, and no change is taken
         for key in [None, Some(&second)] {
             assert!(book.get_contacts(key).is_err(), "the list looks empty");
-            assert!(book.add_contact(contact("Bob", "0x2"), key).is_err());
-            assert!(book.remove_contact("0x1", key).is_err());
+            assert!(book.add_contact(contact("Bob", &bob), key).is_err());
+            assert!(book.remove_contact(&alice, key).is_err());
         }
         assert_eq!(book.get_contacts(Some(&first)).unwrap().len(), 1);
 
@@ -3109,11 +3121,58 @@ mod keystore_password_tests {
         let dir = test_dir("contact-order");
         let book = AddressBook { storage_path: dir.join("address_book.json") };
         for (address, name) in ["Dan", "alice", "Carol", "Bob", "Erin"].iter().enumerate() {
-            let contact = Contact { name: name.to_string(), address: address.to_string(), notes: None };
+            let address = format!("0x{address:040x}");
+            let contact = Contact { name: name.to_string(), address, notes: None };
             book.add_contact(contact, None).unwrap();
         }
         let names: Vec<_> = book.get_contacts(None).unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(names, ["alice", "Bob", "Carol", "Dan", "Erin"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_address_is_saved_once_however_it_is_written() {
+        let dir = test_dir("address-forms");
+        let book = AddressBook { storage_path: dir.join("address_book.json") };
+        let accounts = Accounts { storage_path: dir.join("accounts.json") };
+        let saved = format!("0x{}", "ab".repeat(20));
+        let forms = [saved.clone(), format!("0x{}", "AB".repeat(20)), "aB".repeat(20)];
+        let contact = |name: &str, address: &str| Contact {
+            name: name.to_string(),
+            address: address.to_string(),
+            notes: Some("rent".to_string()),
+        };
+        let account = |name: &str, address: &str| Account {
+            name: name.to_string(),
+            address: address.to_string(),
+        };
+
+        // Saved in one form, and a second one says who has it
+        book.add_contact(contact("Alice", &forms[2]), None).unwrap();
+        accounts.add_account(account("Main", &forms[2]), None).unwrap();
+        for form in &forms {
+            let error = book.add_contact(contact("Bob", form), None).unwrap_err();
+            assert!(error.contains("Alice"), "{error}");
+            let error = accounts.add_account(account("Other", form), None).unwrap_err();
+            assert!(error.contains("Main"), "{error}");
+        }
+        let contacts = book.get_contacts(None).unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!((&contacts[0].name[..], &contacts[0].address), ("Alice", &saved));
+        assert_eq!(accounts.get_accounts(None).unwrap()[0].address, saved);
+        assert!(book.add_contact(contact("Bob", "0x1"), None).is_err());
+        assert!(accounts.add_account(account("Other", "0x1"), None).is_err());
+
+        // One saved by an older version as it was typed is still found and can be removed
+        let old = HashMap::from([(forms[1].clone(), contact("Alice", &forms[1]))]);
+        save_data_file(&book.storage_path, &old, None).unwrap();
+        assert!(book.add_contact(contact("Bob", &saved), None).is_err());
+        book.remove_contact(&forms[1], None).unwrap();
+        book.add_contact(contact("Bob", &saved), None).unwrap();
+        save_data_file(&accounts.storage_path, &[account("Main", &forms[1])], None).unwrap();
+        assert!(accounts.add_account(account("Other", &saved), None).is_err());
+        accounts.remove_account(&forms[1], None).unwrap();
+        assert!(accounts.get_accounts(None).unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

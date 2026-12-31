@@ -84,6 +84,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
       return;
     }
     setLoading(true);
+    setError(null);
     try {
       await invoke("add_contact", {
         name: contactName,
@@ -142,6 +143,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
       return;
     }
     setLoading(true);
+    setError(null);
     try {
       await invoke("add_account", {
         name: accountName,
@@ -169,8 +171,8 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
         try {
           await invoke("remove_account", { address });
           await loadAccounts();
-          if (selectedAccount === address && accounts.length > 0) {
-            setSelectedAccount(accounts[0].address);
+          if (selectedAccount === address) {
+            setSelectedAccount(accounts.find((a) => a.address !== address)?.address ?? null);
           }
         } catch (e: any) {
           setError(e?.toString?.() ?? "Failed to remove account");

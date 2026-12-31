@@ -20,7 +20,7 @@ Use it with the IronDAG testnet or a private chain. Testnet coins have no value.
 
 ✅ **Address Book** — Save and manage frequently used addresses with names and notes
 
-✅ **Multi-Account Management** — Track multiple accounts and switch between them easily
+✅ **Multi-Account Management**: Keep a named list of your addresses
 
 ✅ **Transaction History** — View transaction history for any address with detailed information
 
@@ -98,6 +98,7 @@ The desktop window will open automatically.
 ### Address Book (Wallet Tab)
 - **Add Contact**: Save frequently used addresses with names and notes
 - **Remove Contact**: Delete contacts you no longer need
+- Each address is saved once. To change its name or notes, remove the contact and add it again
 - While the keystore is locked, contacts and accounts stay hidden. Unlock it in the Send or Settings tab
 - Data persisted to `address_book.json` in app directory
 
