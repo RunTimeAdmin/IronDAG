@@ -1714,19 +1714,29 @@ fn block_to_json(b: &Block, gas_used: u64, logs: &[crate::blockchain::BlockLog])
     })
 }
 
-/// Convert transaction to JSON
-fn tx_to_json(tx: &Transaction, block_number: u64) -> Value {
+/// The `to` of a transaction, or null for one that creates a contract.
+fn recipient_to_json(tx: &Transaction) -> Value {
+    if tx.to.is_zero() && !tx.data.is_empty() {
+        return Value::Null;
+    }
+    Value::String(format!("0x{}", hex::encode(tx.to)))
+}
+
+/// Convert a transaction, at `index` in `block`, to JSON
+fn tx_to_json(tx: &Transaction, block: &Block, index: usize) -> Value {
     let mut json = serde_json::json!({
         "hash": format!("0x{}", hex::encode(tx.hash)),
         "from": format!("0x{}", hex::encode(tx.from)),
-        "to": format!("0x{}", hex::encode(tx.to)),
+        "to": recipient_to_json(tx),
         "value": format!("0x{:x}", tx.value),
         "gas": format!("0x{:x}", tx.gas_limit),
         // A transaction stores its total fee; gasPrice is per unit of gas, worked out
         // the same way as the receipt's effectiveGasPrice when no receipt is stored.
         "gasPrice": format!("0x{:x}", tx.fee / u128::from(tx.gas_limit.max(1))),
         "nonce": format!("0x{:x}", tx.nonce),
-        "blockNumber": format!("0x{:x}", block_number),
+        "blockHash": format!("0x{}", hex::encode(block.hash)),
+        "blockNumber": format!("0x{:x}", block.header.block_number),
+        "transactionIndex": format!("0x{:x}", index),
         "input": format!("0x{}", hex::encode(&tx.data)),
     });
 

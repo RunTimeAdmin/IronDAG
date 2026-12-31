@@ -415,7 +415,7 @@ Returns a transaction, or `null` if it is not in a block.
 }
 ```
 
-The result includes `hash`, `from`, `to`, `value`, `gas`, `gasPrice`, `nonce`, `blockNumber` and `input`. `gasPrice` is the price per unit of gas: the transaction's total fee divided by `gas`, rounded down.
+The result includes `hash`, `from`, `to`, `value`, `gas`, `gasPrice`, `nonce`, `blockHash`, `blockNumber`, `transactionIndex` and `input`. `to` is `null` for a transaction that creates a contract. `gasPrice` is the price per unit of gas: the transaction's total fee divided by `gas`, rounded down.
 
 ---
 

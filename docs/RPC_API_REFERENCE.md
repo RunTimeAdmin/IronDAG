@@ -137,7 +137,7 @@ Returns transaction information by hash.
 **Parameters**:
 - `transactionHash`: String (0x + 64 hex chars)
 
-**Returns**: `Object` - Transaction data
+**Returns**: `Object` - `hash`, `from`, `to`, `value`, `gas`, `gasPrice`, `nonce`, `input`, `blockHash`, `blockNumber` and `transactionIndex`, or `null` if the transaction is not in a block. `to` is `null` for a transaction that creates a contract, here and in the receipt. There is no `v`, `r` or `s`, because signatures are post-quantum.
 
 ### eth_sendRawTransaction and eth_sendTransaction
 
