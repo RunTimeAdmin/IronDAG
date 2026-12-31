@@ -52,7 +52,7 @@ To get testnet IDAG, mine it: see the [mining guide](../docs/MINING_GUIDE.md). T
 
 In the Send tab, enter the recipient, the amount and your keystore password. The wallet fills in a fee from the node's gas price and your kind of key, and you can change it. It signs on your computer and sends only the signed transaction to the node.
 
-An address can have one transaction in each block, so wait for the first to go in before you send a second.
+An address can have one transaction in each block, so wait for the first to go in before you send a second. If you send again too soon, the wallet asks whether to replace the first one. Only one of the two can go through, and the node takes the new one if its fee is more than 10% higher. The wallet forgets a waiting transfer when you close it.
 
 The History tab lists an address's transactions. A node will not undo a block that is 200 or more places below the newest one in its applied order; that is what the RPC's `finalized` tag means.
 

@@ -104,6 +104,13 @@ export type MiningDashboard = {
   };
 };
 
+/** A sent transfer that no block has taken yet. `value` is in base units. */
+export interface WaitingTransfer {
+  hash: string;
+  to: string;
+  value: string;
+}
+
 export type ConfirmDialogState = {
   title: string;
   message: string;

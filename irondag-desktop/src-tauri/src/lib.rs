@@ -1908,14 +1908,62 @@ struct SendResult {
     confirmed: bool,
 }
 
+/// A transfer this wallet sent. Until a block takes it, the next one its sender signs has
+/// the same nonce, and only one of the two can go through.
+#[derive(Clone, Serialize)]
+struct SentTransfer {
+    hash: String,
+    to: String,
+    /// Base units, as a decimal string
+    value: String,
+    #[serde(skip)]
+    nonce: u64,
+}
+
+/// The last transfer each address sent. Held for a whole send, so two sends cannot sign the
+/// same nonce side by side.
+// shortcut: forgotten when the app closes; ask the node instead once it can list an
+// address's waiting transactions.
+type LastSent = tauri::async_runtime::Mutex<HashMap<[u8; 20], SentTransfer>>;
+
+/// The nonce the next transfer from `from` must carry.
+async fn next_nonce(rpc: &RpcConfig, from: [u8; 20]) -> Result<u64, String> {
+    let params = serde_json::json!([format!("0x{}", hex::encode(from)), "latest"]);
+    let nonce = call_rpc(rpc, "eth_getTransactionCount", Some(params)).await?;
+    parse_hex_quantity(nonce.as_str().ok_or("Unexpected nonce format")?, "nonce")
+}
+
+/// The loaded key's last transfer, if no block has taken it yet.
 #[tauri::command]
+async fn waiting_transfer(
+    rpc: State<'_, RpcConfig>,
+    keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    last_sent: State<'_, LastSent>,
+) -> Result<Option<SentTransfer>, String> {
+    let from = {
+        let ks = keystore.lock().map_err(|e| e.to_string())?;
+        ks.get_key().ok_or("No key loaded")?.address()
+    };
+    let last_sent = last_sent.lock().await;
+    let Some(last) = last_sent.get(&from) else {
+        return Ok(None);
+    };
+    let nonce = next_nonce(&rpc, from).await?;
+    Ok((last.nonce == nonce).then(|| last.clone()))
+}
+
+/// `replaces` is the hash of the waiting transfer the user agreed to replace.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri passes each field and state on its own
 async fn send_transaction(
     rpc: State<'_, RpcConfig>,
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
+    last_sent: State<'_, LastSent>,
     to_address: String,
     value: String,
     fee: String,
     password: String,
+    replaces: Option<String>,
 ) -> Result<SendResult, String> {
     let password = Zeroizing::new(password);
     // Validate to address
@@ -1950,18 +1998,47 @@ async fn send_transaction(
     })
     .await
     .map_err(|e| format!("Password check failed: {}", e))??;
+
+    send_transfer(&rpc, &last_sent, key, to, value, fee, replaces).await
+}
+
+/// Sign a transfer from `key` with the node's current nonce, and send it.
+async fn send_transfer(
+    rpc: &RpcConfig,
+    last_sent: &LastSent,
+    key: WalletKey,
+    to: [u8; 20],
+    value: u128,
+    fee: u128,
+    replaces: Option<String>,
+) -> Result<SendResult, String> {
     let from = key.address();
+    let mut last_sent = last_sent.lock().await;
 
     // Current nonce and chain ID from the node
-    let from_str = format!("0x{}", hex::encode(from));
-    let nonce = parse_hex_quantity(&get_nonce(rpc.clone(), from_str).await?, "nonce")?;
-    let chain_id_value = call_rpc(&rpc, "eth_chainId", None).await?;
+    let nonce = next_nonce(rpc, from).await?;
+    let waiting = last_sent.get(&from).filter(|last| last.nonce == nonce);
+    match (waiting, &replaces) {
+        (None, None) => {}
+        (Some(last), Some(hash)) if last.hash == *hash => {}
+        (Some(_), _) => {
+            return Err("Your last transfer is not in a block yet. Press Send again to wait \
+                        for it or replace it"
+                .to_string());
+        }
+        (None, Some(_)) => {
+            return Err("The transfer you wanted to replace is already in a block. Check \
+                        History before you send again"
+                .to_string());
+        }
+    }
+    let chain_id_value = call_rpc(rpc, "eth_chainId", None).await?;
     let chain_id = check_chain_id(parse_hex_quantity(
         chain_id_value.as_str().ok_or("Unexpected chain ID format")?,
         "chain ID",
     )?)?;
 
-    let gas_limit = transfer_gas_limit(&rpc, from, to, value, key.scheme()).await?;
+    let gas_limit = transfer_gas_limit(rpc, from, to, value, key.scheme()).await?;
 
     let tx = Transaction {
         from,
@@ -1982,11 +2059,15 @@ async fn send_transaction(
     // Send via RPC
     let params = Some(serde_json::json!([tx.to_json()?]));
     let hash = format!("0x{}", hex::encode(tx.hash));
-    match post_rpc(&rpc, "irondag_sendRawTransaction", params, 30).await {
-        Ok(_) => Ok(SendResult { hash, confirmed: true }),
-        Err(e) if e.maybe_done => Ok(SendResult { hash, confirmed: false }),
-        Err(e) => Err(e.message),
-    }
+    let confirmed = match post_rpc(rpc, "irondag_sendRawTransaction", params, 30).await {
+        Ok(_) => true,
+        Err(e) if e.maybe_done => false,
+        Err(e) => return Err(e.message),
+    };
+    let to = format!("0x{}", hex::encode(to));
+    let sent = SentTransfer { hash: hash.clone(), to, value: value.to_string(), nonce };
+    last_sent.insert(from, sent);
+    Ok(SendResult { hash, confirmed })
 }
 
 // ----------------------------------------------------------------------------
@@ -2164,6 +2245,7 @@ pub fn run() {
                 hex::encode(rand::rngs::OsRng.gen::<[u8; 32]>())
             },
         })
+        .manage(LastSent::default())
         .manage(keystore)
         .manage(node_manager)
         .manage(address_book)
@@ -2197,6 +2279,7 @@ pub fn run() {
             change_keystore_password,
             delete_keystore,
             suggest_fee,
+            waiting_transfer,
             send_transaction,
             get_latest_blocks,
             get_dag_stats,
@@ -2525,6 +2608,89 @@ mod input_tests {
         };
         let result = tauri::async_runtime::block_on(post_rpc(&config, "m", None, 5));
         assert!(!result.err().unwrap().maybe_done);
+    }
+
+    /// Two transfers with one nonce can't both go through, and a node drops the first for a
+    /// second that pays more. So the wallet sends no second one unless the user agreed to
+    /// replace the first, and no replacement for one that a block has taken.
+    #[test]
+    fn a_second_transfer_never_replaces_the_first_unasked() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = RpcConfig {
+            endpoint: Mutex::new(RpcEndpoint {
+                url: local_rpc_url(listener.local_addr().unwrap().port()),
+                api_key: None,
+            }),
+            node_key: String::new(),
+        };
+        // The sender's nonce on the node, and how many transfers reached it
+        let nonce = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicUsize::new(0));
+        let (node_nonce, node_received) = (nonce.clone(), received.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (mut request, mut buf) = (Vec::new(), [0; 16384]);
+                let text = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        let is_length = name.eq_ignore_ascii_case("content-length");
+                        is_length.then(|| value.trim().parse::<usize>().unwrap())
+                    });
+                    if body.len() >= length.unwrap() {
+                        break body.to_string();
+                    }
+                };
+                let call: Value = serde_json::from_str(&text).unwrap();
+                let result = match call["method"].as_str().unwrap() {
+                    "eth_getTransactionCount" => {
+                        format!("0x{:x}", node_nonce.load(Ordering::SeqCst))
+                    }
+                    "eth_chainId" => "0x2d31".to_string(),
+                    "eth_getCode" => "0x".to_string(),
+                    "irondag_sendRawTransaction" => {
+                        node_received.fetch_add(1, Ordering::SeqCst);
+                        String::new()
+                    }
+                    other => panic!("unexpected call {}", other),
+                };
+                let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": result });
+                let body = body.to_string();
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+                write!(stream, "{} {}\r\n\r\n{}", head, body.len(), body).unwrap();
+            }
+        });
+
+        let last_sent = LastSent::default();
+        let send = |value: u128, replaces: Option<&str>| {
+            let key = WalletKey::from_secret(Scheme::MlDsa87, &[42u8; 32]).unwrap();
+            let replaces = replaces.map(str::to_string);
+            let send = send_transfer(&config, &last_sent, key, [2; 20], value, 1, replaces);
+            tauri::async_runtime::block_on(send)
+        };
+        let count = || received.load(Ordering::SeqCst);
+
+        let first = send(1, None).expect("the first transfer goes out").hash;
+        assert!(send(2, None).is_err(), "a second transfer went out over the first");
+        assert!(send(2, Some("0xother")).is_err());
+        assert_eq!(count(), 1);
+
+        let second = send(2, Some(&first)).expect("the user agreed to replace it").hash;
+        assert!(send(3, Some(&first)).is_err(), "the first is no longer the one waiting");
+        assert_eq!(count(), 2);
+
+        nonce.store(1, Ordering::SeqCst);
+        assert!(send(3, Some(&second)).is_err(), "it would pay on top of the second");
+        assert_eq!(count(), 2);
+        assert!(send(3, None).is_ok(), "nothing waits, so the next one goes out");
+        assert_eq!(count(), 3);
     }
 
     #[test]

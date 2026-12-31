@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useKeystore } from "../hooks/useKeystore";
 import { formatIdag, isValidAmount } from "../format";
 import { KeystorePanel } from "./KeystorePanel";
-import type { SendResult } from "../types";
+import type { SendResult, WaitingTransfer } from "../types";
 import type { ToastType } from "./common/Toast";
 
 interface SendTransactionProps {
@@ -53,7 +53,8 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
     };
   }, [readyForFee, sendTo, sendValue, walletAddress]);
 
-  const handleSendTx = async () => {
+  /** `replaces`: hash of the waiting transfer the user agreed to replace. */
+  const handleSendTx = async (replaces: string | null) => {
     setLoading(true);
     setError(null);
     setResult(null);
@@ -63,6 +64,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
         value: sendValue,
         fee: sendFee,
         password,
+        replaces,
       });
       setResult(sent);
       if (sent.confirmed) {
@@ -80,7 +82,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
     }
   };
 
-  const sendTx = () => {
+  const sendTx = async () => {
     if (!sendTo || !sendValue) {
       setError("Fill in recipient and value");
       return;
@@ -89,10 +91,31 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
       setError("Fill in fee");
       return;
     }
+    setError(null);
+    let waiting: WaitingTransfer | null;
+    try {
+      waiting = await invoke<WaitingTransfer | null>("waiting_transfer");
+    } catch (e: any) {
+      setError(e?.toString?.() ?? "Could not ask the node about your last transfer");
+      return;
+    }
+    if (waiting) {
+      const { hash, to, value } = waiting;
+      setConfirmDialog({
+        title: "Replace Your Last Transfer?",
+        message:
+          `Your last transfer, ${formatIdag(BigInt(value))} IDAG to ${to}, is not in a block yet. ` +
+          `Only one of the two can go through. To make both, cancel and wait for the last one. ` +
+          `Confirm to try to replace it with ${sendValue} IDAG to ${sendTo}, with a fee of ` +
+          `${sendFee} IDAG. The fee must be more than 10% higher than the last one's.`,
+        onConfirm: () => handleSendTx(hash),
+      });
+      return;
+    }
     setConfirmDialog({
       title: "Confirm Transaction",
       message: `Send ${sendValue} IDAG to ${sendTo}, with a fee of ${sendFee} IDAG?`,
-      onConfirm: handleSendTx,
+      onConfirm: () => handleSendTx(null),
     });
   };
 
