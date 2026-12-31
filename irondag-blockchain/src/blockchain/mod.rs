@@ -439,6 +439,9 @@ pub struct AddressTransaction {
     pub block_number: u64,
     pub block_hash: crate::types::Hash,
     pub timestamp: u64,
+    /// False if the transaction failed: its sender paid the fee, but no value moved.
+    /// A block applied before receipts were stored has none, and counts as true.
+    pub success: bool,
 }
 
 /// A contract event and its place in its block (`Blockchain::block_logs`).
@@ -4731,6 +4734,7 @@ impl Blockchain {
                     block_number: block.header.block_number,
                     block_hash: block.hash,
                     timestamp: block.header.timestamp,
+                    success: self.get_tx_receipt(&tx.hash).is_none_or(|r| r.success),
                 }
             })
             .collect()

@@ -54,6 +54,6 @@ In the Send tab, enter the recipient, the amount and your keystore password. The
 
 An address can have one transaction in each block, so wait for the first to go in before you send a second. If you send again too soon, the wallet asks whether to replace the first one. Only one of the two can go through, and the node takes the new one if its fee is more than 10% higher. The wallet forgets a waiting transfer when you close it.
 
-The History tab lists an address's transactions. A node will not undo a block that is 200 or more places below the newest one in its applied order; that is what the RPC's `finalized` tag means.
+The History tab lists an address's transactions. One marked Failed did not move its amount, though the sender still paid the fee. A contract can refuse a transfer this way. A node will not undo a block that is 200 or more places below the newest one in its applied order; that is what the RPC's `finalized` tag means.
 
 The wallet cannot deploy or call contracts. A plain transfer to a contract works. MetaMask and other Ethereum wallets can read balances but cannot send, because IronDAG accepts only post-quantum signatures.

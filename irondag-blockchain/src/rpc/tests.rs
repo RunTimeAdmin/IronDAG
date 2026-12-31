@@ -286,6 +286,65 @@ async fn the_address_history_reaches_past_a_thousand_blocks() {
     }
 }
 
+/// A call that reverts pays its fee and is in the history, but its value never moved.
+/// The history says so, or a wallet shows it as a payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_address_history_tells_failed_transactions_apart() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+    let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+    chain.evm_enabled = true;
+    chain.evm_executor = Some(crate::evm::EvmTransactionExecutor::with_database(db));
+    let genesis = create_test_block(0, vec![]);
+    let mut parent = genesis.hash;
+    chain.add_block_unchecked(genesis).await.unwrap();
+    let key = crate::pqc::PqAccount::new_dilithium3();
+    let gas_limit = 200_000;
+    let fee = u128::from(gas_limit) * crate::mining::BASE_FEE_INITIAL;
+    chain.set_balance(key.address(), 10 * fee).unwrap();
+
+    // Deploys a contract that reverts whatever it is sent: PUSH1 0, DUP1, REVERT.
+    let deploy = hex::decode("63600080fd6000526004601cf3").unwrap();
+    let mut contract = Address::zero();
+    let mut hashes = vec![];
+    for (nonce, value, data) in [(0, 0, deploy), (1, 5, vec![1])] {
+        let tx =
+            Transaction::with_data(key.address(), contract, value, fee, nonce, data, gas_limit)
+                .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign_pq(&key)
+                .unwrap();
+        let mut header = create_test_block(nonce + 1, vec![parent]).header;
+        header.cumulative_work = chain
+            .expected_cumulative_work(&header.parent_hashes, header.stream_type, header.difficulty)
+            .unwrap();
+        let block = crate::blockchain::Block::new(header, vec![tx.clone()]);
+        parent = block.hash;
+        chain.add_block_unchecked(block).await.unwrap();
+        let receipt = chain.get_tx_receipt(&tx.hash).unwrap();
+        if let Some(address) = receipt.contract_address {
+            contract = Address(address);
+        }
+        hashes.push(format!("0x{}", hex::encode(tx.hash)));
+    }
+
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(chain)));
+    let history = |address: Address| {
+        let server = &server;
+        async move {
+            let params = json!([address.to_string()]);
+            let reply = call(server, "irondag_getAddressTransactions", params).await;
+            let reply = reply.result.unwrap();
+            let entries = reply["transactions"].as_array().unwrap().clone();
+            let pick = |entry: Value| (entry["hash"].clone(), entry["status"].clone());
+            entries.into_iter().map(pick).collect::<Vec<_>>()
+        }
+    };
+    let failed = (json!(hashes[1]), json!("0x0"));
+    let deployed = (json!(hashes[0]), json!("0x1"));
+    assert_eq!(history(contract).await, std::slice::from_ref(&failed));
+    assert_eq!(history(key.address()).await, [failed, deployed]);
+}
+
 // =========================================================================
 // Error helper function tests
 // =========================================================================

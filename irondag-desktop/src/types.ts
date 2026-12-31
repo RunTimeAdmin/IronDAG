@@ -78,6 +78,8 @@ export type Transaction = {
   value: string;
   block_number: string;
   timestamp: string;
+  /** "0x0": it failed, so `value` did not move. Older nodes leave this out. */
+  status?: "0x1" | "0x0";
   direction?: "incoming" | "outgoing";
 };
 
