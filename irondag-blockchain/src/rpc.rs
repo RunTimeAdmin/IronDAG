@@ -160,6 +160,9 @@ pub const RPC_INVALID_PARAMS: i32 = -32602;
 /// Internal error - Internal JSON-RPC error
 pub const RPC_INTERNAL_ERROR: i32 = -32603;
 
+/// A contract reverted. The code Ethereum nodes use, with the revert data in `data`.
+pub const RPC_EXECUTION_REVERTED: i32 = 3;
+
 // Application-specific error codes (-32000 to -32099). Each code has one meaning.
 /// Missing or wrong API key. Nodes have always sent -32001 for this, and clients
 /// check for it, so it keeps the code.
@@ -1537,7 +1540,7 @@ pub(crate) async fn simulate_off_lock(
     chain: &RwLock<Blockchain>,
     lock_timeout: Duration,
     build: impl Fn(&crate::evm::EvmTransactionExecutor) -> Transaction,
-) -> Result<Result<crate::evm::ExecutionResult, String>, SimulateError> {
+) -> Result<Result<crate::evm::ExecutionResult, crate::evm::SputnikFailure>, SimulateError> {
     for _ in 0..3 {
         let (executor, env, fork5, tx, before) = {
             let bc = tokio::time::timeout(lock_timeout, chain.read())
@@ -1571,7 +1574,10 @@ pub(crate) async fn simulate_off_lock(
         match run {
             Ok((result, after)) if after == before => return Ok(result),
             Ok(_) => continue,
-            Err(e) => return Ok(Err(format!("EVM call stopped: {e}"))),
+            Err(e) => {
+                let stopped = format!("EVM call stopped: {e}");
+                return Ok(Err(crate::evm::SputnikFailure::refused(stopped)));
+            }
         }
     }
     Err(SimulateError::StateMoved)
@@ -1581,8 +1587,25 @@ pub(crate) async fn simulate_off_lock(
 /// `input`).
 fn call_data_param(call: &serde_json::Map<String, Value>) -> Option<&str> {
     call.get("input")
+        .filter(|v| !v.is_null())
         .or_else(|| call.get("data"))
         .and_then(|v| v.as_str())
+}
+
+/// The error for a simulated call that failed. A revert has Ethereum's code and the
+/// contract's own data, which client libraries decode into the reason.
+fn call_failed(failure: crate::evm::SputnikFailure) -> JsonRpcError {
+    match failure.revert {
+        Some(output) => JsonRpcError {
+            code: RPC_EXECUTION_REVERTED,
+            message: "execution reverted".to_string(),
+            data: Some(Value::String(format!("0x{}", hex::encode(output)))),
+        },
+        None => rpc_error(
+            -32000,
+            &format!("Contract call failed: {}", failure.message),
+        ),
+    }
 }
 
 /// The answer to `eth_sendTransaction` and `eth_sendRawTransaction`, whatever they are

@@ -185,12 +185,14 @@ Several blocks can share a number in the DAG, and the search covers every one th
 Executes a read-only contract call.
 
 **Parameters**:
-- `callObject`: Object with `from`, `to`, `data`, `value`, `gas`, `gasPrice`
+- `callObject`: Object with `from`, `to`, `data` (or `input`), `value`, `gas`, `gasPrice`
 - `blockNumber`: String (block tag or hex)
 
 **Returns**: `String` - Return data hex
 
 The call runs on top of the latest block, under the rules the next block will use. Before Fork 5, a call to an address without contract code (a plain account or a precompile), or a call with no data, is an error, since a block would skip that transaction. Under Fork 5 it runs as on Ethereum: a plain account returns `0x`, a precompile its output.
+
+If the contract reverts, the error is code `3`, "execution reverted", and its `data` field holds the bytes the contract returned. Client libraries such as ethers.js decode the reason from them. Any other failure, such as running out of gas, is `-32000` "Contract call failed: ...".
 
 The call runs outside the chain lock, so a long one doesn't hold up blocks. A node runs calls on half its CPUs at most (gas estimates and gRPC v2 calls included), and the rest wait their turn. If a block's state is written while a call runs, the call may have read some of the old state and some of the new, so it runs again. When that happens three times in a row the node answers `-32000` ("The chain state changed while the call ran, please retry"). A gas estimate then falls back to its guess from the data size.
 
@@ -203,6 +205,8 @@ Estimates gas for a transaction.
 **Returns**: `String` - Hex gas estimate
 
 A transfer is 21,000; a call is simulated and gets the gas it used plus a tenth. Every estimate then adds 6,000 for the signature check of ML-DSA-87, the desktop wallet's default scheme. ML-DSA-65 needs no surcharge, and gas is charged only as used, so the extra 6,000 costs nothing. An SLH-DSA-SHA2-192s sender must add another 48,000 and a SQIsign sender another 784,000, or the node refuses the transaction for too low a gas limit.
+
+A call that reverts gets the same error as from `eth_call` instead of an estimate, since the transaction would fail in a block and still pay its fee.
 
 ### eth_gasPrice
 Returns the current gas price.
@@ -549,6 +553,7 @@ Disabled in every build. It returns error `-32601`: there is no faucet, and test
 
 | Code | Message | Description |
 |------|---------|-------------|
+| 3 | execution reverted | From `eth_call` and `eth_estimateGas`: the contract reverted, and `data` holds what it returned |
 | -32001 | Unauthorized: Invalid or missing API key | Auth is on and `X-API-Key` is missing or wrong |
 | -32002 | Transaction not found | Requested transaction does not exist |
 | -32003 | Invalid address format | Address format is invalid |

@@ -448,7 +448,9 @@ impl RpcServer {
                     data: None,
                 })
             }
-            // No EVM, a refused call, or a state that kept moving: the heuristic.
+            // The transaction would fail in a block too, and still pay its fee.
+            Ok(Err(failure)) if failure.revert.is_some() => return Err(call_failed(failure)),
+            // No EVM, another failure, or a state that kept moving: the heuristic.
             _ => {}
         }
 
@@ -504,10 +506,7 @@ impl RpcServer {
             })?;
         let to = parse_address(to_str)?;
 
-        let data_str = call_obj
-            .get("data")
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x");
+        let data_str = call_data_param(call_obj).unwrap_or("0x");
         let data = if data_str.starts_with("0x") {
             hex::decode(&data_str[2..]).map_err(|e| JsonRpcError {
                 code: -32602,
@@ -558,11 +557,7 @@ impl RpcServer {
         .await;
         match call {
             Ok(Ok(result)) => Ok(Value::String(format!("0x{}", hex::encode(result.output)))),
-            Ok(Err(e)) => Err(JsonRpcError {
-                code: -32000,
-                message: format!("Contract call failed: {}", e),
-                data: None,
-            }),
+            Ok(Err(failure)) => Err(call_failed(failure)),
             Err(SimulateError::Busy) => Err(JsonRpcError {
                 code: -32000,
                 message: "Node busy (mining in progress), please retry".to_string(),

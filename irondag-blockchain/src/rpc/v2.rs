@@ -154,7 +154,10 @@ impl BlockchainServiceV2Impl {
     async fn simulate(
         &self,
         tx: &BlockchainTx,
-    ) -> Result<Result<crate::evm::ExecutionResult, String>, crate::rpc::SimulateError> {
+    ) -> Result<
+        Result<crate::evm::ExecutionResult, crate::evm::SputnikFailure>,
+        crate::rpc::SimulateError,
+    > {
         crate::rpc::simulate_off_lock(
             &self.blockchain,
             std::time::Duration::from_millis(LOCK_TIMEOUT_MS),
@@ -531,8 +534,8 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
                 result: result.output,
                 success: result.success,
             },
-            Ok(Err(e)) => CallResponse {
-                result: e.into_bytes(),
+            Ok(Err(failure)) => CallResponse {
+                result: failure.message.into_bytes(),
                 success: false,
             },
             Err(crate::rpc::SimulateError::NoEvm) => {
