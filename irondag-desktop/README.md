@@ -207,6 +207,10 @@ Output: `src-tauri/target/release/bundle/appimage/IronDAG-Desktop_<version>_amd6
 - Wait for pending transactions to be mined
 - Node's nonce doesn't match expected value
 
+### "Replace Your Last Transfer?"
+- Your last transfer is not in a block yet, and only one of the two can go through
+- Cancel and wait to make both, or confirm to replace the last one with a fee more than 10% higher
+
 ### "Insufficient balance"
 - Wallet doesn't have enough IDAG + fee
 - Use Wallet tab to check balance
