@@ -172,7 +172,7 @@ export const SendTransaction: React.FC<SendTransactionProps> = ({ setError, setC
             <input
               type="text"
               value={sendTo}
-              onChange={(e) => setSendTo(e.target.value)}
+              onChange={(e) => setSendTo(e.target.value.trim())}
               placeholder="0x..."
               aria-label="Recipient address"
               aria-invalid={sendTo ? !isValidAddress(sendTo) : undefined}

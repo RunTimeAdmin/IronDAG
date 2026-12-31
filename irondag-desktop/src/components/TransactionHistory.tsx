@@ -12,6 +12,8 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
   const { walletAddress } = useKeystore();
   const [txHistory, setTxHistory] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(false);
+  /** How the last load ended. Only "loaded" can say that there are no transactions. */
+  const [result, setResult] = useState<"loaded" | "failed" | null>(null);
   const [exporting, setExporting] = useState(false);
   const txHistoryLimit = 50;
 
@@ -97,12 +99,14 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
     setLoading(true);
     setError(null);
     try {
-      const result = await invoke<{ transactions: Transaction[] }>("get_address_transactions", {
+      const history = await invoke<{ transactions: Transaction[] }>("get_address_transactions", {
         address: walletAddress,
         limit: txHistoryLimit,
       });
-      setTxHistory(result.transactions || []);
+      setTxHistory(history.transactions || []);
+      setResult("loaded");
     } catch (e: any) {
+      setResult("failed");
       setError(e?.toString?.() ?? "Failed to load transaction history");
     } finally {
       setLoading(false);
@@ -235,7 +239,11 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
               color: "#94a3b8",
               fontStyle: "italic"
             }}>
-              No transactions found for this address.
+              {loading || result === null
+                ? "Loading the history…"
+                : result === "failed"
+                  ? "The history could not be loaded. Check the node, then press Refresh."
+                  : "No transactions found for this address."}
             </div>
           ) : (
             <div style={{ overflowX: "auto", overflowY: "auto", maxHeight: "600px" }}>

@@ -12,8 +12,8 @@ interface WalletProps {
 
 export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addToast: _addToast }) => {
   const [walletAddress, setWalletAddress] = useState<string>("");
-  const [walletBalanceHex, setWalletBalanceHex] = useState<string | null>(null);
-  const [walletNonceHex, setWalletNonceHex] = useState<string | null>(null);
+  /** What the node answered, and for which address: shown only while that address is in the box. */
+  const [loaded, setLoaded] = useState<{ address: string; balanceHex: string; nonceHex: string } | null>(null);
   const [loading, setLoading] = useState(false);
 
   // Address Book state
@@ -48,18 +48,16 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
     try {
       const balanceHex = await invoke<string>("get_balance", { address: walletAddress });
       const nonceHex = await invoke<string>("get_nonce", { address: walletAddress });
-      setWalletBalanceHex(balanceHex);
-      setWalletNonceHex(nonceHex);
-
+      setLoaded({ address: walletAddress, balanceHex, nonceHex });
     } catch (e: any) {
+      setLoaded(null);
       setError(e?.toString?.() ?? "Failed to load wallet");
     } finally {
       setLoading(false);
     }
   };
 
-  const formatBalance = (balanceHex: string | null): { raw: string; mshw: string } => {
-    if (!balanceHex) return { raw: "-", mshw: "-" };
+  const formatBalance = (balanceHex: string): { raw: string; mshw: string } => {
     try {
       return { raw: balanceHex, mshw: formatIdag(BigInt(balanceHex)) };
     } catch {
@@ -183,7 +181,8 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
     });
   };
 
-  const { raw, mshw } = formatBalance(walletBalanceHex);
+  const shown = loaded?.address === walletAddress ? loaded : null;
+  const { raw, mshw } = shown ? formatBalance(shown.balanceHex) : { raw: "", mshw: "" };
 
   return (
     <>
@@ -208,7 +207,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
           <input
             type="text"
             value={walletAddress}
-            onChange={(e) => setWalletAddress(e.target.value)}
+            onChange={(e) => setWalletAddress(e.target.value.trim())}
             placeholder="0x..."
             aria-label="Wallet address"
             style={{
@@ -242,7 +241,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
           {loading ? "⏳ Loading..." : "🔍 Load Wallet"}
         </button>
 
-        {walletBalanceHex && walletNonceHex && (
+        {shown && (
           <div
             style={{
               marginTop: "0.5rem",
@@ -280,7 +279,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
                 fontSize: "1.1rem",
                 fontWeight: "600",
                 marginTop: "0.25rem"
-              }}>{walletNonceHex}</p>
+              }}>{shown.nonceHex}</p>
             </div>
           </div>
         )}
@@ -357,7 +356,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
               <input
                 type="text"
                 value={contactAddress}
-                onChange={(e) => setContactAddress(e.target.value)}
+                onChange={(e) => setContactAddress(e.target.value.trim())}
                 placeholder="0x..."
                 aria-label="Contact address"
                 style={{
@@ -545,7 +544,7 @@ export const Wallet: React.FC<WalletProps> = ({ setError, setConfirmDialog, addT
               <input
                 type="text"
                 value={accountAddress}
-                onChange={(e) => setAccountAddress(e.target.value)}
+                onChange={(e) => setAccountAddress(e.target.value.trim())}
                 placeholder="0x..."
                 aria-label="Account address"
                 style={{
