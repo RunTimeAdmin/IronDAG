@@ -61,10 +61,9 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
   const handleTestConnection = async () => {
     setLoading(true);
     try {
-      await invoke("set_rpc_url", { newUrl: rpcUrl });
-      await invoke("get_node_status");
+      await invoke("test_rpc_url", { url: rpcUrl });
       setError(null);
-      alert("Connection successful!");
+      alert("Connection successful! Press Save to use this node.");
     } catch (e: any) {
       setError(e?.toString?.() ?? "Connection failed");
     } finally {
