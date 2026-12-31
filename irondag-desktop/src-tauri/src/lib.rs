@@ -387,12 +387,12 @@ impl AddressBook {
         save_data_file(&self.storage_path, &contacts, key)
     }
 
-    /// Empty while the file cannot be read, such as before the keystore is unlocked.
-    fn get_contacts(&self, key: Option<&FileKey>) -> Vec<Contact> {
-        load_data_file::<HashMap<String, Contact>>(&self.storage_path, key)
-            .unwrap_or_default()
-            .into_values()
-            .collect()
+    /// By name. Fails while the file cannot be read, so it never looks empty when it is not.
+    fn get_contacts(&self, key: Option<&FileKey>) -> Result<Vec<Contact>, String> {
+        let contacts: HashMap<String, Contact> = load_data_file(&self.storage_path, key)?;
+        let mut contacts: Vec<Contact> = contacts.into_values().collect();
+        contacts.sort_by_cached_key(|c| (c.name.to_lowercase(), c.address.clone()));
+        Ok(contacts)
     }
 }
 
@@ -429,9 +429,9 @@ impl Accounts {
         save_data_file(&self.storage_path, &accounts, key)
     }
 
-    /// Empty while the file cannot be read, such as before the keystore is unlocked.
-    fn get_accounts(&self, key: Option<&FileKey>) -> Vec<Account> {
-        load_data_file(&self.storage_path, key).unwrap_or_default()
+    /// Fails while the file cannot be read, like the address book.
+    fn get_accounts(&self, key: Option<&FileKey>) -> Result<Vec<Account>, String> {
+        load_data_file(&self.storage_path, key)
     }
 }
 
@@ -1689,11 +1689,9 @@ fn get_contacts(
     address_book: State<'_, Arc<Mutex<AddressBook>>>,
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
 ) -> Result<Vec<Contact>, String> {
-    let Ok(encryption_key) = data_file_key(&keystore, &get_keystore_path()?) else {
-        return Ok(Vec::new());
-    };
+    let encryption_key = data_file_key(&keystore, &get_keystore_path()?)?;
     let book = address_book.lock().map_err(|e| e.to_string())?;
-    Ok(book.get_contacts(encryption_key.as_ref()))
+    book.get_contacts(encryption_key.as_ref())
 }
 
 // ----------------------------------------------------------------------------
@@ -1729,11 +1727,9 @@ fn get_accounts(
     accounts: State<'_, Arc<Mutex<Accounts>>>,
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
 ) -> Result<Vec<Account>, String> {
-    let Ok(encryption_key) = data_file_key(&keystore, &get_keystore_path()?) else {
-        return Ok(Vec::new());
-    };
+    let encryption_key = data_file_key(&keystore, &get_keystore_path()?)?;
     let accts = accounts.lock().map_err(|e| e.to_string())?;
-    Ok(accts.get_accounts(encryption_key.as_ref()))
+    accts.get_accounts(encryption_key.as_ref())
 }
 
 // ----------------------------------------------------------------------------
@@ -3072,30 +3068,30 @@ mod keystore_password_tests {
         let book = AddressBook { storage_path: dir.join("address_book.json") };
         let accounts = dir.join("accounts.json");
         let paths = [book.storage_path.as_path(), accounts.as_path()];
-        let contact = |address: &str| Contact {
-            name: "Alice".to_string(),
+        let contact = |name: &str, address: &str| Contact {
+            name: name.to_string(),
             address: address.to_string(),
             notes: None,
         };
         let (first, second) = (FileKey::new([1; 32]), FileKey::new([2; 32]));
 
         // Added before there is a keystore, then encrypted with it
-        book.add_contact(contact("0x1"), None).unwrap();
+        book.add_contact(contact("Alice", "0x1"), None).unwrap();
         convert_data_files(paths, &first, true).unwrap();
         assert!(!fs::read_to_string(&book.storage_path).unwrap().contains("Alice"));
-        assert_eq!(book.get_contacts(Some(&first)).len(), 1);
+        assert_eq!(book.get_contacts(Some(&first)).unwrap().len(), 1);
 
-        // Locked, or under another key: nothing to see, and no change is taken
+        // Locked, or under another key: that is said, and no change is taken
         for key in [None, Some(&second)] {
-            assert!(book.get_contacts(key).is_empty());
-            assert!(book.add_contact(contact("0x2"), key).is_err());
+            assert!(book.get_contacts(key).is_err(), "the list looks empty");
+            assert!(book.add_contact(contact("Bob", "0x2"), key).is_err());
             assert!(book.remove_contact("0x1", key).is_err());
         }
-        assert_eq!(book.get_contacts(Some(&first)).len(), 1);
+        assert_eq!(book.get_contacts(Some(&first)).unwrap().len(), 1);
 
         // Back to plain text when the keystore is deleted
         convert_data_files(paths, &first, false).unwrap();
-        assert_eq!(book.get_contacts(None).len(), 1);
+        assert_eq!(book.get_contacts(None).unwrap().len(), 1);
 
         // A file of another keystore is kept, not overwritten
         convert_data_files(paths, &first, true).unwrap();
@@ -3104,7 +3100,20 @@ mod keystore_password_tests {
         let kept = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
         assert!(kept.to_string_lossy().contains(".bak."), "{}", kept.display());
         let kept = AddressBook { storage_path: kept };
-        assert_eq!(kept.get_contacts(Some(&first)).len(), 1);
+        assert_eq!(kept.get_contacts(Some(&first)).unwrap().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn contacts_are_listed_by_name() {
+        let dir = test_dir("contact-order");
+        let book = AddressBook { storage_path: dir.join("address_book.json") };
+        for (address, name) in ["Dan", "alice", "Carol", "Bob", "Erin"].iter().enumerate() {
+            let contact = Contact { name: name.to_string(), address: address.to_string(), notes: None };
+            book.add_contact(contact, None).unwrap();
+        }
+        let names: Vec<_> = book.get_contacts(None).unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["alice", "Bob", "Carol", "Dan", "Erin"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

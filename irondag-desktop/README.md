@@ -92,22 +92,18 @@ The desktop window will open automatically.
 - Network performance metrics
 
 ### History Tab
-- View transaction history for any address
-- Filter by address, transaction type, or date range
-- Detailed transaction information (hash, from, to, value, fee, status)
-- Export transaction history
+- Lists the loaded key's transactions: hash, from, to, value, block, time, and whether one failed
+- Export the list as CSV or JSON
 
-### Address Book (Send Tab)
+### Address Book (Wallet Tab)
 - **Add Contact**: Save frequently used addresses with names and notes
 - **Remove Contact**: Delete contacts you no longer need
-- **Quick Select**: Select from saved contacts when sending transactions
+- While the keystore is locked, contacts and accounts stay hidden. Unlock it in the Send or Settings tab
 - Data persisted to `address_book.json` in app directory
 
 ### Multi-Account Management (Wallet Tab)
 - **Add Account**: Track multiple wallet addresses with custom names
 - **Remove Account**: Remove accounts you no longer need
-- **Switch Accounts**: Quickly switch between tracked accounts
-- **Account Overview**: View all accounts and their balances at a glance
 - Data persisted to `accounts.json` in app directory
 
 ---
