@@ -479,6 +479,17 @@ impl RpcConfig {
         }
         Ok(())
     }
+
+    /// A copy set to `url`, to try a node while the wallet stays on the one it uses.
+    fn trial(&self, url: String, api_key: Option<String>) -> Result<RpcConfig, String> {
+        let endpoint = self.endpoint.lock().map_err(|e| e.to_string())?.clone();
+        let trial = RpcConfig {
+            endpoint: Mutex::new(endpoint),
+            node_key: self.node_key.clone(),
+        };
+        trial.set_url(url, api_key)?;
+        Ok(trial)
+    }
 }
 
 /// Accept https, or http to this machine. Over plain http to anywhere else, someone on the
@@ -983,6 +994,21 @@ fn get_rpc_url(state: State<'_, RpcConfig>) -> Result<String, String> {
     Ok(endpoint.url.clone())
 }
 
+/// The API key for `url` when this app started the node there.
+fn key_if_started_here(
+    config: &RpcConfig,
+    manager: &Mutex<NodeProcessManager>,
+    url: &str,
+) -> Result<Option<String>, String> {
+    let started_here = manager
+        .lock()
+        .map_err(|e| e.to_string())?
+        .processes
+        .values()
+        .any(|node| url == local_rpc_url(node.info.rpc_port));
+    Ok(started_here.then(|| config.node_key.clone()))
+}
+
 #[tauri::command]
 fn set_rpc_url(
     state: State<'_, RpcConfig>,
@@ -990,13 +1016,20 @@ fn set_rpc_url(
     new_url: String,
 ) -> Result<(), String> {
     let url = validate_rpc_url(&new_url)?;
-    let started_here = manager
-        .lock()
-        .map_err(|e| e.to_string())?
-        .processes
-        .values()
-        .any(|node| url == local_rpc_url(node.info.rpc_port));
-    state.set_url(url, started_here.then(|| state.node_key.clone()))
+    let api_key = key_if_started_here(&state, &manager, &url)?;
+    state.set_url(url, api_key)
+}
+
+/// Ask the node at `url` for its status. The wallet stays on the node it uses.
+#[tauri::command]
+async fn test_rpc_url(
+    state: State<'_, RpcConfig>,
+    manager: State<'_, Arc<Mutex<NodeProcessManager>>>,
+    url: String,
+) -> Result<Value, String> {
+    let url = validate_rpc_url(&url)?;
+    let api_key = key_if_started_here(&state, &manager, &url)?;
+    call_rpc(&state.trial(url, api_key)?, "irondag_getNodeStatus", None).await
 }
 
 /// Set the node URL and its API key together, so a key never goes to the node set before.
@@ -2278,6 +2311,7 @@ pub fn run() {
             get_node_status,
             get_rpc_url,
             set_rpc_url,
+            test_rpc_url,
             set_rpc_api_key,
             get_mining_status,
             start_mining,
@@ -2639,6 +2673,30 @@ mod input_tests {
         assert_eq!(key().as_deref(), Some("secret"));
         config.set_url(local_rpc_url(2), None).unwrap();
         assert_eq!(key(), None);
+    }
+
+    /// Testing an address must not move the wallet to it, or cost it the key it has.
+    #[test]
+    fn testing_a_node_leaves_the_connection_alone() {
+        let config = RpcConfig {
+            endpoint: Mutex::new(RpcEndpoint {
+                url: local_rpc_url(1),
+                api_key: Some("secret".to_string()),
+            }),
+            node_key: String::new(),
+        };
+        let now = |config: &RpcConfig| {
+            let endpoint = config.endpoint.lock().unwrap().clone();
+            (endpoint.url, endpoint.api_key)
+        };
+        let before = now(&config);
+
+        // Another node never gets this one's key
+        let other = config.trial(local_rpc_url(2), None).unwrap();
+        assert_eq!(now(&other), (local_rpc_url(2), None));
+        // The node in use is tried with its key
+        assert_eq!(now(&config.trial(local_rpc_url(1), None).unwrap()), before);
+        assert_eq!(now(&config), before);
     }
 
     /// A send that got no answer must not look like one that failed: sending again would pay
