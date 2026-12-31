@@ -2102,7 +2102,9 @@ async fn send_transfer(
 // Settings Persistence
 // ----------------------------------------------------------------------------
 
+/// A setting missing from the file has its default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct AppSettings {
     rpc_url: String,
     active_tab: String,
@@ -2144,27 +2146,15 @@ fn get_settings_path() -> Result<PathBuf, String> {
     Ok(get_data_dir()?.join("settings.json"))
 }
 
-fn load_settings() -> AppSettings {
-    let settings_path = match get_settings_path() {
-        Ok(p) => p,
-        Err(_) => return AppSettings::default(),
-    };
-    
-    if let Ok(data) = fs::read_to_string(&settings_path) {
-        if let Ok(settings) = serde_json::from_str::<AppSettings>(&data) {
-            return settings;
-        }
-    }
-    
-    AppSettings::default()
+/// The defaults if there is no file, or its text isn't settings. A file that can't be read is
+/// an error, so that a change doesn't write the defaults over it.
+fn read_settings(path: &Path) -> Result<AppSettings, String> {
+    let json = read_data_file(path)?;
+    Ok(json.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default())
 }
 
-fn save_settings(settings: &AppSettings) -> Result<(), String> {
-    let settings_path = get_settings_path()?;
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
-    fs::write(&settings_path, json)
-        .map_err(|e| format!("Failed to write settings: {}", e))
+fn load_settings() -> AppSettings {
+    get_settings_path().and_then(|path| read_settings(&path)).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -2174,9 +2164,13 @@ fn get_settings() -> Result<AppSettings, String> {
 
 #[tauri::command]
 fn update_setting(key: String, value: String) -> Result<AppSettings, String> {
-    let mut settings = load_settings();
+    change_setting(&get_settings_path()?, &key, value)
+}
+
+fn change_setting(path: &Path, key: &str, value: String) -> Result<AppSettings, String> {
+    let mut settings = read_settings(path)?;
     
-    match key.as_str() {
+    match key {
         "rpc_url" => settings.rpc_url = validate_rpc_url(&value)?,
         "active_tab" => settings.active_tab = value,
         "window_width" => {
@@ -2204,7 +2198,9 @@ fn update_setting(key: String, value: String) -> Result<AppSettings, String> {
         _ => return Err(format!("Unknown setting key: {}", key)),
     }
     
-    save_settings(&settings)?;
+    let json = serde_json::to_string_pretty(&settings)
+        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
+    write_private(path, json.as_bytes())?;
     Ok(settings)
 }
 
@@ -3173,6 +3169,40 @@ mod keystore_password_tests {
         assert!(accounts.add_account(account("Other", &saved), None).is_err());
         accounts.remove_account(&forms[1], None).unwrap();
         assert!(accounts.get_accounts(None).unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every tab click saves the settings, so a save must not cost the ones it doesn't change.
+    #[test]
+    fn a_save_keeps_the_other_settings() {
+        let dir = test_dir("settings");
+        let path = dir.join("settings.json");
+        let url = "https://node.example.com";
+        change_setting(&path, "rpc_url", url.to_string()).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+
+        // The old file is replaced whole, not emptied and written again: a second name for
+        // it still holds the old text.
+        let old = dir.join("old.json");
+        fs::hard_link(&path, &old).unwrap();
+        change_setting(&path, "active_tab", "wallet".to_string()).unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), saved);
+        let settings = read_settings(&path).unwrap();
+        assert_eq!((settings.rpc_url.as_str(), settings.active_tab.as_str()), (url, "wallet"));
+
+        // A file from a version that had fewer settings
+        fs::write(&path, format!(r#"{{"rpc_url": "{url}"}}"#)).unwrap();
+        assert_eq!(change_setting(&path, "active_tab", "send".to_string()).unwrap().rpc_url, url);
+
+        // A file that is there but can't be read is left alone
+        let unreadable = [b"{\"rpc_url\": \"".as_slice(), &[0xff]].concat();
+        fs::write(&path, &unreadable).unwrap();
+        assert!(change_setting(&path, "active_tab", "wallet".to_string()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), unreadable);
+
+        // Text that isn't settings can't be used for anything, so the defaults replace it
+        fs::write(&path, "").unwrap();
+        assert!(change_setting(&path, "active_tab", "wallet".to_string()).is_ok());
         fs::remove_dir_all(&dir).unwrap();
     }
 
