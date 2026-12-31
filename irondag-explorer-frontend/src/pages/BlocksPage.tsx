@@ -3,15 +3,23 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { getBlockNumber, getBlocksByNumbers } from '@/lib/rpc'
 import { BlockRow } from '@/components/BlockRow'
 import { LoadError } from '@/components/ui/EmptyState'
-import { useShareHead } from '@/lib/queries'
+import { useNetworkStats, useShareHead } from '@/lib/queries'
 
 const PAGE_SIZE = 25
 
 export function BlocksPage() {
   const [page, setPage] = useState(0)
+  // Older pages count from the tip they were opened at, or every new block would move their rows.
+  const [openedAt, setOpenedAt] = useState<number | null>(null)
   const tipQ = useQuery({ queryKey: ['blockNumber'], queryFn: ({ signal }) => getBlockNumber(signal), refetchInterval: 8_000 })
   useShareHead(tipQ.data, tipQ.dataUpdatedAt)
-  const tip = tipQ.data ?? 0
+  const tip = openedAt ?? tipQ.data ?? 0
+  const totalBlocks = useNetworkStats().data?.dag.total_blocks
+
+  const goTo = (p: number) => {
+    setPage(p)
+    setOpenedAt(p === 0 ? null : tip)
+  }
 
   const startBlock = Math.max(0, tip - page * PAGE_SIZE)
   const endBlock   = Math.max(0, tip - page * PAGE_SIZE - PAGE_SIZE + 1)
@@ -34,16 +42,18 @@ export function BlocksPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
         <div>
           <h1 className="text-2xl font-bold">Blocks</h1>
           <p className="text-brand-muted text-sm mt-1">
-            {tip > 0 ? `${(tip + 1).toLocaleString()} blocks total` : failed ? 'The node did not answer' : 'Loading…'}
+            {tip > 0
+              ? `Height ${(tipQ.data ?? tip).toLocaleString()}${totalBlocks != null ? `, ${totalBlocks.toLocaleString()} blocks in all` : ''}. One block per height is listed; blocks merged beside it are parents on a later block's page.`
+              : failed ? 'The node did not answer' : 'Loading…'}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 shrink-0">
           <button
-            onClick={() => setPage(p => Math.max(0, p - 1))}
+            onClick={() => goTo(page - 1)}
             disabled={page === 0}
             className="btn-ghost"
           >
@@ -53,7 +63,7 @@ export function BlocksPage() {
             {page + 1} / {totalPages || '—'}
           </span>
           <button
-            onClick={() => setPage(p => p + 1)}
+            onClick={() => goTo(page + 1)}
             disabled={page >= totalPages - 1}
             className="btn-ghost"
           >

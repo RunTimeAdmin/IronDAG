@@ -1,13 +1,22 @@
 import type { RpcBlock } from './types'
 
 const IDAG = 10n ** 18n
+const GWEI = 10n ** 9n
 
+/** An amount cut to `decimals`. One too small to show reads as "<0.0001 IDAG", never as 0. */
 export function formatIdag(attoIdag: bigint, decimals = 4): string {
   const whole = attoIdag / IDAG
   const frac = attoIdag % IDAG
   if (frac === 0n) return `${whole} IDAG`
   const fracStr = frac.toString().padStart(18, '0').slice(0, decimals).replace(/0+$/, '')
+  if (whole === 0n && !fracStr) return `<0.${'1'.padStart(decimals, '0')} IDAG`
   return `${whole}${fracStr ? '.' + fracStr : ''} IDAG`
+}
+
+/** A gas price in gwei (1e-9 IDAG), in full: the network's lowest base fee is 1 gwei. */
+export function formatGwei(attoIdag: bigint): string {
+  const frac = (attoIdag % GWEI).toString().padStart(9, '0').replace(/0+$/, '')
+  return `${attoIdag / GWEI}${frac ? '.' + frac : ''} gwei`
 }
 
 export function formatHex(hex: string): bigint {

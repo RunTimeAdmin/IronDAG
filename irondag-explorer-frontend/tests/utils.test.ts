@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isAddress, isHash, recentTxHashes } from '../src/lib/utils.ts'
+import { formatGwei, formatIdag, isAddress, isHash, recentTxHashes } from '../src/lib/utils.ts'
 
 test('isHash and isAddress accept only full-length hex', () => {
   const hash = '0x' + 'aB'.repeat(32)
@@ -22,4 +22,21 @@ test('recentTxHashes takes the newest hashes once each, up to the limit', () => 
   assert.deepEqual(recentTxHashes(blocks, 10), [h('1'), h('2'), h('3'), h('4')])
   assert.deepEqual(recentTxHashes(blocks, 3), [h('1'), h('2'), h('3')])
   assert.deepEqual(recentTxHashes([], 10), [])
+})
+
+test('formatIdag never shows an amount as 0 unless it is', () => {
+  const idag = 10n ** 18n
+  assert.equal(formatIdag(0n), '0 IDAG')
+  assert.equal(formatIdag(50n * idag), '50 IDAG')
+  assert.equal(formatIdag(idag + idag / 4n), '1.25 IDAG')
+  assert.equal(formatIdag(1n), '<0.0001 IDAG')
+  assert.equal(formatIdag(idag / 5_000n, 3), '<0.001 IDAG')
+  assert.equal(formatIdag(1n, 18), '0.000000000000000001 IDAG')
+})
+
+test('formatGwei shows the usual gas prices in full', () => {
+  assert.equal(formatGwei(0n), '0 gwei')
+  assert.equal(formatGwei(1_000_000_000n), '1 gwei')
+  assert.equal(formatGwei(1_100_000_000n), '1.1 gwei')
+  assert.equal(formatGwei(1n), '0.000000001 gwei')
 })
