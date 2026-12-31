@@ -1277,6 +1277,65 @@ async fn block_gas_comes_from_the_receipts() {
     assert_eq!(ratio, Some(27_000.0 / limit));
 }
 
+/// Parallel blocks can carry the same transaction, and it runs in one of them. The
+/// other block's gas leaves its copy out, in the block and in a receipt's running total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_gas_leaves_out_a_skipped_copy() {
+    use crate::blockchain::{Block, BlockHeader};
+    let dir = tempdir().unwrap();
+    let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+    let mut chain = Blockchain::with_storage(db).unwrap();
+    let genesis = create_test_block(0, vec![]);
+    chain.add_block_unchecked(genesis.clone()).await.unwrap();
+    let key = crate::pqc::PqAccount::new_ml_dsa_87();
+    let fee = 100_000 * crate::mining::BASE_FEE_INITIAL;
+    chain.set_balance(key.address(), 10 * fee).unwrap();
+    let transfer = |nonce| {
+        let mut tx = Transaction::new(key.address(), Address([9u8; 20]), 1, fee, nonce)
+            .with_chain_id(crate::types::DEFAULT_CHAIN_ID);
+        tx.gas_limit = 50_000;
+        tx.hash = tx.calculate_hash();
+        tx.sign_pq(&key).unwrap()
+    };
+    let (shared, next) = (transfer(0), transfer(1));
+    let block = |chain: &Blockchain, parents, number, difficulty, txs| {
+        let mut header = BlockHeader::new(
+            parents,
+            number,
+            crate::types::StreamType::StreamA,
+            difficulty,
+            1_000_000_000,
+        );
+        header.cumulative_work = chain
+            .expected_cumulative_work(&header.parent_hashes, header.stream_type, difficulty)
+            .unwrap();
+        Block::new(header, txs)
+    };
+    let x = block(&chain, vec![genesis.hash], 1, 10, vec![shared.clone()]);
+    chain.add_block_unchecked(x.clone()).await.unwrap();
+    let y = block(&chain, vec![genesis.hash], 1, 5, vec![shared, next.clone()]);
+    chain.add_block_unchecked(y.clone()).await.unwrap();
+    assert_eq!(chain.block_gas_used(&y), 0, "y is not applied yet");
+    let z = block(&chain, vec![x.hash, y.hash], 2, 10, vec![]);
+    chain.add_block_unchecked(z).await.unwrap();
+
+    // x ran the shared transfer, y only the second one: 27,000 gas each.
+    let chain = Arc::new(RwLock::new(chain));
+    let server = RpcServer::without_auth(chain.clone());
+    let hex = |hash: Hash| format!("0x{}", hex::encode(hash));
+    for block in [&x, &y] {
+        let params = json!([hex(block.hash), false]);
+        let reply = call(&server, "eth_getBlockByHash", params).await;
+        assert_eq!(reply.result.unwrap()["gasUsed"], "0x6978");
+    }
+    let params = json!([hex(next.hash)]);
+    let receipt = call(&server, "eth_getTransactionReceipt", params).await;
+    let receipt = receipt.result.unwrap();
+    assert_eq!(receipt["blockHash"], hex(y.hash).as_str());
+    assert_eq!(receipt["transactionIndex"], "0x1");
+    assert_eq!(receipt["cumulativeGasUsed"], "0x6978");
+}
+
 /// Estimates include ML-DSA-87's signature surcharge, and read `input` as well
 /// as `data`.
 #[tokio::test]

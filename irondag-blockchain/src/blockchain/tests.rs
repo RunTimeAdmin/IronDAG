@@ -3121,6 +3121,32 @@ mod tests {
             }
         }
 
+        /// TPS counts a transaction once, though parallel blocks carry the same one,
+        /// and only while it is applied.
+        #[test]
+        fn test_tps_counts_a_shared_transaction_once() {
+            let genesis = genesis_block();
+            let shared = transfer(&ALICE, RECEIVER, 100, 0);
+            let next = transfer(&ALICE, RECEIVER, 200, 1);
+            let x = block_with_work(vec![genesis.hash], 1, 10, vec![shared.clone()]);
+            let y = block_with_work(vec![genesis.hash], 1, 5, vec![shared, next]);
+            let z = block_with_work(vec![x.hash, y.hash], 2, 10, vec![]);
+
+            let mut chain = test_chain(None, &genesis);
+            chain.set_balance(address_of(&ALICE), 10 * FEE).unwrap();
+            for block in [&x, &y] {
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
+            }
+            // Only x applies until a block merges y, which skips its copy.
+            assert_eq!(chain.get_tps(100), 0.01);
+            block_on(chain.add_block_unchecked(z.clone())).unwrap();
+            assert_eq!(chain.get_tps(100), 0.02);
+            block_on(chain.undo_block(&z.hash)).unwrap();
+            block_on(chain.undo_block(&y.hash)).unwrap();
+            assert_eq!(chain.get_tps(100), 0.01);
+            assert_eq!(chain.get_tps(0), 0.0);
+        }
+
         /// Blocks that share a number give the same answer by number in any arrival
         /// order: the first of them in the applied order, else the lowest hash.
         #[test]
@@ -6553,24 +6579,28 @@ mod tests {
         }
     }
 
-    /// TPS the way it was worked out before the time index: every block whose age
-    /// is at most `duration` seconds, its transactions over its time span.
+    /// Add a block as if all its transactions had applied.
+    fn push_applied(chain: &Blockchain, block: Block) {
+        let mut data = chain.blocks_write();
+        let (idx, txs) = (data.blocks.len(), block.transactions.len());
+        data.push(block);
+        for tx_idx in 0..txs {
+            data.index_tx(idx, tx_idx);
+        }
+    }
+
+    /// TPS by a scan over every block: the transactions of those less than `duration`
+    /// seconds old, over `duration`.
     fn tps_by_scan(blocks: &[Block], now: u64, duration: u64) -> f64 {
-        let recent: Vec<&Block> = blocks
-            .iter()
-            .filter(|b| now.saturating_sub(b.header.timestamp) <= duration)
-            .collect();
-        let (Some(min), Some(max)) = (
-            recent.iter().map(|b| b.header.timestamp).min(),
-            recent.iter().map(|b| b.header.timestamp).max(),
-        ) else {
-            return 0.0;
-        };
-        if max == min {
+        if duration == 0 {
             return 0.0;
         }
-        let txs: usize = recent.iter().map(|b| b.transactions.len()).sum();
-        txs as f64 / (max - min) as f64
+        let txs: usize = blocks
+            .iter()
+            .filter(|b| now.saturating_sub(b.header.timestamp) < duration)
+            .map(|b| b.transactions.len())
+            .sum();
+        txs as f64 / duration as f64
     }
 
     /// The TPS window is at most an hour, whatever the caller asks for.
@@ -6593,10 +6623,10 @@ mod tests {
             let txs = (0..txs)
                 .map(|n| Transaction::new(Address::zero(), Address::zero(), n, 0, number))
                 .collect();
-            chain.blocks_write().push(Block::new(header, txs));
+            push_applied(&chain, Block::new(header, txs));
         }
-        // The two blocks of the last hour: 200 transactions over 50 seconds.
-        assert_eq!(chain.get_tps(u64::MAX), 4.0);
+        // The two blocks of the last hour hold 200 transactions.
+        assert_eq!(chain.get_tps(u64::MAX), 200.0 / 3600.0);
     }
 
     /// The stream and time indexes answer public RPCs (stream counts, newest blocks
@@ -6633,7 +6663,7 @@ mod tests {
                 .collect();
             let block = Block::new(header, txs);
             all.push(block.clone());
-            chain.blocks_write().push(block);
+            push_applied(&chain, block);
         }
 
         for (slot, stream) in streams.into_iter().enumerate() {

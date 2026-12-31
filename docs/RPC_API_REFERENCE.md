@@ -111,7 +111,7 @@ Returns block information by block number. Several blocks can share a number in 
 - `receiptsRoot`: zero. Blocks commit no receipts.
 - `transactionsRoot`: the Merkle root of the transaction hashes, as in gRPC v2. It is not an Ethereum trie root. The proof of work covers it together with a second root over the signatures and keys (SPEC.md, ENC-3 and ENC-4).
 - `logsBloom`: Ethereum's bloom filter over the logs `eth_getLogs` lists for the block. The header doesn't commit it.
-- `gasUsed`: the sum of the receipts' `gasUsed`. A transaction with no stored receipt counts 21,000 plus its signature surcharge, or its whole gas limit if it has data.
+- `gasUsed`: the sum of the receipts' `gasUsed`. A transaction that did not run in this block, such as a copy of one a parallel block ran, counts nothing. One that ran with no stored receipt counts 21,000 plus its signature surcharge, or its whole gas limit if it has data.
 
 ```json
 {
@@ -356,7 +356,7 @@ Returns the blue score for a block.
 **Returns**: `String` - Hex blue score, `"0x0"` for a block the node doesn't have
 
 #### irondag_getTps
-Returns transactions per second over a duration.
+Returns transactions per second over a duration: those that ran in blocks of the last `durationSeconds`, divided by `durationSeconds`. A transaction that parallel blocks share counts once.
 
 **Parameters**:
 - `durationSeconds`: Number (default: 60, at most 3600)

@@ -374,7 +374,7 @@ Fields to treat with care:
 - `miner` is the block's coinbase: the address every node pays the block reward and fee share to.
 - `stateRoot` is what the header commits: the state its selected parent left. `receiptsRoot` is zero, because blocks commit no receipts.
 - `transactionsRoot` is the Merkle root of the transaction hashes, not an Ethereum trie root.
-- `gasUsed` is the sum of the receipts' `gasUsed`.
+- `gasUsed` is the sum of the receipts' `gasUsed`, without transactions that ran in a parallel block instead.
 
 ---
 
@@ -761,7 +761,7 @@ Returns the most recent blocks of one stream, newest first, in the `eth_getBlock
 
 ### irondag_getTps
 
-Returns transactions per second over a time window, as a decimal string such as `"1.25"`. Public.
+Returns transactions per second over a time window, as a decimal string such as `"1.25"`. A transaction that parallel blocks share counts once. Public.
 
 **Parameters:**
 1. `seconds` - Window length (number or hex string, default 60, at most 3600)

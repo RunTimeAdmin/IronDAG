@@ -714,14 +714,7 @@ impl RpcServer {
             // Look up the persisted execution receipt (real gas_used, status, logs)
             let receipt = blockchain_ref.get_tx_receipt(&tx_hash);
 
-            let gas_used = receipt.as_ref().map(|r| r.gas_used).unwrap_or_else(|| {
-                // Fallback for blocks processed before receipt tracking was added
-                if tx.data.is_empty() {
-                    21_000
-                } else {
-                    tx.gas_limit
-                }
-            });
+            let gas_used = blockchain_ref.tx_gas_used(&tx);
 
             // Price per gas the payer was charged; gasUsed times it is the fee paid.
             let effective_gas_price = receipt
@@ -752,24 +745,12 @@ impl RpcServer {
                 _ => Vec::new(),
             };
 
-            // Cumulative gas: sum receipts for all txs up to this index in the block
-            let mut cumulative_gas_used = 0u64;
-            if let Some(block) = blockchain_ref.get_block_by_hash(&block_hash) {
-                for (i, btx) in block.transactions.iter().enumerate() {
-                    let tx_gas = blockchain_ref
-                        .get_tx_receipt(&btx.hash)
-                        .map(|r| r.gas_used)
-                        .unwrap_or(if btx.data.is_empty() {
-                            21_000
-                        } else {
-                            btx.gas_limit
-                        });
-                    cumulative_gas_used = cumulative_gas_used.saturating_add(tx_gas);
-                    if i == index {
-                        break;
-                    }
-                }
-            }
+            // This transaction's gas and that of the ones before it in the block.
+            let cumulative_gas_used = blockchain_ref
+                .get_block_by_hash(&block_hash)
+                .map_or(gas_used, |b| {
+                    blockchain_ref.gas_used_by_first(&b, index + 1)
+                });
             drop(blockchain_ref);
 
             Ok(json!({
