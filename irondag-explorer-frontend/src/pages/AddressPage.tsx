@@ -21,6 +21,7 @@ export function AddressPage() {
     queryKey: ['nonce', address],
     queryFn: () => getNonce(address!),
     enabled: valid,
+    refetchInterval: 15_000,
   })
 
   if (!address) return null

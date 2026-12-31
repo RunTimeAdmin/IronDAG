@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { getTransactionByHash, getTransactionReceipt } from '@/lib/rpc'
 import { HashBadge } from '@/components/HashBadge'
 import { LoadError } from '@/components/ui/EmptyState'
-import { formatIdag, hexToDecimal, isHash } from '@/lib/utils'
+import { formatGwei, formatIdag, hexToDecimal, isHash } from '@/lib/utils'
 
 export function TxDetailPage() {
   const { hash } = useParams<{ hash: string }>()
@@ -54,9 +54,9 @@ export function TxDetailPage() {
       ? <HashBadge hash={tx.to} type="address" chars={20} />
       : <span className="text-emerald-400 text-sm">Contract Creation</span>
     ],
-    ['Value', formatIdag(value)],
+    ['Value', formatIdag(value, 18)],
     ['Gas Limit', gas.toLocaleString()],
-    ['Gas Price', `${formatIdag(gasPrice, 6)} / gas`],
+    ['Gas Price', formatGwei(gasPrice)],
     ['Nonce', nonce.toString()],
     ['Input Data', tx.input && tx.input !== '0x'
       ? <details className="text-xs"><summary className="cursor-pointer text-brand-muted">{((tx.input.length - 2) / 2).toLocaleString()} bytes</summary><p className="font-mono mt-2 break-all text-gray-400">{tx.input}</p></details>
