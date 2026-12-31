@@ -428,12 +428,7 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
             let executed = bc.get_tx_receipt(&hash);
             let gas_used = bc.tx_gas_used(&tx);
             // This transaction's gas and that of the ones before it in the block.
-            let cumulative_gas_used = block
-                .transactions
-                .iter()
-                .take(tx_index + 1)
-                .map(|earlier| bc.tx_gas_used(earlier))
-                .sum();
+            let cumulative_gas_used = bc.gas_used_by_first(&block, tx_index + 1);
             let logs = bc
                 .block_logs(&block.hash)
                 .into_iter()

@@ -465,6 +465,9 @@ struct BlocksData {
     tx_by_hash: HashMap<crate::types::Hash, (usize, usize)>,
     /// The entries of `tx_by_hash` from or to each address, in the order they applied.
     txs_by_address: HashMap<Address, Vec<(usize, usize)>>,
+    /// For each Vec index, how many entries of `tx_by_hash` are in that block: the
+    /// transactions that applied in it, for `get_tps`.
+    applied_txs: Vec<usize>,
     /// Per stream (A, B, C), each block as (highest number first, Vec index), so
     /// the public stream RPCs read a count or the newest blocks without a scan.
     by_stream: [BTreeSet<(Reverse<u64>, usize)>; 3],
@@ -498,6 +501,7 @@ impl BlocksData {
     fn index_tx(&mut self, block_idx: usize, tx_idx: usize) {
         let tx = &self.blocks[block_idx].transactions[tx_idx];
         self.tx_by_hash.insert(tx.hash, (block_idx, tx_idx));
+        self.applied_txs[block_idx] += 1;
         let to = (tx.to != tx.from).then_some(tx.to);
         for address in std::iter::once(tx.from).chain(to) {
             let entries = self.txs_by_address.entry(address).or_default();
@@ -516,6 +520,7 @@ impl BlocksData {
                 continue;
             }
             self.tx_by_hash.remove(hash);
+            self.applied_txs[block_idx] -= 1;
             let tx = &self.blocks[block_idx].transactions[tx_idx];
             for address in [tx.from, tx.to] {
                 if let Some(entries) = self.txs_by_address.get_mut(&address) {
@@ -537,6 +542,7 @@ impl BlocksData {
         let parents = &block.header.parent_hashes;
         let tips = std::array::from_fn(|slot| self.stream_tips_of(parents, slot));
         self.stream_tips.push(tips);
+        self.applied_txs.push(0);
         self.block_hashes.insert(block.hash);
         self.block_by_hash.insert(block.hash, idx);
         self.by_stream[stream_slot(block.header.stream_type)].insert((Reverse(number), idx));
@@ -5192,31 +5198,27 @@ impl Blockchain {
         stats
     }
 
-    /// Transactions per second over blocks whose header timestamp is at most
-    /// `duration_seconds` old (blocks stamped in the future count too): their
-    /// transactions over the time between the oldest and newest of them. Reads
-    /// only the blocks in the window, which is at most `MAX_TPS_WINDOW_SECS`.
+    /// Transactions per second over the last `duration_seconds`, at most
+    /// `MAX_TPS_WINDOW_SECS`: those that applied in blocks with a header timestamp in
+    /// that window (or ahead of this clock), over its length. A copy that a parallel
+    /// block carries is not counted. Reads only the blocks in the window.
     pub fn get_tps(&self, duration_seconds: u64) -> f64 {
+        let window = duration_seconds.min(MAX_TPS_WINDOW_SECS);
+        if window == 0 {
+            return 0.0;
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let since = now.saturating_sub(duration_seconds.min(MAX_TPS_WINDOW_SECS));
+        let first = now.saturating_sub(window) + 1;
         let blocks_data = self.blocks_read();
-        let mut window = blocks_data.by_time.range((since, 0)..);
-        let Some(&(oldest, first_idx)) = window.next() else {
-            return 0.0;
-        };
-        let mut newest = oldest;
-        let mut total_txs = blocks_data.blocks[first_idx].transactions.len();
-        for &(timestamp, idx) in window {
-            newest = timestamp;
-            total_txs += blocks_data.blocks[idx].transactions.len();
-        }
-        if newest == oldest {
-            return 0.0;
-        }
-        total_txs as f64 / (newest - oldest) as f64
+        let txs: usize = blocks_data
+            .by_time
+            .range((first, 0)..)
+            .map(|&(_, idx)| blocks_data.applied_txs[idx])
+            .sum();
+        txs as f64 / window as f64
     }
 
     /// Number of blocks in each stream, as `[A, B, C]`.
@@ -5301,11 +5303,19 @@ impl Blockchain {
         }
     }
 
-    /// Gas a block's transactions used, by `tx_gas_used`.
+    /// Gas used by the transactions that applied in a block, by `tx_gas_used`.
     pub fn block_gas_used(&self, block: &Block) -> u64 {
+        self.gas_used_by_first(block, block.transactions.len())
+    }
+
+    /// Gas used by a block's first `count` transactions. One that did not apply in this
+    /// block, such as a copy of a transaction a parallel block applied, counts nothing.
+    pub fn gas_used_by_first(&self, block: &Block, count: usize) -> u64 {
         block
             .transactions
             .iter()
+            .take(count)
+            .filter(|tx| self.transaction_applied_in(&tx.hash, &block.hash))
             .fold(0, |sum, tx| sum.saturating_add(self.tx_gas_used(tx)))
     }
 
