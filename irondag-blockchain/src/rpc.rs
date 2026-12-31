@@ -904,6 +904,8 @@ impl RpcServer {
                     timeout_duration.as_secs(),
                     method
                 );
+                // The dropped call never got to count itself
+                self.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
                 JsonRpcResponse {
                     jsonrpc: "2.0".to_string(),
                     result: None,
@@ -1017,6 +1019,22 @@ impl RpcServer {
     /// * `api_key_header` - Optional API key from HTTP header (X-API-Key)
     /// * `client_ip` - Optional client IP address for the rate limits
     pub async fn handle_request(
+        &self,
+        request: JsonRpcRequest,
+        api_key_header: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> JsonRpcResponse {
+        let response = self
+            .answer_request(request, api_key_header, client_ip)
+            .await;
+        if response.error.is_some() {
+            // Increment RPC error counter for metrics
+            self.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+        }
+        response
+    }
+
+    async fn answer_request(
         &self,
         request: JsonRpcRequest,
         api_key_header: Option<&str>,
@@ -1222,16 +1240,12 @@ impl RpcServer {
                 error: None,
                 id: request.id,
             },
-            Err(error) => {
-                // Increment RPC error counter for metrics
-                self.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
-                JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    result: None,
-                    error: Some(error),
-                    id: request.id,
-                }
-            }
+            Err(error) => JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                result: None,
+                error: Some(error),
+                id: request.id,
+            },
         };
 
         debug!("[RPC:{}] completed in {:?}", trace_id, start.elapsed());

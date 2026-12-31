@@ -225,3 +225,56 @@ async fn test_rpc_tx_submission_rate_limited_per_ip() {
     let r = rpc_server.handle_request(send(), None, Some(other)).await;
     assert!(!limited(&r));
 }
+
+/// The error total in the metrics holds every refusal, not only the calls a method failed.
+#[tokio::test]
+async fn test_rpc_refusals_count_as_errors() {
+    let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+    let mut rpc_server = RpcServer::with_auth(blockchain, "correct-key".to_string());
+    rpc_server.set_per_ip_rate_limiter(Arc::new(PerIpRateLimiter::new(3, 0.0)));
+    let ip: IpAddr = "203.0.113.7".parse().unwrap();
+    let old_version = JsonRpcRequest {
+        jsonrpc: "1.0".to_string(),
+        ..make_request("eth_chainId", None)
+    };
+
+    // (request, key, error code, errors counted so far)
+    let calls = [
+        (make_request("eth_chainId", None), None, None, 0),
+        (
+            make_request("eth_accounts", None),
+            Some("wrong-key"),
+            Some(-32001),
+            1,
+        ),
+        (old_version, None, Some(-32600), 2),
+        (
+            make_request("no_such_method", None),
+            Some("correct-key"),
+            Some(-32601),
+            3,
+        ),
+        (make_request("eth_chainId", None), None, Some(-32005), 4),
+    ];
+    for (i, (request, key, code, errors)) in calls.into_iter().enumerate() {
+        let r = rpc_server.handle_request(request, key, Some(ip)).await;
+        assert_eq!(r.error.map(|e| e.code), code, "call {i}");
+        assert_eq!(rpc_server.get_rpc_errors_total(), errors, "call {i}");
+    }
+    assert_eq!(rpc_server.get_rpc_requests_total(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_rpc_timeout_counts_as_an_error() {
+    let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+    let rpc_server = RpcServer::without_auth(blockchain.clone());
+    let _busy = blockchain.write().await;
+
+    let address = format!("0x{}", "11".repeat(20));
+    let request = make_request("eth_getBalance", Some(json!([address, "latest"])));
+    let r = rpc_server
+        .handle_request_with_timeout(request, None, None)
+        .await;
+    assert!(r.error.unwrap().message.contains("timed out"));
+    assert_eq!(rpc_server.get_rpc_errors_total(), 1);
+}
