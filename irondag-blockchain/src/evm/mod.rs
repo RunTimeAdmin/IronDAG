@@ -996,10 +996,12 @@ impl EvmTransactionExecutor {
                 })
             }
             ExitReason::Revert(revert_reason) => {
-                tracing::warn!(target: "evm::sputnik",
+                // The sender's failure, not the node's, and the contract picks how much
+                // it returns: no line at the usual level, and only the length here.
+                tracing::debug!(target: "evm::sputnik",
                     revert = ?revert_reason,
                     gas_used = used_gas,
-                    output = %hex::encode(&output),
+                    output_len = output.len(),
                     "Execution reverted");
 
                 Err(SputnikFailure {
@@ -1027,7 +1029,8 @@ impl EvmTransactionExecutor {
                 })
             }
             ExitReason::Error(error_reason) => {
-                tracing::error!(target: "evm::sputnik",
+                // Out of gas and the like: also the sender's failure.
+                tracing::debug!(target: "evm::sputnik",
                     error = ?error_reason,
                     "Execution error");
 
@@ -1477,6 +1480,68 @@ mod tests {
             .unwrap();
         assert!(result.success);
         assert_eq!(result.output, vec![9, 8]);
+    }
+
+    /// A call that reverts or runs out of gas is the sender's failure, so a node
+    /// logs nothing about it at its usual level, and never the bytes the contract
+    /// returned: the sender picks how many there are.
+    #[test]
+    fn a_failed_call_is_not_an_error_in_the_nodes_log() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logged = |level: tracing::Level| {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(level)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let executor = EvmTransactionExecutor::new();
+                let contract = Address([7; 20]);
+                // REVERT with 100,000 bytes of memory; INVALID; an endless loop.
+                for (code, reverts) in [("620186a05ffd", true), ("fe", false), ("5b5f56", false)] {
+                    let code = hex::decode(code).unwrap();
+                    executor.state().store_contract(contract, code);
+                    let call = Transaction::with_data(
+                        Address([1; 20]),
+                        contract,
+                        0,
+                        0,
+                        0,
+                        vec![1],
+                        200_000,
+                    );
+                    let failure = executor
+                        .execute_readonly(&call, &BlockEnv::at(1, 0), true)
+                        .unwrap_err();
+                    assert_eq!(
+                        failure.revert.map(|output| output.len()),
+                        reverts.then_some(100_000)
+                    );
+                }
+                tracing::info!("done");
+            });
+            let bytes = log.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        let usual = logged(tracing::Level::INFO);
+        assert_eq!(usual.lines().count(), 1, "{:.500}", usual);
+        assert!(usual.contains("done"));
+
+        let debug = logged(tracing::Level::DEBUG);
+        assert!(debug.contains("Execution reverted") && debug.contains("Execution error"));
+        assert!(debug.len() < 20_000, "{} bytes logged", debug.len());
     }
 
     #[test]
