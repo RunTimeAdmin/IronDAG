@@ -24,7 +24,7 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [apiKey, setApiKey] = useState("");
   const [, setSettings] = useState<AppSettings | null>(null);
-  const [dataDir] = useState<string>("");
+  const [dataDir, setDataDir] = useState<string>("");
 
   const keystore = useKeystore();
 
@@ -38,6 +38,10 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
 
     // The endpoint in use, which the Dashboard can change without saving it
     invoke<string>("get_rpc_url").then(setRpcUrl).catch(() => {});
+
+    invoke<string>("get_data_dir")
+      .then(setDataDir)
+      .catch((e) => setError(String(e)));
   }, []);
 
   const updateRpcUrl = async (newUrl: string) => {
@@ -370,7 +374,7 @@ export const Settings: React.FC<SettingsProps> = ({ setError }) => {
               wordBreak: "break-all",
             }}
           >
-            {dataDir || "%APPDATA%\\irondag"}
+            {dataDir}
           </code>
         </div>
 
