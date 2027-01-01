@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter};
+use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -2168,11 +2168,10 @@ impl BlockchainSnapshot {
 
     /// Save snapshot to a file with zstd compression (3-5x smaller)
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> crate::error::BlockchainResult<()> {
-        let file = fs::File::create(&path).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Failed to create snapshot file: {}", e))
-        })?;
-        let writer = BufWriter::new(file);
+        self.save_with_limit(path.as_ref(), MAX_SNAPSHOT_BYTES)
+    }
 
+    fn save_with_limit(&self, path: &Path, limit: u64) -> crate::error::BlockchainResult<()> {
         // Serialize to bytes first
         let data = bincode::serialize(self).map_err(|e| {
             crate::error::BlockchainError::Serialization(format!(
@@ -2181,11 +2180,11 @@ impl BlockchainSnapshot {
             ))
         })?;
         // A snapshot this node could not load again is not written.
-        if data.len() as u64 > MAX_SNAPSHOT_BYTES {
+        if data.len() as u64 > limit {
             return Err(crate::error::BlockchainError::Storage(format!(
                 "Snapshot is {} bytes, over the {} byte limit",
                 data.len(),
-                MAX_SNAPSHOT_BYTES
+                limit
             )));
         }
 
@@ -2194,17 +2193,25 @@ impl BlockchainSnapshot {
             crate::error::BlockchainError::Storage(format!("Failed to compress snapshot: {}", e))
         })?;
 
-        // Write magic + compressed data
-        use std::io::Write;
-        let mut writer = writer;
-        writer.write_all(SNAPSHOT_MAGIC).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Failed to write snapshot magic: {}", e))
-        })?;
-        writer.write_all(&compressed).map_err(|e| {
-            crate::error::BlockchainError::Storage(format!("Failed to write snapshot data: {}", e))
-        })?;
-
-        Ok(())
+        // Written beside `path` and moved over it once it is all on disk, so a failed
+        // save leaves no part of a snapshot and does not cost the earlier one. One save
+        // at a time: two of the same block use the same names.
+        static SAVING: Mutex<()> = Mutex::new(());
+        let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp_path = path.with_extension("snapshot.tmp");
+        let write = || {
+            use std::io::Write;
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(SNAPSHOT_MAGIC)?;
+            file.write_all(&compressed)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)
+        };
+        write().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            crate::error::BlockchainError::Storage(format!("Failed to write snapshot file: {}", e))
+        })
     }
 
     /// Load snapshot from a file (supports both compressed and legacy formats)
@@ -2920,6 +2927,37 @@ pub(crate) mod tests {
         assert!(BlockchainSnapshot::load_with_limit(&legacy, size - 1).is_err());
         let loaded = BlockchainSnapshot::load_with_limit(&legacy, size).unwrap();
         assert_eq!(loaded.accounts.len(), 20_000);
+    }
+
+    /// A save that fails leaves the earlier snapshot of that name as it was, and
+    /// nothing else in the folder.
+    #[test]
+    fn a_failed_snapshot_save_keeps_the_earlier_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.snapshot");
+        BlockchainSnapshot::new(7, Hash([1u8; 32]))
+            .save_to_file(&path)
+            .unwrap();
+
+        let newer = BlockchainSnapshot::new(8, Hash([2u8; 32]));
+        let err = newer.save_with_limit(&path, 10).unwrap_err();
+        assert!(err.to_string().contains("over the 10 byte limit"), "{err}");
+        let kept = BlockchainSnapshot::load_from_file(&path).unwrap();
+        assert_eq!(kept.metadata.block_number, 7);
+
+        // The file cannot be written, here because a folder has its name.
+        fs::create_dir(dir.path().join("b.snapshot")).unwrap();
+        assert!(newer.save_to_file(dir.path().join("b.snapshot")).is_err());
+
+        newer.save_to_file(&path).unwrap();
+        let replaced = BlockchainSnapshot::load_from_file(&path).unwrap();
+        assert_eq!(replaced.metadata.block_number, 8);
+        let mut names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.snapshot", "b.snapshot"]);
     }
 
     #[test]
