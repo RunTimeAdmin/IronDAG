@@ -694,6 +694,11 @@ impl RpcServer {
         self.miner_address = address;
     }
 
+    /// Keep snapshots in the node's data directory.
+    pub fn set_data_dir(&mut self, data_dir: &str) {
+        self.snapshot_dir = std::path::Path::new(data_dir).join(SNAPSHOT_DIR);
+    }
+
     /// Take the client's address from `X-Real-IP` on connections from this proxy.
     pub fn set_trusted_proxy(&mut self, proxy: Option<std::net::IpAddr>) {
         self.trusted_proxy = proxy;
@@ -1409,7 +1414,7 @@ impl RpcServer {
 // Note: parse_address and parse_hash are now defined at the top of this file
 // with full validation support
 
-/// Folder, relative to the node's working directory, that holds snapshots.
+/// The folder that holds snapshots, in the node's data directory (`set_data_dir`).
 const SNAPSHOT_DIR: &str = "snapshots";
 
 /// The snapshot methods only ever use the node's own snapshots folder. A caller

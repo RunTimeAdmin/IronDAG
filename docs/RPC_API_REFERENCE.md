@@ -507,7 +507,7 @@ Verkle state mode, which no node build switched on, is removed with `irondag_get
 
 ### Snapshot Methods
 
-All three need the API key. Snapshots live only in the `snapshots` folder under the node's working directory: the methods refuse a `directory` parameter, and `irondag_getSnapshotInfo` takes a bare file name, never a path.
+All three need the API key. Snapshots live only in the `snapshots` folder of the node's data directory: the methods refuse a `directory` parameter, and `irondag_getSnapshotInfo` takes a bare file name, never a path.
 
 #### irondag_createSnapshot
 Saves the accounts, contract code and storage, and the last 100 blocks at the latest block.
