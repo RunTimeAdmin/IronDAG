@@ -452,6 +452,14 @@ Adds up what the node's MEV check found in its newest blocks.
 
 **Returns**: `Object` - `blocks_analyzed`, `total_sandwich_attacks`, `total_backrun_attacks`, `total_frontrun_attacks`, `total_mev_value` (hex), `average_fairness_score`, `mev_detected`
 
+The check looks at neighbouring transactions in a block that carry data and go to the same address:
+
+- a sandwich is two of them by one sender with another sender's in between
+- a back-run is one right behind another sender's, in the order this node first saw them
+- a front-run is one right ahead of another sender's, although this node saw the other one first
+
+These are patterns in the order, not proof of an attack. On a contract many people use, ordinary calls in the order they arrived count as back-runs. The value is the sum of the fees paid by the transactions that match, not the profit anyone made.
+
 #### irondag_getBlockFairness
 Returns the fairness metrics of one block. The order and age figures use the times this node first saw the transactions, so two nodes can give different answers. A transaction this node did not see before its block counts in neither.
 
