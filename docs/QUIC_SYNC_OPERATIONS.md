@@ -1,7 +1,5 @@
 # QUIC P2P and block sync: operations
 
-**Last updated: 2026-12-05 (locator sync, design item D3b-5)**
-
 **Purpose:** Explain how peering relates to sync, QUIC settings, and what to check when `net_peerCount > 0` but a node does not catch up.
 
 ## Transport
@@ -30,7 +28,7 @@ If sync stalls on large chains, try `--quic-idle-timeout 120` on both ends.
 
 ## How sync works
 
-A node's state is the canonical order of its best tip (design item D3b). Sync fetches blocks by **locator**, never by block number: block numbers come from each miner's counter and do not order a DAG.
+A node's state is the canonical order of its best tip (design item D3b). Sync fetches blocks by **locator**, never by block number: parallel blocks can share a number, so numbers do not order a DAG.
 
 1. **Which peers.** `Node::sync_with_peers` checks every connected peer, inbound and discovered ones included, every 16 s, and a peer as soon as it is dialled or sends a block whose parents this node lacks. One round runs at a time and syncs its peers one after another, so two peers never send the same pages at once. Peers asked for during a round wait for the next one.
 2. **Tip check (`GetTip`).** The peer replies with its applied tip and that tip's cumulative work. If this node already holds the tip, or the peer claims no more work than this node's tip, nothing is downloaded.
@@ -58,9 +56,9 @@ A sync stops at the first block that fails validation, or that would switch bran
 
 A sync with a peer whose QUIC connection or handshake key is not known yet is skipped; the next round, 16 s later, tries again. Dialled peers whose connection dropped are redialled by the same task.
 
-### 4. Signature or time skew
+### 4. Clock skew
 
-Signed sync responses use a **±5 minute** timestamp window (`SignedSyncResponse::verify`). Severe clock skew between nodes causes verification failures and apparent "no sync". Keep NTP enabled on all nodes.
+A node refuses the handshake of a peer whose clock is more than **5 minutes** off in either direction (`Message timestamp out of acceptable range`), and it ignores a peer's gossip outside the same window. Sync replies carry no time of their own. Keep NTP enabled on all nodes.
 
 ### 5. Inbound sync handler
 
@@ -86,10 +84,15 @@ Mining pauses for two minutes each time a sync has added 24 blocks that each gav
 
 ## Recovering a node
 
-The node does not wipe its chain on its own: peers' claims never discard local blocks. If a node's data directory is damaged, or was written before the D3b-3 relaunch (the node refuses to start on it), stop the node, move the data directory aside and start it again; it syncs from its peers.
+The node does not wipe its chain on its own: peers' claims never discard local blocks. If a node's data directory is damaged, or was written before the D3b-3 relaunch (the node refuses to start on it), stop the node, move the data directory aside and start it again; it syncs from its peers. Copy `node_pq_key` into the new directory first. Without it the node gets a new node ID, and peers that pinned the old one refuse it.
+
+With the systemd unit in `deploy/irondag-node.service`:
 
 ```bash
-systemctl stop irondag-node
-mv /opt/irondag/irondag-blockchain/data /opt/irondag/irondag-blockchain/data.old
-systemctl start irondag-node
+sudo systemctl stop irondag-node
+cd /var/lib/irondag
+sudo mv data data.old
+sudo install -d -m 0700 -o irondag -g irondag data
+sudo cp -p data.old/node_pq_key data/
+sudo systemctl start irondag-node
 ```
