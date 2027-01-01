@@ -13,11 +13,16 @@ const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 /// Discover public IP:port via STUN (e.g. stun.l.google.com:19302).
 /// Returns e.g. "203.0.113.1:8080" (public IP + listen_port) or None on failure/timeout.
 pub async fn discover_public_addr(listen_port: u16) -> Option<String> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host("stun.l.google.com:19302")
+    let servers = tokio::net::lookup_host("stun.l.google.com:19302")
         .await
-        .ok()?
-        .collect();
-    let server = addrs.into_iter().next()?;
+        .ok()?;
+    ask(servers, listen_port).await
+}
+
+/// Ask the STUN server at the first IPv4 address of `servers` for this machine's public
+/// IP. The query leaves from an IPv4 socket, since the node listens on IPv4 only.
+async fn ask(mut servers: impl Iterator<Item = SocketAddr>, listen_port: u16) -> Option<String> {
+    let server = servers.find(SocketAddr::is_ipv4)?;
 
     let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
     socket.connect(server).await.ok()?;
@@ -79,4 +84,39 @@ pub async fn discover_public_addr(listen_port: u16) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A STUN server on this machine that tells its caller `ip`.
+    async fn stun_server(ip: [u8; 4]) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut request = [0u8; 64];
+            let (_, from) = socket.recv_from(&mut request).await.unwrap();
+            let mut reply = STUN_BINDING_RESPONSE.to_be_bytes().to_vec();
+            reply.extend_from_slice(&12u16.to_be_bytes());
+            reply.extend_from_slice(&request[4..20]);
+            reply.extend_from_slice(&ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            reply.extend_from_slice(&8u16.to_be_bytes());
+            reply.extend_from_slice(&[0, 0x01, 0, 0]);
+            reply.extend_from_slice(&(u32::from_be_bytes(ip) ^ STUN_MAGIC).to_be_bytes());
+            socket.send_to(&reply, from).await.unwrap();
+        });
+        addr
+    }
+
+    /// DNS lists the server's IPv6 address first on a machine that has IPv6.
+    #[tokio::test]
+    async fn the_servers_ipv4_address_is_asked() {
+        let ipv4 = stun_server([203, 0, 113, 7]).await;
+        let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, ipv4.port()));
+        assert_eq!(
+            ask([ipv6, ipv4].into_iter(), 8080).await.as_deref(),
+            Some("203.0.113.7:8080")
+        );
+    }
 }
