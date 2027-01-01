@@ -64,7 +64,7 @@ irondagd --data-dir data --port 30480 \
   --miner-address <your wallet address>
 ```
 
-- **Peers.** The [status page](https://explorer.irondag.io/status) lists the addresses to connect to. If others should be able to dial your node, open its UDP port and add `--advertise <your public IP>:30480`.
+- **Peers.** The [status page](https://explorer.irondag.io/status) lists the addresses to connect to. If it has none, [open an issue](https://github.com/RunTimeAdmin/IronDAG/issues/new?title=Testnet%20participant) titled "Testnet participant" and we will send you one. If others should be able to dial your node, open its UDP port and add `--advertise <your public IP>:30480`.
 - **Coins.** You get testnet coins by mining. There is no faucet.
 - **Updates.** Fork 5 starts at block 525,000, around 5 January 2027, and needs release `v0.51.0-testnet` or later. Fork 6 starts at block 1,000,000, around 27 January, and needs `v0.53.0-testnet` or later. [Updating a node](docs/NODE_UPDATE.md) shows how to check yours.
 - **Resets.** None are planned: your node keeps its chain and balances through a fork. See the [testnet policy](docs/testnet/POLICY.md).
