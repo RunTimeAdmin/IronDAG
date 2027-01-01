@@ -18,7 +18,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::fs;
 use tokio::signal;
-use tokio::time::{sleep, Duration};
 use tracing::{error, info, level_filters::LevelFilter, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -394,7 +393,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Flags:
     //   --port <port>                   P2P network port (default: 8080)
     //   --p2p-port <port>               Alias for --port
-    //   --rpc-port <port>               JSON-RPC port (default: 8545)
+    //   --rpc-port <port>               JSON-RPC port (default: 8546)
     //   --disable-mining, --no-mining   Disable mining (RPC-only mode)
     //   --single-stream                 Enable single-stream mining (Stream A only, ~66% less CPU)
     //   --data-dir <path>               Custom data directory
@@ -1045,18 +1044,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_notify_clone.notify_one();
     });
 
-    info!("RPC API available on http://127.0.0.1:{}", config.rpc_port);
-    info!("Web Dashboard: Open irondag-explorer-frontend/index.html in browser");
-    sleep(Duration::from_secs(1)).await;
-
-    // Real-time console dashboard - DISABLED to avoid lock contention with RPC
-    // Keeping node running without dashboard spam
-    info!("Node running silently (dashboard disabled to prevent RPC lock contention)");
-    info!(
-        "Use JSON-RPC API on port {} to query node status",
-        config.rpc_port
-    );
-    info!("Example: curl -X POST -H 'Content-Type: application/json' --data '{{\"jsonrpc\":\"2.0\",\"method\":\"eth_blockNumber\",\"params\":[],\"id\":1}}' http://127.0.0.1:{}", config.rpc_port);
+    info!("Example: curl -X POST -H 'Content-Type: application/json' --data '{{\"jsonrpc\":\"2.0\",\"method\":\"eth_blockNumber\",\"params\":[],\"id\":1}}' {}", config.rpc_url());
 
     // Wait for shutdown signal, or for a database that can no longer be used
     tokio::select! {

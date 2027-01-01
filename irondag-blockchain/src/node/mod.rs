@@ -9,7 +9,7 @@ use crate::rpc::RpcServer;
 use crate::storage::{Database, StorageConfig};
 use crate::types::{Address, GenesisConfig, DEFAULT_CHAIN_ID};
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -141,6 +141,24 @@ impl Default for NodeConfig {
             quic_idle_timeout_secs: 30, // Default: 30 seconds
             public_ip: None,            // Default: use UDP discovery
         }
+    }
+}
+
+impl NodeConfig {
+    /// Where this machine reaches the node's JSON-RPC server.
+    pub fn rpc_url(&self) -> String {
+        let scheme = if self.tls_cert_path.is_some() && self.tls_key_path.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        // A server on every address answers on loopback too.
+        let host = match self.rpc_bind {
+            IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        };
+        format!("{}://{}", scheme, SocketAddr::new(host, self.rpc_port))
     }
 }
 
@@ -399,9 +417,9 @@ impl Node {
             }
         });
 
-        // Start periodic peer exchange task (every 5 minutes)
+        // Start periodic peer exchange task (every 90 seconds)
         network_manager.start_periodic_peer_exchange();
-        info!("Started periodic peer exchange task (5 min interval)");
+        info!("Started periodic peer exchange task (90 s interval)");
 
         // CRITICAL: Set network manager in mining manager for block broadcasting
         // This enables block propagation when blocks are mined
@@ -625,7 +643,7 @@ impl Node {
 
                 info!(
                     "Genesis block created (deterministic) with chain_id: {}",
-                    genesis_config.chain_id
+                    self.config.chain_id
                 );
             } else {
                 let block_count = tokio::task::block_in_place(|| blockchain.get_block_count());
@@ -772,7 +790,7 @@ impl Node {
         );
 
         // Start gRPC server (on port + 1000 for default)
-        let grpc_port = rpc_port + 1000; // Default: 9545
+        let grpc_port = rpc_port + 1000; // Default: 9546
         let rpc_server_grpc = self.rpc_server.clone();
         tokio::spawn(async move {
             if let Err(e) = crate::rpc::grpc::start_grpc_server(grpc_port, rpc_server_grpc).await {
@@ -823,7 +841,7 @@ impl Node {
 
         // Start gRPC v2 server (on port + 1001 for default) - only if explicitly enabled
         if self.config.enable_grpc_v2 {
-            let grpc_v2_port = rpc_port + 1001; // Default: 10546
+            let grpc_v2_port = rpc_port + 1001; // Default: 9547
             let blockchain_v2 = self.blockchain.clone();
             let mm_v2 = Some(self.mining_manager.clone());
             let nm_v2 = Some(self.network_manager.clone());
@@ -855,8 +873,8 @@ impl Node {
 
         if self.metrics.is_some() {
             info!(
-                "Metrics endpoint will be available at http://127.0.0.1:{}/metrics",
-                rpc_port
+                "Metrics endpoint will be available at {}/metrics",
+                self.config.rpc_url()
             );
         }
 
@@ -3251,6 +3269,31 @@ mod sync_round_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the round never ended");
+    }
+}
+
+#[cfg(test)]
+mod rpc_url_tests {
+    use super::*;
+
+    #[test]
+    fn rpc_url_follows_the_address_and_tls_settings() {
+        let url = |bind: &str, tls: bool| {
+            let file = tls.then(|| "file.pem".to_string());
+            NodeConfig {
+                rpc_bind: bind.parse().unwrap(),
+                rpc_port: 8546,
+                tls_cert_path: file.clone(),
+                tls_key_path: file,
+                ..Default::default()
+            }
+            .rpc_url()
+        };
+        assert_eq!(url("127.0.0.1", false), "http://127.0.0.1:8546");
+        assert_eq!(url("192.0.2.1", true), "https://192.0.2.1:8546");
+        assert_eq!(url("::1", false), "http://[::1]:8546");
+        assert_eq!(url("0.0.0.0", false), "http://127.0.0.1:8546");
+        assert_eq!(url("::", true), "https://[::1]:8546");
     }
 }
 
