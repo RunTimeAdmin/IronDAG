@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getBlockNumber, getChainId, getPeerCount, RPC_URL } from '@/lib/rpc'
+import { parseParams } from '@/lib/utils'
 
 export function DevToolsPage() {
   const [method, setMethod] = useState('eth_blockNumber')
@@ -20,11 +21,13 @@ export function DevToolsPage() {
 
   async function callRpc(e: FormEvent) {
     e.preventDefault()
+    const parsedParams = parseParams(params)
+    if (!parsedParams) {
+      setResponse('Not sent: the params must be a JSON array, such as ["latest", false].')
+      return
+    }
     setLoading(true)
     try {
-      let parsedParams: unknown[] = []
-      try { parsedParams = JSON.parse(params) } catch { parsedParams = [] }
-
       const res = await fetch(RPC_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

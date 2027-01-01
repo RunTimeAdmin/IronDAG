@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { formatGwei, formatIdag, isAddress, isHash, recentTxHashes } from '../src/lib/utils.ts'
+import { formatGwei, formatIdag, isAddress, isHash, parseParams, recentTxHashes } from '../src/lib/utils.ts'
 
 test('isHash and isAddress accept only full-length hex', () => {
   const hash = '0x' + 'aB'.repeat(32)
@@ -12,6 +12,15 @@ test('isHash and isAddress accept only full-length hex', () => {
   }
   for (const bad of ['', '0x', hash, address.slice(2), address + '0', address.slice(0, -1) + 'g']) {
     assert.equal(isAddress(bad), false, bad)
+  }
+})
+
+test('parseParams takes a JSON array and refuses anything else', () => {
+  assert.deepEqual(parseParams('["latest", false]'), ['latest', false])
+  assert.deepEqual(parseParams('[]'), [])
+  assert.deepEqual(parseParams('  '), [])
+  for (const bad of ['["latest", false', "['latest']", 'latest', '"latest"', '5', 'null', '{"a":1}']) {
+    assert.equal(parseParams(bad), null, bad)
   }
 })
 
