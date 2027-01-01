@@ -93,7 +93,7 @@ Every other method returns error `-32001` "Unauthorized: Invalid or missing API 
 
 ### Rate Limits
 
-Requests are rate limited per client IP with a token bucket. Each request in a batch counts separately, and so does a request refused for its API key.
+Requests are rate limited per client IP with a token bucket. Each request in a batch counts separately, and so does a request refused for its API key. A body that is not a JSON-RPC request or batch counts as one request, and so does a batch of more than 100.
 
 | Flag | Default |
 |------|---------|
@@ -852,7 +852,7 @@ These methods still exist but always return error `-32601`:
 | Code | Message | Description |
 |------|---------|-------------|
 | -32700 | Parse error | Invalid JSON or empty body |
-| -32600 | Invalid Request | `jsonrpc` is not `"2.0"` |
+| -32600 | Invalid Request | `jsonrpc` is not `"2.0"`, or a batch has more than 100 requests |
 | -32601 | Method not found | Unknown method, or a disabled method |
 | -32602 | Invalid params | Missing or malformed parameters |
 | -32603 | Internal error | For example "Failed to add transaction: ..." or "EVM is not enabled" |

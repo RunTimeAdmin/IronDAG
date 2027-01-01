@@ -804,6 +804,55 @@ impl RpcServer {
         Some(matches)
     }
 
+    /// Take one request from the rate limit: per IP when available, else global.
+    async fn check_rate_limit(
+        &self,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Result<(), JsonRpcError> {
+        let allowed = if let (Some(limiter), Some(ip)) = (&self.per_ip_rate_limiter, client_ip) {
+            limiter.try_acquire(ip).await
+        } else if let Some(limiter) = &self.rate_limiter {
+            limiter.try_acquire().await
+        } else {
+            true
+        };
+        if allowed {
+            return Ok(());
+        }
+        Err(JsonRpcError {
+            code: -32005,
+            message: "Rate limit exceeded".to_string(),
+            data: None,
+        })
+    }
+
+    /// The error for an HTTP request refused before any of its calls is answered.
+    /// It counts as one request, in the metrics and in the rate limit.
+    async fn refuse(
+        &self,
+        error: JsonRpcError,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> JsonRpcError {
+        self.rpc_requests_total.fetch_add(1, Ordering::Relaxed);
+        self.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+        if let Err(over_limit) = self.check_rate_limit(client_ip).await {
+            return over_limit;
+        }
+        warn!("RPC request refused: {}", error.message);
+        error
+    }
+
+    /// The reply to a body that isn't a JSON-RPC request or batch.
+    pub(crate) async fn refuse_body(&self, reason: &str, client_ip: std::net::IpAddr) -> String {
+        let error = JsonRpcError {
+            code: RPC_PARSE_ERROR,
+            message: format!("Parse error: {reason}"),
+            data: None,
+        };
+        let error = self.refuse(error, Some(client_ip)).await;
+        json!({ "jsonrpc": "2.0", "error": error, "id": null }).to_string()
+    }
+
     /// Set metrics handle
     pub fn set_metrics(&mut self, metrics: crate::metrics::MetricsHandle) {
         self.metrics = Some(metrics);
@@ -817,11 +866,6 @@ impl RpcServer {
     /// Returns Err if batch is too large, Ok(()) otherwise
     pub fn check_batch_limit(&self, batch: &[JsonRpcRequest]) -> Result<(), JsonRpcError> {
         if batch.len() > RPC_MAX_BATCH_SIZE {
-            warn!(
-                "Batch request rejected: {} methods (max {})",
-                batch.len(),
-                RPC_MAX_BATCH_SIZE
-            );
             Err(JsonRpcError {
                 code: RPC_INVALID_REQUEST,
                 message: format!("Batch too large, maximum {} requests", RPC_MAX_BATCH_SIZE),
@@ -886,7 +930,7 @@ impl RpcServer {
         };
 
         if let Err(error) = self.check_batch_limit(&requests) {
-            return error_bytes(error);
+            return error_bytes(self.refuse(error, client_ip).await);
         }
         let responses = self.batch_responses(requests, api_key_header, client_ip);
         match serialize_batch(responses, RPC_MAX_RESPONSE_SIZE).await {
@@ -1108,25 +1152,12 @@ impl RpcServer {
         // Increment RPC request counter for metrics
         self.rpc_requests_total.fetch_add(1, Ordering::Relaxed);
 
-        // Rate limit: per-IP when available, else global. Before the key check, so
-        // calls with a wrong key are limited too.
-        let rate_limited =
-            if let (Some(ref limiter), Some(ip)) = (&self.per_ip_rate_limiter, client_ip) {
-                !limiter.try_acquire(ip).await
-            } else if let Some(ref limiter) = self.rate_limiter {
-                !limiter.try_acquire().await
-            } else {
-                false
-            };
-        if rate_limited {
+        // Before the key check, so calls with a wrong key are limited too.
+        if let Err(error) = self.check_rate_limit(client_ip).await {
             return JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 result: None,
-                error: Some(JsonRpcError {
-                    code: -32005,
-                    message: "Rate limit exceeded".to_string(),
-                    data: None,
-                }),
+                error: Some(error),
                 id: request.id,
             };
         }

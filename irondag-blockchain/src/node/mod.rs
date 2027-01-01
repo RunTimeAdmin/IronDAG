@@ -2032,15 +2032,6 @@ async fn start_rpc_server(
                 &header_buffer[header_end..total_read]
             };
 
-            // Parse JSON body directly from bytes (more efficient)
-            let json_body = match std::str::from_utf8(body) {
-                Ok(s) => s.trim(),
-                Err(e) => {
-                    warn!("Invalid UTF-8 in request body: {}", e);
-                    return;
-                }
-            };
-
             // Handle OPTIONS preflight requests (CORS)
             if method == "OPTIONS" {
                 debug!("[HTTP] Handling OPTIONS preflight request");
@@ -2285,9 +2276,10 @@ async fn start_rpc_server(
             }
 
             // Validate JSON body
-            if json_body.is_empty() {
-                warn!("Empty JSON body in request");
-                let error_response = r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: Empty request body"},"id":null}"#;
+            if body.trim_ascii().is_empty() {
+                let error_response = rpc_server_clone
+                    .refuse_body("Empty request body", client_ip)
+                    .await;
                 let cors_part = cors_allow_origin
                     .as_ref()
                     .map(|h| format!("\r\n{}", h))
@@ -2368,15 +2360,8 @@ async fn start_rpc_server(
                     send_reply(&mut stream, &http_response).await;
                 }
                 Err(e) => {
-                    // Invalid request - provide better error message
-                    warn!("[HTTP] Failed to parse JSON-RPC request: {}", e);
                     let reason: String = e.to_string().chars().take(100).collect();
-                    let error_response = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "error": { "code": -32700, "message": format!("Parse error: {}", reason) },
-                        "id": null
-                    })
-                    .to_string();
+                    let error_response = rpc_server_clone.refuse_body(&reason, client_ip).await;
                     let content_len = error_response.len();
                     let cors_header_bytes = cors_allow_origin
                         .as_ref()
@@ -2616,7 +2601,7 @@ mod rpc_exposure_tests {
 
     /// `serve` with a given RPC server.
     async fn serve_with(
-        rpc_server: RpcServer,
+        rpc_server: impl Into<Arc<RpcServer>>,
         origins: &[&str],
         tls: Option<(String, String)>,
     ) -> u16 {
@@ -2637,7 +2622,7 @@ mod rpc_exposure_tests {
         tokio::spawn(start_rpc_server(
             listener,
             tls,
-            Arc::new(rpc_server),
+            rpc_server.into(),
             None,
             Arc::new(RwLock::new(true)),
             origins.iter().map(|o| o.to_string()).collect(),
@@ -3046,6 +3031,49 @@ mod rpc_exposure_tests {
             reply.starts_with("HTTP/1.1 200") && reply.contains("-32005"),
             "{reply}"
         );
+    }
+
+    /// A body that isn't a JSON-RPC request and a batch that is too long count like
+    /// any other refused call: one request, one error, one from the rate limit.
+    #[tokio::test]
+    async fn refused_bodies_count_as_requests() {
+        let mut rpc_server = RpcServer::without_auth(Arc::new(RwLock::new(Blockchain::new())));
+        rpc_server.set_per_ip_rate_limiter(Arc::new(
+            crate::rpc::rate_limit::PerIpRateLimiter::new(5, 0.0),
+        ));
+        let counts = Arc::new(rpc_server);
+        let port = serve_with(counts.clone(), &[], None).await;
+        let call = r#"{"jsonrpc":"2.0","method":"eth_chainId","id":7}"#;
+        let long_batch = format!("[{}]", vec![call; 101].join(",")).into_bytes();
+        let call = call.as_bytes();
+        for (i, (body, expected, errors)) in [
+            (&b""[..], "Empty request body", 1),
+            (b"{not json", "-32700", 2),
+            (b"\"\xff\"", "-32700", 3),
+            (&long_batch, "Batch too large", 4),
+            (call, "result", 4),
+            (b"", "-32005", 5),
+            (b"{not json", "-32005", 6),
+            (&long_batch, "-32005", 7),
+            (call, "-32005", 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            request.extend_from_slice(body);
+            let reply = exchange(port, &request).await;
+            assert!(
+                reply.starts_with("HTTP/1.1 200") && reply.contains(expected),
+                "request {i}, expected {expected}: {reply}"
+            );
+            assert_eq!(counts.get_rpc_requests_total(), i as u64 + 1, "request {i}");
+            assert_eq!(counts.get_rpc_errors_total(), errors, "request {i}");
+        }
     }
 
     /// A chain with no new block for `STALL_AFTER` is reported stalled, and a new

@@ -442,15 +442,12 @@ impl Metrics {
 
         // RPC metrics
         let rpc_requests_total = CounterVec::new(
-            Opts::new("irondag_rpc_requests_total", "Total RPC requests by method"),
+            Opts::new("irondag_rpc_requests_total", "Total RPC requests"),
             &["method"],
         )?;
 
         let rpc_errors_total = CounterVec::new(
-            Opts::new(
-                "irondag_rpc_errors_total",
-                "Total RPC errors by method and code",
-            ),
+            Opts::new("irondag_rpc_errors_total", "Total RPC errors"),
             &["method", "code"],
         )?;
 
