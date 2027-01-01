@@ -6,7 +6,7 @@ The scripts that run several nodes on one machine are in [`scripts/`](../scripts
 # Build and start three mining nodes. Deletes the data of the last run.
 .\scripts\local_multinode.ps1
 
-# Check that they respond, agree and take a transaction
+# Check that they respond, agree and keep adding blocks
 .\scripts\test_local_cluster.ps1
 
 # Stop them

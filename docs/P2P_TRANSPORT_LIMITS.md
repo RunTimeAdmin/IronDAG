@@ -16,10 +16,13 @@ quinn's defaults.
 Other limits that were already in place:
 
 - At most 64 inbound connections in the TLS handshake or authentication at once
-  (`MAX_PENDING_INBOUND`); more are refused.
+  (`MAX_PENDING_INBOUND`), and at most 8 of them from one address
+  (`MAX_PENDING_PER_IP`; an IPv6 peer's /64 counts as one); more are refused.
 - 10 s to finish authentication (`AUTH_TIMEOUT`), 12 KiB per auth message
   (`MAX_AUTH_MESSAGE`; an ML-DSA-87 proof is about 7.3 KB).
-- 10 MiB per gossip or sync message (`network::MAX_MESSAGE_SIZE`).
+- 10 MiB per gossip message (`network::MAX_MESSAGE_SIZE`). A sync reply is at most
+  5 MiB (`MAX_SYNC_RESPONSE_SIZE`), or 8 MiB when it carries each public key once
+  (`MAX_KEYS_ONCE_RESPONSE_SIZE`).
 - Per-IP bans, offense counts and verification budgets, with IPv6 grouped by /64
   (N-4, D-3), so a fresh node identity does not reset them; peer pinning (D5-4).
 - At most 4 connections per IPv4 address, inbound and outbound together

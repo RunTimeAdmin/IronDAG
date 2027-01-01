@@ -492,7 +492,7 @@ pub(super) async fn process_message(
             // listen_sock_addr into peers or remap the connection: multiple sync nodes
             // often advertise the same address (e.g. 127.0.0.1:8080), which would collapse
             // to one entry and cause "only syncs to one device". Keying by from_addr
-            // gives one entry per TCP connection so broadcast and sync work for all peers.
+            // gives one entry per connection so broadcast and sync work for all peers.
             if peer_listen_addr.parse::<SocketAddr>().is_err() {
                 warn!("Invalid listen address in handshake: {}", peer_listen_addr);
             } else {

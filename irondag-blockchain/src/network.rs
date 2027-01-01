@@ -204,7 +204,7 @@ const JACCARD_SYBIL_THRESHOLD: f64 = 0.9;
 /// Bundles all shared state needed by `handle_peer`, `process_message`,
 /// and `handle_connection_streams` to avoid 30+ parameter functions.
 ///
-/// Peers and connections are keyed by **actual remote SocketAddr** only (the TCP endpoint).
+/// Peers and connections are keyed by **actual remote SocketAddr** only.
 /// We do not key by advertised listen address from Handshake, so multiple nodes that
 /// advertise the same address (e.g. 127.0.0.1:8080) each get their own entry and all
 /// receive broadcast blocks and sync.
@@ -273,7 +273,7 @@ pub struct NetworkContext {
 
 /// Network manager for P2P communication.
 ///
-/// Peers and connections are keyed by **actual remote SocketAddr** only (the TCP endpoint).
+/// Peers and connections are keyed by **actual remote SocketAddr** only.
 /// We do not key by advertised listen address from Handshake, so multiple nodes that
 /// advertise the same address (e.g. 127.0.0.1:8080) each get their own entry and all
 /// receive broadcast blocks and sync.

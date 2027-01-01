@@ -357,8 +357,10 @@ pub(super) async fn handle_peer(
                         }
                     }
                 } else {
-                    // Reject unsigned messages - signature verification is mandatory
-                    warn!("Rejected unsigned/invalid message from {} - all P2P messages must be signed", addr);
+                    warn!(
+                        "Could not decode a message of {} bytes from {}",
+                        payload_len, addr
+                    );
                     // BPR-008: Penalize peer for invalid message (may result in ban)
                     if penalize_and_disconnect_if_banned(
                         &ctx,
