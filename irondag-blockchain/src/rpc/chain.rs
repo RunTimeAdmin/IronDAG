@@ -206,12 +206,25 @@ impl RpcServer {
     }
 
     /// Start BraidCore mining via RPC, with the streams the node mined before (a
-    /// single-stream node stays on Stream A). Does nothing while mining runs.
+    /// single-stream node stays on Stream A). Does nothing while mining runs. Refused on
+    /// a node without a miner address: its blocks would pay no one.
     pub(super) async fn irondag_start_mining(
         &self,
         _params: Option<Value>,
     ) -> Result<Value, JsonRpcError> {
         if let Some(mining_mgr) = &self.mining_manager {
+            if self.miner_address == crate::mining::PLACEHOLDER_MINER
+                && !*mining_mgr.is_mining().read().await
+            {
+                return Err(JsonRpcError {
+                    code: -32000,
+                    message: "This node has no miner address, so its block rewards would go to \
+                              an address no one controls. Restart it with --miner-address set \
+                              to your wallet's address."
+                        .to_string(),
+                    data: None,
+                });
+            }
             let status = if mining_mgr.resume_mining().await {
                 "started"
             } else {

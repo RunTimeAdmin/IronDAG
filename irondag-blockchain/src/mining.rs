@@ -34,6 +34,9 @@ use tokio::time::{sleep, Duration, Instant};
 // QUA-004: Removed unused SegQueue import - pools now use RwLock<Vec>
 use tracing::{debug, error, info, warn};
 
+/// The miner address of a node that was given none. No one holds a key for it.
+pub const PLACEHOLDER_MINER: Address = Address([1u8; 20]);
+
 /// Block rewards for each stream (in base units, 1 IDAG = 1_000_000_000_000_000_000 base units)
 pub const STREAM_A_REWARD: u128 = 50_000_000_000_000_000_000; // 50 IDAG
 pub const STREAM_B_REWARD: u128 = 25_000_000_000_000_000_000; // 25 IDAG

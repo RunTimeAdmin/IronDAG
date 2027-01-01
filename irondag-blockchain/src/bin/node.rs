@@ -9,6 +9,7 @@
 //! Copyright (c) 2024-2025 IronDAG Contributors
 //! Licensed under the BUSL-1.1 License (see LICENSE file)
 
+use irondag::mining::PLACEHOLDER_MINER;
 use irondag::node::Node;
 use irondag::node::NodeConfig;
 use irondag::types::Address;
@@ -1070,14 +1071,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // We cannot runtime-test #[cfg] attributes, but the build configuration ensures
 // the code is physically absent in release builds.
 
-/// The default miner address, which no one holds a key for. testnet.toml ships it
-/// with "replace with your address".
-const PLACEHOLDER_MINER: Address = Address([1u8; 20]);
-
 /// Whether the node must stop: a config file set the miner address to the
-/// placeholder, mining is on, and no --miner-address replaced it. A node started
-/// with no config and no address keeps mining to it with a warning
-/// (`Node::start`), as the local scripts and docker-compose.testnet.yml do.
+/// placeholder (testnet.toml ships it with "replace with your address"), mining is
+/// on, and no --miner-address replaced it. A node started with no config and no
+/// address keeps mining to it with a warning (`Node::start`), as the local scripts
+/// and docker-compose.testnet.yml do.
 fn mines_to_config_placeholder(config_sets_placeholder: bool, config: &NodeConfig) -> bool {
     config_sets_placeholder && config.enable_mining && config.miner_address == PLACEHOLDER_MINER
 }

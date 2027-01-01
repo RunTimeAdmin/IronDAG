@@ -1006,6 +1006,29 @@ async fn test_start_mining_while_mining_is_a_no_op() {
     wait_for_tasks(&manager, 0).await;
 }
 
+/// A node that was given no miner address holds a placeholder no one has the key for.
+/// irondag_startMining says so and mines nothing, unless the node mines already.
+#[tokio::test]
+async fn test_start_mining_needs_a_miner_address() {
+    use crate::mining::mining_start_tests::{idle_manager, wait_for_tasks};
+    let manager = Arc::new(idle_manager());
+    let mut server = RpcServer::without_auth(create_test_blockchain());
+    server.set_mining_manager(manager.clone());
+    server.set_miner_address(crate::node::NodeConfig::default().miner_address);
+
+    let err = server.irondag_start_mining(None).await.unwrap_err();
+    assert_eq!(err.code, -32000);
+    assert!(err.message.contains("--miner-address"), "{}", err.message);
+    assert!(!*manager.is_mining().read().await);
+
+    manager.start_mining_single_stream().await;
+    let reply = server.irondag_start_mining(None).await.unwrap();
+    assert_eq!(reply["status"], "already_running");
+
+    manager.stop_mining().await;
+    wait_for_tasks(&manager, 0).await;
+}
+
 /// D3b-4: state is derived from executing blocks, so a snapshot is not written
 /// into the live chain. The call is refused and the chain is untouched.
 #[tokio::test]
