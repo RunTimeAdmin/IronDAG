@@ -469,6 +469,8 @@ The same as `irondag_getBlockFairness`, without `block_hash` and `block_number`.
 #### irondag_getOrderingPolicy
 Returns the order in which this node puts transactions into the blocks it mines.
 
+The policy only orders the transactions of a block. Which ones get in goes by what they pay per unit of gas, whatever the policy. `"FIFO"` is the order in which this node first saw them, to the second; those seen in the same second stand best-paying first. Under every policy a sender's own transactions stay in nonce order.
+
 **Parameters**: None
 
 **Returns**: `Object` - `policy` (`"FIFO"`, `"Random"`, `"Fee-Based"`, `"Hybrid"` or `"Time-Weighted"`) and `description`
