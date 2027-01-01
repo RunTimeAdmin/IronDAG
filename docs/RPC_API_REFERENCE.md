@@ -390,7 +390,7 @@ Starts mining (if stopped), with the streams the node mined before: a node run w
 
 **Parameters**: None
 
-**Returns**: `Object` - `status` is `"started"`, or `"already_running"` when the node was mining already
+**Returns**: `Object` - `status` is `"started"`, or `"already_running"` when the node was mining already. A node started without `--miner-address` has nowhere to send the rewards and answers with error `-32000`
 
 #### irondag_stopMining
 Stops mining.

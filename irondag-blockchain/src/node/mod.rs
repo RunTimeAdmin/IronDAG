@@ -103,7 +103,7 @@ impl Default for NodeConfig {
             port: 8080,
             rpc_port: 8546,
             rpc_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            miner_address: Address([1u8; 20]), // Default miner address
+            miner_address: crate::mining::PLACEHOLDER_MINER,
             data_dir: "data".to_string(),
             chain_id: DEFAULT_CHAIN_ID, // Changed from 1337 to force MetaMask reset
             fork5_height: None,
@@ -511,7 +511,7 @@ impl Node {
         info!("  Data Directory: {}", self.config.data_dir);
         if self.config.enable_mining {
             info!("  Mining: ON");
-            if self.config.miner_address == Address([1u8; 20]) {
+            if self.config.miner_address == crate::mining::PLACEHOLDER_MINER {
                 warn!(
                     "No --miner-address set: block rewards are paid to the placeholder 0x{}, which no one controls. Set it to your wallet's post-quantum address.",
                     hex::encode(self.config.miner_address)
