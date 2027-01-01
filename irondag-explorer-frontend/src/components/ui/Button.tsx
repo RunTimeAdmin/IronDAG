@@ -4,7 +4,7 @@ type Variant = 'primary' | 'ghost' | 'subtle'
 type Size = 'sm' | 'md' | 'icon'
 
 const VARIANTS: Record<Variant, string> = {
-  primary: 'bg-brand-orange text-white hover:bg-[#FF7D1F] font-semibold',
+  primary: 'bg-brand-orange text-brand-dark hover:bg-[#FF7D1F] font-semibold',
   ghost: 'border border-brand-border text-gray-300 hover:text-white hover:border-brand-muted',
   subtle: 'text-gray-300 hover:text-white hover:bg-white/[0.05]',
 }
