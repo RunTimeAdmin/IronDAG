@@ -4,6 +4,9 @@ import { useKeystore } from "../hooks/useKeystore";
 import { csvField, formatIdag } from "../format";
 import type { Transaction } from "../types";
 
+/** The most the node returns for one address. */
+const HISTORY_LIMIT = 500;
+
 interface TransactionHistoryProps {
   setError: (error: string | null) => void;
 }
@@ -15,7 +18,6 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
   /** How the last load ended. Only "loaded" can say that there are no transactions. */
   const [result, setResult] = useState<"loaded" | "failed" | null>(null);
   const [exporting, setExporting] = useState(false);
-  const txHistoryLimit = 50;
 
   const exportTransactions = async (format: 'csv' | 'json') => {
     if (!txHistory.length) return;
@@ -101,9 +103,13 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
     try {
       const history = await invoke<{ transactions: Transaction[] }>("get_address_transactions", {
         address: walletAddress,
-        limit: txHistoryLimit,
+        limit: HISTORY_LIMIT,
       });
-      setTxHistory(history.transactions || []);
+      setTxHistory(
+        (history.transactions || []).map((tx) =>
+          tx.from === tx.to ? { ...tx, direction: "self" } : tx
+        )
+      );
       setResult("loaded");
     } catch (e: any) {
       setResult("failed");
@@ -232,6 +238,13 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
             </div>
           </div>
 
+          {txHistory.length >= HISTORY_LIMIT && (
+            <p style={{ fontSize: "0.85rem", color: "#fbbf24", margin: "0 0 1rem" }}>
+              This list and its exports hold the newest {HISTORY_LIMIT} transactions, the most the
+              node returns. Any older ones are still on the chain.
+            </p>
+          )}
+
           {txHistory.length === 0 ? (
             <div style={{
               padding: "2rem",
@@ -249,8 +262,10 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
             <div style={{ overflowX: "auto", overflowY: "auto", maxHeight: "600px" }}>
               {txHistory.map((tx) => {
                 const isIncoming = tx.direction === "incoming";
+                const toSelf = tx.direction === "self";
                 const failed = tx.status === "0x0";
-                const color = failed ? "#94a3b8" : isIncoming ? "#10b981" : "#ef4444";
+                const neutral = failed || toSelf;
+                const color = neutral ? "#94a3b8" : isIncoming ? "#10b981" : "#ef4444";
                 const timestamp = parseInt(tx.timestamp, 16);
                 const date = new Date(timestamp * 1000);
                 const value = BigInt(tx.value);
@@ -263,12 +278,12 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
                       padding: "1rem",
                       marginBottom: "0.75rem",
                       borderRadius: 10,
-                      background: failed
+                      background: neutral
                         ? "rgba(148, 163, 184, 0.1)"
                         : isIncoming
                           ? "rgba(16, 185, 129, 0.1)"
                           : "rgba(239, 68, 68, 0.1)",
-                      border: failed
+                      border: neutral
                         ? "1px solid rgba(148, 163, 184, 0.3)"
                         : isIncoming
                           ? "1px solid rgba(16, 185, 129, 0.3)"
@@ -286,14 +301,14 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
                         fontWeight: "600",
                         color
                       }}>
-                        {failed ? "⚠️ Failed" : isIncoming ? "⬇️ Received" : "⬆️ Sent"}
+                        {failed ? "⚠️ Failed" : toSelf ? "🔄 Sent to yourself" : isIncoming ? "⬇️ Received" : "⬆️ Sent"}
                       </div>
                       <div style={{
                         fontSize: "1.2rem",
                         fontWeight: "700",
                         color
                       }}>
-                        {failed ? "" : isIncoming ? "+" : "-"}{valueIDAG} IDAG
+                        {neutral ? "" : isIncoming ? "+" : "-"}{valueIDAG} IDAG
                       </div>
                     </div>
 

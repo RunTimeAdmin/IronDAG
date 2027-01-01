@@ -80,7 +80,8 @@ export type Transaction = {
   timestamp: string;
   /** "0x0": it failed, so `value` did not move. Older nodes leave this out. */
   status?: "0x1" | "0x0";
-  direction?: "incoming" | "outgoing";
+  /** "self": to the sender's own address. The node calls that "outgoing". */
+  direction?: "incoming" | "outgoing" | "self";
 };
 
 export type MiningDashboard = {
