@@ -155,7 +155,7 @@ CLI flags override values from the file. Paths for `--config`, `--data-dir` and 
 | `--db-cache-mb` | Database cache in MB, 1 to 65536 | 256 |
 | `--db-flush-ms` | How often writes are made durable, in ms; a crash can lose what came after the last one | 200 |
 
-Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG` environment variable (default `irondag=info`).
+Run `irondagd --help` for the full list. Log verbosity is set with the `RUST_LOG` environment variable: `irondag=debug` for more from the node, `irondag=warn` for less. By default the node logs at `info`, and errors only from its libraries.
 
 ### Genesis Allocations
 
