@@ -342,6 +342,7 @@ fn a_bare_address_is_dialed_as_a_peer() {
     });
     let mut warned = Vec::new();
     let mut ignored = Vec::new();
+    let mut configured = false;
     loop {
         let line = lines
             .recv_timeout(Duration::from_secs(60))
@@ -350,10 +351,13 @@ fn a_bare_address_is_dialed_as_a_peer() {
             warned.push(line);
         } else if line.contains("is ignored") {
             ignored.push(line);
-        } else if line.contains("Connecting to peer: 127.0.0.1:9") {
+        } else if line.contains("Bootstrap peer: 127.0.0.1:9") {
+            configured = true;
+        } else if line.contains("Connecting to 1 bootstrap peers") {
             break;
         }
     }
+    assert!(configured);
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(warned[0].contains("'stray'"), "{warned:?}");
     assert_eq!(ignored.len(), 1, "{ignored:?}");
