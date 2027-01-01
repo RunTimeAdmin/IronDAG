@@ -143,6 +143,31 @@ async fn test_rpc_different_ips_separate_buckets() {
     assert!(r.error.is_none(), "ip2 should have own bucket");
 }
 
+/// A call refused for its API key uses up the caller's budget like any other. Past it,
+/// even the right key gets the rate limit error, from that address only.
+#[tokio::test]
+async fn test_rpc_wrong_keys_count_against_the_rate_limit() {
+    let blockchain = Arc::new(RwLock::new(Blockchain::new()));
+    let mut rpc_server = RpcServer::with_auth(blockchain, "correct-key".to_string());
+    rpc_server.set_per_ip_rate_limiter(Arc::new(PerIpRateLimiter::new(3, 0.0)));
+    let ip: IpAddr = "203.0.113.7".parse().unwrap();
+    let other: IpAddr = "203.0.113.8".parse().unwrap();
+
+    let calls = [
+        (None, ip, Some(-32001)),
+        (Some("wrong-key"), ip, Some(-32001)),
+        (Some("another-key"), ip, Some(-32001)),
+        (Some("wrong-key"), ip, Some(-32005)),
+        (Some("correct-key"), ip, Some(-32005)),
+        (Some("correct-key"), other, None),
+    ];
+    for (i, (key, from, code)) in calls.into_iter().enumerate() {
+        let request = make_request("irondag_getNodeStatus", Some(json!([])));
+        let r = rpc_server.handle_request(request, key, Some(from)).await;
+        assert_eq!(r.error.map(|e| e.code), code, "call {i}");
+    }
+}
+
 // --- Batch, timeout and transaction submission limits ---
 
 #[tokio::test]
@@ -231,7 +256,7 @@ async fn test_rpc_tx_submission_rate_limited_per_ip() {
 async fn test_rpc_refusals_count_as_errors() {
     let blockchain = Arc::new(RwLock::new(Blockchain::new()));
     let mut rpc_server = RpcServer::with_auth(blockchain, "correct-key".to_string());
-    rpc_server.set_per_ip_rate_limiter(Arc::new(PerIpRateLimiter::new(3, 0.0)));
+    rpc_server.set_per_ip_rate_limiter(Arc::new(PerIpRateLimiter::new(4, 0.0)));
     let ip: IpAddr = "203.0.113.7".parse().unwrap();
     let old_version = JsonRpcRequest {
         jsonrpc: "1.0".to_string(),

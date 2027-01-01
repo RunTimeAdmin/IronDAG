@@ -93,7 +93,7 @@ Every other method returns error `-32001` "Unauthorized: Invalid or missing API 
 
 ### Rate Limits
 
-Requests are rate limited per client IP with a token bucket. Each request in a batch counts separately.
+Requests are rate limited per client IP with a token bucket. Each request in a batch counts separately, and so does a request refused for its API key.
 
 | Flag | Default |
 |------|---------|

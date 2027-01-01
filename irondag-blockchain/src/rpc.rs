@@ -1086,25 +1086,8 @@ impl RpcServer {
         // Increment RPC request counter for metrics
         self.rpc_requests_total.fetch_add(1, Ordering::Relaxed);
 
-        // Check authentication if required
-        if self.requires_auth(&request.method) {
-            if !self.verify_api_key(&request, api_key_header) {
-                return JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: RPC_UNAUTHORIZED,
-                        message: "Unauthorized: Invalid or missing API key".to_string(),
-                        data: Some(Value::String(
-                            "Provide API key via X-API-Key header".to_string(),
-                        )),
-                    }),
-                    id: request.id,
-                };
-            }
-        }
-
-        // Rate limit: per-IP when available, else global
+        // Rate limit: per-IP when available, else global. Before the key check, so
+        // calls with a wrong key are limited too.
         let rate_limited =
             if let (Some(ref limiter), Some(ip)) = (&self.per_ip_rate_limiter, client_ip) {
                 !limiter.try_acquire(ip).await
@@ -1124,6 +1107,24 @@ impl RpcServer {
                 }),
                 id: request.id,
             };
+        }
+
+        // Check authentication if required
+        if self.requires_auth(&request.method) {
+            if !self.verify_api_key(&request, api_key_header) {
+                return JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: RPC_UNAUTHORIZED,
+                        message: "Unauthorized: Invalid or missing API key".to_string(),
+                        data: Some(Value::String(
+                            "Provide API key via X-API-Key header".to_string(),
+                        )),
+                    }),
+                    id: request.id,
+                };
+            }
         }
 
         // Transaction submission rate limiting (100 tx/min per IP by default)
