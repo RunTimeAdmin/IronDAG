@@ -344,6 +344,8 @@ impl Node {
             {
                 network_manager.set_advertise_addr(public_addr.clone());
                 info!("STUN: advertising public address {}", public_addr);
+            } else {
+                warn!("STUN: no public address found; set it with --advertise");
             }
         }
         if config.max_peers > 0 {
