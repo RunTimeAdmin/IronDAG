@@ -114,6 +114,14 @@ impl KCluster {
         self.data.contains_key(hash)
     }
 
+    /// Whether a block in the set names `hash` as a parent, also when `hash` is not
+    /// in the set itself (`child_count` counts only parents that are). Reads every
+    /// block: only for a block that arrives after its child, which the chain never
+    /// lets in.
+    pub fn names_parent(&self, hash: &Hash) -> bool {
+        self.nodes.values().any(|n| n.parents.contains(hash))
+    }
+
     /// The blocks no block in the set names as a parent.
     pub fn tips(&self) -> &HashSet<Hash> {
         &self.tips

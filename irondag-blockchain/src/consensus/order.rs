@@ -334,6 +334,11 @@ impl CanonicalDag {
         removed
     }
 
+    /// Whether a block in the set names `hash` as a parent (`KCluster::names_parent`).
+    pub fn names_parent(&self, hash: &Hash) -> bool {
+        self.cluster.names_parent(hash)
+    }
+
     /// Whether the block is in the set.
     pub fn contains(&self, hash: &Hash) -> bool {
         self.cluster.contains(hash)
@@ -1569,11 +1574,10 @@ mod tests {
         assert!(stream_b > 200 && merges > 200, "{stream_b} {merges}");
     }
 
-    /// D-4: a parent that arrives after its child keeps the child in its children
-    /// index, in memory and with a database, and the late parent's work still counts
-    /// toward the child. Adding the parent used to reset its children to none.
+    /// D-4: the work of a parent that arrives after its child still counts toward
+    /// the child, in memory and with a database.
     #[test]
-    fn late_parent_keeps_its_children() {
+    fn late_parent_counts_toward_its_child() {
         let g = block(vec![], 0, 1, T0);
         let p = block(vec![g.hash], 1, 1, T0 + 1);
         let c = block(vec![p.hash], 2, 1, T0 + 2);
@@ -1589,20 +1593,6 @@ mod tests {
             for b in [&g, &c, &p] {
                 ghostdag.add_block(b).unwrap();
             }
-            assert_eq!(
-                ghostdag.storage.get_children(&p.hash).unwrap(),
-                vec![c.hash],
-                "{name}"
-            );
-            assert_eq!(
-                ghostdag.storage.get_children(&g.hash).unwrap(),
-                vec![p.hash],
-                "{name}"
-            );
-            assert!(
-                ghostdag.storage.get_children(&c.hash).unwrap().is_empty(),
-                "{name}"
-            );
             for b in [&g, &p, &c] {
                 assert_eq!(ghostdag.get_blue_work(&b.hash), dag.work(&b.hash), "{name}");
             }

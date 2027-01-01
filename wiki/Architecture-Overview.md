@@ -152,7 +152,7 @@ Keys are binary: `[STORAGE_VERSION = 1][type byte][entity key]` (`storage::key_p
 | `0x02` | Account nonce | 20-byte address |
 | `0x03` | Contract bytecode | 20-byte address |
 | `0x04` | Contract storage | address + 32-byte slot |
-| `0x05` / `0x06` | DAG children / parents | 32-byte block hash |
+| `0x05` / `0x06` | DAG children / parents, only in databases from older versions | 32-byte block hash |
 | `0x07` | Block, after its pieces | 32-byte block hash |
 | `0x08` | Block height index | 8-byte height |
 | `0x09` | Transaction | 32-byte tx hash |
