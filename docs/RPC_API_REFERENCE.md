@@ -191,6 +191,8 @@ Executes a read-only contract call.
 
 **Returns**: `String` - Return data hex
 
+Every field is a hex string. One of another type, such as a `value` given as a JSON number, is error `-32602`, here and in `eth_estimateGas`. A null field counts as left out.
+
 The call runs on top of the latest block, under the rules the next block will use. Before Fork 5, a call to an address without contract code (a plain account or a precompile), or a call with no data, is an error, since a block would skip that transaction. Under Fork 5 it runs as on Ethereum: a plain account returns `0x`, a precompile its output.
 
 If the contract reverts, the error is code `3`, "execution reverted", and its `data` field holds the bytes the contract returned. Client libraries such as ethers.js decode the reason from them. Any other failure, such as running out of gas, is `-32000` "Contract call failed: ...".

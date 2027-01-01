@@ -345,24 +345,18 @@ impl RpcServer {
         let call_obj = params
             .as_array()
             .and_then(|a| a.get(0))
-            .and_then(|v| v.as_object());
+            .and_then(|v| v.as_object())
+            .map(parse_call)
+            .transpose()?;
 
         // Every estimate includes the default scheme's signature surcharge.
         let surcharge = crate::blockchain::estimate_signature_surcharge();
-        let call_data = call_obj.and_then(call_data_param);
 
         // A plain transfer needs no EVM, unless from Fork 6 on it goes to a contract,
         // whose code then runs (EVM-6).
-        let has_data = call_data
-            .map(|s| s != "0x" && !s.is_empty())
-            .unwrap_or(false);
+        let has_data = call_obj.as_ref().is_some_and(|c| !c.data.is_empty());
         if !has_data {
-            let to = call_obj
-                .and_then(|o| o.get("to"))
-                .and_then(|v| v.as_str())
-                .map(parse_address)
-                .transpose()?;
-            let runs_code = match to {
+            let runs_code = match call_obj.as_ref().and_then(|c| c.to) {
                 Some(to) => {
                     let bc = self.acquire_blockchain_read().await?;
                     bc.evm_enabled
@@ -379,38 +373,19 @@ impl RpcServer {
         }
 
         // Contract call or deployment: simulate via EVM read-only execution
-        let call_obj = call_obj.ok_or_else(|| JsonRpcError {
+        let CallFields {
+            from,
+            to,
+            value,
+            data,
+            gas,
+        } = call_obj.ok_or_else(|| JsonRpcError {
             code: -32602,
             message: "Invalid params: expected call object".to_string(),
             data: None,
         })?;
-        let from = call_obj
-            .get("from")
-            .and_then(|v| v.as_str())
-            .map(parse_address)
-            .transpose()?
-            .unwrap_or(Address::zero());
-        let to = call_obj
-            .get("to")
-            .and_then(|v| v.as_str())
-            .map(parse_address)
-            .transpose()?
-            .unwrap_or(Address::zero());
-        let value = call_obj
-            .get("value")
-            .and_then(|v| v.as_str())
-            .map(parse_hex_u128)
-            .transpose()?
-            .unwrap_or(0);
-        let data_str = call_data.unwrap_or("0x");
-        let data = parse_call_data(data_str)?;
-        let gas_limit = call_obj
-            .get("gas")
-            .or_else(|| call_obj.get("gasLimit"))
-            .and_then(|v| v.as_str())
-            .map(parse_hex_u128)
-            .transpose()?
-            .and_then(|v| u64::try_from(v).ok())
+        let to = to.unwrap_or(Address::zero());
+        let gas_limit = gas
             .unwrap_or(10_000_000)
             .min(crate::blockchain::MAX_BLOCK_GAS);
 
@@ -442,17 +417,8 @@ impl RpcServer {
         }
 
         // Heuristic fallback (EVM unavailable or simulation failed)
-        let data_len = call_data
-            .map(|s| {
-                if s.starts_with("0x") {
-                    (s.len() - 2) / 2
-                } else {
-                    s.len() / 2
-                }
-            })
-            .unwrap_or(0);
         let gas_estimate = 50_000u64
-            .saturating_add((data_len as u64).saturating_mul(68))
+            .saturating_add((data.len() as u64).saturating_mul(68))
             .min(2_000_000)
             .saturating_add(surcharge);
 
@@ -483,39 +449,19 @@ impl RpcServer {
                 data: None,
             })?;
 
-        let to_str = call_obj
-            .get("to")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| JsonRpcError {
-                code: -32602,
-                message: "Missing 'to' address".to_string(),
-                data: None,
-            })?;
-        let to = parse_address(to_str)?;
-
-        let data_str = call_data_param(call_obj).unwrap_or("0x");
-        let data = parse_call_data(data_str)?;
-
-        let from = call_obj
-            .get("from")
-            .and_then(|v| v.as_str())
-            .map(|s| parse_address(s))
-            .transpose()?
-            .unwrap_or(Address::zero());
-
-        let value_str = call_obj
-            .get("value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x0");
-        let value = parse_hex_u128(value_str)?;
-
-        let gas_limit = call_obj
-            .get("gas")
-            .or_else(|| call_obj.get("gasLimit"))
-            .and_then(|v| v.as_str())
-            .map(parse_hex_u128)
-            .transpose()?
-            .and_then(|v| u64::try_from(v).ok())
+        let CallFields {
+            from,
+            to,
+            value,
+            data,
+            gas,
+        } = parse_call(call_obj)?;
+        let to = to.ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "Missing 'to' address".to_string(),
+            data: None,
+        })?;
+        let gas_limit = gas
             .unwrap_or(1_000_000)
             .min(crate::blockchain::MAX_BLOCK_GAS);
 
