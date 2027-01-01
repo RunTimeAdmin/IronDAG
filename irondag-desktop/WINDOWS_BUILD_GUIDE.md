@@ -24,12 +24,11 @@
 
 **Required for React frontend and npm package management**
 
-1. Download: [Node.js 20.x LTS](https://nodejs.org/en/download/)
+1. Download: [Node.js LTS](https://nodejs.org/en/download/)
 2. Run the installer (use default settings)
 3. Verify installation:
    ```powershell
-   node --version  # Should show v20.x.x
-   npm --version   # Should show 10.x.x
+   node --version  # 20.19 or later in the 20 series, or 22.12 or later
    ```
 
 ### 3. Install Rust
@@ -64,11 +63,6 @@ cd IronDAG\irondag-desktop
 npm install
 ```
 
-**Expected output:**
-```
-added 423 packages, and audited 424 packages in 45s
-```
-
 ### Step 3: Build the Application
 
 ```powershell
@@ -82,14 +76,15 @@ npm run tauri build
 ```
    Compiling irondag-desktop v0.2.2
     Finished `release` profile [optimized] target(s) in 3m 24s
-    Bundling IronDAG-Desktop_0.2.2_x64_en-US.msi
+    Finished 2 bundles at:
 ```
 
 ### Step 4: Locate the Installer
 
-**MSI Installer:**
+**Installers:**
 ```
-irondag-desktop\src-tauri\target\release\bundle\msi\IronDAG-Desktop_0.2.2_x64_en-US.msi
+irondag-desktop\src-tauri\target\release\bundle\msi\IronDAG Desktop_0.2.2_x64_en-US.msi
+irondag-desktop\src-tauri\target\release\bundle\nsis\IronDAG Desktop_0.2.2_x64-setup.exe
 ```
 
 **Portable EXE:**
@@ -103,7 +98,7 @@ irondag-desktop\src-tauri\target\release\irondag-desktop.exe
 
 ### Option 1: MSI Installer (Recommended)
 
-1. Double-click `IronDAG-Desktop_0.2.2_x64_en-US.msi`
+1. Double-click `IronDAG Desktop_0.2.2_x64_en-US.msi`
 2. Click **Next** through the installation wizard
 3. Choose installation location (default: `C:\Program Files\IronDAG Desktop`)
 4. Click **Install**
@@ -132,6 +127,8 @@ cargo run --release --bin irondagd
 Node initialization complete - ready to accept RPC requests
 ```
 
+The node also prints an `RPC API KEY`. Copy it.
+
 ### Step 2: Launch the Desktop App
 
 **From Start Menu:**
@@ -140,8 +137,14 @@ Node initialization complete - ready to accept RPC requests
 
 **Or from Command Line:**
 ```powershell
-& "C:\Program Files\IronDAG Desktop\IronDAG Desktop.exe"
+& "C:\Program Files\IronDAG Desktop\irondag-desktop.exe"
 ```
+
+### Step 3: Set the API Key
+
+In the Settings tab, paste the key into **API Key** and click **Set**. The Dashboard then shows the node's status.
+
+To have the app start the node instead, copy `irondag-blockchain\target\release\irondagd.exe` into the folder that holds `irondag-desktop.exe` and use **Start Node** in the Dashboard tab.
 
 ---
 
@@ -186,9 +189,9 @@ npm run tauri build
 
 ### Connection Issues
 
-#### "Failed to fetch status"
+#### "Not connected to node"
 
-**Problem:** Desktop app cannot connect to node
+**Problem:** The app cannot reach the node, or has no API key for it. For `Unauthorized: Invalid or missing API key`, set the key in the Settings tab.
 
 **Solution:**
 1. Verify node is running:
@@ -250,7 +253,7 @@ npm run tauri dev
 After successful build, you'll have:
 
 1. **MSI Installer**
-   - Location: `src-tauri\target\release\bundle\msi\IronDAG-Desktop_0.2.2_x64_en-US.msi`
+   - Location: `src-tauri\target\release\bundle\msi\IronDAG Desktop_0.2.2_x64_en-US.msi`
    - Size: ~15MB
    - Includes: Application + Dependencies
 

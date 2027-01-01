@@ -28,37 +28,50 @@ Use it with the IronDAG testnet or a private chain. Testnet coins have no value.
 
 ---
 
-## Quick Start
+## Install
 
-### Prerequisites
+Download the file for your system from the newest `desktop-v...` [release](https://github.com/RunTimeAdmin/IronDAG/releases):
 
-1. **Rust** (for building Tauri backend)
-2. **Node.js** (for React frontend)
-3. **IronDAG Node** running on `127.0.0.1:8546`
+| System | File |
+|---|---|
+| Windows | `IronDAG-Desktop_<version>_x64-setup.exe` (for your user only) or `_x64_en-US.msi` |
+| macOS | `_aarch64.dmg` (Apple silicon) or `_x64.dmg` (Intel) |
+| Linux | `.deb`, `.rpm` or `.AppImage` |
 
-### Installation
+The files have no Windows or Apple signature, so the system warns about them. To check that one was built from this repository, use the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-npm install
+gh attestation verify <file> --repo RunTimeAdmin/IronDAG
 ```
 
-### Run Development Mode
+To build the app yourself, see [Building for Production](#building-for-production).
 
-**Terminal 1 — Start the IronDAG node:**
+## Connect to a Node
+
+The app needs an IronDAG node (`irondagd`), and the installers don't contain one. Download `irondagd` for your system from the newest `v...-testnet` [release](https://github.com/RunTimeAdmin/IronDAG/releases), or [build it](../wiki/Getting-Started.md).
+
+### Let the app start the node
+
+1. Rename the download to `irondagd` (`irondagd.exe` on Windows) and put it in the same folder as the app's own program. On Linux, also make it executable with `chmod +x irondagd`.
+2. In the Dashboard tab, under Node Control, check the ports and click Start Node.
+
+A node that mines needs a key loaded first (Send tab), so its rewards go to your address. Without an entry in Peers, the node isn't connected to anyone and builds a chain of its own.
+
+If you click Start Node and `irondagd` isn't there, the message names the folder to put it in. On macOS, and with the AppImage, start the node yourself instead.
+
+### Start the node yourself
+
 ```bash
-cd /path/to/irondag-blockchain
-cargo run --bin irondagd
+./irondagd --disable-mining
 ```
 
-Wait for: `Node initialization complete - ready to accept RPC requests`
+Use the name of the file you downloaded.
 
-**Terminal 2 — Start the desktop app:**
-```bash
-cd /path/to/irondag-desktop
-npm run tauri dev
-```
+1. Wait for `Node initialization complete - ready to accept RPC requests`.
+2. Copy the `RPC API KEY` the node printed when it started.
+3. In the Settings tab, paste it into API Key and click Set. Without it the Dashboard stays on "Not connected to node".
 
-The desktop window will open automatically.
+The node makes a new key at each start unless you give it one in the `IRONDAG_API_KEY` environment variable (at least 32 characters). The app forgets the key when it closes.
 
 ---
 
@@ -66,6 +79,7 @@ The desktop window will open automatically.
 
 ### Dashboard Tab
 - View node status: height, transaction count, peer count, mining state
+- **Node Control**: start and stop nodes on this computer, read their logs and delete their data
 - **Start/Stop Mining** with one click
 - View BraidCore details: block times, max txs, and rewards for both streams
 
@@ -101,12 +115,34 @@ The desktop window will open automatically.
 - **Remove Contact**: Delete contacts you no longer need
 - Each address is saved once. To change its name or notes, remove the contact and add it again
 - While the keystore is locked, contacts and accounts stay hidden. Unlock it in the Send or Settings tab
-- Data persisted to `address_book.json` in app directory
+- Saved as `address_book.json` in the app's data folder (see [Where the App Keeps Its Files](#where-the-app-keeps-its-files))
 
 ### Multi-Account Management (Wallet Tab)
 - **Add Account**: Track multiple wallet addresses with custom names
 - **Remove Account**: Remove accounts you no longer need
-- Data persisted to `accounts.json` in app directory
+- Saved as `accounts.json` in the app's data folder
+
+### Where the App Keeps Its Files
+
+The keystore, contacts, accounts, settings and the data of nodes the app starts are in one folder:
+
+- Windows: `%APPDATA%\irondag`
+- macOS: `~/Library/Application Support/irondag`
+- Linux: `~/.local/share/irondag`, or `irondag` in `$XDG_DATA_HOME` if that is set
+
+---
+
+## Development Mode
+
+You need [Rust](https://rustup.rs/), and [Node.js](https://nodejs.org/) 20.19 or later in the 20 series, or 22.12 or later.
+
+```bash
+cd irondag-desktop
+npm install
+npm run tauri dev
+```
+
+The desktop window opens by itself. In this mode Start Node also finds an `irondagd` built in the same checkout (`irondag-blockchain/target/`).
 
 ---
 
@@ -118,7 +154,7 @@ The desktop window will open automatically.
 1. Install [Visual Studio Build Tools 2022](https://visualstudio.microsoft.com/downloads/)
    - Select "Desktop development with C++"
    - Select "Windows 10/11 SDK"
-2. Install [Node.js 18+](https://nodejs.org/)
+2. Install [Node.js](https://nodejs.org/) 20.19 or later in the 20 series, or 22.12 or later
 3. Install [Rust](https://rustup.rs/)
 
 **Build Steps:**
@@ -131,7 +167,7 @@ npm run tauri build
 ```
 
 **Output:**
-- MSI Installer: `src-tauri\target\release\bundle\msi\IronDAG-Desktop_<version>_x64_en-US.msi`
+- Installers: `src-tauri\target\release\bundle\msi\IronDAG Desktop_<version>_x64_en-US.msi` and `src-tauri\target\release\bundle\nsis\IronDAG Desktop_<version>_x64-setup.exe`
 - Portable EXE: `src-tauri\target\release\irondag-desktop.exe`
 
 **Installation:**
@@ -150,13 +186,13 @@ npm run tauri build
 ```bash
 npm run tauri build
 ```
-Output: `src-tauri/target/release/bundle/dmg/IronDAG-Desktop_<version>_x64.dmg`
+Output: `src-tauri/target/release/bundle/dmg/IronDAG Desktop_<version>_aarch64.dmg` (`_x64.dmg` on an Intel Mac)
 
 ### Linux
 ```bash
 npm run tauri build
 ```
-Output: `src-tauri/target/release/bundle/appimage/IronDAG-Desktop_<version>_amd64.AppImage`
+Output: `IronDAG Desktop_<version>_amd64.AppImage`, a `.deb` and an `.rpm`, each in its own folder under `src-tauri/target/release/bundle/`
 
 ---
 
@@ -173,16 +209,12 @@ Output: `src-tauri/target/release/bundle/appimage/IronDAG-Desktop_<version>_amd6
 
 ## Troubleshooting
 
-### "Failed to fetch status" or "Connection Error"
-**Problem**: Desktop app cannot connect to the blockchain node
+### "Not connected to node"
 
 **Solutions:**
-1. **Ensure Node is Running**:
-   ```bash
-   cd /path/to/irondag-blockchain
-   cargo run --release --bin irondagd
-   ```
-   Wait for: `Node initialization complete - ready to accept RPC requests`
+1. **Read the error shown with it**:
+   - `Cannot connect to node`: the node isn't running, or uses another port. See [Connect to a Node](#connect-to-a-node)
+   - `Unauthorized: Invalid or missing API key`: set the node's key in Settings. A node you restarted has a new one
 
 2. **Check Node Health**:
    ```powershell
@@ -196,7 +228,7 @@ Output: `src-tauri/target/release/bundle/appimage/IronDAG-Desktop_<version>_amd6
 
 4. **Check Logs**:
    - Node logs: `node.err` in the node's data directory
-   - Desktop app console: Open DevTools (Ctrl+Shift+I)
+   - Output of a node the app started: turn on Stream logs in Node Control
 
 ### "No key loaded"
 - Create or import a key in the Send tab first
