@@ -116,6 +116,7 @@ Use ML-DSA or SLH-DSA for your accounts. SQIsign is there to experiment with on 
 
 - **Rust** 1.100.1, pinned in `rust-toolchain.toml`; rustup picks it up ([install](https://rustup.rs))
 - **protoc** (Protocol Buffers compiler): [install on Windows](docs/INSTALL_PROTOC.md)
+- **On Linux**: a C compiler, `pkg-config` and the OpenSSL headers (on Debian or Ubuntu, `sudo apt install build-essential pkg-config libssl-dev protobuf-compiler`)
 - **Node.js** 20.19+ (optional, for the explorer and desktop wallet front ends)
 
 ### Run a node

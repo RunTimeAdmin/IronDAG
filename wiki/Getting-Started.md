@@ -21,7 +21,7 @@ This guide runs a local node. The public testnet has a [block explorer](https://
 
 | Software | Version | Purpose |
 |----------|---------|---------|
-| Rust | 1.90+ | Compilation |
+| Rust | 1.100.1, which `rustup` installs by itself from `rust-toolchain.toml` | Compilation |
 | protoc | any recent | gRPC code generation at build time |
 | Node.js | 20.19+ | Explorer and desktop wallet front ends (optional) |
 
@@ -33,7 +33,7 @@ This guide runs a local node. The public testnet has a [block explorer](https://
 
 **Linux:**
 ```bash
-sudo apt install build-essential clang cmake pkg-config
+sudo apt install build-essential libssl-dev pkg-config
 ```
 
 **macOS:**
