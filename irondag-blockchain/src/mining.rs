@@ -1162,6 +1162,33 @@ impl MiningManager {
         txs
     }
 
+    /// Put the transactions chosen for a block in the order this node's policy asks for.
+    /// It comes after the block is cut to size: what a transaction pays decides whether
+    /// it gets in, the policy only where it stands.
+    async fn order_for_block(&self, txs: Vec<Transaction>) -> Vec<Transaction> {
+        if txs.is_empty() {
+            return txs;
+        }
+        let policy = *self.ordering_policy.read().await;
+        // PER-003: Update atomic timestamp without lock
+        self.last_update_time.store(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            Ordering::Relaxed,
+        );
+        // Use timeout to avoid deadlock - if context is busy, skip update
+        match tokio::time::timeout(Duration::from_millis(10), self.ordering_context.write()).await {
+            Ok(mut context) => ordering::order_transactions(txs, policy, &mut context),
+            Err(_) => {
+                // Context is busy, order without the arrival times (non-critical)
+                let mut temp_context = ordering::OrderingContext::new();
+                ordering::order_transactions(txs, policy, &mut temp_context)
+            }
+        }
+    }
+
     /// The template with a placeholder header signature of the final length, for
     /// sizing only. The miner signs the header after mining, so a block trimmed
     /// without it came out over the limit and every node refused it.
@@ -2165,33 +2192,6 @@ impl MiningManager {
                     }
                 }
 
-                // Apply ordering policy if we have transactions
-                if !txs.is_empty() {
-                    let policy = *self.ordering_policy.read().await;
-                    // PER-003: Update atomic timestamp without lock
-                    self.last_update_time.store(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
-                    match tokio::time::timeout(
-                        Duration::from_millis(10),
-                        self.ordering_context.write(),
-                    )
-                    .await
-                    {
-                        Ok(mut context) => {
-                            txs = ordering::order_transactions(txs, policy, &mut context);
-                        }
-                        Err(_) => {
-                            let mut temp_context = ordering::OrderingContext::new();
-                            txs = ordering::order_transactions(txs, policy, &mut temp_context);
-                        }
-                    }
-                }
-
                 txs
             };
 
@@ -2326,6 +2326,7 @@ impl MiningManager {
             txs = self
                 .trim_to_block_size(&header_template_clone, txs, StreamType::StreamA, "Stream A")
                 .await;
+            txs = self.order_for_block(txs).await;
             // The proof of work commits to the trimmed transactions and their witnesses
             let transactions_root = pow::transactions_commitment(&txs);
 
@@ -2533,36 +2534,6 @@ impl MiningManager {
                     }
                 }
 
-                // Apply ordering policy if we have transactions
-                // Use try_write to avoid deadlock - if context is busy, skip ordering update
-                if !txs.is_empty() {
-                    let policy = *self.ordering_policy.read().await;
-                    // PER-003: Update atomic timestamp without lock
-                    self.last_update_time.store(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64,
-                        Ordering::Relaxed,
-                    );
-                    // Use timeout to avoid deadlock - if context is busy, skip update
-                    match tokio::time::timeout(
-                        Duration::from_millis(10),
-                        self.ordering_context.write(),
-                    )
-                    .await
-                    {
-                        Ok(mut context) => {
-                            txs = ordering::order_transactions(txs, policy, &mut context);
-                        }
-                        Err(_) => {
-                            // Context is busy, order without updating context (non-critical)
-                            let mut temp_context = ordering::OrderingContext::new();
-                            txs = ordering::order_transactions(txs, policy, &mut temp_context);
-                        }
-                    }
-                }
-
                 txs
             };
 
@@ -2686,6 +2657,7 @@ impl MiningManager {
             txs = self
                 .trim_to_block_size(&header_template_clone, txs, StreamType::StreamB, "Stream B")
                 .await;
+            txs = self.order_for_block(txs).await;
             // The proof of work commits to the trimmed transactions and their witnesses
             let transactions_root = pow::transactions_commitment(&txs);
 
@@ -3394,6 +3366,52 @@ mod block_processor_tests {
             })
             .unwrap();
         block
+    }
+
+    /// What a transaction pays decides whether it gets into a block, and the policy
+    /// orders the ones that did. The policy used to run before the block was cut to
+    /// size, so here the older transaction took the place of the better-paying one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_ordering_policy_does_not_choose_who_gets_in() {
+        // Two of these do not fit in one block.
+        const GAS: u64 = 20_000_000;
+        let (old, paying) = (PqAccount::new_dilithium3(), PqAccount::new_dilithium3());
+        let funds = 10 * u128::from(GAS) * MIN_BASE_FEE_PER_GAS;
+        let (blockchain, _) = funded_chain(&[(&old, funds), (&paying, funds)]).await;
+        let manager = single_stream_manager(&blockchain);
+        manager
+            .set_ordering_policy(ordering::OrderingPolicy::TimeWeighted)
+            .await;
+
+        let transfer = |account: &PqAccount, gas_price: u128| {
+            let fee = u128::from(GAS) * gas_price;
+            let mut tx = Transaction::new(account.address(), RECEIVER, 1_000, fee, 0);
+            tx.gas_limit = GAS;
+            tx.with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+                .sign_pq(account)
+                .unwrap()
+        };
+        let old = transfer(&old, MIN_BASE_FEE_PER_GAS);
+        let paying = transfer(&paying, 2 * MIN_BASE_FEE_PER_GAS);
+        manager.add_transaction(old.clone()).await.unwrap();
+        manager.add_transaction(paying.clone()).await.unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        manager.record_arrival(old.hash, now - 60).await;
+
+        manager.start_mining_single_stream().await;
+        wait_until("a block is mined", || async {
+            blockchain.read().await.latest_block_number() > 0
+        })
+        .await;
+        manager.stop_mining().await;
+
+        let chain = blockchain.read().await;
+        let mined = chain.get_block_by_number(1).expect("block 1");
+        let hashes: Vec<_> = mined.transactions.iter().map(|tx| tx.hash).collect();
+        assert_eq!(hashes, [paying.hash]);
     }
 
     /// A mined block reaches the metrics, with its real size, though the handle is

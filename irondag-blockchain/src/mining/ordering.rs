@@ -5,8 +5,8 @@
 
 use super::inclusion_rank;
 use crate::blockchain::Transaction;
-use crate::types::Hash;
-use std::collections::HashMap;
+use crate::types::{Address, Hash};
+use std::collections::{HashMap, VecDeque};
 
 /// Transaction ordering policy
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,17 +96,26 @@ impl OrderingContext {
     }
 }
 
-/// Order transactions according to the specified policy
+/// Order transactions according to the specified policy. A sender's transactions stay
+/// in nonce order, because a block skips one that comes before its turn.
 pub fn order_transactions(
     transactions: Vec<Transaction>,
     policy: OrderingPolicy,
     context: &mut OrderingContext,
 ) -> Vec<Transaction> {
     context.update_time();
-    match policy {
+    let ordered = match policy {
         OrderingPolicy::Fifo => {
-            // Already in arrival order (FIFO)
-            transactions
+            let mut txs = transactions;
+            // By the second each arrived; within a second they stay as they came.
+            txs.sort_by_key(|tx| {
+                context
+                    .arrival_times
+                    .get(&tx.hash)
+                    .copied()
+                    .unwrap_or(u64::MAX)
+            });
+            txs
         }
         OrderingPolicy::Random => {
             use rand::Rng;
@@ -184,7 +193,25 @@ pub fn order_transactions(
             });
             txs
         }
+    };
+    in_nonce_order(ordered)
+}
+
+/// Each sender's transactions in nonce order, in the places that sender already has.
+/// Two with the same nonce stay as the policy put them.
+fn in_nonce_order(txs: Vec<Transaction>) -> Vec<Transaction> {
+    let places: Vec<Address> = txs.iter().map(|tx| tx.from).collect();
+    let mut by_sender: HashMap<Address, VecDeque<Transaction>> = HashMap::new();
+    for tx in txs {
+        by_sender.entry(tx.from).or_default().push_back(tx);
     }
+    for queue in by_sender.values_mut() {
+        queue.make_contiguous().sort_by_key(|tx| tx.nonce);
+    }
+    places
+        .iter()
+        .filter_map(|sender| by_sender.get_mut(sender)?.pop_front())
+        .collect()
 }
 
 #[cfg(test)]
@@ -243,20 +270,62 @@ mod tests {
         assert_eq!(ordered[1].hash, newer.hash);
     }
 
+    /// First in, first out goes by arrival. The pool hands its transactions over by
+    /// fee, and they used to stay in that order. One with no recorded arrival is last.
     #[test]
     fn test_fifo_ordering() {
         let mut context = OrderingContext::new();
-        let t1 = create_tx(100, 1000);
-        let t2 = create_tx(200, 2000);
-        let t3 = create_tx(50, 500);
+        let (first, second, third) = (create_tx(50, 1), create_tx(100, 2), create_tx(200, 3));
+        let unknown = create_tx(300, 4);
+        context.record_arrival(third.hash, 1_002);
+        context.record_arrival(first.hash, 1_000);
+        context.record_arrival(second.hash, 1_001);
 
-        let txs = vec![t1.clone(), t2.clone(), t3.clone()];
-        let ordered = order_transactions(txs, OrderingPolicy::Fifo, &mut context);
+        let by_fee = vec![
+            unknown.clone(),
+            third.clone(),
+            second.clone(),
+            first.clone(),
+        ];
+        let ordered = order_transactions(by_fee, OrderingPolicy::Fifo, &mut context);
+        let hashes: Vec<_> = ordered.iter().map(|tx| tx.hash).collect();
+        assert_eq!(hashes, [first.hash, second.hash, third.hash, unknown.hash]);
+    }
 
-        // Should maintain original order
-        assert_eq!(ordered[0].hash, t1.hash);
-        assert_eq!(ordered[1].hash, t2.hash);
-        assert_eq!(ordered[2].hash, t3.hash);
+    /// Whatever the policy, a sender's transactions stay in nonce order, in the places
+    /// the policy gave that sender. One ahead of its turn is skipped by the block.
+    #[test]
+    fn test_every_policy_keeps_a_senders_nonce_order() {
+        let from = |sender: u8, nonce: u64, fee: u128| {
+            Transaction::new([sender; 20], [9u8; 20], 0, fee, nonce)
+        };
+        // The later nonces came first and pay more.
+        let txs = vec![
+            from(1, 2, 300),
+            from(2, 0, 250),
+            from(1, 1, 200),
+            from(1, 0, 100),
+        ];
+        for policy in [
+            OrderingPolicy::Fifo,
+            OrderingPolicy::Random,
+            OrderingPolicy::FeeBased,
+            OrderingPolicy::Hybrid,
+            OrderingPolicy::TimeWeighted,
+        ] {
+            let mut context = OrderingContext::new();
+            for (i, tx) in txs.iter().enumerate() {
+                context.record_arrival(tx.hash, 1_000 + i as u64);
+            }
+            let ordered = order_transactions(txs.clone(), policy, &mut context);
+            let nonces: Vec<_> = ordered
+                .iter()
+                .filter(|tx| tx.from == Address([1; 20]))
+                .map(|tx| tx.nonce)
+                .collect();
+            assert_eq!(nonces, [0, 1, 2], "{}", policy.name());
+            assert_eq!(ordered.len(), 4);
+        }
     }
 
     /// Ages are read at the current time, not at the context's creation: the older
