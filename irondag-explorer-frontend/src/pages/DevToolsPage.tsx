@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getBlockNumber, getChainId, getPeerCount, RPC_URL } from '@/lib/rpc'
-import { parseParams } from '@/lib/utils'
+import { parseParams, rpcReplyText } from '@/lib/utils'
 
 export function DevToolsPage() {
   const [method, setMethod] = useState('eth_blockNumber')
@@ -33,8 +33,7 @@ export function DevToolsPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: parsedParams }),
       })
-      const json = await res.json()
-      setResponse(JSON.stringify(json, null, 2))
+      setResponse(rpcReplyText(res.status, await res.text()))
     } catch (err) {
       setResponse(`Error: ${(err as Error).message}`)
     } finally {
@@ -118,8 +117,9 @@ export function DevToolsPage() {
 
         <form onSubmit={callRpc} className="space-y-3">
           <div className="space-y-1">
-            <label className="label">Method</label>
+            <label className="label" htmlFor="rpc-method">Method</label>
             <input
+              id="rpc-method"
               type="text"
               value={method}
               onChange={e => setMethod(e.target.value)}
@@ -129,8 +129,9 @@ export function DevToolsPage() {
             />
           </div>
           <div className="space-y-1">
-            <label className="label">Params (JSON array)</label>
+            <label className="label" htmlFor="rpc-params">Params (JSON array)</label>
             <input
+              id="rpc-params"
               type="text"
               value={params}
               onChange={e => setParams(e.target.value)}

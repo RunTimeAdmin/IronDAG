@@ -105,3 +105,15 @@ export function recentTxHashes(blocks: RpcBlock[], max: number): string[] {
   }
   return [...seen]
 }
+
+/** What the RPC playground shows for a reply. The web server in front of the node answers
+ *  some requests itself, with a page or nothing instead of JSON. */
+export function rpcReplyText(status: number, body: string): string {
+  try {
+    return JSON.stringify(JSON.parse(body), null, 2)
+  } catch {
+    if (status === 429) return 'Too many requests. Wait a moment and try again.'
+    if (status === 413) return 'The request is too large for this server.'
+    return `The server answered HTTP ${status} and no JSON.`
+  }
+}
