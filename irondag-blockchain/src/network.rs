@@ -326,6 +326,9 @@ pub struct NetworkManager {
     /// The node ID a peer this node dials must prove (D5-4): from `id@addr` in the
     /// config, or the ID a saved peer proved before. A config pin wins.
     pinned_peers: Arc<RwLock<HashMap<SocketAddr, crate::quic_transport::NodeId>>>,
+    /// Peers loaded from storage at startup and not dialled yet. They join `peers`,
+    /// which relaying and the peer limits go by, once they are connected.
+    saved_peers: RwLock<HashSet<SocketAddr>>,
     /// Shutdown signal sender for graceful shutdown (watch channel)
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Shutdown signal receiver (cloned for accept loop)
@@ -546,6 +549,7 @@ impl NetworkManager {
             local_tip_height,
             peer_identities,
             pinned_peers: Arc::new(RwLock::new(HashMap::new())),
+            saved_peers: RwLock::new(HashSet::new()),
             shutdown_tx,
             shutdown_rx,
             subnet_peer_counts,
@@ -767,7 +771,6 @@ impl NetworkManager {
         );
 
         // Load persisted peers from storage and queue for reconnection
-        // FIX: Also register them as known peers to avoid rejection on reconnect
         let mut persisted_peers = load_persisted_peers(&self.blockchain).await;
         persisted_peers.truncate(MAX_SAVED_PEERS);
         for (addr, node_id) in &persisted_peers {
@@ -777,22 +780,10 @@ impl NetworkManager {
         }
         let persisted_peers: Vec<SocketAddr> =
             persisted_peers.into_iter().map(|(addr, _)| addr).collect();
-        if !persisted_peers.is_empty() {
-            info!(
-                "Registering {} persisted peers as known",
-                persisted_peers.len()
-            );
-
-            // Register persisted peers in peers set and peer_scores
-            let mut peers_set = self.peers.write().await;
-            let mut scores = self.peer_scores.write().await;
-            for peer_addr in &persisted_peers {
-                peers_set.insert(*peer_addr);
-                scores.entry(*peer_addr).or_insert_with(PeerScore::default);
-            }
-            drop(scores);
-            drop(peers_set);
-        }
+        self.saved_peers
+            .write()
+            .await
+            .extend(persisted_peers.iter().copied());
 
         // Create QUIC endpoint with TLS 1.3
         let endpoint = crate::quic_transport::create_endpoint_with_reset_key(
@@ -1023,8 +1014,7 @@ impl NetworkManager {
                                 }
 
                                 // Count the peer when its first connection is recorded. A
-                                // replacement keeps the count. `peers` may already hold the
-                                // address: startup adds saved peers there uncounted.
+                                // replacement keeps the count.
                                 peers.write().await.insert(addr);
                                 if !replacing {
                                     peer_count_atomic.fetch_add(1, Ordering::Relaxed);
@@ -1344,32 +1334,22 @@ impl NetworkManager {
             )));
         }
         let result = self.try_connect_peer(addr).await;
-        if result.is_err() {
+        if self.saved_peers.write().await.remove(&addr) && result.is_err() {
             self.forget_saved_peer(addr).await;
         }
         result
     }
 
-    /// Drop a saved peer that could not be dialled from the peer list, its score and
-    /// storage. Startup puts every saved peer in `peers`, uncounted, and only a
-    /// connection's cleanup took an address out again, so a saved peer that never
-    /// answered stayed there: blocks and peer exchange went to it, and it was saved
-    /// again for the next restart. Saved inbound peers are often a NAT source port
-    /// that no longer answers; on the testnet each node kept 16 old ports of one
-    /// home address. A configured peer is still redialled from the config.
-    ///
-    /// An address with a connection, live or closed, is left to that connection's
-    /// cleanup, which keeps the peer count right. `peers` is locked first, so a
-    /// connection recorded meanwhile finds the address gone and counts it.
+    /// Delete a saved peer that could not be dialled from storage, so it is not tried
+    /// at every start. Saved inbound peers are often a NAT source port that no longer
+    /// answers; on the testnet each node kept 16 old ports of one home address. A
+    /// configured peer is still redialled from the config, and a peer that connected
+    /// to this node meanwhile is kept.
     async fn forget_saved_peer(&self, addr: SocketAddr) {
-        let mut peers = self.peers.write().await;
-        if self.peer_quic_connections.lock().await.contains_key(&addr) || !peers.remove(&addr) {
+        if self.peer_quic_connections.lock().await.contains_key(&addr) {
             return;
         }
-        drop(peers);
-        self.peer_scores.write().await.remove(&addr);
         remove_persisted_peer(&self.blockchain, &addr).await;
-        *self.cached_fanout_peers.write().await = None;
         info!("Dropped saved peer {}: it could not be dialled", addr);
     }
 
@@ -1615,8 +1595,7 @@ impl NetworkManager {
             }
         }
 
-        // Count the peer when its first connection is recorded (see the inbound
-        // path: `peers` may already hold a saved peer, uncounted).
+        // Count the peer when its first connection is recorded.
         self.peers.write().await.insert(addr);
         if first_connection {
             self.peer_count_atomic.fetch_add(1, Ordering::Relaxed);
@@ -2147,14 +2126,14 @@ impl NetworkManager {
     }
 
     /// The peers to save for the next start: every peer but those that dialled this
-    /// node. An inbound peer dials again itself, and its address may be a NAT port
-    /// that will not answer.
+    /// node, and the saved ones not dialled yet. An inbound peer dials again itself,
+    /// and its address may be a NAT port that will not answer.
     pub async fn peers_to_save(&self) -> Vec<SocketAddr> {
         let types = self.connection_types.read().await;
-        self.peers
-            .read()
-            .await
-            .iter()
+        let peers = self.peers.read().await;
+        let saved = self.saved_peers.read().await;
+        peers
+            .union(&saved)
             .filter(|a| types.get(a) != Some(&ConnectionType::Inbound))
             .copied()
             .collect()

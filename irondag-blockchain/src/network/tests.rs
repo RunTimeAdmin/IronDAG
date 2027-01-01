@@ -454,6 +454,8 @@ async fn test_a_long_or_copied_peer_list() {
 }
 
 /// Starting does not wait for saved peers to be dialled, and loads a bounded number.
+/// Until its dial succeeds a saved peer is not a connected one: nothing is relayed
+/// to it, and it takes no peer's place. It is still saved for the next start.
 #[tokio::test]
 async fn test_start_does_not_wait_for_saved_peers() {
     crate::quic_transport::init_crypto_provider();
@@ -472,7 +474,9 @@ async fn test_start_does_not_wait_for_saved_peers() {
         .await
         .expect("start returns")
         .unwrap();
-    assert_eq!(network.get_peers().await.len(), MAX_SAVED_PEERS);
+    assert!(network.get_peers().await.is_empty());
+    assert!(network.select_peers_for_fanout(3).await.is_empty());
+    assert_eq!(network.peers_to_save().await.len(), MAX_SAVED_PEERS);
     network.stop().await;
 }
 
@@ -578,11 +582,8 @@ async fn test_inbound_peers_are_not_saved() {
     let dialled: SocketAddr = "198.51.100.1:30481".parse().unwrap();
     let inbound: SocketAddr = "198.51.100.2:51234".parse().unwrap();
     let saved: SocketAddr = "198.51.100.3:30481".parse().unwrap();
-    network
-        .peers
-        .write()
-        .await
-        .extend([dialled, inbound, saved]);
+    network.peers.write().await.extend([dialled, inbound]);
+    network.saved_peers.write().await.insert(saved);
     let mut types = network.connection_types.write().await;
     types.insert(dialled, ConnectionType::Outbound);
     types.insert(inbound, ConnectionType::Inbound);
@@ -1304,9 +1305,9 @@ async fn test_a_connection_that_lost_its_gossip_stream_is_closed() {
     assert!(!is_live(None));
 }
 
-/// A saved peer that cannot be dialled leaves the peer list, its score and
-/// storage, so the node stops sending it blocks and saving it again. A peer with
-/// a connection, even a closed one, is left to that connection's cleanup.
+/// A saved peer that cannot be dialled leaves storage, so it is not tried at every
+/// start. A peer with a connection, even a closed one, is left to that connection's
+/// cleanup.
 #[tokio::test]
 async fn test_a_saved_peer_that_cannot_be_dialled_is_forgotten() {
     crate::quic_transport::init_crypto_provider();
@@ -1332,19 +1333,20 @@ async fn test_a_saved_peer_that_cannot_be_dialled_is_forgotten() {
     let connection = connection.unwrap();
     connection.close(0u32.into(), b"test");
 
-    // As startup leaves them: a saved peer with no connection, uncounted, and a
-    // counted peer whose closed connection is not cleaned up yet.
+    // A saved peer with no connection, as startup leaves it, and a counted peer whose
+    // closed connection is not cleaned up yet.
     let stale: SocketAddr = "203.0.113.9:52114".parse().unwrap();
     let id = crate::types::Hash([7; 32]);
     for addr in [stale, connected] {
         persist_peer(&chain, &addr, &id).await;
-        network.peers.write().await.insert(addr);
-        network
-            .peer_scores
-            .write()
-            .await
-            .insert(addr, PeerScore::default());
+        network.saved_peers.write().await.insert(addr);
     }
+    network.peers.write().await.insert(connected);
+    network
+        .peer_scores
+        .write()
+        .await
+        .insert(connected, PeerScore::default());
     network
         .peer_quic_connections
         .lock()
@@ -1357,7 +1359,7 @@ async fn test_a_saved_peer_that_cannot_be_dialled_is_forgotten() {
     }
 
     assert_eq!(network.get_peers().await, vec![connected]);
-    assert!(!network.peer_scores.read().await.contains_key(&stale));
+    assert_eq!(network.peers_to_save().await, vec![connected]);
     assert!(network.peer_scores.read().await.contains_key(&connected));
     let saved: Vec<SocketAddr> = load_persisted_peers(&chain)
         .await
