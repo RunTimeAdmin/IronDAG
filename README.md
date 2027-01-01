@@ -22,7 +22,7 @@ IronDAG is a BlockDAG Layer 1 where transactions, block headers, peer identities
 
 > **Testnet only.** There is no mainnet and no $IDAG to buy, and testnet coins have no value. This is alpha software without an external security audit, so don't use it for anything of value.
 
-It orders blocks with GHOSTDAG (k = 24), mines them in two CPU streams (Blake3 and a memory-hard Argon2d), and runs Solidity contracts under Ethereum's Shanghai rules. An ML-DSA-87 transfer is about 7.4 KB, signature and public key included. A 4 MiB block holds about 560 of them, or about 170 transfers a second ([load tests](docs/testnet/LOAD_TEST.md)).
+It orders blocks with GHOSTDAG (k = 24), mines them in two CPU streams (Blake3 and a memory-hard Argon2d), and runs Solidity contracts under Ethereum's Shanghai rules. An ML-DSA-87 transfer is about 7.4 KB, signature and public key included. A 4 MiB block holds about 560 of them, which puts the ceiling near 170 transfers a second. The most measured so far is 132 a second over 30 seconds ([load tests](docs/testnet/LOAD_TEST.md)).
 
 Transactions need a post-quantum signature, so sign with the IronDAG wallet. The node refuses one from an Ethereum wallet:
 
@@ -217,6 +217,7 @@ IronDAG/
 |----------|-------------|
 | [Consensus specification](SPEC.md) | Every consensus rule, with its code, its test and known-answer vectors |
 | [Whitepaper](IronDAG_WHITEPAPER.md) | How the chain works and what it costs |
+| [Claims and evidence](docs/CLAIMS.md) | What backs each claim made here, and how it was checked |
 | [Getting Started](wiki/Getting-Started.md) | Building and running a node |
 | [API Reference](wiki/API-Reference.md) | JSON-RPC API (`eth_` and `irondag_` namespaces) |
 | [PQ Threat Model](docs/POST_QUANTUM_THREAT_MODEL.md) | What the post-quantum design covers |
