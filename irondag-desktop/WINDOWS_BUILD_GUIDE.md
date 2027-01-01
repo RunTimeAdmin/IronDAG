@@ -158,11 +158,11 @@ To have the app start the node instead, copy `irondag-blockchain\target\release\
 
 **Solution:**
 ```powershell
-# Verify Visual Studio installation
-"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*\bin\Hostx64\x64\link.exe"
+# List every link.exe that Visual Studio has installed
+& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\link.exe'
 ```
 
-If not found, reinstall Visual Studio Build Tools with C++ components.
+If it prints nothing, reinstall Visual Studio Build Tools with C++ components.
 
 #### Error: "failed to run custom build command for `tauri-build`"
 
