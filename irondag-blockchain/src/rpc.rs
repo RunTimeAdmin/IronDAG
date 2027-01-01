@@ -604,20 +604,6 @@ impl RpcServer {
         server
     }
 
-    /// Create RPC server with rate limiting
-    pub fn with_rate_limit(
-        blockchain: Arc<RwLock<Blockchain>>,
-        max_tokens: u32,
-        tokens_per_second: f64,
-    ) -> Self {
-        Self::with_chain_id_and_rate_limit(
-            blockchain,
-            DEFAULT_CHAIN_ID,
-            max_tokens,
-            tokens_per_second,
-        )
-    }
-
     /// Create RPC server with chain ID and rate limiting
     pub fn with_chain_id_and_rate_limit(
         blockchain: Arc<RwLock<Blockchain>>,
@@ -671,18 +657,6 @@ impl RpcServer {
             rpc_errors_total: Arc::new(AtomicU64::new(0)),
             trace_id_counter: Arc::new(AtomicU64::new(0)),
         }
-    }
-
-    /// Create RPC server with rate limiting and authentication
-    pub fn with_rate_limit_and_auth(
-        blockchain: Arc<RwLock<Blockchain>>,
-        max_tokens: u32,
-        tokens_per_second: f64,
-        api_key: String,
-    ) -> Self {
-        let mut server = Self::with_rate_limit(blockchain, max_tokens, tokens_per_second);
-        server.api_key_hash = Some(blake3::hash(api_key.as_bytes()));
-        server
     }
 
     /// Set API key by hashing it; plain key is not stored.
@@ -1120,39 +1094,6 @@ impl RpcServer {
                 })
             }
         }
-    }
-
-    /// Get health status information for the /_health endpoint
-    /// Returns a JSON Value with node status information
-    pub async fn get_health_status(&self) -> Value {
-        // Get blockchain height (lock-free via cached atomic)
-        let block_height = self
-            .blockchain_cached_block_number
-            .load(std::sync::atomic::Ordering::Relaxed);
-
-        // Get peer count from network manager if available
-        let peer_count = if let Some(ref network_mgr) = self.network_manager {
-            // peer_count() is synchronous and returns usize
-            network_mgr.peer_count()
-        } else {
-            0
-        };
-
-        // Get mining status from mining manager if available
-        let is_mining = if let Some(ref mining_mgr) = self.mining_manager {
-            // is_mining() returns &Arc<RwLock<bool>>, so we need to read it
-            *mining_mgr.is_mining().read().await
-        } else {
-            false
-        };
-
-        json!({
-            "status": "ok",
-            "block_height": block_height,
-            "peer_count": peer_count,
-            "mining": is_mining,
-            "version": env!("CARGO_PKG_VERSION"),
-        })
     }
 
     /// Handle JSON-RPC request

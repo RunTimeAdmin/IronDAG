@@ -259,27 +259,6 @@ pub fn calculate_base_fee(
     }
 }
 
-/// Calculate the total fee (base + priority) for a transaction.
-///
-/// # Arguments
-/// * `tx` - The transaction
-/// * `base_fee` - The current base fee per gas
-///
-/// # Returns
-/// The total fee to be paid by the transaction sender
-pub fn calculate_total_fee(tx: &Transaction, base_fee: u128) -> u128 {
-    if let Some(max_fee) = tx.max_fee_per_gas {
-        // EIP-1559: fee = min(max_fee_per_gas, base_fee + max_priority_fee) * gas_used
-        // For mempool purposes, we use the full gas_limit
-        let priority_fee = tx.max_priority_fee_per_gas.unwrap_or(0);
-        let effective_gas_price = std::cmp::min(max_fee, base_fee + priority_fee);
-        effective_gas_price * tx.gas_limit as u128
-    } else {
-        // Legacy: fee is already calculated
-        tx.fee
-    }
-}
-
 /// QUA-009: Maximum nonce gap for future-nonce transactions
 /// Transactions with nonce > current_nonce + this limit are rejected
 const MAX_FUTURE_NONCE_GAP: u64 = 16;
@@ -585,24 +564,6 @@ struct BlockSubmission {
     stream_type: StreamType,
 }
 
-/// Stream priority for competition rules (A > B > C by reward value)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum StreamPriority {
-    StreamA = 3, // Highest (ASIC, 50 IDAG)
-    StreamB = 2, // Medium (CPU, 25 IDAG) — GPU planned
-    StreamC = 1, // Lowest (no blocks accepted)
-}
-
-impl StreamPriority {
-    pub fn from_stream_type(s: StreamType) -> Self {
-        match s {
-            StreamType::StreamA => StreamPriority::StreamA,
-            StreamType::StreamB => StreamPriority::StreamB,
-            StreamType::StreamC => StreamPriority::StreamC,
-        }
-    }
-}
-
 /// Parent hash coordinator to reduce race conditions between streams.
 pub struct ParentHashCoordinator {
     coordinator_lock: Arc<Mutex<()>>,
@@ -805,7 +766,6 @@ pub struct MiningManager {
     fairness_analyzer: Arc<tokio::sync::RwLock<fairness::FairnessAnalyzer>>, // Fairness metrics
     ordering_policy: Arc<RwLock<ordering::OrderingPolicy>>, // Transaction ordering policy
     ordering_context: Arc<RwLock<ordering::OrderingContext>>, // Ordering context
-    last_update_time: AtomicU64, // Unix millis - atomic timestamp for ordering (PER-003)
     /// Set once by `set_metrics`; shared with the block processor, which starts first
     metrics: Arc<std::sync::OnceLock<crate::metrics::MetricsHandle>>,
     block_sender: mpsc::UnboundedSender<BlockSubmission>, // Channel sender for block submissions
@@ -960,12 +920,6 @@ impl MiningManager {
             ),
             ordering_policy: Arc::new(RwLock::new(ordering::OrderingPolicy::default())),
             ordering_context: Arc::new(RwLock::new(ordering::OrderingContext::new())),
-            last_update_time: AtomicU64::new(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-            ),
             metrics,
             block_sender,
             network, // Use the SAME Arc that was passed to spawned task
@@ -993,11 +947,6 @@ impl MiningManager {
     /// signed with any other scheme.
     pub fn set_dilithium_keypair(&mut self, keypair: crate::pqc::PqAccount) {
         self.dilithium_keypair = Some(keypair);
-    }
-
-    /// Generate and set a new ML-DSA-87 key for block signing
-    pub fn generate_dilithium_keypair(&mut self) {
-        self.dilithium_keypair = Some(crate::pqc::PqAccount::new_ml_dsa_87());
     }
 
     /// Set network manager for block broadcasting
@@ -1043,7 +992,6 @@ impl MiningManager {
             fairness_analyzer: self.fairness_analyzer.clone(),
             ordering_policy: self.ordering_policy.clone(),
             ordering_context: self.ordering_context.clone(),
-            last_update_time: AtomicU64::new(self.last_update_time.load(Ordering::Relaxed)),
             metrics: self.metrics.clone(),
             block_sender: self.block_sender.clone(), // Clone sender (receiver is shared)
             network: self.network.clone(),           // Clone network reference
@@ -1173,14 +1121,6 @@ impl MiningManager {
             return txs;
         }
         let policy = *self.ordering_policy.read().await;
-        // PER-003: Update atomic timestamp without lock
-        self.last_update_time.store(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-            Ordering::Relaxed,
-        );
         // Use timeout to avoid deadlock - if context is busy, skip update
         match tokio::time::timeout(Duration::from_millis(10), self.ordering_context.write()).await {
             Ok(mut context) => ordering::order_transactions(txs, policy, &mut context),
@@ -1822,19 +1762,6 @@ impl MiningManager {
         let stream_b = self.stream_b_pool_size.load(Ordering::Acquire);
         let stream_c = self.stream_c_pool_size.load(Ordering::Acquire);
         (stream_a + stream_b + stream_c, stream_a, stream_b, stream_c)
-    }
-
-    /// Get individual stream pool sizes (for direct access)
-    pub fn get_stream_a_pool_size(&self) -> usize {
-        self.stream_a_pool_size.load(Ordering::Acquire)
-    }
-
-    pub fn get_stream_b_pool_size(&self) -> usize {
-        self.stream_b_pool_size.load(Ordering::Acquire)
-    }
-
-    pub fn get_stream_c_pool_size(&self) -> usize {
-        self.stream_c_pool_size.load(Ordering::Acquire)
     }
 
     /// The pooled transactions a compact block's short IDs name, by short ID. Each

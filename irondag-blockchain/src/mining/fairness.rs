@@ -10,7 +10,6 @@ use std::collections::HashMap;
 /// Fairness analyzer that tracks transaction ordering and MEV patterns
 pub struct FairnessAnalyzer {
     transaction_arrival_times: HashMap<Hash, u64>,
-    transaction_positions: HashMap<Hash, usize>,
 }
 
 /// Fairness metrics for a block
@@ -41,7 +40,6 @@ impl FairnessAnalyzer {
     pub fn new() -> Self {
         Self {
             transaction_arrival_times: HashMap::new(),
-            transaction_positions: HashMap::new(),
         }
     }
 
@@ -229,32 +227,10 @@ impl FairnessAnalyzer {
         weighted / (n * sum)
     }
 
-    /// Get fairness score for a specific transaction position
-    pub fn get_transaction_fairness(
-        &self,
-        tx_hash: &Hash,
-        position: usize,
-        total_txs: usize,
-    ) -> f64 {
-        if let Some(&_arrival_time) = self.transaction_arrival_times.get(tx_hash) {
-            // Find expected position based on arrival time
-            // This is simplified - in reality, we'd need all transactions to calculate properly
-            let expected_pos = position; // Simplified: assume fair ordering
-            let distance = (position as f64 - expected_pos as f64).abs();
-            let max_distance = total_txs as f64 / 2.0;
-
-            // Fairness decreases with distance from expected position
-            1.0 - (distance / max_distance.max(1.0)).min(1.0)
-        } else {
-            0.5 // Unknown arrival time = medium fairness
-        }
-    }
-
     /// Clear old transaction data (to prevent memory growth)
     pub fn clear_old_data(&mut self, before_timestamp: u64) {
         self.transaction_arrival_times
             .retain(|_, &mut time| time >= before_timestamp);
-        self.transaction_positions.clear();
     }
 }
 

@@ -197,10 +197,6 @@ pub(super) async fn process_message_with_arc(
     tx_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     peer_scores: &Arc<RwLock<PeerScores>>,
-    // Partition detection fields
-    partition_detected: &Arc<AtomicBool>,
-    partition_start: &Arc<RwLock<Option<Instant>>>,
-    last_block_received: &Arc<RwLock<Instant>>,
     local_tip_height: &Arc<AtomicU64>,
     // Peer exchange fields
     peer_advertised_addrs: &Arc<RwLock<HashMap<SocketAddr, String>>>,
@@ -229,9 +225,6 @@ pub(super) async fn process_message_with_arc(
         tx_seen,
         block_seen,
         peer_scores,
-        partition_detected,
-        partition_start,
-        last_block_received,
         local_tip_height,
         peer_advertised_addrs,
         peer_request_peers_time,
@@ -473,10 +466,6 @@ pub(super) async fn process_message(
     tx_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     peer_scores: &Arc<RwLock<PeerScores>>,
-    // Partition detection fields
-    partition_detected: &Arc<AtomicBool>,
-    partition_start: &Arc<RwLock<Option<Instant>>>,
-    last_block_received: &Arc<RwLock<Instant>>,
     local_tip_height: &Arc<AtomicU64>,
     // Peer exchange fields
     peer_advertised_addrs: &Arc<RwLock<HashMap<SocketAddr, String>>>,
@@ -601,20 +590,6 @@ pub(super) async fn process_message(
                     Ok(true) => {
                         // Update local tip height
                         local_tip_height.fetch_max(block.header.block_number, Ordering::Relaxed);
-
-                        // Partition recovery: Check if we were in a partition
-                        let was_partitioned = partition_detected.swap(false, Ordering::Relaxed);
-                        if was_partitioned {
-                            let partition_start_time = *partition_start.read().await;
-                            if let Some(start) = partition_start_time {
-                                let duration_secs = start.elapsed().as_secs();
-                                warn!("[PARTITION] Recovery detected after {}s partition - resuming normal operation", duration_secs);
-                            }
-                            *partition_start.write().await = None;
-                        }
-
-                        // Update last_block_received timestamp
-                        *last_block_received.write().await = Instant::now();
 
                         // Track valid block delivered from this peer with freshness scoring
                         {
@@ -795,21 +770,6 @@ pub(super) async fn process_message(
                                 // Update local tip height
                                 local_tip_height
                                     .fetch_max(block.header.block_number, Ordering::Relaxed);
-
-                                // Partition recovery: Check if we were in a partition
-                                let was_partitioned =
-                                    partition_detected.swap(false, Ordering::Relaxed);
-                                if was_partitioned {
-                                    let partition_start_time = *partition_start.read().await;
-                                    if let Some(start) = partition_start_time {
-                                        let duration_secs = start.elapsed().as_secs();
-                                        warn!("[PARTITION] Recovery detected after {}s partition - resuming normal operation", duration_secs);
-                                    }
-                                    *partition_start.write().await = None;
-                                }
-
-                                // Update last_block_received timestamp
-                                *last_block_received.write().await = Instant::now();
 
                                 // Then the orphans this block unblocks.
                                 drop(bc);
@@ -1023,7 +983,7 @@ pub(super) async fn process_message(
             let mut blocks_failed = 0;
             let mut blocks_orphaned = 0;
 
-            // Track the highest block added for partition recovery
+            // Track the highest block added
             let mut highest_added: Option<u64> = None;
 
             // Track the highest block number in the received batch for sync advancement
@@ -1088,7 +1048,7 @@ pub(super) async fn process_message(
                         seen.insert(block.hash, Instant::now());
                         evict_seen_cache(&mut seen, 10_000);
                         drop(seen);
-                        // Track highest block for partition recovery
+                        // Track the highest block added
                         highest_added =
                             Some(highest_added.map_or(block.header.block_number, |h| {
                                 h.max(block.header.block_number)
@@ -1127,24 +1087,9 @@ pub(super) async fn process_message(
                 tokio::task::yield_now().await;
             }
 
-            // Partition recovery: Update state after batch processing
             if let Some(highest) = highest_added {
                 // Update local tip height
                 local_tip_height.fetch_max(highest, Ordering::Relaxed);
-
-                // Check if we were in a partition
-                let was_partitioned = partition_detected.swap(false, Ordering::Relaxed);
-                if was_partitioned {
-                    let partition_start_time = *partition_start.read().await;
-                    if let Some(start) = partition_start_time {
-                        let duration_secs = start.elapsed().as_secs();
-                        warn!("[PARTITION] Recovery detected after {}s partition - resuming normal operation", duration_secs);
-                    }
-                    *partition_start.write().await = None;
-                }
-
-                // Update last_block_received timestamp
-                *last_block_received.write().await = Instant::now();
             }
 
             if blocks_added > 0 || blocks_failed > 0 {

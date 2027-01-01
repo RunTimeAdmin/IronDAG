@@ -313,26 +313,6 @@ impl KeyBuilder {
         self.buffer.extend_from_slice(block_hash.as_ref());
         &self.buffer
     }
-
-    /// Build block height index key: [VERSION][TYPE_BLOCK_HEIGHT][8-byte height]
-    #[inline]
-    pub fn block_height_key(&mut self, height: u64) -> &[u8] {
-        self.buffer.clear();
-        self.buffer.push(STORAGE_VERSION);
-        self.buffer.push(key_prefix::BLOCK_HEIGHT);
-        self.buffer.extend_from_slice(&height.to_le_bytes());
-        &self.buffer
-    }
-
-    /// Build transaction key: [VERSION][TYPE_TRANSACTION][32-byte tx hash]
-    #[inline]
-    pub fn transaction_key(&mut self, tx_hash: &Hash) -> &[u8] {
-        self.buffer.clear();
-        self.buffer.push(STORAGE_VERSION);
-        self.buffer.push(key_prefix::TRANSACTION);
-        self.buffer.extend_from_slice(tx_hash.as_ref());
-        &self.buffer
-    }
 }
 
 impl Default for KeyBuilder {
@@ -2439,45 +2419,6 @@ impl<'a> SnapshotManager<'a> {
             .collect();
 
         Ok(snapshot)
-    }
-
-    /// Restore blockchain state from a snapshot
-    /// Uses batch operations for atomic restore (14x faster)
-    pub fn restore_snapshot(
-        &self,
-        snapshot: &BlockchainSnapshot,
-    ) -> crate::error::BlockchainResult<()> {
-        // Use batch for atomic, high-performance restore
-        let mut batch = self.db.begin_batch();
-
-        // Restore accounts in batch
-        for account in &snapshot.accounts {
-            batch.put_balance(&account.address, account.balance);
-            batch.put_nonce(&account.address, account.nonce);
-
-            // Restore contract code if present
-            if let Some(ref code) = account.code {
-                batch.put_contract_code(&account.address, code);
-            }
-        }
-
-        // Restore contract storage in batch
-        for entry in &snapshot.storage {
-            batch.put_storage(&entry.address, &entry.key, &entry.value);
-        }
-
-        // Restore blocks in batch
-        for block in &snapshot.blocks {
-            batch.put_block(self.db, block)?;
-        }
-
-        // Atomic commit all changes (single flush, 14x faster than individual writes)
-        self.db.commit_batch(batch)?;
-
-        // Final flush to ensure durability
-        self.db.flush()?;
-
-        Ok(())
     }
 
     /// List available snapshot files in a directory

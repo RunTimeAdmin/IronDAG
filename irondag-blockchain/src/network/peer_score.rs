@@ -347,9 +347,6 @@ pub(super) fn format_duration(duration: std::time::Duration) -> String {
     }
 }
 
-// Partition detection constants
-pub(super) const PARTITION_DETECTION_THRESHOLD_SECS: u64 = 60; // No new blocks for 60s = potential partition
-
 pub(super) const PARTITION_PEER_DIVERGENCE_BLOCKS: u64 = 10; // Peers 10+ blocks ahead = likely partitioned
 
 // Freshness scoring constants

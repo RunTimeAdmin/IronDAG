@@ -99,12 +99,6 @@ impl EvmState {
         let contracts = self.contracts.read().unwrap_or_else(|e| e.into_inner());
         contracts.get(&address).cloned()
     }
-
-    /// Returns true if the address has associated contract code.
-    pub fn is_contract(&self, address: Address) -> bool {
-        let contracts = self.contracts.read().unwrap_or_else(|e| e.into_inner());
-        contracts.contains_key(&address)
-    }
 }
 
 /// State of the block that is executing, as the EVM sees it (design item D3a).
