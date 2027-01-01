@@ -294,10 +294,6 @@ impl CheckedBlock {
         &self.0
     }
 
-    pub fn into_block(self) -> Block {
-        self.0
-    }
-
     /// For tests that need pool entries without mining them.
     #[cfg(test)]
     pub(crate) fn assume_checked(block: Block) -> Self {
@@ -4683,13 +4679,6 @@ impl Blockchain {
     /// Returns false during initial load_from_storage()
     pub fn is_ready(&self) -> bool {
         self.blockchain_ready.load(Ordering::Acquire)
-    }
-
-    /// Get max block number using the atomic cache (true maximum, O(1), no lock).
-    /// blocks.last() was NOT used here because GhostDAG commits can arrive out of order,
-    /// making the last-pushed block an unreliable height indicator.
-    pub fn get_max_block_number(&self) -> u64 {
-        self.cached_latest_block_number.load(Ordering::Acquire)
     }
 
     /// Execute a closure with a reference to the blocks slice (efficient for filtering/iterating)

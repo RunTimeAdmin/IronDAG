@@ -317,8 +317,6 @@ pub struct OrphanAdded {
 pub struct OrphanPool {
     /// Combined orphan blocks state
     orphan_state: Arc<RwLock<OrphanState>>,
-    /// Blocks we're actively requesting from peers (block_hash -> peer_addresses)
-    requested: Arc<RwLock<HashMap<Hash, Vec<std::net::SocketAddr>>>>,
     /// Maximum orphan pool size (DoS protection)
     max_orphans: usize,
     /// Maximum stored bytes (`MAX_ORPHAN_BYTES`)
@@ -354,7 +352,6 @@ impl OrphanPool {
                 per_peer: HashMap::new(),
                 per_subnet: HashMap::new(),
             })),
-            requested: Arc::new(RwLock::new(HashMap::with_capacity(max_orphans / 2))),
             max_orphans,
             max_bytes,
             max_per_peer,
@@ -470,18 +467,6 @@ impl OrphanPool {
             .filter_map(|h| state.take(h))
             .map(|e| (e.block, e.peer))
             .collect()
-    }
-
-    /// Mark that we're requesting a block from peers
-    pub async fn mark_requested(&self, hash: Hash, peer: std::net::SocketAddr) {
-        let mut requested = self.requested.write().await;
-        requested.entry(hash).or_insert_with(Vec::new).push(peer);
-    }
-
-    /// Remove from requested list (block received)
-    pub async fn unmark_requested(&self, hash: &Hash) {
-        let mut requested = self.requested.write().await;
-        requested.remove(hash);
     }
 
     /// Get orphan count

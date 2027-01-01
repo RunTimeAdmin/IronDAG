@@ -3,8 +3,7 @@
 //! Benchmarks:
 //! 1. Block write throughput (3 concurrent streams)
 //! 2. Hot cache hit rate
-//! 3. Checkpoint save/load
-//! 4. Concurrent read/write contention
+//! 3. Concurrent read/write contention
 
 use criterion::black_box;
 use criterion::criterion_group;
@@ -20,8 +19,6 @@ use irondag::storage::Database;
 use irondag::types::Address;
 use irondag::types::Hash;
 use irondag::types::StreamType;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -178,7 +175,6 @@ fn benchmark_hot_cache_hit_rate(c: &mut Criterion) {
 
             let config = DagStorageConfig {
                 hot_cache_size: 1000,
-                finalized_depth: 500,
             };
 
             let mut storage = HybridDagStorage::with_database(db, config);
@@ -213,7 +209,6 @@ fn benchmark_hot_cache_hit_rate(c: &mut Criterion) {
 
             let config = DagStorageConfig {
                 hot_cache_size: 1000,
-                finalized_depth: 500,
             };
 
             let mut storage = HybridDagStorage::with_database(db, config);
@@ -243,95 +238,7 @@ fn benchmark_hot_cache_hit_rate(c: &mut Criterion) {
 }
 
 // ============================================================================
-// BENCHMARK 3: Checkpoint Save/Load
-// ============================================================================
-
-fn benchmark_checkpoint_save_load(c: &mut Criterion) {
-    let mut group = c.benchmark_group("checkpoint");
-
-    group.measurement_time(Duration::from_secs(5));
-
-    // Benchmark checkpoint save
-    group.bench_function("save_checkpoint", |b| {
-        b.iter_custom(|iters| {
-            let temp_dir = TempDir::new().unwrap();
-            let db_path = temp_dir.path().join("bench_db");
-            let db = Arc::new(Database::open(&db_path).unwrap());
-
-            let config = DagStorageConfig {
-                hot_cache_size: 1000,
-                finalized_depth: 500,
-            };
-
-            let storage = HybridDagStorage::with_database(db, config);
-
-            // Prepare checkpoint data (1000 blue scores, blue set, ordering)
-            let genesis_hash = generate_hash(0);
-            let mut blue_set = HashSet::new();
-            let mut blue_scores = HashMap::new();
-            let mut ordering = Vec::new();
-
-            for i in 0..1000 {
-                let hash = generate_hash(i);
-                blue_set.insert(hash);
-                blue_scores.insert(hash, i);
-                ordering.push(hash);
-            }
-
-            let start = Instant::now();
-            for _ in 0..iters {
-                storage
-                    .save_checkpoint(Some(genesis_hash), &blue_set, &blue_scores, &ordering)
-                    .unwrap();
-            }
-            start.elapsed()
-        });
-    });
-
-    // Benchmark checkpoint load
-    group.bench_function("load_checkpoint", |b| {
-        b.iter_custom(|iters| {
-            let temp_dir = TempDir::new().unwrap();
-            let db_path = temp_dir.path().join("bench_db");
-            let db = Arc::new(Database::open(&db_path).unwrap());
-
-            let config = DagStorageConfig {
-                hot_cache_size: 1000,
-                finalized_depth: 500,
-            };
-
-            let storage = HybridDagStorage::with_database(db, config);
-
-            // Prepare and save checkpoint data first
-            let genesis_hash = generate_hash(0);
-            let mut blue_set = HashSet::new();
-            let mut blue_scores = HashMap::new();
-            let mut ordering = Vec::new();
-
-            for i in 0..1000 {
-                let hash = generate_hash(i);
-                blue_set.insert(hash);
-                blue_scores.insert(hash, i);
-                ordering.push(hash);
-            }
-
-            storage
-                .save_checkpoint(Some(genesis_hash), &blue_set, &blue_scores, &ordering)
-                .unwrap();
-
-            let start = Instant::now();
-            for _ in 0..iters {
-                black_box(storage.load_checkpoint().unwrap());
-            }
-            start.elapsed()
-        });
-    });
-
-    group.finish();
-}
-
-// ============================================================================
-// BENCHMARK 4: Concurrent Read/Write Contention
+// BENCHMARK 3: Concurrent Read/Write Contention
 // ============================================================================
 
 fn benchmark_concurrent_read_write(c: &mut Criterion) {
@@ -410,7 +317,6 @@ criterion_group!(
     benches,
     benchmark_block_write_throughput,
     benchmark_hot_cache_hit_rate,
-    benchmark_checkpoint_save_load,
     benchmark_concurrent_read_write
 );
 

@@ -117,7 +117,6 @@ impl GhostDAG {
         );
         let config = storage::DagStorageConfig {
             hot_cache_size: 1000,
-            finalized_depth: 500,
         };
         Self {
             max_parents: k,
@@ -308,11 +307,6 @@ impl GhostDAG {
     /// Whether the block is blue in the best tip's view (`CanonicalDag::is_blue`)
     pub fn is_blue(&self, hash: &Hash) -> bool {
         self.dag.is_blue(hash)
-    }
-
-    /// Whether the block is red in the best tip's view
-    pub fn is_red(&self, hash: &Hash) -> bool {
-        self.dag.contains(hash) && !self.dag.is_blue(hash)
     }
 
     /// Current DAG tips (blocks with no children), heaviest first.

@@ -29,7 +29,7 @@ use crate::quic_transport::{STREAM_TYPE_GOSSIP, STREAM_TYPE_SYNC};
 use crate::types::Hash;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::sync::{mpsc, Mutex, RwLock};
@@ -238,12 +238,6 @@ pub struct NetworkContext {
     pub tx_seen: Arc<RwLock<HashMap<Hash, Instant>>>,
     /// Block hashes seen (deduplication)
     pub block_seen: Arc<RwLock<HashMap<Hash, Instant>>>,
-    /// Partition detection flag
-    pub partition_detected: Arc<AtomicBool>,
-    /// Partition start time
-    pub partition_start: Arc<RwLock<Option<Instant>>>,
-    /// Last block received timestamp
-    pub last_block_received: Arc<RwLock<Instant>>,
     /// Local tip height
     pub local_tip_height: Arc<AtomicU64>,
     /// Peer advertised listen addresses
@@ -324,13 +318,6 @@ pub struct NetworkManager {
     tx_seen: Arc<RwLock<HashMap<Hash, Instant>>>,
     /// Block hashes we've seen (for deduplication). Max 10,000 entries.
     block_seen: Arc<RwLock<HashMap<Hash, Instant>>>,
-    // Partition detection fields
-    /// True when we've detected a potential network partition
-    partition_detected: Arc<AtomicBool>,
-    /// When the partition was first detected (Instant)
-    partition_start: Arc<RwLock<Option<Instant>>>,
-    /// Timestamp of last received block (from mining or P2P)
-    last_block_received: Arc<RwLock<Instant>>,
     /// Local tip height (block number) for peer divergence comparison
     local_tip_height: Arc<AtomicU64>,
 
@@ -494,9 +481,6 @@ impl NetworkManager {
         let peer_request_peers_time = Arc::new(RwLock::new(HashMap::new()));
         let tx_seen = Arc::new(RwLock::new(HashMap::new()));
         let block_seen = Arc::new(RwLock::new(HashMap::new()));
-        let partition_detected = Arc::new(AtomicBool::new(false));
-        let partition_start = Arc::new(RwLock::new(None));
-        let last_block_received = Arc::new(RwLock::new(Instant::now()));
         let local_tip_height = Arc::new(AtomicU64::new(0));
         let peer_identities = Arc::new(RwLock::new(HashMap::new()));
         let subnet_peer_counts = Arc::new(RwLock::new(HashMap::new()));
@@ -519,9 +503,6 @@ impl NetworkManager {
             max_peers: None,
             tx_seen: tx_seen.clone(),
             block_seen: block_seen.clone(),
-            partition_detected: partition_detected.clone(),
-            partition_start: partition_start.clone(),
-            last_block_received: last_block_received.clone(),
             local_tip_height: local_tip_height.clone(),
             peer_advertised_addrs: peer_advertised_addrs.clone(),
             peer_request_peers_time: peer_request_peers_time.clone(),
@@ -562,10 +543,6 @@ impl NetworkManager {
             peer_request_peers_time,
             tx_seen,
             block_seen,
-            // Partition detection initialization
-            partition_detected,
-            partition_start,
-            last_block_received,
             local_tip_height,
             peer_identities,
             pinned_peers: Arc::new(RwLock::new(HashMap::new())),
@@ -873,10 +850,6 @@ impl NetworkManager {
         let tx_seen = self.tx_seen.clone();
         let block_seen = self.block_seen.clone();
         let peer_count_atomic = self.peer_count_atomic.clone();
-        // Partition detection fields
-        let partition_detected = self.partition_detected.clone();
-        let partition_start = self.partition_start.clone();
-        let last_block_received = self.last_block_received.clone();
         let local_tip_height = self.local_tip_height.clone();
         // Advertise address for handshake
         let _advertise_addr = self.advertise_addr.clone();
@@ -1098,9 +1071,6 @@ impl NetworkManager {
                                     max_peers,
                                     tx_seen: tx_seen.clone(),
                                     block_seen: block_seen.clone(),
-                                    partition_detected: partition_detected.clone(),
-                                    partition_start: partition_start.clone(),
-                                    last_block_received: last_block_received.clone(),
                                     local_tip_height: local_tip_height.clone(),
                                     peer_advertised_addrs: peer_advertised_addrs.clone(),
                                     peer_request_peers_time: peer_request_peers_time.clone(),
@@ -1342,47 +1312,6 @@ impl NetworkManager {
                             recent_request_peers.write().await.insert(peer_addr);
                         }
                     }
-                }
-            }
-        });
-    }
-
-    /// Starts the background partition checker task (runs every 30 seconds).
-    pub fn start_partition_checker(&self) {
-        let partition_detected = self.partition_detected.clone();
-        let partition_start = self.partition_start.clone();
-        let last_block_received = self.last_block_received.clone();
-        let is_running = self.is_running.clone();
-        let peers = self.peers.clone();
-
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            loop {
-                interval.tick().await;
-
-                if !*is_running.read().await {
-                    break;
-                }
-
-                let now = Instant::now();
-                let last_block = *last_block_received.read().await;
-                let elapsed_secs = now.duration_since(last_block).as_secs();
-                let peer_count = peers.read().await.len();
-
-                // Only check for partition if we have peers (can't be partitioned if alone)
-                if peer_count > 0 && elapsed_secs >= PARTITION_DETECTION_THRESHOLD_SECS {
-                    let already_detected = partition_detected.load(Ordering::Relaxed);
-
-                    if !already_detected {
-                        // New partition detection
-                        partition_detected.store(true, Ordering::Relaxed);
-                        *partition_start.write().await = Some(last_block);
-                        warn!("[PARTITION] No new blocks received for {}s - possible network partition ({} peers connected)",
-                                 elapsed_secs, peer_count);
-                    }
-                    // If already detected, just continue silently until recovery
                 }
             }
         });
@@ -2241,74 +2170,6 @@ impl NetworkManager {
         self.sync_wanted.lock().await.drain().collect()
     }
 
-    /// Sends a ping to a specific peer for latency measurement.
-    pub async fn send_ping_to_peer(
-        &self,
-        peer_addr: SocketAddr,
-    ) -> crate::error::BlockchainResult<()> {
-        // Generate a random nonce for this ping
-        let nonce: u64 = rand::random();
-
-        // Record the ping timestamp in the peer's score
-        {
-            let mut scores = self.peer_scores.write().await;
-            if let Some(score) = scores.get_mut(&peer_addr) {
-                score.ping_sent_at = Some(Instant::now());
-                score.pending_ping_nonce = Some(nonce);
-            } else {
-                // Peer not in scores - this shouldn't happen but handle gracefully
-                return Ok(());
-            }
-        }
-
-        // Send authenticated ping message
-        let ping = NetworkMessage::Ping { nonce };
-        let authenticated = timestamped(ping);
-        let data = bincode::serialize(&authenticated)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-
-        write_gossip(
-            &self.peer_gossip_streams,
-            peer_addr,
-            MSG_FRAME_PLAINTEXT,
-            &data,
-        )
-        .await
-        .map_err(|e| {
-            crate::error::BlockchainError::Network(format!(
-                "Failed to write ping to {}: {}",
-                peer_addr, e
-            ))
-        })?;
-
-        Ok(())
-    }
-
-    /// Sends pings to all connected peers for latency measurement.
-    pub async fn send_ping_to_all_peers(&self) {
-        let peers: Vec<SocketAddr> = self.peers.read().await.iter().copied().collect();
-
-        for peer_addr in peers {
-            if let Err(e) = self.send_ping_to_peer(peer_addr).await {
-                warn!("Failed to send ping to {}: {}", peer_addr, e);
-            }
-        }
-    }
-
-    /// Returns peer latency information for RPC/debugging.
-    pub async fn get_peer_latencies(&self) -> HashMap<SocketAddr, Option<u64>> {
-        let peers = self.peers.read().await;
-        let scores = self.peer_scores.read().await;
-
-        peers
-            .iter()
-            .map(|&addr| {
-                let latency = scores.get(&addr).and_then(|s| s.latency_ms);
-                (addr, latency)
-            })
-            .collect()
-    }
-
     /// Selects peers for fanout relay using latency-aware selection.
     /// Uses a 5-second cache to avoid sorting peers on every call.
     pub async fn select_peers_for_fanout(&self, k: usize) -> Vec<SocketAddr> {
@@ -2485,116 +2346,6 @@ impl NetworkManager {
     // Sync strategy: block-range sync chosen over headers-first for DAG compatibility.
     // Headers-first sync removed as dead code — DAG block structure makes
     // header-only validation insufficient.
-
-    /// Broadcasts a block using compact format (BIP 152 style).
-    ///
-    /// # Arguments
-    /// * `block` - The block to broadcast
-    /// * `use_compact` - Whether to attempt compact block broadcast
-    /// * `is_own_block` - If true, broadcasts to all peers; if false, uses fanout relay
-    pub async fn broadcast_block_compact(
-        &self,
-        block: &Block,
-        use_compact: bool,
-        is_own_block: bool,
-    ) -> crate::error::BlockchainResult<()> {
-        // If compact is disabled or we don't have mining manager, fall back to full block
-        if !use_compact {
-            return self.broadcast_block(block, is_own_block).await;
-        }
-
-        // Get mempool hashes for compact block creation
-        let mempool_hashes =
-            if let Some(mining_mgr) = self.mining_manager.as_ref().and_then(Weak::upgrade) {
-                mining_mgr
-                    .pooled_among(block.transactions.iter().map(|tx| tx.hash))
-                    .await
-            } else {
-                // No mining manager - fall back to full block
-                return self.broadcast_block(block, is_own_block).await;
-            };
-
-        // Create compact block
-        let compact_block = sync::CompactBlock::from_block(block, &mempool_hashes);
-
-        // Mark block as seen before broadcasting (atomic insert + cleanup)
-        {
-            let mut block_seen = self.block_seen.write().await;
-            block_seen.insert(block.hash, Instant::now());
-            // Evict old entries if cache is full
-            evict_seen_cache(&mut block_seen, 10_000);
-        }
-
-        let peers = self.peers.read().await;
-        let peer_count = peers.len();
-
-        if peers.is_empty() {
-            return Ok(());
-        }
-
-        // Determine which peers to broadcast to based on is_own_block
-        let selected_peers: Vec<SocketAddr> = if is_own_block {
-            // Own-mined blocks: broadcast to ALL peers (critical path)
-            debug!(
-                "[COMPACT_BLOCK] Broadcasting own-mined block #{} to ALL {} peers",
-                block.header.block_number, peer_count
-            );
-            peers.iter().copied().collect()
-        } else {
-            // Relayed blocks: use higher fanout
-            let fanout = std::cmp::max(3, 2 * (peer_count as f64).sqrt() as usize);
-            let mut peer_list: Vec<SocketAddr> = peers.iter().copied().collect();
-            peer_list.sort_by_cached_key(|_| rand::random::<u64>());
-            let selected: Vec<SocketAddr> = peer_list.into_iter().take(fanout).collect();
-            debug!(
-                "[COMPACT_BLOCK] Relaying block #{} to {}/{} peers (fanout)",
-                block.header.block_number,
-                selected.len(),
-                peer_count
-            );
-            selected
-        };
-        // Release the peers lock before the writes and the full-block fallback
-        // (see `broadcast_block`).
-        drop(peers);
-
-        // Create the compact block message
-        let message = NetworkMessage::NewCompactBlock { compact_block };
-        let authenticated = timestamped(message);
-        let data = bincode::serialize(&authenticated)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-
-        // Check message size
-        if data.len() > MAX_MESSAGE_SIZE {
-            // Compact block too large - fall back to full block
-            warn!(
-                "Compact block size {} exceeds maximum, falling back to full block",
-                data.len()
-            );
-            return self.broadcast_block(block, is_own_block).await;
-        }
-
-        // Send to selected peers
-        for (peer_addr, result) in write_gossip_to_all(
-            &self.peer_gossip_streams,
-            &selected_peers,
-            MSG_FRAME_PLAINTEXT,
-            &data,
-        )
-        .await
-        {
-            match result {
-                Ok(true) => self.record_send_success(peer_addr).await,
-                Ok(false) => {}
-                Err(e) => {
-                    self.record_send_failure(peer_addr).await;
-                    warn!("Failed to send compact block to {}: {}", peer_addr, e);
-                }
-            }
-        }
-
-        Ok(())
-    }
 
     /// Send data to a peer using stored connection (BPR-003: connection reuse)
     ///

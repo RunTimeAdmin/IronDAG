@@ -613,16 +613,6 @@ pub fn derive_eth_address(public_key: &[u8]) -> Address {
     Address(addr)
 }
 
-/// Parse a hex string to Address (convenience function for RPC)
-pub fn hex_to_address(s: &str) -> Result<Address, String> {
-    Address::from_hex(s)
-}
-
-/// Parse a hex string to Hash (convenience function for RPC)
-pub fn hex_to_hash(s: &str) -> Result<Hash, String> {
-    Hash::from_hex(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
