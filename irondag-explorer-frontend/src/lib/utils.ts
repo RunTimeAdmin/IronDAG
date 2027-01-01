@@ -75,6 +75,17 @@ export function streamClass(stream: string | undefined): string {
   return ''
 }
 
+/** The params typed for an RPC call: a JSON array, or nothing for none. Null if it is anything else. */
+export function parseParams(text: string): unknown[] | null {
+  if (!text.trim()) return []
+  try {
+    const params: unknown = JSON.parse(text)
+    return Array.isArray(params) ? params : null
+  } catch {
+    return null
+  }
+}
+
 export function copyToClipboard(text: string): void {
   navigator.clipboard.writeText(text).catch(() => undefined)
 }

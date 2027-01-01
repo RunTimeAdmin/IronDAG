@@ -5,30 +5,42 @@ import { HashBadge } from '@/components/HashBadge'
 import { LoadError } from '@/components/ui/EmptyState'
 import { formatGwei, formatIdag, hexToDecimal, isHash } from '@/lib/utils'
 
+// The node answers null until a transaction is in a block, so ask again until it is.
+const untilFound = (q: { state: { data?: unknown } }) => (q.state.data === null ? 5_000 : false)
+
 export function TxDetailPage() {
   const { hash } = useParams<{ hash: string }>()
+  const validHash = isHash(hash ?? '')
 
   const txQ = useQuery({
     queryKey: ['tx', hash],
-    queryFn: () => (isHash(hash!) ? getTransactionByHash(hash!) : null),
-    enabled: !!hash,
+    queryFn: () => getTransactionByHash(hash!),
+    enabled: validHash,
+    refetchInterval: untilFound,
   })
 
   const receiptQ = useQuery({
     queryKey: ['receipt', hash],
     queryFn: () => getTransactionReceipt(hash!),
-    enabled: isHash(hash ?? ''),
+    enabled: validHash,
+    refetchInterval: untilFound,
   })
 
   const tx = txQ.data
   const receipt = receiptQ.data
 
+  if (!validHash) return (
+    <div className="card text-center py-16 space-y-3">
+      <p className="text-xl text-gray-400">Transaction not found</p>
+      <p className="text-sm text-brand-muted">This isn't a transaction hash: one is 0x and 64 hex digits.</p>
+    </div>
+  )
   if (txQ.isPending) return <Loading />
   if (txQ.isError && !tx) return <LoadError what="this transaction" onRetry={() => void txQ.refetch()} />
   if (!tx) return (
     <div className="card text-center py-16 space-y-3">
       <p className="text-xl text-gray-400">Transaction not found</p>
-      <p className="text-sm text-brand-muted">It may still be pending or the hash is incorrect.</p>
+      <p className="text-sm text-brand-muted">If it was just sent, it shows here once it is in a block. Otherwise, check the hash.</p>
     </div>
   )
 
