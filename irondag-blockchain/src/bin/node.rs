@@ -19,7 +19,8 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::signal;
 use tokio::time::{sleep, Duration};
-use tracing::{error, info, warn};
+use tracing::{error, info, level_filters::LevelFilter, warn};
+use tracing_subscriber::EnvFilter;
 
 /// TOML configuration file structure
 /// All fields are Option<T> so unset values don't override CLI defaults
@@ -332,6 +333,22 @@ fn print_help() {
     );
 }
 
+/// What the node logs, given the value of `RUST_LOG`: itself at info and errors from
+/// the libraries, unless `RUST_LOG` says otherwise. A level without a target, such as
+/// `debug`, covers the node too.
+fn log_filter(rust_log: &str) -> EnvFilter {
+    let covers_all = rust_log
+        .split(',')
+        .any(|part| !part.is_empty() && part.parse::<LevelFilter>().is_ok());
+    let default = if covers_all {
+        "error"
+    } else {
+        "error,irondag=info"
+    };
+    // Of two settings for the same target, the later one counts.
+    EnvFilter::new(format!("{default},{rust_log}"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // === INITIALIZATION ===
@@ -342,10 +359,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initialize tracing subscriber
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("irondag=info".parse().unwrap()),
-        )
+        .with_env_filter(log_filter(&std::env::var("RUST_LOG").unwrap_or_default()))
         .init();
 
     // Create node with default config
@@ -1084,6 +1098,7 @@ fn mines_to_config_placeholder(config_sets_placeholder: bool, config: &NodeConfi
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use tracing::{enabled, Level};
 
     /// A config file's placeholder address stops a mining node, unless
     /// --miner-address replaced it or mining is off. The default address alone
@@ -1573,5 +1588,53 @@ mod tests {
         assert!(cfg.rpc_port.is_none());
         assert!(cfg.p2p_port.is_none());
         assert!(cfg.quic_idle_timeout_secs.is_none());
+    }
+
+    /// The most verbose level logged with this `RUST_LOG`: for the node, for its
+    /// network code and for another crate.
+    fn levels(rust_log: &str) -> [LevelFilter; 3] {
+        macro_rules! level {
+            ($target:literal) => {
+                [
+                    (enabled!(target: $target, Level::TRACE), LevelFilter::TRACE),
+                    (enabled!(target: $target, Level::DEBUG), LevelFilter::DEBUG),
+                    (enabled!(target: $target, Level::INFO), LevelFilter::INFO),
+                    (enabled!(target: $target, Level::WARN), LevelFilter::WARN),
+                    (enabled!(target: $target, Level::ERROR), LevelFilter::ERROR),
+                ]
+                .into_iter()
+                .find_map(|(on, level)| on.then_some(level))
+                .unwrap_or(LevelFilter::OFF)
+            };
+        }
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(log_filter(rust_log))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            [
+                level!("irondag::node"),
+                level!("irondag::network"),
+                level!("quinn"),
+            ]
+        })
+    }
+
+    #[test]
+    fn rust_log_sets_what_the_node_logs() {
+        const ERROR: LevelFilter = LevelFilter::ERROR;
+        const WARN: LevelFilter = LevelFilter::WARN;
+        const INFO: LevelFilter = LevelFilter::INFO;
+        const DEBUG: LevelFilter = LevelFilter::DEBUG;
+        // Without it, the node at info and only errors from the libraries.
+        assert_eq!(levels(""), [INFO, INFO, ERROR]);
+        // A setting for the node replaces its default, up or down.
+        assert_eq!(levels("irondag=debug"), [DEBUG, DEBUG, ERROR]);
+        assert_eq!(levels("irondag=warn"), [WARN, WARN, ERROR]);
+        // So does a level for everything.
+        assert_eq!(levels("debug"), [DEBUG, DEBUG, DEBUG]);
+        assert_eq!(levels("warn,quinn=debug"), [WARN, WARN, DEBUG]);
+        // One for a part of the node, or for a library, leaves the rest as it was.
+        assert_eq!(levels("irondag::network=debug"), [INFO, DEBUG, ERROR]);
+        assert_eq!(levels("quinn=debug,"), [INFO, INFO, DEBUG]);
     }
 }
