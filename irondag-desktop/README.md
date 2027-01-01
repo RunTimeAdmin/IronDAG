@@ -22,7 +22,7 @@ Use it with the IronDAG testnet or a private chain. Testnet coins have no value.
 
 ✅ **Multi-Account Management**: Keep a named list of your addresses
 
-✅ **Transaction History** — View transaction history for any address with detailed information
+✅ **Transaction History**: See the loaded key's transactions and export them
 
 ✅ **Native Desktop** — Built with Tauri (Rust + React) for Windows, macOS, and Linux
 
@@ -93,6 +93,7 @@ The desktop window will open automatically.
 
 ### History Tab
 - Lists the loaded key's transactions: hash, from, to, value, block, time, and whether one failed
+- Shows the newest 500 transactions
 - Export the list as CSV or JSON
 
 ### Address Book (Wallet Tab)
