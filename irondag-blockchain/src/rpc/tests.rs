@@ -1649,6 +1649,37 @@ async fn snapshot_server(dir: &std::path::Path) -> RpcServer {
     server
 }
 
+/// Reading and writing a snapshot file can take seconds, so it runs on a blocking
+/// thread. Here the only blocking thread is busy: a call that waits for it leaves the
+/// server's own thread free, and one that does the work itself returns at once.
+#[test]
+fn snapshot_files_are_not_handled_on_a_server_thread() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let server = snapshot_server(dir.path()).await;
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || busy.recv());
+        let mut create = Box::pin(server.irondag_create_snapshot(None));
+        assert!(futures::poll!(create.as_mut()).is_pending());
+        release.send(()).unwrap();
+        let created = create.await.unwrap();
+
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || busy.recv());
+        let params = json!({ "filename": created["filename"] });
+        let mut info = Box::pin(server.irondag_get_snapshot_info(Some(params)));
+        assert!(futures::poll!(info.as_mut()).is_pending());
+        release.send(()).unwrap();
+        let info = info.await.unwrap();
+        assert_eq!(info["metadata"]["blockHash"], created["blockHash"]);
+    });
+}
+
 /// With two blocks at number 1 the chain holds three blocks, so the old answer
 /// for `latest` (the block count less one) named block 2, which does not exist.
 /// `latest` is the applied tip, for both methods that resolve it.

@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// Run work on a snapshot file on a blocking thread. Compressing or reading a whole
+/// snapshot can take seconds, which would hold up everything else a server thread does.
+async fn snapshot_file_work<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, JsonRpcError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(format!("Snapshot work stopped: {}", e)))
+        .map_err(|message| JsonRpcError {
+            code: -32603,
+            message,
+            data: None,
+        })
+}
+
 impl RpcServer {
     /// irondag_faucet - disabled.
     ///
@@ -185,25 +200,21 @@ impl RpcServer {
         // Compressing and writing the file need no chain lock.
         drop(blockchain);
 
-        let snapshot_dir = &self.snapshot_dir;
-
-        // Create directory if it doesn't exist
-        std::fs::create_dir_all(snapshot_dir).map_err(|e| JsonRpcError {
-            code: -32603,
-            message: format!("Failed to create snapshot directory: {}", e),
-            data: None,
-        })?;
-
         // Generate filename
         let filename = crate::storage::SnapshotManager::snapshot_filename(block_number);
-        let filepath = snapshot_dir.join(&filename);
+        let filepath = self.snapshot_dir.join(&filename);
 
-        // Save snapshot
-        snapshot.save_to_file(&filepath).map_err(|e| JsonRpcError {
-            code: -32603,
-            message: format!("Failed to save snapshot: {}", e),
-            data: None,
-        })?;
+        let (snapshot_dir, path) = (self.snapshot_dir.clone(), filepath.clone());
+        let metadata = snapshot_file_work(move || {
+            // Create directory if it doesn't exist
+            std::fs::create_dir_all(snapshot_dir)
+                .map_err(|e| format!("Failed to create snapshot directory: {}", e))?;
+            snapshot
+                .save_to_file(&path)
+                .map_err(|e| format!("Failed to save snapshot: {}", e))?;
+            Ok(snapshot.metadata)
+        })
+        .await?;
 
         Ok(json!({
             "success": true,
@@ -211,9 +222,9 @@ impl RpcServer {
             "path": filepath.to_string_lossy(),
             "blockNumber": format!("0x{:x}", block_number),
             "blockHash": format!("0x{}", hex::encode(block_hash)),
-            "accountCount": snapshot.metadata.account_count,
-            "blockCount": snapshot.metadata.block_count,
-            "createdAt": snapshot.metadata.created_at,
+            "accountCount": metadata.account_count,
+            "blockCount": metadata.block_count,
+            "createdAt": metadata.created_at,
             "message": "Snapshot created successfully"
         }))
     }
@@ -290,14 +301,11 @@ impl RpcServer {
             })?;
         let filepath = self.snapshot_dir.join(snapshot_file_name(name)?);
 
-        let snapshot =
-            crate::storage::BlockchainSnapshot::load_from_file(&filepath).map_err(|e| {
-                JsonRpcError {
-                    code: -32603,
-                    message: format!("Failed to load snapshot: {}", e),
-                    data: None,
-                }
-            })?;
+        let snapshot = snapshot_file_work(move || {
+            crate::storage::BlockchainSnapshot::load_from_file(&filepath)
+                .map_err(|e| format!("Failed to load snapshot: {}", e))
+        })
+        .await?;
 
         // PERF-02: Use pre-computed top_accounts from metadata (no recalculation needed)
         // For legacy snapshots without top_accounts, compute on-the-fly
