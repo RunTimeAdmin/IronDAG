@@ -54,7 +54,7 @@ State is the canonical order of the best tip (design item D3b-3). When a block a
 
 1. Its transactions are checked for what makes the block invalid on its own: signature, chain ID, bounds, a time lock the block has not reached, and multisig transactions, which blocks may not carry. A failure rejects the block with `BlockchainError::TransactionFailed { index, tx_hash, reason }` before anything is stored. The miner drops that transaction from its pool and returns the rest.
 2. The block joins the canonical order's DAG and GhostDAG and is stored. `CanonicalDag::transition` says which applied blocks to undo and which to apply: usually just this block and any it merges. A block on a losing branch is only stored until a later block merges it. A block that makes another branch best undoes the blocks after the fork, newest first, and applies the new branch. A switch that would undo more than `MAX_REORG_UNDO` (200) blocks is refused.
-3. Each block applied executes atomically (design item D3a, `src/blockchain/overlay.rs`): transactions run against a `BlockOverlay` that reads fall through to committed state, and the coinbase credit goes through it too. Each regular transaction writes to a layer of its own; one that fails against the state (wrong nonce, balance too low, an EVM error) is skipped, with no state change, no fee, no receipt and no index entry (D3b-1). State, receipts, a `BlockUndo` record and an applied-block log entry then go to sled in one batch. The coinbase is paid fees only for applied transactions.
+3. Each block applied executes atomically (design item D3a, `src/blockchain/overlay.rs`): transactions run against a `BlockOverlay` that reads fall through to committed state, and the coinbase credit goes through it too. Each regular transaction writes to a layer of its own; one that fails against the state (wrong nonce, balance too low, an EVM error) is skipped, with no state change, no fee, no receipt and no index entry (D3b-1). State, receipts, a `BlockUndo` record and an applied-block log entry then go to the database in one batch. The coinbase is paid fees only for applied transactions.
 
 The miner returns a skipped transaction to its future-nonce queue if it ran before an earlier nonce of its sender, and drops it otherwise. It also takes back transactions a branch switch undid (`take_reorged_transactions`), and its own block's if that block lands on a losing branch.
 
@@ -64,7 +64,7 @@ The undo record holds the value before and after for every key the block wrote. 
 
 #### Block Validation
 
-Blocks from peers must pass, in order: timestamp, parent hashes, block number, duplicate transactions, transaction root, proof of work, and the miner's post-quantum header signature. Every non-genesis block must be signed; nodes sign with ML-DSA-87 (`PqAccount::new_ml_dsa_87`), the only scheme headers accept, and the key in the signature must hash to `miner_key_hash`. Stream C blocks are rejected, from peers and on the local path.
+A block from a peer is checked twice. `Blockchain::precheck_block` runs first, off the chain lock, and needs none of the block's parents: rules version, size and transaction count, the declared hash against the declared difficulty, the miner's post-quantum header signature, and the transaction root and block hash, both recomputed. `validate_peer_block` then checks what depends on the ancestry: timestamp and median time past, parent hashes, block number, duplicate transactions, difficulty and base fee. Every non-genesis block must be signed; nodes sign with ML-DSA-87 (`PqAccount::new_ml_dsa_87`), the only scheme headers accept, and the key in the signature must hash to `miner_key_hash`. Stream C blocks are rejected, from peers and on the local path.
 
 Transactions without a post-quantum signature are rejected unless `allow_classical_signatures` is set, which only test builds can do: its setter exists under `cfg(test)` and the `test-support` feature (`Transaction::verify_signature_for_consensus`).
 
@@ -82,8 +82,8 @@ GhostDAG (BlockDAG) consensus algorithm based on Kaspa's protocol.
 |------|-------------|
 | `GhostDAG` | Main consensus engine |
 | `DAGStats` | Statistics about the DAG |
-| `HybridDagStorage` | Hot cache (1,000 blocks) + redb storage |
-| `DagStorageConfig` | Hot cache size |
+| `HybridDagStorage` | Block storage: redb, or the newest 1,000 blocks in memory on a chain without a database |
+| `DagStorageConfig` | How many blocks the in-memory storage keeps |
 | `order::CanonicalDag` | Canonical execution order computed from block headers (D3b-2) |
 
 #### Blue Score Calculation
@@ -97,12 +97,12 @@ Blue Work = blue work of the selected parent + own work of the blue merge-set bl
 
 A red block keeps its place in the execution order and its transactions apply, but it earns no reward and its coinbase share of fees is burned (`Blockchain::credit_coinbase`). Its colour is fixed by the chain block that merges it, and `Transition::red` carries it to execution, so a reorg that recolours a block undoes and reapplies it with the new colour.
 
-Fork choice ranks by blue work (cumulative proof of work), then blue score, timestamp and hash. Tips offered to miners and the block ordering use it, so a longer branch of easy blocks loses to a shorter branch with more work. State is still applied as blocks arrive, so switching which state a node holds needs design item D3 (see [POST_QUANTUM_THREAT_MODEL.md](https://github.com/RunTimeAdmin/IronDAG/blob/main/docs/POST_QUANTUM_THREAT_MODEL.md), D8).
+Fork choice ranks by blue work (cumulative proof of work), then blue score, timestamp and hash. Tips offered to miners and the block ordering use it, so a longer branch of easy blocks loses to a shorter branch with more work. When another branch becomes the heaviest, the node's state follows it (see Block Execution above).
 
 #### Key Methods
 
 - `add_block(block)` - Add block to DAG and recalculate consensus
-- `get_ordered_blocks()` - Get blocks in final consensus order
+- `get_ordered_blocks()` - Get all blocks ranked by fork choice, heaviest first
 - `get_blue_score(hash)` - Get blue score for a block
 - `get_blue_work(hash)` - Get cumulative work for a block
 - `is_blue(hash)` - Whether the block is blue in the best tip's view
@@ -113,7 +113,7 @@ Fork choice ranks by blue work (cumulative proof of work), then blue score, time
 `get_ordered_blocks()` is a fork-choice ranking (heaviest first), not an order to execute in. `CanonicalDag` defines one, the same on every node that holds the same blocks (design item D3b-2):
 
 1. A block's selected parent is its parent ranked first by fork choice.
-2. The order of a block is its selected parent's order, then its merge set (blocks in its past that are not in the selected parent's past) sorted by work then hash, then the block itself.
+2. The order of a block is its selected parent's order, then its merge set (blocks in its past that are not in the selected parent's past) sorted by score then hash, then the block itself.
 3. State follows the order of the best tip. Extending the best tip only appends; a late side block is merged by a later block.
 
 Methods: `CanonicalDag::new(nodes)`, `insert`, `remove_tip`, `selected_parent`, `selected_chain`, `best_tip`, `order(tip)`, `canonical_order()`, and `transition(applied, max_undo)`, which `Blockchain` follows when blocks arrive (D3b-3).
@@ -190,7 +190,7 @@ BraidCore mining with two proof-of-work streams and a third, removed stream whos
 
 Stream C (no proof of work) is not mined, and its blocks are refused on every path. New transactions go only to the pools of the streams that are mining.
 
-Rewards halve every 12,614,400 block numbers (`HALVING_INTERVAL`), and from Fork 7 on, which has no start height yet, every 31,536,000 (`HALVING_INTERVAL_FORK7`) up to a supply cap of 2,500,000,000 IDAG (`MAX_SUPPLY`). Every node, while executing a block, pays the reward plus the coinbase share of fees to the header's `coinbase` (design item D2, `Blockchain::credit_coinbase`). The coinbase is covered by the proof-of-work hash and the signed header, so a relayer cannot redirect it. Of each fee the sender pays (`tx.fee`), the base-fee part (base fee per gas times gas limit, capped at the fee) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). Stream B uses Argon2d at 64 MiB per hash: memory-hard, GPU-mineable, not ASIC-proof (design item D7).
+Rewards halve every 12,614,400 block numbers (`HALVING_INTERVAL`), and from Fork 7 on, which has no start height yet, every 31,536,000 (`HALVING_INTERVAL_FORK7`) up to a supply cap of 2,500,000,000 IDAG (`MAX_SUPPLY`). Every node, while executing a block, pays the reward plus the coinbase share of fees to the header's `coinbase` (design item D2, `Blockchain::credit_coinbase`). The coinbase is covered by the proof-of-work hash and the signed header, so a relayer cannot redirect it. The sender is charged the gas used times the effective gas price, at most `tx.fee`. The base-fee part of that charge (base fee per gas times gas used) is burned and the rest is split 50/50 between burning and the coinbase (`mining::split_transaction_fee`). Stream B uses Argon2d at 64 MiB per hash: memory-hard, GPU-mineable, not ASIC-proof (design item D7).
 
 #### Key Types
 
@@ -308,7 +308,7 @@ Ethereum-compatible JSON-RPC API, plus gRPC v1 (`rpc/grpc.rs`) and the optional 
 | `eth_blockNumber` | Get current block number |
 | `eth_getBalance` | Get account balance |
 | `eth_getTransactionCount` | Get account nonce |
-| `eth_sendRawTransaction` | Submit signed transaction |
+| `irondag_sendRawTransaction` | Submit a transaction with a post-quantum signature (`eth_sendRawTransaction` always refuses) |
 | `eth_call` | Execute read-only call |
 | `eth_getCode` | Get contract bytecode |
 | `eth_getStorageAt` | Read contract storage |

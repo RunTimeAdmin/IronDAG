@@ -494,7 +494,7 @@ impl Default for GenesisConfig {
     fn default() -> Self {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
-            timestamp: 1735689600, // January 1, 2026, 00:00:00 UTC
+            timestamp: 1735689600, // January 1, 2025, 00:00:00 UTC
             // No default allocations: every allocation needs its owner's PQ key (D0b).
             allocations: Vec::new(),
         }

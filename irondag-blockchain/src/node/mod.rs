@@ -2395,7 +2395,7 @@ fn create_deterministic_genesis(
     use crate::types::StreamType;
 
     // Fixed genesis timestamp for deterministic genesis block across all nodes
-    // Jan 1, 2026 00:00:00 UTC
+    // Jan 1, 2025 00:00:00 UTC
     const IRONDAG_GENESIS_TIMESTAMP: u64 = 1735689600;
 
     // Create genesis header with fixed parameters
