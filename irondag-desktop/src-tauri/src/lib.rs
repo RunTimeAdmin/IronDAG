@@ -137,6 +137,7 @@ fn keystore_scheme(ks: &EncryptedKeystore) -> Result<Scheme, String> {
 // ----------------------------------------------------------------------------
 
 /// Get the data directory for storing keystore and data files
+#[tauri::command]
 fn get_data_dir() -> Result<PathBuf, String> {
     let data_dir = dirs::data_dir()
         .ok_or_else(|| "Could not determine data directory".to_string())?;
@@ -2351,6 +2352,7 @@ pub fn run() {
             get_accounts,
             get_mining_dashboard,
             // Settings
+            get_data_dir,
             get_settings,
             update_setting,
             reset_settings,
