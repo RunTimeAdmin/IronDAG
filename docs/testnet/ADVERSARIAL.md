@@ -23,7 +23,7 @@ Testnet coins have no value. There is no faucet: you get coins by mining on your
      --advertise <your public IP>:30480
    ```
 
-   The always-on nodes' P2P addresses are on https://explorer.irondag.io/status. P2P is QUIC on UDP, so open that UDP port if you want others to dial you. Leave out `--advertise` if you can't.
+   The always-on nodes' P2P addresses are on https://explorer.irondag.io/status. If the page has none, do step 3 first: [open the issue](https://github.com/RunTimeAdmin/IronDAG/issues/new?title=Testnet%20participant) without an ID, ask for an address, and add the ID once your node runs. P2P is QUIC on UDP, so open that UDP port if you want others to dial you. Leave out `--advertise` if you can't.
 3. The node logs its ID at startup (`Node ID: ...`). Open a GitHub issue titled "Testnet participant: <name>" with that ID and the name you want listed. Your node can mine, sync only (`--no-mining`) or attack.
 
 You count as an outside participant once your node has kept a connection to an always-on node for 7 days, or once you report a confirmed finding. Maintainers and machines they run don't count.
