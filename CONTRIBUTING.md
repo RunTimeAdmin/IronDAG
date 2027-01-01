@@ -100,8 +100,7 @@ By contributing to IronDAG, you agree that:
 
 ## Questions?
 
-- **GitHub Issues**: For bug reports and feature requests
-- **Discussions**: For questions and general discussion
+- **[GitHub Issues](https://github.com/RunTimeAdmin/IronDAG/issues)**: For bug reports, feature requests and questions
 
 ---
 
