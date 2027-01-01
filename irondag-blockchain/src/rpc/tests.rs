@@ -239,6 +239,74 @@ async fn the_address_history_limit_is_capped() {
     assert_eq!(reply["limit"], json!(MAX_ADDRESS_TRANSACTIONS));
 }
 
+/// An optional parameter of the wrong type is refused. It used to be swapped for the
+/// default: blocks of stream 5 were stream A's, and a 30-minute window sent as "30m" was
+/// 60 seconds. Text without 0x is refused too, since "10" would be read as 16.
+#[tokio::test]
+async fn an_optional_parameter_that_cannot_be_read_is_refused() {
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(Blockchain::new())));
+    let address = format!("0x{}", hex::encode([1u8; 20]));
+    for bad in [
+        json!("10"),
+        json!("30m"),
+        json!("0x"),
+        json!(-1),
+        json!(1.5),
+        json!(true),
+        json!([5]),
+    ] {
+        for (method, params) in [
+            ("irondag_getTps", json!([bad])),
+            ("irondag_getBlocksByStream", json!(["A", bad])),
+            ("irondag_getMevMetrics", json!([bad])),
+            ("irondag_getAddressTransactions", json!([address, bad])),
+        ] {
+            let error = call(&server, method, params).await.error;
+            assert_eq!(error.map(|e| e.code), Some(-32602), "{method} {bad}");
+        }
+    }
+    for (method, params) in [
+        ("irondag_getBlocksByStream", json!([5])),
+        ("irondag_getBlocksByStream", json!({ "stream": "B" })),
+        ("irondag_getTps", json!({ "seconds": 10 })),
+    ] {
+        let error = call(&server, method, params.clone()).await.error;
+        assert_eq!(error.map(|e| e.code), Some(-32602), "{method} {params}");
+    }
+}
+
+/// A number may be a JSON number or 0x hex, and a null or missing one is the default.
+#[tokio::test]
+async fn an_optional_number_is_a_number_or_hex() {
+    let server = RpcServer::without_auth(Arc::new(RwLock::new(Blockchain::new())));
+    let address = format!("0x{}", hex::encode([1u8; 20]));
+    for (params, limit) in [
+        (json!([address]), 50),
+        (json!([address, null]), 50),
+        (json!([address, 20]), 20),
+        (json!([address, "0x14"]), 20),
+    ] {
+        let reply = call(&server, "irondag_getAddressTransactions", params.clone()).await;
+        assert_eq!(reply.result.unwrap()["limit"], json!(limit), "{params}");
+    }
+    for (method, params) in [
+        ("irondag_getTps", json!([])),
+        ("irondag_getTps", json!([null])),
+        ("irondag_getTps", json!([10])),
+        ("irondag_getTps", json!(["0xa"])),
+        ("irondag_getBlocksByStream", json!([])),
+        ("irondag_getBlocksByStream", json!(["b", null])),
+        ("irondag_getBlocksByStream", json!(["B", "0x5"])),
+    ] {
+        let reply = call(&server, method, params.clone()).await;
+        assert!(
+            reply.error.is_none(),
+            "{method} {params}: {:?}",
+            reply.error
+        );
+    }
+}
+
 /// `irondag_getAddressTransactions` covers the whole chain. It used to look through
 /// the last 1,000 blocks, about an hour on the public testnet.
 #[tokio::test]

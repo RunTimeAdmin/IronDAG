@@ -129,22 +129,7 @@ impl RpcServer {
         &self,
         params: Option<Value>,
     ) -> Result<Value, JsonRpcError> {
-        let duration_seconds = if let Some(ref params) = params {
-            if let Some(ref arr) = params.as_array() {
-                if let Some(v) = arr.get(0) {
-                    v.as_str()
-                        .and_then(|s| parse_hex_number(s).ok())
-                        .or_else(|| v.as_u64())
-                        .unwrap_or(60)
-                } else {
-                    60
-                }
-            } else {
-                60
-            }
-        } else {
-            60
-        };
+        let duration_seconds = optional_number(&params, 0, "durationSeconds")?.unwrap_or(60);
 
         let blockchain = self.acquire_blockchain_read().await?;
         let tps = blockchain.get_tps(duration_seconds);
@@ -158,19 +143,16 @@ impl RpcServer {
         &self,
         params: Option<Value>,
     ) -> Result<Value, JsonRpcError> {
-        // Parse params: [stream_type_str, count]
-        let (stream_filter, count) = match params.as_ref().and_then(|p| p.as_array()) {
-            Some(arr) if arr.len() >= 2 => {
-                let stream_str = arr[0].as_str().unwrap_or("A");
-                let count = arr[1].as_u64().unwrap_or(10).min(MAX_STREAM_BLOCKS as u64) as usize;
-                (stream_str.to_uppercase(), count)
-            }
-            Some(arr) if arr.len() >= 1 => {
-                let stream_str = arr[0].as_str().unwrap_or("A");
-                (stream_str.to_uppercase(), 10)
-            }
-            _ => ("A".to_string(), 10),
+        let stream_filter = match optional_param(&params, 0)? {
+            None => "A".to_string(),
+            Some(stream) => stream
+                .as_str()
+                .ok_or_else(|| invalid_param_error("streamType"))?
+                .to_uppercase(),
         };
+        let count = optional_number(&params, 1, "count")?
+            .unwrap_or(10)
+            .min(MAX_STREAM_BLOCKS as u64) as usize;
 
         // Validate stream type
         if !["A", "B", "C"].contains(&stream_filter.as_str()) {

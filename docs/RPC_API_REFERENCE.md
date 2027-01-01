@@ -298,6 +298,8 @@ Returns the number of connected peers.
 
 ## IronDAG-Specific Methods
 
+Where a method here takes an optional number, send a JSON number or `0x` hex. Null counts as left out, and anything else is error `-32602`.
+
 ### DAG & Consensus
 
 #### irondag_getDagStats
@@ -369,8 +371,8 @@ Returns transactions per second over a duration: those that ran in blocks of the
 Returns blocks filtered by stream type.
 
 **Parameters**:
-- `streamType`: String ("A", "B", or "C")
-- `count`: Number (max 25)
+- `streamType`: String ("A", "B", or "C"; default "A")
+- `count`: Number (default 10, max 25)
 
 **Returns**: `Array` - Block objects
 

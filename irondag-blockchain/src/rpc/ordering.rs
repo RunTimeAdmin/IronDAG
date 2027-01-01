@@ -151,16 +151,9 @@ impl RpcServer {
         &self,
         params: Option<Value>,
     ) -> Result<Value, JsonRpcError> {
-        let block_count = if let Some(params) = params {
-            params
-                .as_array()
-                .and_then(|arr| arr.get(0))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10)
-                .min(MAX_MEV_BLOCKS) as usize
-        } else {
-            10
-        };
+        let block_count = optional_number(&params, 0, "blockCount")?
+            .unwrap_or(10)
+            .min(MAX_MEV_BLOCKS) as usize;
 
         let recent_blocks: Vec<Block> = {
             let blockchain = self.acquire_blockchain_read().await?;
@@ -276,20 +269,7 @@ impl RpcServer {
         &self,
         params: Option<Value>,
     ) -> Result<Value, JsonRpcError> {
-        let params = params.ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params".to_string(),
-            data: None,
-        })?;
-
-        let params_array = params.as_array().ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "Invalid params format".to_string(),
-            data: None,
-        })?;
-
-        let address_str = params_array
-            .get(0)
+        let address_str = optional_param(&params, 0)?
             .and_then(|v| v.as_str())
             .ok_or_else(|| JsonRpcError {
                 code: -32602,
@@ -300,9 +280,7 @@ impl RpcServer {
         let address = parse_address(address_str)?;
 
         // Optional limit parameter (default 50, at most MAX_ADDRESS_TRANSACTIONS)
-        let limit = params_array
-            .get(1)
-            .and_then(|v| v.as_u64())
+        let limit = optional_number(&params, 1, "limit")?
             .unwrap_or(50)
             .min(MAX_ADDRESS_TRANSACTIONS as u64) as usize;
 
