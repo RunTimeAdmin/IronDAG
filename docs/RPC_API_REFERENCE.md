@@ -29,7 +29,7 @@ Public methods (no auth required). They are reads served from an index or the ac
 
 Everything else, including sending transactions and node control, needs the key.
 
-On the same port, `GET /health` and `GET /ready` need no key. `GET /metrics` (Prometheus text) needs it when the node has one, sent as `X-API-Key` or as `Authorization: Bearer <key>`; the Prometheus configs under `grafana/prometheus/` send it from a Compose secret.
+On the same port, `GET /health` and `GET /ready` need no key. `GET /metrics` (Prometheus text) needs it when the node has one, sent as `X-API-Key` or as `Authorization: Bearer <key>`; the Prometheus configs under `grafana/prometheus/` send it from a Compose secret. A wrong key counts against the rate limit, and over the limit `/metrics` answers `429`.
 
 ---
 
