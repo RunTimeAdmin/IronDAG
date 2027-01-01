@@ -87,6 +87,7 @@ These methods are public and never need a key:
 - `irondag_getBlocksByStream`
 - `irondag_getStreamCounts`
 - `irondag_getNetworkHealth`
+- `irondag_getAddressTransactions`
 
 Every other method returns error `-32001` "Unauthorized: Invalid or missing API key" when auth is on and the key is missing or wrong.
 

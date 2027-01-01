@@ -133,6 +133,7 @@ fn is_public_method(method: &str) -> bool {
             | "irondag_getBlocksByStream"
             | "irondag_getStreamCounts"
             | "irondag_getNetworkHealth"
+            | "irondag_getAddressTransactions"
     )
 }
 

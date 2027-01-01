@@ -669,6 +669,7 @@ fn test_explorer_reads_are_public() {
         "eth_getTransactionReceipt",
         "eth_getBalance",
         "eth_getTransactionCount",
+        "irondag_getAddressTransactions",
         "net_peerCount",
     ] {
         assert!(is_public_method(m), "{} should be public", m);

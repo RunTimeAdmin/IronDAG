@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { formatGwei, formatIdag, isAddress, isHash, parseParams, recentTxHashes } from '../src/lib/utils.ts'
+import { addressTxKind, formatGwei, formatIdag, isAddress, isHash, parseParams, recentTxHashes } from '../src/lib/utils.ts'
 
 test('isHash and isAddress accept only full-length hex', () => {
   const hash = '0x' + 'aB'.repeat(32)
@@ -13,6 +13,15 @@ test('isHash and isAddress accept only full-length hex', () => {
   for (const bad of ['', '0x', hash, address.slice(2), address + '0', address.slice(0, -1) + 'g']) {
     assert.equal(isAddress(bad), false, bad)
   }
+})
+
+test('addressTxKind tells money in from money out, and failed or own payments from both', () => {
+  const tx = { from: '0xa', to: '0xb', direction: 'outgoing', status: '0x1' } as const
+  assert.equal(addressTxKind(tx), 'Sent')
+  assert.equal(addressTxKind({ ...tx, direction: 'incoming' }), 'Received')
+  assert.equal(addressTxKind({ ...tx, to: '0xa' }), 'To itself')
+  assert.equal(addressTxKind({ ...tx, direction: 'incoming', status: '0x0' }), 'Failed')
+  assert.equal(addressTxKind({ ...tx, to: '0xa', status: '0x0' }), 'Failed')
 })
 
 test('parseParams takes a JSON array and refuses anything else', () => {

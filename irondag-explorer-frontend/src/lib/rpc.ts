@@ -1,4 +1,4 @@
-import type { RpcBlock, RpcTransaction, DagStats } from './types'
+import type { AddressTransaction, RpcBlock, RpcTransaction, DagStats } from './types'
 
 // nginx, or Vite's dev server, passes /rpc to the node.
 export const RPC_URL = '/rpc'
@@ -185,6 +185,12 @@ export async function getTransactionReceipt(hash: string): Promise<Record<string
 export async function getBalance(address: string): Promise<bigint> {
   const hex = await call<string>('eth_getBalance', [address, 'latest'])
   return BigInt(hex)
+}
+
+/** An address's newest transactions, newest first. */
+export async function getAddressTransactions(address: string, limit: number): Promise<AddressTransaction[]> {
+  const history = await call<{ transactions: AddressTransaction[] }>('irondag_getAddressTransactions', [address, limit])
+  return history.transactions
 }
 
 export async function getNonce(address: string): Promise<number> {
