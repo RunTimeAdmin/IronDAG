@@ -30,7 +30,7 @@ pub struct FairnessMetrics {
     pub fairness_score: f64,
     /// Total transactions analyzed
     pub transaction_count: usize,
-    /// Average transaction age in block (seconds)
+    /// Average time the transactions waited for this block (seconds)
     pub avg_transaction_age: f64,
     /// Fee concentration (Gini coefficient of fees)
     pub fee_concentration: f64,
@@ -70,10 +70,11 @@ impl FairnessAnalyzer {
         let mut reordering_distances = Vec::new();
         let mut arrival_times: Vec<(usize, u64)> = Vec::new();
 
-        // Collect arrival times for transactions in this block
-        for (idx, tx) in block.transactions.iter().enumerate() {
+        // Collect the arrival times this node knows, in block order. A position counts
+        // only those transactions: the others say nothing about the order of these.
+        for tx in &block.transactions {
             if let Some(&arrival_time) = self.transaction_arrival_times.get(&tx.hash) {
-                arrival_times.push((idx, arrival_time));
+                arrival_times.push((arrival_times.len(), arrival_time));
             }
         }
 
@@ -96,23 +97,15 @@ impl FairnessAnalyzer {
         let (sandwich, backrun, frontrun, mev_value) =
             self.detect_mev_patterns(&block.transactions);
 
-        // Calculate average transaction age
-        let current_time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let mut total_age = 0u64;
-        let mut age_count = 0;
-        for tx in &block.transactions {
-            if let Some(&arrival_time) = self.transaction_arrival_times.get(&tx.hash) {
-                total_age += current_time.saturating_sub(arrival_time);
-                age_count += 1;
-            }
-        }
-        let avg_age = if age_count > 0 {
-            total_age as f64 / age_count as f64
-        } else {
+        // Average age: how long the transactions waited, up to the block's own time
+        let total_age: u64 = arrival_times
+            .iter()
+            .map(|(_, arrived)| block.header.timestamp.saturating_sub(*arrived))
+            .sum();
+        let avg_age = if arrival_times.is_empty() {
             0.0
+        } else {
+            total_age as f64 / arrival_times.len() as f64
         };
 
         // Calculate fee concentration (Gini coefficient)
@@ -344,6 +337,47 @@ mod tests {
         let metrics = analyzer.analyze_block(&block);
         assert_eq!(metrics.fairness_score, 1.0);
         assert_eq!(metrics.transaction_count, 0);
+    }
+
+    /// A block of plain transfers, each to its own address, sealed at `timestamp`.
+    fn block_at(timestamp: u64, hashes: &[u8]) -> Block {
+        let mut header = BlockHeader::new(vec![], 0, StreamType::StreamA, 100, 1_000_000_000);
+        header.timestamp = timestamp;
+        Block {
+            header,
+            transactions: hashes
+                .iter()
+                .map(|&n| create_test_transaction(Hash([n; 32]), [n; 20], [n + 100; 20]))
+                .collect(),
+            hash: Hash([0u8; 32]),
+        }
+    }
+
+    /// The age is how long the transactions waited for their block. It used to be
+    /// measured to the time of the call, so it grew for as long as the block existed.
+    #[test]
+    fn test_age_is_measured_to_the_block() {
+        let mut analyzer = FairnessAnalyzer::new();
+        analyzer.record_transaction_arrival(Hash([1; 32]), 1_000);
+        analyzer.record_transaction_arrival(Hash([2; 32]), 1_004);
+
+        let metrics = analyzer.analyze_block(&block_at(1_010, &[1, 2]));
+        assert_eq!(metrics.avg_transaction_age, 8.0);
+    }
+
+    /// Transactions this node never saw arrive say nothing about the order of the
+    /// others. They used to push the known ones away from their expected places.
+    #[test]
+    fn test_unseen_transactions_are_not_reordering() {
+        let mut analyzer = FairnessAnalyzer::new();
+        analyzer.record_transaction_arrival(Hash([4; 32]), 1_000);
+        analyzer.record_transaction_arrival(Hash([5; 32]), 1_001);
+
+        let in_order = analyzer.analyze_block(&block_at(1_010, &[1, 2, 3, 4, 5]));
+        assert_eq!(in_order.reordering_distance, 0.0);
+
+        let swapped = analyzer.analyze_block(&block_at(1_010, &[1, 2, 3, 5, 4]));
+        assert_eq!(swapped.reordering_distance, 1.0);
     }
 
     #[test]

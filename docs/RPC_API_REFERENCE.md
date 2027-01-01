@@ -449,12 +449,12 @@ Adds up what the node's MEV check found in its newest blocks.
 **Returns**: `Object` - `blocks_analyzed`, `total_sandwich_attacks`, `total_backrun_attacks`, `total_frontrun_attacks`, `total_mev_value` (hex), `average_fairness_score`, `mev_detected`
 
 #### irondag_getBlockFairness
-Returns the fairness metrics of one block. The order and age figures use the times this node first saw the transactions, so two nodes can give different answers.
+Returns the fairness metrics of one block. The order and age figures use the times this node first saw the transactions, so two nodes can give different answers. A transaction this node did not see before its block counts in neither.
 
 **Parameters**:
 - `blockHash`: String
 
-**Returns**: `Object` - `block_hash`, `block_number`, `reordering_distance`, `sandwich_detections`, `backrun_detections`, `frontrun_detections`, `estimated_mev_value` (hex), `fairness_score`, `transaction_count`, `avg_transaction_age` (seconds) and `fee_concentration`
+**Returns**: `Object` - `block_hash`, `block_number`, `reordering_distance`, `sandwich_detections`, `backrun_detections`, `frontrun_detections`, `estimated_mev_value` (hex), `fairness_score`, `transaction_count`, `avg_transaction_age` (seconds from first seen to the block's time) and `fee_concentration`
 
 #### irondag_getFairnessMetrics
 The same as `irondag_getBlockFairness`, without `block_hash` and `block_number`.
