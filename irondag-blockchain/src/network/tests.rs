@@ -3122,3 +3122,50 @@ fn a_frame_claiming_a_huge_length_is_refused_without_a_huge_allocation() {
         }
     }
 }
+
+/// Peers to relay to can be chosen whatever their latencies: ones a few
+/// milliseconds apart must still sort in a consistent order, or the sort may panic.
+#[tokio::test]
+async fn relay_peers_are_chosen_for_any_mix_of_latencies() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let network = NetworkManager::new(
+        Arc::new(RwLock::new(Blockchain::new())),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    let peers: Vec<SocketAddr> = (1..=50)
+        .map(|n| SocketAddr::from(([10, 0, 0, n], 8080)))
+        .collect();
+    network.peers.write().await.extend(peers.iter().copied());
+
+    let mut rng = StdRng::seed_from_u64(7);
+    for _ in 0..200 {
+        {
+            let mut scores = network.peer_scores.write().await;
+            for peer in &peers {
+                let score = scores.entry(*peer).or_insert_with(PeerScore::default);
+                score.latency_ms = rng.gen_bool(0.9).then(|| rng.gen_range(0..100));
+                score.bytes_received = rng.gen_range(0..1_000);
+            }
+        }
+        *network.cached_fanout_peers.write().await = None;
+        let chosen = network.select_peers_for_fanout(7).await;
+        let distinct: HashSet<SocketAddr> = chosen.iter().copied().collect();
+        assert_eq!((chosen.len(), distinct.len()), (7, 7));
+    }
+
+    // Two peers in the same 10 ms step: the one that sends more new data first.
+    {
+        let mut scores = network.peer_scores.write().await;
+        for (n, peer) in peers.iter().enumerate() {
+            let score = scores.entry(*peer).or_insert_with(PeerScore::default);
+            (score.latency_ms, score.bytes_received) = match n {
+                0 => (Some(31), 10),
+                1 => (Some(38), 1_000),
+                _ => (Some(500), 10),
+            };
+        }
+    }
+    *network.cached_fanout_peers.write().await = None;
+    let chosen = network.select_peers_for_fanout(7).await;
+    assert_eq!(chosen[..2], [peers[1], peers[0]]);
+}
