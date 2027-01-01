@@ -152,24 +152,22 @@ impl FairnessAnalyzer {
             return (0, 0, 0, 0);
         }
 
-        // Detect sandwich attacks: A -> B -> A pattern
-        // Where A and B have the same target (e.g., DEX)
+        // Detect sandwich attacks: a call by A, one by B, another by A, all to one contract
         for i in 0..transactions.len().saturating_sub(2) {
             let tx1 = &transactions[i];
             let tx2 = &transactions[i + 1];
             let tx3 = &transactions[i + 2];
 
-            // Check if tx1 and tx3 target the same contract (sandwich pattern)
-            if tx1.to == tx3.to && tx1.to != Address::zero() && tx2.to == tx1.to {
-                // Potential sandwich: first tx, middle tx, last tx all target same contract
-                // Additional check: middle tx might be the victim
-                if tx2.from != tx1.from && tx2.from != tx3.from {
-                    sandwich_count += 1;
-                    // Estimate MEV value (simplified: sum of fees from attacker txs)
-                    total_mev_value = total_mev_value
-                        .saturating_add(tx1.fee)
-                        .saturating_add(tx3.fee);
-                }
+            if same_contract(tx1, tx2)
+                && same_contract(tx2, tx3)
+                && tx1.from == tx3.from
+                && tx2.from != tx1.from
+            {
+                sandwich_count += 1;
+                // Estimate MEV value (simplified: sum of fees from attacker txs)
+                total_mev_value = total_mev_value
+                    .saturating_add(tx1.fee)
+                    .saturating_add(tx3.fee);
             }
         }
 
@@ -178,8 +176,8 @@ impl FairnessAnalyzer {
             let tx1 = &transactions[i];
             let tx2 = &transactions[i + 1];
 
-            // Same target, different sender
-            if tx1.to == tx2.to && tx1.to != Address::zero() && tx1.from != tx2.from {
+            // Same contract, different sender
+            if same_contract(tx1, tx2) && tx1.from != tx2.from {
                 if let (Some(&time1), Some(&time2)) = (
                     self.transaction_arrival_times.get(&tx1.hash),
                     self.transaction_arrival_times.get(&tx2.hash),
@@ -189,9 +187,9 @@ impl FairnessAnalyzer {
                         backrun_count += 1;
                         total_mev_value = total_mev_value.saturating_add(tx2.fee);
                     } else if time2 < time1 {
-                        // tx2 arrived before tx1 but is ordered after (front-running)
+                        // tx1 arrived after tx2 but got ahead of it (front-running)
                         frontrun_count += 1;
-                        total_mev_value = total_mev_value.saturating_add(tx2.fee);
+                        total_mev_value = total_mev_value.saturating_add(tx1.fee);
                     }
                 }
             }
@@ -258,6 +256,12 @@ impl FairnessAnalyzer {
             .retain(|_, &mut time| time >= before_timestamp);
         self.transaction_positions.clear();
     }
+}
+
+/// Both transactions are calls to one contract. A payment carries no data, and a
+/// contract creation goes to the zero address.
+fn same_contract(a: &Transaction, b: &Transaction) -> bool {
+    a.to == b.to && a.to != Address::zero() && !a.data.is_empty() && !b.data.is_empty()
 }
 
 impl Default for FairnessAnalyzer {
@@ -380,28 +384,63 @@ mod tests {
         assert_eq!(swapped.reordering_distance, 1.0);
     }
 
+    /// A block of calls to one contract, one per sender, in the order given. Each
+    /// transaction's fee is its place in the block, from 1.
+    fn calls_from(senders: &[u8]) -> Block {
+        let mut block = block_at(1_010, &[]);
+        for (i, &sender) in senders.iter().enumerate() {
+            let place = i as u8 + 1;
+            let mut tx = create_test_transaction(Hash([place; 32]), [sender; 20], [99; 20]);
+            tx.data = vec![0xa9, 0x05, 0x9c, 0xbb];
+            tx.fee = place as u128;
+            block.transactions.push(tx);
+        }
+        block
+    }
+
+    /// A sandwich is one sender on both sides of someone else's call. Three different
+    /// senders in a row used to count as one.
     #[test]
-    fn test_sandwich_detection() {
+    fn test_sandwich_needs_one_sender_on_both_sides() {
+        let analyzer = FairnessAnalyzer::new();
+
+        let sandwich = analyzer.analyze_block(&calls_from(&[10, 20, 10]));
+        assert_eq!(sandwich.sandwich_detections, 1);
+        assert_eq!(sandwich.estimated_mev_value, 4);
+
+        let strangers = analyzer.analyze_block(&calls_from(&[10, 20, 30]));
+        assert_eq!(strangers.sandwich_detections, 0);
+        assert_eq!(strangers.estimated_mev_value, 0);
+    }
+
+    /// Payments to one address hold no call to trade against, so they count as nothing.
+    #[test]
+    fn test_plain_payments_are_not_mev() {
+        let mut block = calls_from(&[10, 20, 10]);
         let mut analyzer = FairnessAnalyzer::new();
-
-        // Create sandwich pattern: A -> B -> A (same target)
-        let target = [99u8; 20];
-        let tx1 = create_test_transaction(Hash([1u8; 32]), [10u8; 20], target);
-        let tx2 = create_test_transaction(Hash([2u8; 32]), [20u8; 20], target); // Victim
-        let tx3 = create_test_transaction(Hash([3u8; 32]), [10u8; 20], target);
-
-        let block = Block {
-            header: BlockHeader::new(vec![], 0, StreamType::StreamA, 100, 1_000_000_000),
-            transactions: vec![tx1.clone(), tx2.clone(), tx3.clone()],
-            hash: Hash([0u8; 32]),
-        };
-
-        // Record arrival times
-        analyzer.record_transaction_arrival(tx1.hash, 1000);
-        analyzer.record_transaction_arrival(tx2.hash, 1001);
-        analyzer.record_transaction_arrival(tx3.hash, 1002);
+        for (i, tx) in block.transactions.iter_mut().enumerate() {
+            tx.data.clear();
+            analyzer.record_transaction_arrival(tx.hash, 1_000 + i as u64);
+        }
 
         let metrics = analyzer.analyze_block(&block);
-        assert!(metrics.sandwich_detections > 0 || metrics.fairness_score < 1.0);
+        assert_eq!(metrics.sandwich_detections, 0);
+        assert_eq!(metrics.backrun_detections, 0);
+        assert_eq!(metrics.frontrun_detections, 0);
+        assert_eq!(metrics.estimated_mev_value, 0);
+    }
+
+    /// The value of a front-run is the fee of the transaction that got ahead. It used
+    /// to be the fee of the one left behind.
+    #[test]
+    fn test_front_run_counts_the_fee_of_the_one_ahead() {
+        let mut analyzer = FairnessAnalyzer::new();
+        analyzer.record_transaction_arrival(Hash([1; 32]), 1_005);
+        analyzer.record_transaction_arrival(Hash([2; 32]), 1_000);
+
+        let metrics = analyzer.analyze_block(&calls_from(&[10, 20]));
+        assert_eq!(metrics.frontrun_detections, 1);
+        assert_eq!(metrics.backrun_detections, 0);
+        assert_eq!(metrics.estimated_mev_value, 1);
     }
 }
