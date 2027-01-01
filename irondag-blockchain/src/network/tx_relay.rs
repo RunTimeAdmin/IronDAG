@@ -50,8 +50,7 @@ impl TxRelay {
 
     /// Queue a transaction the pool accepted for up to max(3, sqrt(peers)) random
     /// peers, never `source`, which sent it. Does not wait for any write. Only peers
-    /// with a gossip stream are picked: the known peers can include addresses this
-    /// node is not connected to.
+    /// with a gossip stream are picked.
     pub(super) async fn forward(self: &Arc<Self>, tx: Transaction, source: SocketAddr) {
         let mut peers: Vec<SocketAddr> = self.streams.lock().await.keys().copied().collect();
         let fanout = std::cmp::max(3, (peers.len() as f64).sqrt() as usize);
