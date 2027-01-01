@@ -1597,21 +1597,44 @@ pub(crate) async fn simulate_off_lock(
     Err(SimulateError::StateMoved)
 }
 
-/// A call object's data: `input`, else `data` (Ethereum accepts both and prefers
-/// `input`).
-fn call_data_param(call: &serde_json::Map<String, Value>) -> Option<&str> {
-    call.get("input")
-        .filter(|v| !v.is_null())
-        .or_else(|| call.get("data"))
-        .and_then(|v| v.as_str())
+/// The call object of `eth_call` and `eth_estimateGas`.
+struct CallFields {
+    from: Address,
+    to: Option<Address>,
+    value: u128,
+    data: Vec<u8>,
+    gas: Option<u64>,
 }
 
-/// The bytes of a call object's data, given as hex with or without 0x.
-fn parse_call_data(data: &str) -> Result<Vec<u8>, JsonRpcError> {
-    hex::decode(data.strip_prefix("0x").unwrap_or(data)).map_err(|e| JsonRpcError {
-        code: -32602,
-        message: format!("Invalid data hex: {}", e),
-        data: None,
+/// Read a call object. Every field is a hex string; a missing or null one is left out,
+/// and any other type is an error, so a call never runs without what the caller gave.
+fn parse_call(call: &serde_json::Map<String, Value>) -> Result<CallFields, JsonRpcError> {
+    let field = |name: &str| match call.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(rpc_error(
+            -32602,
+            &format!("Invalid '{name}': expected a hex string"),
+        )),
+    };
+    // Ethereum takes the data under either name and prefers `input`.
+    let (input, data) = (field("input")?, field("data")?);
+    let data = input.or(data).unwrap_or("0x");
+    let (gas, gas_limit) = (field("gas")?, field("gasLimit")?);
+    let gas = gas.or(gas_limit).map(parse_hex_u128).transpose()?;
+    Ok(CallFields {
+        from: field("from")?
+            .map(parse_address)
+            .transpose()?
+            .unwrap_or(Address::zero()),
+        to: field("to")?.map(parse_address).transpose()?,
+        value: field("value")?
+            .map(parse_hex_u128)
+            .transpose()?
+            .unwrap_or(0),
+        data: hex::decode(data.strip_prefix("0x").unwrap_or(data))
+            .map_err(|e| rpc_error(-32602, &format!("Invalid data hex: {e}")))?,
+        gas: gas.map(|gas| u64::try_from(gas).unwrap_or(u64::MAX)),
     })
 }
 

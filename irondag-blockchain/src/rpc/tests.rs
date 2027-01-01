@@ -1392,6 +1392,51 @@ async fn a_gas_estimate_refuses_data_that_is_not_hex() {
     }
 }
 
+/// A call field that isn't a string is refused by name, as Ethereum nodes do. It used to
+/// be skipped, so a `value` sent as a JSON number ran the call with no value.
+#[tokio::test]
+async fn a_call_field_that_is_not_a_string_is_refused() {
+    let (server, to) = server_with_contract("00");
+    for (field, bad) in [
+        ("from", json!(5)),
+        ("to", json!(5)),
+        ("value", json!(5)),
+        ("gas", json!(50_000)),
+        ("gasLimit", json!(50_000)),
+        ("data", json!([1, 2])),
+        ("input", json!(5)),
+    ] {
+        for method in ["eth_call", "eth_estimateGas"] {
+            let mut call_obj = json!({ "to": to, "data": "0x01" });
+            call_obj[field] = bad.clone();
+            let error = call(&server, method, json!([call_obj])).await.error;
+            let error = error.unwrap_or_else(|| panic!("{method} took {field} = {bad}"));
+            assert_eq!(error.code, -32602, "{method} {field}");
+            assert!(error.message.contains(field), "{method}: {}", error.message);
+        }
+    }
+
+    // A null field is one left out.
+    let call_obj = json!({ "to": to, "data": "0x01", "from": null, "value": null, "gas": null });
+    let response = call(&server, "eth_call", json!([call_obj])).await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+}
+
+/// More gas than a u64 holds is the block limit, like any other amount above it. It used
+/// to fall back to the default, less than the caller asked for.
+#[tokio::test]
+async fn a_huge_gas_limit_is_capped_at_the_block_limit() {
+    // GAS, then return it as a 32-byte word.
+    let (server, to) = server_with_contract("5a60005260206000f3");
+    let mut left = Vec::new();
+    for gas in ["0xffffffffffffffff", "0x10000000000000000"] {
+        let call_obj = json!({ "to": to, "data": "0x01", "gas": gas });
+        left.push(call(&server, "eth_call", json!([call_obj])).await.result);
+    }
+    assert!(left[0].is_some());
+    assert_eq!(left[0], left[1]);
+}
+
 /// The bloom filter matches the one Ethereum's own libraries test with (the `ethbloom`
 /// crate's vector: one address and one topic).
 #[test]
