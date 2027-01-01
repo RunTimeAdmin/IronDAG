@@ -133,7 +133,7 @@ D3b-1, skip transactions that do not apply (done):
 
 D3b-2, canonical order (done):
 - `consensus::order::CanonicalDag` computes, from block headers alone (parents, difficulty, timestamp), the order every node holding the same blocks agrees on, whatever order they arrived in.
-- Work and score use GhostDAG's formulas (D8). A block's selected parent is its parent ranked first by fork choice (most work, then highest score, then oldest timestamp, then lowest hash). The order of a block is its selected parent's order, then its merge set (its past minus the selected parent's past) sorted by work then hash, then the block. A child always has more work than its parents, so that sort puts parents first.
+- Work and score use GhostDAG's formulas (D8). A block's selected parent is its parent ranked first by fork choice (most work, then highest score, then oldest timestamp, then lowest hash). The order of a block is its selected parent's order, then its merge set (its past minus the selected parent's past) sorted by score then hash, then the block. A child always has a higher score than its parents, so that sort puts parents first.
 - The order state will follow is that of the best tip. Extending the best tip only appends to it, and a side block that arrives late joins the merge set of a later block instead of reordering history. Parents outside the given blocks are ignored, as GhostDAG ignores parents outside its window.
 - Tests check, on random DAGs, that the order is independent of arrival order, holds exactly the tip's past with parents first, only grows when the best tip is extended, and that work, score and best tip match GhostDAG.
 
