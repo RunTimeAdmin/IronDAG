@@ -1,4 +1,4 @@
-import type { RpcBlock } from './types'
+import type { AddressTransaction, RpcBlock } from './types'
 
 const IDAG = 10n ** 18n
 const GWEI = 10n ** 9n
@@ -73,6 +73,13 @@ export function streamClass(stream: string | undefined): string {
   if (l === 'B') return 'stream-b'
   if (l === 'C') return 'stream-c'
   return ''
+}
+
+/** What a transaction in an address's history was for that address. */
+export function addressTxKind(tx: Pick<AddressTransaction, 'from' | 'to' | 'direction' | 'status'>): string {
+  if (tx.status === '0x0') return 'Failed'
+  if (tx.from === tx.to) return 'To itself'
+  return tx.direction === 'incoming' ? 'Received' : 'Sent'
 }
 
 /** The params typed for an RPC call: a JSON array, or nothing for none. Null if it is anything else. */

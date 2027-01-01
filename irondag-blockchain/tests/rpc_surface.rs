@@ -30,6 +30,7 @@ const PUBLIC_METHODS: &[&str] = &[
     "irondag_getBlocksByStream",
     "irondag_getStreamCounts",
     "irondag_getNetworkHealth",
+    "irondag_getAddressTransactions",
 ];
 
 /// Writes a snapshot file under the working directory when it succeeds, so the

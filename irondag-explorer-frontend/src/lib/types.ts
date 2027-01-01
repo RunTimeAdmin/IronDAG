@@ -29,6 +29,19 @@ export interface RpcTransaction {
   s?: HexString
 }
 
+/** An entry of irondag_getAddressTransactions. */
+export interface AddressTransaction {
+  hash: HexString
+  from: Address
+  to: Address
+  value: HexString
+  block_number: HexString
+  timestamp: HexString
+  /** "0x0": it failed, so `value` did not move. */
+  status: '0x1' | '0x0'
+  direction: 'incoming' | 'outgoing'
+}
+
 export interface RpcBlock {
   hash: HexString
   number: HexString

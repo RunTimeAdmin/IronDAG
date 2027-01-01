@@ -25,7 +25,7 @@ Public methods (no auth required). They are reads served from an index or the ac
 - `eth_getBlockByNumber`, `eth_getBlockByHash`
 - `eth_getTransactionByHash`, `eth_getTransactionReceipt`
 - `eth_getBalance`, `eth_getTransactionCount`
-- `irondag_getDagStats`, `irondag_getTps`, `irondag_getBlocksByStream`, `irondag_getStreamCounts`, `irondag_getNetworkHealth`
+- `irondag_getDagStats`, `irondag_getTps`, `irondag_getBlocksByStream`, `irondag_getStreamCounts`, `irondag_getNetworkHealth`, `irondag_getAddressTransactions`
 
 Everything else, including sending transactions and node control, needs the key.
 
