@@ -2216,27 +2216,12 @@ impl NetworkManager {
             .collect();
         drop(scores);
 
-        // Sort by latency (primary) and bandwidth efficiency (secondary)
-        // None = unknown latency, treat as high value for sorting
-        peers_with_metrics.sort_by(|a, b| {
-            match (&a.1, &b.1) {
-                (Some(la), Some(lb)) => {
-                    // Same latency group (within 10ms) - use bandwidth efficiency as tiebreaker
-                    if la.abs_diff(*lb) <= 10 {
-                        // Higher bandwidth efficiency is better (reverse sort)
-                        b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
-                    } else {
-                        la.cmp(lb)
-                    }
-                }
-                (Some(_), None) => std::cmp::Ordering::Less, // Known latency first
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => {
-                    // Both unknown - use bandwidth efficiency
-                    b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal)
-                }
-            }
-        });
+        // Sort by latency in steps of 10 ms, unknown last, then by bandwidth efficiency,
+        // higher first. (A plain "within 10 ms of each other" is not a consistent order,
+        // and the sort may panic on one.)
+        let step = |latency: Option<u64>| latency.map_or(u64::MAX, |ms| ms / 10);
+        peers_with_metrics
+            .sort_by(|a, b| step(a.1).cmp(&step(b.1)).then_with(|| b.2.total_cmp(&a.2)));
 
         // Find median latency (for splitting into fast/slow)
         let known_latencies: Vec<u64> = peers_with_metrics
