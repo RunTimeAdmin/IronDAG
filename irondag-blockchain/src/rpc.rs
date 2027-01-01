@@ -244,6 +244,36 @@ fn extract_hash_param(params: &[Value], index: usize) -> Result<Hash, JsonRpcErr
     parse_hash(hash_str)
 }
 
+/// The parameter at an index, or `None` if it is missing or null. Params that aren't an
+/// array are refused, so a method never runs without what the caller gave.
+fn optional_param(params: &Option<Value>, index: usize) -> Result<Option<&Value>, JsonRpcError> {
+    match params {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(params)) => Ok(params.get(index).filter(|v| !v.is_null())),
+        Some(_) => Err(rpc_error(RPC_INVALID_PARAMS, "Params must be an array")),
+    }
+}
+
+/// An optional whole number: a JSON number or 0x hex.
+fn optional_number(
+    params: &Option<Value>,
+    index: usize,
+    name: &str,
+) -> Result<Option<u64>, JsonRpcError> {
+    let Some(value) = optional_param(params, index)? else {
+        return Ok(None);
+    };
+    let hex = value.as_str().filter(|s| s.starts_with("0x"));
+    value
+        .as_u64()
+        .or_else(|| parse_hex_number(hex?).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            let message = format!("Invalid '{name}': expected a whole number or 0x hex");
+            rpc_error(RPC_INVALID_PARAMS, &message)
+        })
+}
+
 // ============================================================================
 // Validation Helpers (centralized, no external dependencies)
 // ============================================================================
