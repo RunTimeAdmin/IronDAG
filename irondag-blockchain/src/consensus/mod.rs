@@ -157,22 +157,11 @@ impl GhostDAG {
 
         // A block that a block already here names as a parent arrived after it.
         // The DAG counts a block's past when it is inserted, so it is built again.
-        let late = !self.dag.contains(&hash) && !self.storage.get_children(&hash)?.is_empty();
+        let late = !self.dag.contains(&hash) && self.dag.names_parent(&hash);
 
         // Add to hybrid storage (ONLY place block data is stored)
         // PERF: Storage receives &Block to avoid redundant clone
         self.storage.add_block(block)?;
-
-        // Build parent-child relationships (stored in storage, not here)
-        for parent_hash in &block.header.parent_hashes {
-            let mut existing_children = self.storage.get_children(parent_hash)?;
-            if !existing_children.contains(&hash) {
-                existing_children.push(hash);
-                self.storage.set_children(*parent_hash, existing_children);
-            }
-        }
-        // The block's own children are left as stored: a late parent already has the
-        // children that arrived before it (D-4), and a new block has none.
 
         if late {
             let nodes = std::mem::take(&mut self.dag).into_nodes();

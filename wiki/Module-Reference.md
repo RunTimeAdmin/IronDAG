@@ -244,7 +244,6 @@ Persistent storage using the redb embedded database (file `irondag.redb`; a sled
 | `Database` | Main database wrapper |
 | `BlockStore` | Block storage operations |
 | `StateStore` | Account state storage |
-| `ParentChildStore` | DAG parent and child links |
 | `SnapshotManager` | zstd-compressed state snapshots |
 
 #### Storage Operations

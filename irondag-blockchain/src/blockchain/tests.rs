@@ -2703,6 +2703,28 @@ mod tests {
             chain
         }
 
+        /// A block's header names its parents, and the DAG in memory holds every link.
+        /// Accepting a block writes no record of them beside the block.
+        #[test]
+        fn a_blocks_links_are_stored_only_in_the_block() {
+            use crate::storage::key_prefix::{BLOCK, CHILDREN, PARENTS};
+            use crate::storage::STORAGE_VERSION;
+
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let mut chain = test_chain(Some(dir.path()), &genesis);
+            let a = block_on_parents(vec![genesis.hash], 1, vec![]);
+            let b = block_on_parents(vec![a.hash], 2, vec![]);
+            for block in [&a, &b] {
+                block_on(chain.add_block_unchecked(block.clone())).unwrap();
+            }
+
+            let database = chain.database().unwrap();
+            let stored = |tag| database.scan_prefix_collect(&[STORAGE_VERSION, tag]).len();
+            assert_eq!(stored(BLOCK), 3);
+            assert_eq!((stored(CHILDREN), stored(PARENTS)), (0, 0));
+        }
+
         fn block_on_top(parent: Hash, number: u64, txs: Vec<Transaction>) -> Block {
             block_on_parents(vec![parent], number, txs)
         }

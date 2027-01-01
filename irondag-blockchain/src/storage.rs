@@ -89,6 +89,8 @@ pub mod key_prefix {
     pub const NONCE: u8 = 0x02;
     pub const CONTRACT: u8 = 0x03;
     pub const CONTRACT_STORAGE: u8 = 0x04;
+    /// DAG links. No longer written or read, but databases from before hold them, so
+    /// the tags must not be reused.
     pub const CHILDREN: u8 = 0x05;
     pub const PARENTS: u8 = 0x06;
     pub const BLOCK: u8 = 0x07;
@@ -281,26 +283,6 @@ impl KeyBuilder {
         self.buffer.push(key_prefix::CONTRACT_STORAGE);
         self.buffer.extend_from_slice(address.as_ref());
         self.buffer.extend_from_slice(storage_key);
-        &self.buffer
-    }
-
-    /// Build children key: [VERSION][TYPE_CHILDREN][32-byte parent hash]
-    #[inline]
-    pub fn children_key(&mut self, parent_hash: &Hash) -> &[u8] {
-        self.buffer.clear();
-        self.buffer.push(STORAGE_VERSION);
-        self.buffer.push(key_prefix::CHILDREN);
-        self.buffer.extend_from_slice(parent_hash.as_ref());
-        &self.buffer
-    }
-
-    /// Build parents key: [VERSION][TYPE_PARENTS][32-byte child hash]
-    #[inline]
-    pub fn parents_key(&mut self, child_hash: &Hash) -> &[u8] {
-        self.buffer.clear();
-        self.buffer.push(STORAGE_VERSION);
-        self.buffer.push(key_prefix::PARENTS);
-        self.buffer.extend_from_slice(child_hash.as_ref());
         &self.buffer
     }
 
@@ -1934,94 +1916,6 @@ impl<'a> StateStore<'a> {
             self.put_contract_code(&state.address, code.clone())?;
         }
         Ok(())
-    }
-}
-
-/// Parent-child relationship store (for efficient DAG traversal)
-/// Uses binary key encoding for 3x faster operations
-pub struct ParentChildStore<'a> {
-    db: &'a Database,
-    key_builder: RefCell<KeyBuilder>,
-}
-
-impl<'a> ParentChildStore<'a> {
-    pub fn new(db: &'a Database) -> Self {
-        Self {
-            db,
-            key_builder: RefCell::new(KeyBuilder::new()),
-        }
-    }
-
-    /// Store children of a parent block (binary key encoding - 3x faster)
-    pub fn put_children(
-        &self,
-        parent_hash: &crate::types::Hash,
-        children: &[crate::types::Hash],
-    ) -> crate::error::BlockchainResult<()> {
-        let key = self
-            .key_builder
-            .borrow_mut()
-            .children_key(parent_hash)
-            .to_vec();
-        let value = bincode::serialize(children)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-        self.db.insert_raw(key, value)
-    }
-
-    /// Get children of a parent block
-    pub fn get_children(
-        &self,
-        parent_hash: &crate::types::Hash,
-    ) -> crate::error::BlockchainResult<Option<Vec<crate::types::Hash>>> {
-        let key = self
-            .key_builder
-            .borrow_mut()
-            .children_key(parent_hash)
-            .to_vec();
-        match self.db.get_raw(&key)? {
-            Some(value) => {
-                let children: Vec<crate::types::Hash> = bincode::deserialize(&value)
-                    .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-                Ok(Some(children))
-            }
-            None => Ok(None),
-        }
-    }
-
-    /// Store parent hashes of a child block (binary key encoding - 3x faster)
-    pub fn put_parents(
-        &self,
-        child_hash: &crate::types::Hash,
-        parents: &[crate::types::Hash],
-    ) -> crate::error::BlockchainResult<()> {
-        let key = self
-            .key_builder
-            .borrow_mut()
-            .parents_key(child_hash)
-            .to_vec();
-        let value = bincode::serialize(parents)
-            .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-        self.db.insert_raw(key, value)
-    }
-
-    /// Get parent hashes of a child block
-    pub fn get_parents(
-        &self,
-        child_hash: &crate::types::Hash,
-    ) -> crate::error::BlockchainResult<Option<Vec<crate::types::Hash>>> {
-        let key = self
-            .key_builder
-            .borrow_mut()
-            .parents_key(child_hash)
-            .to_vec();
-        match self.db.get_raw(&key)? {
-            Some(value) => {
-                let parents: Vec<crate::types::Hash> = bincode::deserialize(&value)
-                    .map_err(|e| crate::error::BlockchainError::Serialization(e.to_string()))?;
-                Ok(Some(parents))
-            }
-            None => Ok(None),
-        }
     }
 }
 

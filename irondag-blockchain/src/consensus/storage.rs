@@ -41,9 +41,6 @@ pub struct HybridDagStorage {
     /// Eviction order: hashes in insertion order (front = oldest). Kept in sync with hot_blocks.
     hot_blocks_order: VecDeque<Hash>,
 
-    /// Hot cache: parent-child relationships (recent blocks)
-    hot_children: HashMap<Hash, Vec<Hash>>,
-
     /// Configuration
     config: DagStorageConfig,
 }
@@ -55,7 +52,6 @@ impl HybridDagStorage {
             database: None,
             hot_blocks: HashMap::new(),
             hot_blocks_order: VecDeque::new(),
-            hot_children: HashMap::new(),
             config,
         }
     }
@@ -66,7 +62,6 @@ impl HybridDagStorage {
             database: Some(database),
             hot_blocks: HashMap::new(),
             hot_blocks_order: VecDeque::new(),
-            hot_children: HashMap::new(),
             config,
         }
     }
@@ -113,32 +108,7 @@ impl HybridDagStorage {
         }
 
         if let Some(ref db) = self.database {
-            use crate::storage::{BlockStore, ParentChildStore};
-            let block_store = BlockStore::new(db);
-            block_store.put(&block)?;
-
-            // CRITICAL: Store parent-child relationships for efficient DAG traversal
-            let parent_child_store = ParentChildStore::new(db);
-
-            // Store parents of this block (reverse index)
-            parent_child_store.put_parents(&hash, &block.header.parent_hashes)?;
-
-            // Update children for each parent
-            for parent_hash in &block.header.parent_hashes {
-                // Get existing children (from cache or disk)
-                let mut children = self.get_children(parent_hash)?;
-
-                // Add this block as a child if not already present
-                if !children.contains(&hash) {
-                    children.push(hash);
-                    parent_child_store.put_children(parent_hash, &children)?;
-
-                    // Also update hot cache if parent is in cache
-                    if self.hot_children.contains_key(parent_hash) {
-                        self.hot_children.insert(*parent_hash, children);
-                    }
-                }
-            }
+            crate::storage::BlockStore::new(db).put(block)?;
         }
 
         // Prune hot cache if it exceeds size
@@ -163,35 +133,9 @@ impl HybridDagStorage {
                 None => break,
             };
             if self.hot_blocks.remove(&hash).is_some() {
-                self.hot_children.remove(&hash);
                 remove_count -= 1;
             }
         }
-    }
-
-    /// Get children of a block (checks hot cache and disk)
-    pub fn get_children(&self, parent_hash: &Hash) -> crate::error::BlockchainResult<Vec<Hash>> {
-        // Check hot cache first (fast path)
-        if let Some(children) = self.hot_children.get(parent_hash) {
-            return Ok(children.clone());
-        }
-
-        // Check disk for finalized blocks (slower but necessary for traversal)
-        if let Some(ref db) = self.database {
-            use crate::storage::ParentChildStore;
-            let parent_child_store = ParentChildStore::new(db);
-            if let Some(children) = parent_child_store.get_children(parent_hash)? {
-                return Ok(children);
-            }
-        }
-
-        // Not found in cache or disk
-        Ok(Vec::new())
-    }
-
-    /// Set children for a block
-    pub fn set_children(&mut self, parent_hash: Hash, children: Vec<Hash>) {
-        self.hot_children.insert(parent_hash, children);
     }
 
     /// Get all hot blocks (for fast iteration)
@@ -222,7 +166,6 @@ impl HybridDagStorage {
         // Remove pruned blocks from all hot caches
         for hash in &to_prune {
             self.hot_blocks.remove(hash);
-            self.hot_children.remove(hash);
         }
 
         // Update the order queue
@@ -243,7 +186,6 @@ impl HybridDagStorage {
     pub fn clear(&mut self) {
         self.hot_blocks.clear();
         self.hot_blocks_order.clear();
-        self.hot_children.clear();
     }
 }
 
@@ -253,7 +195,7 @@ mod tests {
     use tempfile::TempDir;
 
     /// With a database a block is written there and not kept in memory too. It is
-    /// read back in full, as are its children.
+    /// read back in full.
     #[test]
     fn a_block_with_a_database_is_on_disk_only() {
         use crate::blockchain::BlockHeader;
@@ -272,7 +214,6 @@ mod tests {
         storage.add_block(&child).unwrap();
 
         assert!(storage.get_hot_blocks().is_empty());
-        assert_eq!(storage.get_children(&parent.hash).unwrap(), [child.hash]);
         let stored = storage.get_block(&child.hash).unwrap().unwrap();
         assert_eq!(
             bincode::serialize(&stored).unwrap(),
