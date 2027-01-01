@@ -133,6 +133,16 @@ impl PerIpRateLimiter {
         });
     }
 
+    /// Whether `try_acquire` would find a token in this IP's bucket. Takes none.
+    pub fn has_token(&self, ip: IpAddr) -> bool {
+        self.buckets
+            .get(&crate::network::peer_ip_key(ip))
+            .is_none_or(|bucket| {
+                let (tokens, last_refill) = *bucket;
+                tokens > 0 || last_refill.elapsed().as_secs_f64() * self.refill_rate >= 1.0
+            })
+    }
+
     /// Try to acquire a token for this IP. Returns true if allowed, false if rate limited.
     /// An IPv6 address shares its bucket with the rest of its /64 (`peer_ip_key`): a
     /// host is usually handed a whole /64 and can send from any address in it. The
@@ -452,6 +462,19 @@ mod tests {
 
         // Should have at least 1 token
         assert!(limiter.try_acquire(ip).await);
+    }
+
+    /// `has_token` takes nothing, and sees a token that has refilled since the last
+    /// request.
+    #[tokio::test(start_paused = true)]
+    async fn has_token_takes_none_and_counts_the_refill() {
+        let limiter = PerIpRateLimiter::new(1, 1.0);
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        assert!(limiter.has_token(ip) && limiter.has_token(ip));
+        assert!(limiter.try_acquire(ip).await);
+        assert!(!limiter.has_token(ip));
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(limiter.has_token(ip) && limiter.try_acquire(ip).await);
     }
 
     #[tokio::test]

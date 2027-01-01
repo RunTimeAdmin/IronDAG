@@ -44,7 +44,7 @@ Request limits:
 |------|-------------|
 | `GET /health` | Returns `{"status":"healthy","timestamp":...}` |
 | `GET /ready` | Readiness check. Returns HTTP 503 until the node has finished starting |
-| `GET /metrics` | Prometheus metrics. Needs the API key when the node has one, as `X-API-Key` or `Authorization: Bearer <key>` |
+| `GET /metrics` | Prometheus metrics. Needs the API key when the node has one, as `X-API-Key` or `Authorization: Bearer <key>`. A wrong key counts against the rate limit |
 
 Until the node is ready, JSON-RPC calls get HTTP 503 with error `-32000` "Node is initializing, please try again in a few seconds".
 
@@ -102,7 +102,7 @@ Requests are rate limited per client IP with a token bucket. Each request in a b
 | `--rpc-tx-submit-limit <N>` | 100 raw transaction submissions per minute per IP (max 100000). Submissions also count toward `--rpc-rate-limit`. |
 | `--rpc-trusted-proxy <IP>` | None. The address of a reverse proxy in front of the node. On connections from it, the limits count the client named in `X-Real-IP`, not the proxy. The proxy must set that header itself, so a client cannot choose it. The limit of 16 open connections per address does not apply to the proxy, so limit each client's connections there. |
 
-Over the limit, the node returns error `-32005` "Rate limit exceeded".
+Over the limit, the node returns error `-32005` "Rate limit exceeded". `/metrics`, and a request over 64 KB sent with an API key, get HTTP status `429` instead.
 
 ---
 

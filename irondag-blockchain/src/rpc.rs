@@ -782,6 +782,28 @@ impl RpcServer {
         blake3::hash(header_key.as_bytes()) == *stored_hash
     }
 
+    /// Whether an HTTP request from `client_ip` came with this server's API key, for
+    /// the replies that depend on it before any RPC call is answered. A wrong key
+    /// uses up the address's rate limit. Once that is used up the answer is None,
+    /// for the right key too, so the reply can't tell a guesser which one is right.
+    pub(crate) async fn check_key(
+        &self,
+        api_key_header: Option<&str>,
+        client_ip: std::net::IpAddr,
+    ) -> Option<bool> {
+        let matches = self.api_key_matches(api_key_header);
+        let Some(limiter) = &self.per_ip_rate_limiter else {
+            return Some(matches);
+        };
+        if self.api_key_hash.is_none() || api_key_header.is_none() {
+            return Some(matches);
+        }
+        if !limiter.has_token(client_ip) || (!matches && !limiter.try_acquire(client_ip).await) {
+            return None;
+        }
+        Some(matches)
+    }
+
     /// Set metrics handle
     pub fn set_metrics(&mut self, metrics: crate::metrics::MetricsHandle) {
         self.metrics = Some(metrics);

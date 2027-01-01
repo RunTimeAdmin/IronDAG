@@ -1187,6 +1187,9 @@ const RPC_MAX_CONNECTIONS_PER_IP: usize = 16;
 /// use the public read methods, and a full batch of those is about 13 KB.
 const RPC_PUBLIC_MAX_BODY_BYTES: usize = 64 * 1024;
 const RPC_PUBLIC_BODY_DEADLINE_SECS: u64 = 10;
+/// For a request with an API key from an address over its rate limit.
+const TOO_MANY_REQUESTS: &[u8] =
+    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// Open RPC connections per client address, for `RPC_MAX_CONNECTIONS_PER_IP`.
 #[derive(Default)]
@@ -1901,10 +1904,24 @@ async fn start_rpc_server(
                 name.eq_ignore_ascii_case("x-api-key")
                     .then(|| value.trim().to_string())
             });
+            let client_ip = rpc_server_clone.client_ip(
+                peer_addr.ip(),
+                header_str.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("x-real-ip").then(|| value.trim())
+                }),
+            );
+            // Only a POST has a body, and `/metrics` checks the key itself.
+            let key_check = if method == "POST" {
+                rpc_server_clone
+                    .check_key(api_key.as_deref(), client_ip)
+                    .await
+            } else {
+                Some(false)
+            };
             // Without the API key, only the small public reads are possible, so the
             // body limit and its deadline are smaller.
-            let (max_body, body_deadline) = if rpc_server_clone.api_key_matches(api_key.as_deref())
-            {
+            let (max_body, body_deadline) = if key_check == Some(true) {
                 (RPC_MAX_BODY_BYTES, RPC_BODY_DEADLINE_SECS)
             } else {
                 (RPC_PUBLIC_MAX_BODY_BYTES, RPC_PUBLIC_BODY_DEADLINE_SECS)
@@ -1946,6 +1963,10 @@ async fn start_rpc_server(
             let body: &[u8] = if method != "POST" {
                 &[]
             } else if let Some(len) = content_length {
+                if len > max_body && key_check.is_none() {
+                    send_reply(&mut stream, TOO_MANY_REQUESTS).await;
+                    return;
+                }
                 if len > max_body {
                     warn!(
                         "Content-Length {} exceeds limit {} from {}",
@@ -2121,12 +2142,16 @@ async fn start_rpc_server(
                         && scheme.eq_ignore_ascii_case("bearer "))
                     .then(|| value[7..].trim().to_string())
                 });
-                if !rpc_server_clone.api_key_matches(api_key.as_deref().or(bearer.as_deref())) {
-                    send_reply(
-                        &mut stream,
+                let key = api_key.as_deref().or(bearer.as_deref());
+                let refusal: Option<&[u8]> = match rpc_server_clone.check_key(key, client_ip).await {
+                    Some(true) => None,
+                    Some(false) => Some(
                         b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+                    ),
+                    None => Some(TOO_MANY_REQUESTS),
+                };
+                if let Some(reply) = refusal {
+                    send_reply(&mut stream, reply).await;
                     return;
                 }
                 // Collect everything before locking the metrics
@@ -2291,15 +2316,6 @@ async fn start_rpc_server(
                 return;
             }
 
-            // Parse JSON-RPC request (optimized: parse directly from bytes)
-            let client_ip = Some(rpc_server_clone.client_ip(
-                peer_addr.ip(),
-                header_str.lines().find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("x-real-ip").then(|| value.trim())
-                }),
-            ));
-
             // Parse the request body into single request or batch
             let parse_result = parse_jsonrpc_request(body);
 
@@ -2308,7 +2324,7 @@ async fn start_rpc_server(
                     // Per-method timeout, then serialize with the response size limit
                     let method = request.method.clone();
                     let response = rpc_server_clone
-                        .handle_request_with_timeout(request, api_key.as_deref(), client_ip)
+                        .handle_request_with_timeout(request, api_key.as_deref(), Some(client_ip))
                         .await;
                     let response_buffer =
                         rpc_server_clone.serialize_response_checked(response, &method);
@@ -2333,7 +2349,7 @@ async fn start_rpc_server(
                 Ok(JsonRpcRequestType::Batch(requests)) => {
                     // Batch size limit, per-request timeouts and response size limit
                     let response_json = rpc_server_clone
-                        .handle_batch_serialized(requests, api_key.as_deref(), client_ip)
+                        .handle_batch_serialized(requests, api_key.as_deref(), Some(client_ip))
                         .await;
                     let content_len = response_json.len();
                     let cors_header_bytes = cors_allow_origin
@@ -2969,6 +2985,65 @@ mod rpc_exposure_tests {
         let reply = exchange(port, request.as_bytes()).await;
         assert!(
             reply.starts_with("HTTP/1.1 200") && reply.contains(r#""id":7"#),
+            "{reply}"
+        );
+    }
+
+    /// A wrong key uses up the sender's rate limit wherever a key changes the reply:
+    /// on `/metrics` and in the body limit. Once it is used up, the right key gets
+    /// the same refusal as a wrong one.
+    #[tokio::test]
+    async fn wrong_keys_use_up_the_rate_limit() {
+        let mut rpc_server = RpcServer::without_auth(Arc::new(RwLock::new(Blockchain::new())));
+        rpc_server.set_api_key("right".to_string());
+        rpc_server.set_per_ip_rate_limiter(Arc::new(
+            crate::rpc::rate_limit::PerIpRateLimiter::new(3, 0.0),
+        ));
+        let port = serve_with(rpc_server, &[], None).await;
+        let metrics = |key: &str| format!("GET /metrics HTTP/1.1\r\nHost: localhost\r\n{key}\r\n");
+        // Only the headers, as in the test above.
+        let large = |key: &str| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{key}Content-Length: {}\r\n\r\n",
+                RPC_PUBLIC_MAX_BODY_BYTES + 1
+            )
+        };
+        // This server collects no metrics, so the right key gets 503.
+        for (i, (request, status)) in [
+            (metrics("X-API-Key: right\r\n"), "503"),
+            (metrics("X-API-Key: right\r\n"), "503"),
+            (metrics("X-API-Key: right\r\n"), "503"),
+            (metrics("X-API-Key: right\r\n"), "503"),
+            (metrics(""), "401"),
+            (metrics("X-API-Key: wrong\r\n"), "401"),
+            (metrics("Authorization: Bearer wrong\r\n"), "401"),
+            (large("X-API-Key: wrong\r\n"), "413"),
+            (metrics("X-API-Key: wrong\r\n"), "429"),
+            (metrics("X-API-Key: right\r\n"), "429"),
+            (metrics("Authorization: Bearer right\r\n"), "429"),
+            (large("X-API-Key: wrong\r\n"), "429"),
+            (large("X-API-Key: right\r\n"), "429"),
+            (metrics(""), "401"),
+            (large(""), "413"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = exchange(port, request.as_bytes()).await;
+            assert!(
+                reply.starts_with(&format!("HTTP/1.1 {status}")),
+                "request {i}, expected {status}: {reply}"
+            );
+        }
+        // An ordinary call still gets the JSON-RPC error.
+        let body = r#"{"jsonrpc":"2.0","method":"eth_chainId","id":7}"#;
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-API-Key: right\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let reply = exchange(port, request.as_bytes()).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 200") && reply.contains("-32005"),
             "{reply}"
         );
     }
