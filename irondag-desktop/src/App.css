@@ -91,6 +91,11 @@ button {
   overflow: hidden;
 }
 
+button:focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+
 button:not(:disabled) {
   background: linear-gradient(135deg, var(--primary), var(--primary-dark));
   color: white;
