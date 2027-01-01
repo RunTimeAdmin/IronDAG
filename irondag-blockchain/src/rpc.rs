@@ -842,15 +842,77 @@ impl RpcServer {
         error
     }
 
-    /// The reply to a body that isn't a JSON-RPC request or batch.
-    pub(crate) async fn refuse_body(&self, reason: &str, client_ip: std::net::IpAddr) -> String {
+    /// The reply to an HTTP body: one call, or a batch of them in an array.
+    pub async fn handle_body(
+        &self,
+        body: &[u8],
+        api_key_header: Option<&str>,
+        client_ip: std::net::IpAddr,
+    ) -> Vec<u8> {
+        let reason = match serde_json::from_slice(body) {
+            Ok(Value::Array(calls)) => {
+                return self
+                    .handle_batch_serialized(calls, api_key_header, Some(client_ip))
+                    .await;
+            }
+            Ok(call) => {
+                let method = call["method"].as_str().unwrap_or_default().to_string();
+                let response = self
+                    .handle_call(call, api_key_header, Some(client_ip))
+                    .await;
+                return self.serialize_response_checked(response, &method);
+            }
+            Err(_) if body.trim_ascii().is_empty() => "Empty request body".to_string(),
+            Err(e) => e.to_string(),
+        };
         let error = JsonRpcError {
             code: RPC_PARSE_ERROR,
             message: format!("Parse error: {reason}"),
             data: None,
         };
         let error = self.refuse(error, Some(client_ip)).await;
-        json!({ "jsonrpc": "2.0", "error": error, "id": null }).to_string()
+        json!({ "jsonrpc": "2.0", "error": error, "id": null })
+            .to_string()
+            .into_bytes()
+    }
+
+    /// Answer one call, or say why it isn't a valid request.
+    async fn handle_call(
+        &self,
+        call: Value,
+        api_key_header: Option<&str>,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> JsonRpcResponse {
+        let id = call
+            .get("id")
+            .filter(|id| id.is_string() || id.is_number())
+            .cloned();
+        // serde would also read an array as the fields in order.
+        let request = if call.is_object() {
+            serde_json::from_value(call).map_err(|e| e.to_string())
+        } else {
+            Err("not a JSON object".to_string())
+        };
+        let reason: String = match request {
+            Ok(request) => {
+                return self
+                    .handle_request_with_timeout(request, api_key_header, client_ip)
+                    .await;
+            }
+            // The reason can quote the call.
+            Err(reason) => reason.chars().take(100).collect(),
+        };
+        let error = JsonRpcError {
+            code: RPC_INVALID_REQUEST,
+            message: format!("Invalid Request: {reason}"),
+            data: None,
+        };
+        JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            result: None,
+            error: Some(self.refuse(error, client_ip).await),
+            id,
+        }
     }
 
     /// Set metrics handle
@@ -862,58 +924,24 @@ impl RpcServer {
     // Production Hardening Methods
     // ============================================================================
 
-    /// Check if a batch request exceeds the maximum allowed size
-    /// Returns Err if batch is too large, Ok(()) otherwise
-    pub fn check_batch_limit(&self, batch: &[JsonRpcRequest]) -> Result<(), JsonRpcError> {
-        if batch.len() > RPC_MAX_BATCH_SIZE {
-            Err(JsonRpcError {
-                code: RPC_INVALID_REQUEST,
-                message: format!("Batch too large, maximum {} requests", RPC_MAX_BATCH_SIZE),
-                data: Some(json!({ "received": batch.len(), "max": RPC_MAX_BATCH_SIZE })),
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Handle a batch of JSON-RPC requests with size limit checking
-    /// This method should be called from the HTTP handler in node/mod.rs
-    pub async fn handle_batch_requests(
-        &self,
-        requests: Vec<JsonRpcRequest>,
-        api_key_header: Option<&str>,
-        client_ip: Option<std::net::IpAddr>,
-    ) -> Result<Vec<JsonRpcResponse>, JsonRpcError> {
-        // Check batch size limit first
-        self.check_batch_limit(&requests)?;
-
-        use futures::StreamExt;
-        Ok(self
-            .batch_responses(requests, api_key_header, client_ip)
-            .collect()
-            .await)
-    }
-
     /// The batch's responses in request order, `RPC_BATCH_CONCURRENCY` calls at a time.
     fn batch_responses<'a>(
         &'a self,
-        requests: Vec<JsonRpcRequest>,
+        calls: Vec<Value>,
         api_key_header: Option<&'a str>,
         client_ip: Option<std::net::IpAddr>,
     ) -> impl futures::Stream<Item = JsonRpcResponse> + 'a {
         use futures::StreamExt;
-        futures::stream::iter(requests)
-            .map(move |request| {
-                self.handle_request_with_timeout(request, api_key_header, client_ip)
-            })
+        futures::stream::iter(calls)
+            .map(move |call| self.handle_call(call, api_key_header, client_ip))
             .buffered(RPC_BATCH_CONCURRENCY)
     }
 
-    /// Handle a batch and serialize the reply, enforcing the batch size limit and
+    /// Handle a batch and serialize the reply, enforcing the limit on its calls and
     /// the response size limit on the batch as a whole.
     pub async fn handle_batch_serialized(
         &self,
-        requests: Vec<JsonRpcRequest>,
+        calls: Vec<Value>,
         api_key_header: Option<&str>,
         client_ip: Option<std::net::IpAddr>,
     ) -> Vec<u8> {
@@ -929,10 +957,23 @@ impl RpcServer {
             })
         };
 
-        if let Err(error) = self.check_batch_limit(&requests) {
+        if calls.is_empty() || calls.len() > RPC_MAX_BATCH_SIZE {
+            let (message, data) = if calls.is_empty() {
+                ("Invalid Request: empty batch".to_string(), None)
+            } else {
+                (
+                    format!("Batch too large, maximum {} requests", RPC_MAX_BATCH_SIZE),
+                    Some(json!({ "received": calls.len(), "max": RPC_MAX_BATCH_SIZE })),
+                )
+            };
+            let error = JsonRpcError {
+                code: RPC_INVALID_REQUEST,
+                message,
+                data,
+            };
             return error_bytes(self.refuse(error, client_ip).await);
         }
-        let responses = self.batch_responses(requests, api_key_header, client_ip);
+        let responses = self.batch_responses(calls, api_key_header, client_ip);
         match serialize_batch(responses, RPC_MAX_RESPONSE_SIZE).await {
             Ok(bytes) => bytes,
             Err(BatchTooLarge::Size(size)) => {

@@ -176,7 +176,7 @@ async fn test_rpc_batch_over_limit_rejected() {
     let rpc_server = RpcServer::without_auth(blockchain);
 
     let batch: Vec<_> = (0..101)
-        .map(|_| make_request("eth_chainId", None))
+        .map(|_| json!({ "jsonrpc": "2.0", "method": "eth_chainId", "id": 1 }))
         .collect();
     let bytes = rpc_server.handle_batch_serialized(batch, None, None).await;
     let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -198,10 +198,7 @@ async fn test_rpc_batch_within_limit_keeps_ids() {
     let rpc_server = RpcServer::without_auth(blockchain);
 
     let batch: Vec<_> = (0..3)
-        .map(|i| JsonRpcRequest {
-            id: Some(json!(i)),
-            ..make_request("eth_chainId", None)
-        })
+        .map(|i| json!({ "jsonrpc": "2.0", "method": "eth_chainId", "id": i }))
         .collect();
     let bytes = rpc_server.handle_batch_serialized(batch, None, None).await;
     let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

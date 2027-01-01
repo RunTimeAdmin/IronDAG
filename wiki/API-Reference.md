@@ -14,7 +14,7 @@ The public testnet answers the methods that need no key at `https://explorer.iro
 http://localhost:8546
 ```
 
-Send JSON-RPC requests as `POST` with `Content-Type: application/json` and a `Content-Length` header. Any other content type gets HTTP 415, a method other than `POST`, `GET` and `OPTIONS` gets 405, and a `GET` to a path not listed below gets 404. A node listening on a loopback address answers only requests whose `Host` is `localhost` or a loopback address (403 otherwise), so a web page cannot reach it through a DNS name that points to this machine. A JSON array of up to 100 requests is accepted as a batch; larger batches get a single `-32600` error.
+Send JSON-RPC requests as `POST` with `Content-Type: application/json` and a `Content-Length` header. Any other content type gets HTTP 415, a method other than `POST`, `GET` and `OPTIONS` gets 405, and a `GET` to a path not listed below gets 404. A node listening on a loopback address answers only requests whose `Host` is `localhost` or a loopback address (403 otherwise), so a web page cannot reach it through a DNS name that points to this machine. A JSON array of up to 100 requests is accepted as a batch; an empty batch or a larger one gets a single `-32600` error. A malformed call in a batch gets its own error, and the other calls are answered.
 
 | Setting | Default | Flag |
 |---------|---------|------|
@@ -852,7 +852,7 @@ These methods still exist but always return error `-32601`:
 | Code | Message | Description |
 |------|---------|-------------|
 | -32700 | Parse error | Invalid JSON or empty body |
-| -32600 | Invalid Request | `jsonrpc` is not `"2.0"`, or a batch has more than 100 requests |
+| -32600 | Invalid Request | A call has no `jsonrpc` or `method`, or one of the wrong type, or `jsonrpc` is not `"2.0"`; the message says what is wrong. Also an empty batch and one of more than 100 requests |
 | -32601 | Method not found | Unknown method, or a disabled method |
 | -32602 | Invalid params | Missing or malformed parameters |
 | -32603 | Internal error | For example "Failed to add transaction: ..." or "EVM is not enabled" |

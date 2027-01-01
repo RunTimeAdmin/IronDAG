@@ -2275,25 +2275,6 @@ async fn start_rpc_server(
                 return;
             }
 
-            // Validate JSON body
-            if body.trim_ascii().is_empty() {
-                let error_response = rpc_server_clone
-                    .refuse_body("Empty request body", client_ip)
-                    .await;
-                let cors_part = cors_allow_origin
-                    .as_ref()
-                    .map(|h| format!("\r\n{}", h))
-                    .unwrap_or_default();
-                let http_response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        cors_part,
-                        error_response.len(),
-                        error_response
-                    );
-                send_reply(&mut stream, http_response.as_bytes()).await;
-                return;
-            }
-
             // Check if node is ready before processing RPC requests
             let is_node_ready = *ready_clone.read().await;
             if !is_node_ready {
@@ -2308,77 +2289,20 @@ async fn start_rpc_server(
                 return;
             }
 
-            // Parse the request body into single request or batch
-            let parse_result = parse_jsonrpc_request(body);
-
-            match parse_result {
-                Ok(JsonRpcRequestType::Single(request)) => {
-                    // Per-method timeout, then serialize with the response size limit
-                    let method = request.method.clone();
-                    let response = rpc_server_clone
-                        .handle_request_with_timeout(request, api_key.as_deref(), Some(client_ip))
-                        .await;
-                    let response_buffer =
-                        rpc_server_clone.serialize_response_checked(response, &method);
-
-                    // Pre-format HTTP response (more efficient than format! macro)
-                    let content_len = response_buffer.len();
-                    let cors_header_bytes = cors_allow_origin
-                        .as_ref()
-                        .map(|h| format!("\r\n{}\r\n", h))
-                        .unwrap_or_else(|| "\r\n".to_string());
-                    let mut http_response = Vec::with_capacity(200 + content_len);
-                    http_response
-                        .extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: application/json");
-                    http_response.extend_from_slice(cors_header_bytes.as_bytes());
-                    http_response.extend_from_slice(b"Content-Length: ");
-                    http_response.extend_from_slice(content_len.to_string().as_bytes());
-                    http_response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
-                    http_response.extend_from_slice(&response_buffer);
-
-                    send_reply(&mut stream, &http_response).await;
-                }
-                Ok(JsonRpcRequestType::Batch(requests)) => {
-                    // Batch size limit, per-request timeouts and response size limit
-                    let response_json = rpc_server_clone
-                        .handle_batch_serialized(requests, api_key.as_deref(), Some(client_ip))
-                        .await;
-                    let content_len = response_json.len();
-                    let cors_header_bytes = cors_allow_origin
-                        .as_ref()
-                        .map(|h| format!("\r\n{}\r\n", h))
-                        .unwrap_or_else(|| "\r\n".to_string());
-                    let mut http_response = Vec::with_capacity(200 + content_len);
-                    http_response
-                        .extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: application/json");
-                    http_response.extend_from_slice(cors_header_bytes.as_bytes());
-                    http_response.extend_from_slice(b"Content-Length: ");
-                    http_response.extend_from_slice(content_len.to_string().as_bytes());
-                    http_response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
-                    http_response.extend_from_slice(&response_json);
-
-                    send_reply(&mut stream, &http_response).await;
-                }
-                Err(e) => {
-                    let reason: String = e.to_string().chars().take(100).collect();
-                    let error_response = rpc_server_clone.refuse_body(&reason, client_ip).await;
-                    let content_len = error_response.len();
-                    let cors_header_bytes = cors_allow_origin
-                        .as_ref()
-                        .map(|h| format!("\r\n{}\r\n", h))
-                        .unwrap_or_else(|| "\r\n".to_string());
-                    let mut http_response = Vec::with_capacity(200 + content_len);
-                    http_response
-                        .extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: application/json");
-                    http_response.extend_from_slice(cors_header_bytes.as_bytes());
-                    http_response.extend_from_slice(b"Content-Length: ");
-                    http_response.extend_from_slice(content_len.to_string().as_bytes());
-                    http_response.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
-                    http_response.extend_from_slice(error_response.as_bytes());
-
-                    send_reply(&mut stream, &http_response).await;
-                }
-            }
+            let reply = rpc_server_clone
+                .handle_body(body, api_key.as_deref(), client_ip)
+                .await;
+            let cors_header = cors_allow_origin
+                .map(|h| format!("{}\r\n", h))
+                .unwrap_or_default();
+            let mut http_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                cors_header,
+                reply.len()
+            )
+            .into_bytes();
+            http_response.extend_from_slice(&reply);
+            send_reply(&mut stream, &http_response).await;
         });
     }
 }
@@ -2440,26 +2364,6 @@ async fn write_peers(list: &[String], data_dir: &str) -> Result<(), String> {
         tokio::fs::rename(&tmp_path, &path).await
     };
     replace.await.map_err(|e: std::io::Error| e.to_string())
-}
-
-/// JSON-RPC request type (single or batch)
-enum JsonRpcRequestType {
-    Single(crate::rpc::JsonRpcRequest),
-    Batch(Vec<crate::rpc::JsonRpcRequest>),
-}
-
-/// Parse JSON-RPC request body into single request or batch
-/// Returns Ok(RequestType) on success, Err on parse failure
-fn parse_jsonrpc_request(body: &[u8]) -> Result<JsonRpcRequestType, serde_json::Error> {
-    // Try single request first (most common case)
-    match serde_json::from_slice::<crate::rpc::JsonRpcRequest>(body) {
-        Ok(request) => Ok(JsonRpcRequestType::Single(request)),
-        Err(_) => {
-            // Try batch request
-            serde_json::from_slice::<Vec<crate::rpc::JsonRpcRequest>>(body)
-                .map(JsonRpcRequestType::Batch)
-        }
-    }
 }
 
 /// Create a deterministic genesis block that all nodes will share
@@ -2682,7 +2586,7 @@ mod rpc_exposure_tests {
             );
             let json = reply.split_once("\r\n\r\n").unwrap().1;
             let json: serde_json::Value = serde_json::from_str(json).expect(json);
-            assert_eq!(json["error"]["code"], -32700);
+            assert_eq!(json["error"]["code"], -32600);
         }
         let reply = exchange(
             port,
@@ -3030,6 +2934,65 @@ mod rpc_exposure_tests {
         assert!(
             reply.starts_with("HTTP/1.1 200") && reply.contains("-32005"),
             "{reply}"
+        );
+    }
+
+    /// A call that isn't a valid request gets its own error, with its `id` and the
+    /// reason, and the other calls of its batch are answered.
+    #[tokio::test]
+    async fn a_malformed_call_gets_its_own_error() {
+        let port = serve(&[], None).await;
+        let ask = |body: &str| {
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            async move {
+                let reply = exchange(port, request.as_bytes()).await;
+                let json = reply.split_once("\r\n\r\n").unwrap().1;
+                serde_json::from_str::<serde_json::Value>(json).expect(json)
+            }
+        };
+        let id = |reply: &serde_json::Value| reply["id"].clone();
+        for (body, reason, call_id) in [
+            (
+                r#"{"jsonrpc":"2.0","id":1}"#,
+                "missing field `method`",
+                serde_json::json!(1),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":5,"id":"x"}"#,
+                "expected a string",
+                serde_json::json!("x"),
+            ),
+            ("7", "not a JSON object", serde_json::json!(null)),
+            ("[]", "empty batch", serde_json::json!(null)),
+        ] {
+            let reply = ask(body).await;
+            assert_eq!(reply["error"]["code"], -32600, "{body}: {reply}");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert!(message.contains(reason), "{body}: {reply}");
+            assert_eq!(id(&reply), call_id, "{body}: {reply}");
+        }
+
+        let call = |id: u8| format!(r#"{{"jsonrpc":"2.0","method":"eth_chainId","id":{id}}}"#);
+        let batch = format!(
+            r#"[{},{{"id":2}},3,["2.0","eth_chainId",null,4],{}]"#,
+            call(1),
+            call(5)
+        );
+        let reply = ask(&batch).await;
+        let replies = reply.as_array().expect("a batch gets an array");
+        let codes: Vec<_> = replies
+            .iter()
+            .map(|r| r["error"]["code"].as_i64())
+            .collect();
+        let refused = Some(-32600);
+        assert_eq!(codes, [None, refused, refused, refused, None], "{reply}");
+        let ids: Vec<_> = replies.iter().map(id).collect();
+        assert_eq!(
+            serde_json::json!(ids),
+            serde_json::json!([1, 2, null, null, 5])
         );
     }
 
