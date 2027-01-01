@@ -10,7 +10,7 @@
 - **Node authentication** (design item D5-2): the first stream of every connection has leading byte `0x04` (`STREAM_TYPE_AUTH`). Both nodes prove their ML-DSA-87 node key over a secret of this TLS session before anything else is accepted. The node ID is logged at startup (`Node ID: ...`) and for each peer (`Peer ... authenticated as node ...`). The key is `node_pq_key` in the data directory: back it up with the node, since a new key is a new node ID ([how to change it](NODE_KEY.md)). A seed saved before era 4 held an ML-DSA-65 key; read as ML-DSA-87 it gives the node a new ID, so pinned peers need the new one.
 - The ALPN is `irondag/6` (era 4: ML-DSA-87 node keys and block headers; `irondag/5` was D5-5, no per-message Ed25519 signatures; sync protocol version 3). Older nodes fail the TLS handshake with newer ones. P2P TLS 1.3 accepts only the ML-KEM-1024 key exchange and the TLS_AES_256_GCM_SHA384 cipher suite (era 4; D5-3 used the X25519MLKEM768 hybrid): a peer that offers anything else fails the handshake, and there is no plaintext fallback.
 
-Files of interest: `src/quic_transport.rs`, `src/network.rs` (`handle_connection_streams`, `handle_sync_stream`), `src/network/sync.rs` (`SyncClient::full_sync_quic`), `src/node/mod.rs` (`Node::sync_with_peers`).
+Files of interest: `src/quic_transport.rs`, `src/network/connection.rs` (`handle_connection_streams`), `src/network/process.rs` (`handle_sync_stream`), `src/network/sync.rs` (`SyncClient::full_sync_quic`), `src/node/mod.rs` (`Node::sync_with_peers`).
 
 ## QUIC configuration (CLI)
 
@@ -40,21 +40,21 @@ Both requests use sync protocol version 3. The replies carry no signature of the
 ## Firewall and hosting
 
 - Open **UDP** for `--port`. P2P does not use TCP.
-- Source and destination must match the same IP family (IPv4 vs IPv6) and port you pass in `--peer`.
+- The node listens and dials on IPv4 only, so give `--peer` and `--advertise` IPv4 addresses.
 
 ## When peering works but sync does not
 
 ### 1. "Peer's tip has no more work than ours"
 
-Sync downloads only from a peer whose tip claims more work. Two nodes that each hold a different tip with equal work do not sync from each other until one of them extends its branch. Check `irondag` logs on both sides for the tip each one reports.
+Sync downloads only from a peer whose tip claims more work. Two nodes that each hold a different tip with equal work do not sync from each other until one of them extends its branch. That ends with the next block. To see which tips were compared, run both nodes with `RUST_LOG=irondag::network=debug`.
 
 ### 2. Sync stopped: block refused
 
 A sync stops at the first block that fails validation, or that would switch branches more than 200 blocks deep (`Branch switch refused` in the logs). A deeper fork is not switched to: the node keeps its branch. The other node is not penalised for such a block.
 
-### 3. No connection or no public key yet
+### 3. No connection yet
 
-A sync with a peer whose QUIC connection or handshake key is not known yet is skipped; the next round, 16 s later, tries again. Dialled peers whose connection dropped are redialled by the same task.
+A sync with a peer that has no QUIC connection yet is skipped; the next round, 16 s later, tries again. Dialled peers whose connection dropped are redialled by the same task.
 
 ### 4. Clock skew
 
@@ -70,7 +70,7 @@ The serving node answers on incoming QUIC streams in `handle_sync_stream`, which
 
 - `Starting sync` with the peer's address.
 - `Peer's tip has more work: syncing`, then `Sync finished` with the number of blocks added.
-- `Peer's tip has no more work than ours` or `Already hold the peer's tip`: nothing to do.
+- `Peer's tip has no more work than ours` or `Already hold the peer's tip`: nothing to do. These two are logged at debug level, so start the node with `RUST_LOG=irondag::network=debug` to see them.
 - `Sync stopped: block refused` with the block and the reason.
 - `The best tip moved to another branch: undoing blocks after the fork` when a sync switches branches.
 

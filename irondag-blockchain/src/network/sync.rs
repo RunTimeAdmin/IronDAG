@@ -4,7 +4,8 @@
 //! cumulative work (`GetTip`). If it lacks the tip and the peer claims more work,
 //! it sends a locator of hashes along its own selected chain and pages through
 //! the peer's applied order after the newest block both selected chains share
-//! (`GetBlocksAfter`). Both run on a QUIC stream of type 0x02 and are signed.
+//! (`GetBlocksAfter`). Both run on a QUIC stream of type 0x02. Replies carry no
+//! signature: the connection already proved the peer's identity (D5-2).
 //! The module also holds compact blocks and the orphan pool used by gossip.
 //!
 //! Performance optimizations:
@@ -535,8 +536,7 @@ pub const SYNC_STALL: Duration = Duration::from_secs(60);
 // TRANSPORT ABSTRACTION FOR SYNC OPERATIONS
 // =============================================================================
 //
-// Provides a transport-agnostic interface for sync operations, allowing the
-// same sync logic to work with both QUIC and TCP transports.
+// Keeps the sync logic apart from QUIC, its only transport.
 //
 
 /// Sync requests to one peer. QUIC (`QuicTransport`) is the only transport; the

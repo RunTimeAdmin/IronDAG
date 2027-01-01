@@ -23,9 +23,9 @@ A clear and concise description of what actually happened.
 
 ## Environment
 - **OS**: [e.g., Windows 10, Linux Ubuntu 22.04]
-- **Rust Version**: [e.g., 1.75.0]
-- **Node Version**: [e.g., v22.19.0]
-- **IronDAG Version**: [e.g., 1.0.0]
+- **Rust Version**: [if you built it yourself, e.g., 1.100.1]
+- **Node.js Version**: [for the explorer or desktop wallet, e.g., v24.0.0]
+- **IronDAG Version**: [the release or commit, e.g., v0.56.0-testnet]
 
 ## Logs/Error Messages
 ```
