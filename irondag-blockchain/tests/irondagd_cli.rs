@@ -162,6 +162,32 @@ impl Drop for Running {
     }
 }
 
+/// Waits until something answers on this RPC port, and returns its address.
+fn wait_for_rpc(port: &str) -> String {
+    let started = Instant::now();
+    let address = format!("127.0.0.1:{port}");
+    while TcpStream::connect(&address).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(60), "no RPC");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    address
+}
+
+/// The reply to one call without parameters, sent with this extra header line.
+fn post(address: &str, header: &str, method: &str) -> String {
+    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
 /// Starts a node on its own chain with `args`, waits until its RPC
 /// answers, and returns what it printed by then and its replies to `eth_gasPrice`, which
 /// needs the key: without a key, then with `key`.
@@ -187,26 +213,9 @@ fn start_and_ask(args: &[&str], key: &str) -> (Vec<String>, [String; 2]) {
             let _ = sender.send(line);
         }
     });
-    let started = Instant::now();
-    let address = format!("127.0.0.1:{}", ports[1]);
-    while TcpStream::connect(&address).is_err() {
-        assert!(started.elapsed() < Duration::from_secs(60), "no RPC");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let ask = |header: String| {
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_gasPrice","params":[]}"#;
-        let mut stream = TcpStream::connect(&address).unwrap();
-        write!(
-            stream,
-            "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
-        reply
-    };
-    let replies = [ask(String::new()), ask(format!("X-API-Key: {key}\r\n"))];
+    let address = wait_for_rpc(&ports[1]);
+    let ask = |header: &str| post(&address, header, "eth_gasPrice");
+    let replies = [ask(""), ask(&format!("X-API-Key: {key}\r\n"))];
     (lines.try_iter().collect(), replies)
 }
 
@@ -234,6 +243,37 @@ fn a_node_without_a_configured_key_prints_the_one_it_made() {
         .count();
     assert_eq!(printed, 1, "{lines:?}");
     assert!(without.contains("Unauthorized"), "{without}");
+}
+
+/// Snapshots go in the node's data directory. They went into the folder the node was
+/// started from, which in a container is not on the volume that keeps the chain.
+#[test]
+fn snapshots_are_kept_in_the_data_directory() {
+    let key = "configured-key-for-this-test-0123456789";
+    let ports = [(); 2].map(|_| free_port().to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let _node = Running(
+        Command::new(env!("CARGO_BIN_EXE_irondagd"))
+            .args(["--chain-id", "1", "--disable-mining", "--port", &ports[0]])
+            .args(["--rpc-port", &ports[1], "--data-dir", "chain"])
+            .env("IRONDAG_API_KEY", key)
+            .current_dir(dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let address = wait_for_rpc(&ports[1]);
+    let header = format!("X-API-Key: {key}\r\n");
+
+    let created = post(&address, &header, "irondag_createSnapshot");
+    assert!(created.contains("\"success\":true"), "{created}");
+    let folder = dir.path().join("chain").join("snapshots");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    assert!(!dir.path().join("snapshots").exists());
+
+    let listed = post(&address, &header, "irondag_listSnapshots");
+    assert!(listed.contains("\"count\":1"), "{listed}");
 }
 
 /// The node used to drop such a key without a word. The warning names it and leaves out

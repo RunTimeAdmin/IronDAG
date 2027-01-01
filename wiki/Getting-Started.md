@@ -361,6 +361,7 @@ data/
 ├── db.lock                # Lock file that stops two nodes sharing a directory
 ├── peers.json             # Known peers
 ├── node_pq_key            # P2P node identity key (ML-DSA-87 seed; the node ID)
+├── snapshots/             # What irondag_createSnapshot saved, if you used it
 └── node.err               # Error log (normal logs go to stdout)
 ```
 

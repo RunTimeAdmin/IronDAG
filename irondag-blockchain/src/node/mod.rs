@@ -410,6 +410,7 @@ impl Node {
         };
 
         rpc_server.set_miner_address(config.miner_address);
+        rpc_server.set_data_dir(&config.data_dir);
         rpc_server.set_trusted_proxy(config.rpc_trusted_proxy);
 
         // Set mining manager in RPC server for fairness metrics
