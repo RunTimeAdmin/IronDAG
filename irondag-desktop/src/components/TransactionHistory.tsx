@@ -23,6 +23,7 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
     if (!txHistory.length) return;
     
     setExporting(true);
+    setError(null);
     
     try {
       let content: string;
@@ -56,34 +57,18 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ setError
         filename = `irondag-transactions-${Date.now()}.json`;
       }
       
-      // Use Tauri save dialog
-      try {
-        const { save } = await import('@tauri-apps/plugin-dialog');
-        const { writeTextFile } = await import('@tauri-apps/plugin-fs');
-        
-        const filePath = await save({
-          defaultPath: filename,
-          filters: format === 'csv' 
-            ? [{ name: 'CSV', extensions: ['csv'] }]
-            : [{ name: 'JSON', extensions: ['json'] }]
-        });
-        
-        if (filePath) {
-          await writeTextFile(filePath, content);
-          // Success - could add toast notification here
-        }
-      } catch (e) {
-        console.error('Tauri export failed, falling back to browser download:', e);
-        // Fallback: use browser download
-        const blob = new Blob([content], { type: format === 'csv' ? 'text/csv' : 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const { writeTextFile } = await import('@tauri-apps/plugin-fs');
+
+      const filePath = await save({
+        defaultPath: filename,
+        filters: format === 'csv'
+          ? [{ name: 'CSV', extensions: ['csv'] }]
+          : [{ name: 'JSON', extensions: ['json'] }]
+      });
+
+      if (filePath) {
+        await writeTextFile(filePath, content);
       }
     } catch (e) {
       console.error('Export failed:', e);
