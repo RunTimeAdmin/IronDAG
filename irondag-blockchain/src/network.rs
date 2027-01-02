@@ -1125,7 +1125,7 @@ impl NetworkManager {
         }
     }
 
-    /// Starts the periodic peer exchange task (runs every 5 minutes).
+    /// Starts the periodic peer exchange task (runs every 90 seconds).
     pub fn start_periodic_peer_exchange(&self) {
         let peers = self.peers.clone();
         let peer_gossip_streams = self.peer_gossip_streams.clone();
@@ -1135,7 +1135,7 @@ impl NetworkManager {
         let is_running = self.is_running.clone();
 
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(90)); // 90 seconds
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(90));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
@@ -1215,7 +1215,7 @@ impl NetworkManager {
                     }
                 }
 
-                // Clear recent request peers set every 5 minutes
+                // Clear the recent request peers set
                 recent_request_peers.write().await.clear();
 
                 // Get connected peers

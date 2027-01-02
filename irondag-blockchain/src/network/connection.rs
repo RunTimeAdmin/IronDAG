@@ -164,8 +164,8 @@ pub(super) async fn handle_peer(
         match read_result {
             Ok(frame_byte) => {
                 if first_message {
-                    info!(
-                        "[FRAME DEBUG] First message from {}: len={}, frame_byte=0x{:02x}",
+                    debug!(
+                        "First message from {}: len={}, frame_byte=0x{:02x}",
                         addr, len, frame_byte
                     );
                     first_message = false;
