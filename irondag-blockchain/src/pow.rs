@@ -529,6 +529,12 @@ fn hash_blake3_from_bytes(data: &[u8]) -> Hash {
     Hash(result)
 }
 
+/// Threads for one stream's batch: a quarter of the `available` cores, but never
+/// more than the batch has nonces, which would leave every thread without one.
+fn mining_threads(available: usize, batch_size: u64) -> usize {
+    (available / 4).min(batch_size as usize).max(1)
+}
+
 /// Batch mine with parallel processing (for multi-core CPUs)
 /// Divides nonce space across threads for higher throughput
 ///
@@ -570,7 +576,7 @@ pub fn mine_block_parallel(
     let available = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(4);
-    let num_threads = (available / 4).max(1);
+    let num_threads = mining_threads(available, batch_size);
 
     while found.get().is_none() && batch_count < max_batch_count {
         // Divide batch across threads
@@ -1001,6 +1007,16 @@ mod tests {
     fn test_lwma_saturates_at_u64_max() {
         let w = steady_window(DAA_WINDOW + 1, 0, u64::MAX);
         assert_eq!(lwma_next_difficulty(StreamType::StreamA, &w), u64::MAX);
+    }
+
+    /// Stream B tries 50 nonces a batch. On a machine with over 200 cores, a quarter
+    /// of them is more threads than that.
+    #[test]
+    fn a_batch_has_a_nonce_for_every_thread() {
+        for (cores, batch, threads) in [(1, 50, 1), (4, 50, 1), (64, 50, 16), (256, 50, 50)] {
+            assert_eq!(mining_threads(cores, batch), threads, "{cores} cores");
+        }
+        assert_eq!(mining_threads(256, 100_000), 64);
     }
 
     /// Values computed by an independent implementation (the simulation the rule
