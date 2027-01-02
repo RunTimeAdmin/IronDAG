@@ -44,6 +44,8 @@ const contract = new ethers.Contract(address, abi, provider);
 console.log(await contract.get());
 ```
 
+`provider.getTransaction` fails with "missing r", because ethers.js expects an ECDSA signature on every transaction and IronDAG has none. `provider.getTransactionReceipt` and `waitForTransaction` work, and `provider.send('eth_getTransactionByHash', [hash])` returns the transaction as the node sends it.
+
 Events work the same way. One call searches at most 10,000 block numbers, so give a range:
 
 ```javascript

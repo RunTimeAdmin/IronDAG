@@ -108,6 +108,7 @@ Returns block information by block number. Several blocks can share a number in 
 - `size`: bytes of the whole block, signatures included.
 - `stateRoot`: what the header commits, which is the state its selected parent left, not the state after this block.
 - `totalDifficulty`: the same value as `cumulativeWork`.
+- `baseFeePerGas`: the base fee in the block's header. Stream A and Stream B each have their own, so it can differ between neighbouring blocks.
 - `receiptsRoot`: zero. Blocks commit no receipts.
 - `transactionsRoot`: the Merkle root of the transaction hashes, as in gRPC v2. It is not an Ethereum trie root. The proof of work covers it together with a second root over the signatures and keys (SPEC.md, ENC-3 and ENC-4).
 - `logsBloom`: Ethereum's bloom filter over the logs `eth_getLogs` lists for the block. The header doesn't commit it.

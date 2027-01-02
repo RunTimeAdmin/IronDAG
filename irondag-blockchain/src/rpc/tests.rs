@@ -1288,6 +1288,7 @@ fn test_block_json_reports_the_blocks_own_values() {
     block.header.nonce = 0xabc;
     block.header.difficulty = 1234;
     block.header.state_root = Hash([7u8; 32]);
+    block.header.base_fee_per_gas = 2_000_000_000;
     block.transactions = vec![tx];
     let size = bincode::serialize(&block).unwrap().len();
     assert!(size > 5_000, "an ML-DSA-65 transfer alone is over 5 KB");
@@ -1298,6 +1299,8 @@ fn test_block_json_reports_the_blocks_own_values() {
     assert_eq!(json["stateRoot"], format!("0x{}", "07".repeat(32)));
     assert_eq!(json["size"], format!("0x{size:x}"));
     assert_eq!(json["gasLimit"], "0x1c9c380");
+    // The base fee the block charged its transactions by, from the header
+    assert_eq!(json["baseFeePerGas"], "0x77359400");
 }
 
 /// The Merkle root of the transaction hashes, which is what gRPC v2 returns and part
