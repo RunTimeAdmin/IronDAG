@@ -1255,7 +1255,7 @@ impl RpcIpSlots {
     /// A place for one more connection from `ip`: `Ok(None)` when the address is not
     /// counted, `Err(())` when it already has `RPC_MAX_CONNECTIONS_PER_IP` open.
     fn take(self: &Arc<Self>, ip: std::net::IpAddr) -> Result<Option<RpcIpSlot>, ()> {
-        if self.trusted_proxy == Some(ip) {
+        if self.trusted_proxy == Some(ip.to_canonical()) {
             return Ok(None);
         }
         let Some(key) = Self::key(ip) else {
@@ -2807,6 +2807,7 @@ mod rpc_exposure_tests {
         });
         for _ in 0..RPC_MAX_CONNECTIONS_PER_IP * 2 {
             assert!(slots.take(ip("192.0.2.1")).unwrap().is_none());
+            assert!(slots.take(ip("::ffff:192.0.2.1")).unwrap().is_none());
         }
         let _held: Vec<_> = (0..RPC_MAX_CONNECTIONS_PER_IP)
             .map(|_| slots.take(ip("192.0.2.2")).unwrap().unwrap())
