@@ -21,6 +21,21 @@ pub(super) fn jaccard_similarity(a: &HashSet<SocketAddr>, b: &HashSet<SocketAddr
     intersection as f64 / union as f64
 }
 
+/// Fewest addresses that say anything about who runs them. In a small network honest
+/// peers know one or two, often the same ones.
+pub(super) const MIN_SYBIL_SAMPLE: usize = 3;
+
+/// The /16 subnet that holds more than half of a peer list, and how many addresses it
+/// holds. None for fewer than `MIN_SYBIL_SAMPLE` of them.
+pub(super) fn crowded_subnet(peers: &[SocketAddr]) -> Option<([u8; 2], usize)> {
+    let mut counts: HashMap<[u8; 2], usize> = HashMap::new();
+    for prefix in peers.iter().filter_map(subnet_prefix_16) {
+        *counts.entry(prefix).or_default() += 1;
+    }
+    let most = counts.into_iter().max_by_key(|&(_, count)| count)?;
+    (most.1 >= MIN_SYBIL_SAMPLE && most.1 > peers.len() / 2).then_some(most)
+}
+
 /// Per-peer quality metrics for eviction when at max_peers.
 #[derive(Debug, Clone)]
 pub struct PeerScore {

@@ -2274,94 +2274,24 @@ fn test_peer_exchange_saturated_subnet_skipping() {
     );
 }
 
+/// A peer list is called suspicious only when one /16 holds more than half of it and
+/// at least three addresses. In a small network an honest peer knows one or two, so a
+/// list of one address used to be reported every time.
 #[test]
 fn test_sybil_signal_detection() {
-    use std::collections::HashMap;
+    let crowded = |addrs: &[&str]| {
+        let peers: Vec<SocketAddr> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        crowded_subnet(&peers)
+    };
+    let (a, b, c) = ("192.168.1.1:80", "192.168.2.1:80", "192.168.3.1:80");
+    let (d, e) = ("10.0.1.1:80", "172.16.1.1:80");
 
-    // Test case 1: Normal distribution (no Sybil signal)
-    let peers_normal = vec![
-        "192.168.1.1:8080".parse::<SocketAddr>().unwrap(),
-        "10.0.1.1:8080".parse::<SocketAddr>().unwrap(),
-        "172.16.1.1:8080".parse::<SocketAddr>().unwrap(),
-        "192.168.2.1:8080".parse::<SocketAddr>().unwrap(),
-    ];
-
-    let mut response_subnets: HashMap<[u8; 2], usize> = HashMap::new();
-    for addr in &peers_normal {
-        if let Some(prefix) = subnet_prefix_16(addr) {
-            *response_subnets.entry(prefix).or_insert(0) += 1;
-        }
-    }
-
-    let mut sybil_detected = false;
-    for (_, count) in &response_subnets {
-        if *count > peers_normal.len() / 2 {
-            sybil_detected = true;
-        }
-    }
-    assert!(
-        !sybil_detected,
-        "Normal distribution should not trigger Sybil detection"
-    );
-
-    // Test case 2: >50% from same subnet (Sybil signal)
-    let peers_sybil = vec![
-        "192.168.1.1:8080".parse::<SocketAddr>().unwrap(),
-        "192.168.2.1:8080".parse::<SocketAddr>().unwrap(),
-        "192.168.3.1:8080".parse::<SocketAddr>().unwrap(),
-        "10.0.1.1:8080".parse::<SocketAddr>().unwrap(),
-    ];
-
-    let mut response_subnets: HashMap<[u8; 2], usize> = HashMap::new();
-    for addr in &peers_sybil {
-        if let Some(prefix) = subnet_prefix_16(addr) {
-            *response_subnets.entry(prefix).or_insert(0) += 1;
-        }
-    }
-
-    let mut sybil_detected = false;
-    let mut dominant_subnet_count = 0;
-    for (_, count) in &response_subnets {
-        if *count > peers_sybil.len() / 2 {
-            sybil_detected = true;
-            dominant_subnet_count = *count;
-        }
-    }
-    assert!(
-        sybil_detected,
-        "75% from same subnet should trigger Sybil detection"
-    );
-    assert_eq!(
-        dominant_subnet_count, 3,
-        "Should detect 3 peers from dominant subnet"
-    );
-
-    // Test case 3: Exactly 50% (edge case - should NOT trigger)
-    let peers_edge = vec![
-        "192.168.1.1:8080".parse::<SocketAddr>().unwrap(),
-        "192.168.2.1:8080".parse::<SocketAddr>().unwrap(),
-        "10.0.1.1:8080".parse::<SocketAddr>().unwrap(),
-        "172.16.1.1:8080".parse::<SocketAddr>().unwrap(),
-    ];
-
-    let mut response_subnets: HashMap<[u8; 2], usize> = HashMap::new();
-    for addr in &peers_edge {
-        if let Some(prefix) = subnet_prefix_16(addr) {
-            *response_subnets.entry(prefix).or_insert(0) += 1;
-        }
-    }
-
-    let mut sybil_detected = false;
-    for (_, count) in &response_subnets {
-        if *count > peers_edge.len() / 2 {
-            // Strictly greater than 50%
-            sybil_detected = true;
-        }
-    }
-    assert!(
-        !sybil_detected,
-        "Exactly 50% should not trigger Sybil detection (strict > 50%)"
-    );
+    assert_eq!(crowded(&[a, b, c, d]), Some(([192, 168], 3)));
+    assert_eq!(crowded(&[a, b, c]), Some(([192, 168], 3)));
+    assert_eq!(crowded(&[a, d, e, b]), None, "exactly half");
+    assert_eq!(crowded(&[a]), None, "one address");
+    assert_eq!(crowded(&[a, b]), None, "two addresses");
+    assert_eq!(crowded(&[]), None);
 }
 
 #[test]
