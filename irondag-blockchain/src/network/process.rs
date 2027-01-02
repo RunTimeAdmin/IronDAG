@@ -294,14 +294,15 @@ pub(super) async fn store_orphan(
 /// more ready (N-2). Orphans still missing a parent stay in the pool. The chain is
 /// taken once per orphan, not for the whole pass. An orphan the chain refuses has
 /// its hash forgotten as seen, so the genuine block with that hash is still
-/// accepted (N-6), and its sender is penalized. Returns how many were added.
+/// accepted (N-6), and its sender is penalized. Returns the blocks added, each with
+/// the peer it came from.
 pub(super) async fn resolve_orphans(
     blockchain: &RwLock<Blockchain>,
     orphan_pool: &sync::OrphanPool,
     block_seen: &RwLock<HashMap<Hash, Instant>>,
     peer_scores: &RwLock<PeerScores>,
-) -> usize {
-    let mut added = 0;
+) -> Vec<(Block, SocketAddr)> {
+    let mut added = Vec::new();
     loop {
         let ready = {
             let bc = blockchain.read().await;
@@ -313,11 +314,11 @@ pub(super) async fn resolve_orphans(
             return added;
         }
         for (orphan, peer) in ready {
-            let hash = orphan.block().hash;
-            let number = orphan.block().header.block_number;
+            let block = orphan.block().clone();
+            let (hash, number) = (block.hash, block.header.block_number);
             let result = blockchain.write().await.add_checked_block(orphan).await;
             match result {
-                Ok(true) => added += 1,
+                Ok(true) => added.push((block, peer)),
                 Ok(false) => {}
                 Err(crate::error::BlockchainError::ReorgRefused(reason)) => {
                     warn!("Orphan #{} from {} refused: {}", number, peer, reason);
@@ -333,6 +334,44 @@ pub(super) async fn resolve_orphans(
                 }
             }
             tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// How far behind the tip a block may be and still be relayed when it was not
+/// announced. A node that has just caught up can adopt hundreds of older orphans,
+/// which its peers have.
+const RELAY_DEPTH: u64 = 10;
+
+/// Relay blocks that reached the chain without being relayed on arrival: ones this
+/// node asked for, and orphans that waited for a parent. Without this, a peer
+/// connected only through this node waits for its next sync to get them. Each block
+/// comes with the peer that sent it, which is left out.
+async fn relay_added_blocks(
+    added: &[(Block, SocketAddr)],
+    local_tip_height: &AtomicU64,
+    peers: &Arc<RwLock<HashSet<SocketAddr>>>,
+    gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
+    block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
+    mining_manager: Option<&Arc<crate::mining::MiningManager>>,
+) {
+    for (block, _) in added {
+        local_tip_height.fetch_max(block.header.block_number, Ordering::Relaxed);
+    }
+    let oldest = local_tip_height
+        .load(Ordering::Relaxed)
+        .saturating_sub(RELAY_DEPTH);
+    for (block, from) in added {
+        if block.header.block_number >= oldest {
+            relay_block_to_peers(
+                block,
+                *from,
+                peers,
+                gossip_streams,
+                block_seen,
+                mining_manager,
+            )
+            .await;
         }
     }
 }
@@ -634,7 +673,17 @@ pub(super) async fn process_message(
                         .await;
 
                         // Then the orphans this block unblocks.
-                        resolve_orphans(blockchain, orphan_pool, block_seen, peer_scores).await;
+                        let unblocked =
+                            resolve_orphans(blockchain, orphan_pool, block_seen, peer_scores).await;
+                        relay_added_blocks(
+                            &unblocked,
+                            local_tip_height,
+                            peers,
+                            _gossip_streams,
+                            block_seen,
+                            mining_manager,
+                        )
+                        .await;
                     }
                     Ok(false) => { /* duplicate, already had block */ }
                     Err(crate::error::BlockchainError::ReorgRefused(reason)) => {
@@ -721,6 +770,7 @@ pub(super) async fn process_message(
 
             let mut rebuilt = false;
             let mut reconstructed_block: Option<Block> = None;
+            let mut unblocked = Vec::new();
 
             if let Some(mining_mgr) = mining_manager {
                 // Try to reconstruct the block with the pooled transactions it names
@@ -773,8 +823,13 @@ pub(super) async fn process_message(
 
                                 // Then the orphans this block unblocks.
                                 drop(bc);
-                                resolve_orphans(blockchain, orphan_pool, block_seen, peer_scores)
-                                    .await;
+                                unblocked = resolve_orphans(
+                                    blockchain,
+                                    orphan_pool,
+                                    block_seen,
+                                    peer_scores,
+                                )
+                                .await;
                             }
                             Ok(false) => { /* duplicate, already had block */ }
                             Err(crate::error::BlockchainError::ReorgRefused(reason)) => {
@@ -804,6 +859,15 @@ pub(super) async fn process_message(
                 relay_block_to_peers(
                     &block,
                     from_addr,
+                    peers,
+                    _gossip_streams,
+                    block_seen,
+                    mining_manager,
+                )
+                .await;
+                relay_added_blocks(
+                    &unblocked,
+                    local_tip_height,
                     peers,
                     _gossip_streams,
                     block_seen,
@@ -979,15 +1043,9 @@ pub(super) async fn process_message(
             let mut sorted_blocks = blocks;
             sorted_blocks.sort_by_key(|b| b.header.block_number);
 
-            let mut blocks_added = 0;
+            let mut added: Vec<(Block, SocketAddr)> = Vec::new();
             let mut blocks_failed = 0;
             let mut blocks_orphaned = 0;
-
-            // Track the highest block added
-            let mut highest_added: Option<u64> = None;
-
-            // Track the highest block number in the received batch for sync advancement
-            // Used when all blocks are orphaned to advance past current batch
 
             // Process blocks ONE AT A TIME, releasing lock between each
             // This allows mining to interleave and prevents lock starvation
@@ -1043,16 +1101,11 @@ pub(super) async fn process_message(
 
                 match result {
                     Ok(Some(true)) => {
-                        blocks_added += 1;
                         let mut seen = block_seen.write().await;
                         seen.insert(block.hash, Instant::now());
                         evict_seen_cache(&mut seen, 10_000);
                         drop(seen);
-                        // Track the highest block added
-                        highest_added =
-                            Some(highest_added.map_or(block.header.block_number, |h| {
-                                h.max(block.header.block_number)
-                            }));
+                        added.push((block, from_addr));
                     }
                     Ok(Some(false)) => { /* duplicate */ }
                     Ok(None) => {
@@ -1087,29 +1140,37 @@ pub(super) async fn process_message(
                 tokio::task::yield_now().await;
             }
 
-            if let Some(highest) = highest_added {
-                // Update local tip height
-                local_tip_height.fetch_max(highest, Ordering::Relaxed);
-            }
-
-            if blocks_added > 0 || blocks_failed > 0 {
+            if !added.is_empty() || blocks_failed > 0 {
                 debug!(
                     "SYNC: +{} added, {} orphaned, {} failed",
-                    blocks_added, blocks_orphaned, blocks_failed
+                    added.len(),
+                    blocks_orphaned,
+                    blocks_failed
                 );
             }
 
             // Track blocks delivered from this peer for reputation scoring
-            if blocks_added > 0 {
+            if !added.is_empty() {
                 let mut scores = peer_scores.write().await;
                 if let Some(score) = scores.get_mut(&from_addr) {
-                    score.blocks_delivered += blocks_added as u64;
+                    score.blocks_delivered += added.len() as u64;
                 }
             }
 
-            // After adding blocks, add the orphans they unblock.
-            if blocks_added > 0 {
-                resolve_orphans(blockchain, orphan_pool, block_seen, peer_scores).await;
+            // After adding blocks, add the orphans they unblock, then pass both on.
+            if !added.is_empty() {
+                added.extend(
+                    resolve_orphans(blockchain, orphan_pool, block_seen, peer_scores).await,
+                );
+                relay_added_blocks(
+                    &added,
+                    local_tip_height,
+                    peers,
+                    _gossip_streams,
+                    block_seen,
+                    mining_manager,
+                )
+                .await;
             }
 
             // Blocks whose parents are still missing mean the peer has a branch this
