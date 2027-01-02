@@ -9,6 +9,22 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
+/// Add the tokens earned since `last_refill`. Part of a token counts toward the next
+/// refill, unless the bucket is full.
+fn refill(tokens: &mut u32, last_refill: &mut Instant, now: Instant, rate: f64, max_tokens: u32) {
+    let elapsed = now.saturating_duration_since(*last_refill);
+    let earned = (elapsed.as_secs_f64() * rate) as u32;
+    if earned == 0 {
+        return;
+    }
+    *tokens = tokens.saturating_add(earned).min(max_tokens);
+    *last_refill = if *tokens == max_tokens {
+        now
+    } else {
+        *last_refill + Duration::from_secs_f64(f64::from(earned) / rate)
+    };
+}
+
 /// Rate limiter using token bucket algorithm
 pub struct RateLimiter {
     /// Maximum number of tokens (requests)
@@ -43,15 +59,13 @@ impl RateLimiter {
         let mut tokens = self.tokens.write().await;
         let mut last_refill = self.last_refill.write().await;
 
-        // Refill tokens based on elapsed time
-        let now = Instant::now();
-        let elapsed = now.duration_since(*last_refill);
-        let tokens_to_add = (elapsed.as_secs_f64() * self.refill_rate) as u32;
-
-        if tokens_to_add > 0 {
-            *tokens = tokens.saturating_add(tokens_to_add).min(self.max_tokens);
-            *last_refill = now;
-        }
+        refill(
+            &mut tokens,
+            &mut last_refill,
+            Instant::now(),
+            self.refill_rate,
+            self.max_tokens,
+        );
 
         // Try to consume a token
         if *tokens > 0 {
@@ -166,12 +180,7 @@ impl PerIpRateLimiter {
         }
         let mut entry = self.buckets.entry(key).or_insert((self.max_tokens, now));
         let (tokens, last_refill) = &mut *entry;
-        let elapsed = now.saturating_duration_since(*last_refill);
-        let tokens_to_add = (elapsed.as_secs_f64() * self.refill_rate) as u32;
-        if tokens_to_add > 0 {
-            *tokens = tokens.saturating_add(tokens_to_add).min(self.max_tokens);
-            *last_refill = now;
-        }
+        refill(tokens, last_refill, now, self.refill_rate, self.max_tokens);
         if *tokens > 0 {
             *tokens -= 1;
             true
@@ -267,6 +276,24 @@ mod tests {
     async fn a_zero_burst_refuses() {
         let limiter = PerIpRateLimiter::new(0, 1.0);
         assert!(!limiter.try_acquire(IpAddr::V4(Ipv4Addr::LOCALHOST)).await);
+    }
+
+    /// A caller that asks for a little more than its limit gets all of the limit. The
+    /// part of a token earned by a request counts toward the next one.
+    #[tokio::test(start_paused = true)]
+    async fn a_refill_keeps_part_of_a_token() {
+        let all = RateLimiter::new(5, 10.0);
+        let per_ip = PerIpRateLimiter::new(5, 10.0);
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let (mut by_all, mut by_ip) = (0, 0);
+        for _ in 0..100 {
+            by_all += all.try_acquire().await as u32;
+            by_ip += per_ip.try_acquire(ip).await as u32;
+            sleep(Duration::from_millis(90)).await;
+        }
+        // The burst of 5, and 10 a second for 8.9 seconds.
+        assert!(by_all >= 93 && by_ip >= 93, "{by_all} and {by_ip} of 94");
+        assert!(by_all <= 94 && by_ip <= 94, "{by_all} and {by_ip} of 94");
     }
 
     // =========================================================================
