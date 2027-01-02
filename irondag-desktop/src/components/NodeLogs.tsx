@@ -5,17 +5,24 @@ import type { NodeProcessInfo } from "../types";
 interface NodeLogsProps {
   /** The Dashboard's list. The backend reports a node's exit only once, so it is not asked again here. */
   nodeProcesses: NodeProcessInfo[];
+  /** The log of a node that has just exited. It is shown in place of the one picked. */
+  exitedLog: string[] | null;
   setError: (error: string | null) => void;
 }
 
-export const NodeLogs: React.FC<NodeLogsProps> = ({ nodeProcesses, setError }) => {
+export const NodeLogs: React.FC<NodeLogsProps> = ({ nodeProcesses, exitedLog, setError }) => {
   const [pickedId, setPickedId] = useState<string>("");
   const [logLines, setLogLines] = useState<string[]>([]);
   const [logAutoRefresh, setLogAutoRefresh] = useState<boolean>(true);
 
   // A node that has stopped has no logs to load. The lines already loaded stay on screen.
-  const running = nodeProcesses.filter((node) => node.exit_code == null);
-  const logNodeId = running.some((node) => node.id === pickedId) ? pickedId : "";
+  const logNodeId = nodeProcesses.some((node) => node.id === pickedId) ? pickedId : "";
+
+  useEffect(() => {
+    if (!exitedLog) return;
+    setPickedId("");
+    setLogLines(exitedLog);
+  }, [exitedLog]);
 
   useEffect(() => {
     if (!logNodeId || !logAutoRefresh) return;
@@ -78,7 +85,7 @@ export const NodeLogs: React.FC<NodeLogsProps> = ({ nodeProcesses, setError }) =
           }}
         >
           <option value="">Select node</option>
-          {running.map((node) => (
+          {nodeProcesses.map((node) => (
             <option key={node.id} value={node.id}>
               {node.id}
             </option>

@@ -46,6 +46,8 @@ export type NodeProcessInfo = {
   peers: string[];
   log_streaming: boolean;
   exit_code?: number | null;
+  /** The end of its log, once it has exited */
+  last_log: string[] | null;
 };
 
 export type WalletStatus = {

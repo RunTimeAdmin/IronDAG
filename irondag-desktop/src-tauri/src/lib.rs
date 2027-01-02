@@ -542,6 +542,8 @@ struct NodeProcessInfo {
     peers: Vec<String>,
     log_streaming: bool,
     exit_code: Option<i32>,
+    /// The end of its log, once it has exited. `None` while it runs.
+    last_log: Option<Vec<String>>,
 }
 
 struct LogBuffer {
@@ -1090,6 +1092,11 @@ fn set_rpc_api_key(
 
 #[tauri::command]
 fn get_node_processes(manager: State<'_, Arc<Mutex<NodeProcessManager>>>) -> Result<Vec<NodeProcessInfo>, String> {
+    list_nodes(&manager)
+}
+
+/// The nodes this app started. One that has exited is listed once more and then forgotten.
+fn list_nodes(manager: &Mutex<NodeProcessManager>) -> Result<Vec<NodeProcessInfo>, String> {
     let mut manager = manager.lock().map_err(|e| e.to_string())?;
     let mut results = Vec::new();
     let mut finished = Vec::new();
@@ -1098,9 +1105,10 @@ fn get_node_processes(manager: State<'_, Arc<Mutex<NodeProcessManager>>>) -> Res
         match entry.child.try_wait() {
             Ok(Some(status)) => {
                 entry.info.exit_code = status.code();
-                if let Ok(buffer) = entry.log_buffer.lock() {
-                    entry.info.log_streaming = buffer.enabled;
-                }
+                let buffer = entry.log_buffer.lock().map_err(|e| e.to_string())?;
+                entry.info.log_streaming = buffer.enabled;
+                let skipped = buffer.lines.len().saturating_sub(200);
+                entry.info.last_log = Some(buffer.lines.iter().skip(skipped).cloned().collect());
                 results.push(entry.info.clone());
                 finished.push(id.clone());
             }
@@ -1249,6 +1257,7 @@ fn start_node(
         peers: peer_list,
         log_streaming,
         exit_code: None,
+        last_log: None,
     };
 
     manager.processes.insert(
@@ -2628,6 +2637,7 @@ mod input_tests {
             peers: vec![],
             log_streaming: false,
             exit_code: None,
+            last_log: None,
         };
         let log_buffer = Arc::new(Mutex::new(LogBuffer::new(false, 1)));
         let manager = Mutex::new(NodeProcessManager::new());
@@ -2651,6 +2661,51 @@ mod input_tests {
         assert!(reset("data-node1").is_ok());
         assert!(!file.exists());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The list forgets a node that has exited, so it hands over the end of its log, which
+    /// says why it stopped.
+    #[test]
+    fn a_node_that_exits_leaves_its_log() {
+        let mut command = Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        if cfg!(windows) {
+            command.args(["-n", "60", "127.0.0.1"]);
+        } else {
+            command.arg("60");
+        }
+        let child = command.stdout(Stdio::null()).spawn().unwrap();
+        let info = NodeProcessInfo {
+            id: "node1".to_string(),
+            pid: child.id(),
+            p2p_port: 8080,
+            rpc_port: 8546,
+            data_dir: None,
+            enable_mining: false,
+            peers: vec![],
+            log_streaming: true,
+            exit_code: None,
+            last_log: None,
+        };
+        let mut log = LogBuffer::new(true, 2000);
+        log.push_line("[stdout] starting".to_string());
+        log.push_line("[stderr] port in use".to_string());
+        let log_buffer = Arc::new(Mutex::new(log));
+        let manager = Mutex::new(NodeProcessManager::new());
+        let entry = NodeProcessEntry { child, info, log_buffer };
+        manager.lock().unwrap().processes.insert("node1".to_string(), entry);
+
+        let running = list_nodes(&manager).unwrap();
+        let mut nodes = manager.lock().unwrap();
+        let child = &mut nodes.processes.get_mut("node1").unwrap().child;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(nodes);
+
+        assert_eq!(running[0].last_log, None);
+        let exited = list_nodes(&manager).unwrap();
+        let log = ["[stdout] starting".to_string(), "[stderr] port in use".to_string()];
+        assert_eq!(exited[0].last_log.as_deref(), Some(&log[..]));
+        assert!(list_nodes(&manager).unwrap().is_empty());
     }
 
     #[test]
