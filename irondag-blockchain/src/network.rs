@@ -973,20 +973,11 @@ impl NetworkManager {
                                 // Localhost connections are exempt for testing
                                 if let Some(max) = max_peers.filter(|_| !replacing) {
                                     let max_inbound = inbound_slots(max as usize);
-                                    let conn_types = connection_types.read().await;
-                                    let inbound_count = conn_types.values().filter(|&&t| t == ConnectionType::Inbound).count();
-                                    drop(conn_types);
-
-                                    // Only enforce slot limit for non-localhost connections
-                                    let is_localhost = match addr.ip() {
-                                        std::net::IpAddr::V4(ip) => ip.octets()[0] == 127,
-                                        std::net::IpAddr::V6(_) => false,
-                                    };
-
-                                    if !is_localhost && inbound_count >= max_inbound {
+                                    let full = inbound_is_full(addr, &*connection_types.read().await, max_inbound);
+                                    if full {
                                         unregister_connection(&quic_connections, &connection_types, addr, &connection).await;
-                                        warn!("Rejecting inbound connection from {}: inbound slots full ({}/{})",
-                                              addr, inbound_count, max_inbound);
+                                        warn!("Rejecting inbound connection from {}: all {} inbound slots are taken",
+                                              addr, max_inbound);
                                         // Decrement subnet counter since we incremented it above
                                         if let Some(prefix) = subnet_prefix_16(&addr) {
                                             let mut subnet_counts = subnet_peer_counts.write().await;

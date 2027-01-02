@@ -66,6 +66,23 @@ pub(super) fn ip_is_full(addr: SocketAddr, open: impl IntoIterator<Item = Socket
         >= MAX_CONNECTIONS_PER_IP
 }
 
+/// Whether the `slots` for inbound peers are taken, not counting the connection to
+/// `addr` itself, which is already recorded when this is asked. Loopback is exempt.
+pub(super) fn inbound_is_full(
+    addr: SocketAddr,
+    connections: &HashMap<SocketAddr, ConnectionType>,
+    slots: usize,
+) -> bool {
+    if matches!(addr.ip(), IpAddr::V4(ip) if ip.is_loopback()) {
+        return false;
+    }
+    connections
+        .iter()
+        .filter(|(a, &direction)| **a != addr && direction == ConnectionType::Inbound)
+        .count()
+        >= slots
+}
+
 /// Whether `ip` can be reached across the internet: not loopback, private, link-local,
 /// carrier-grade NAT (100.64.0.0/10), unspecified, broadcast or documentation space.
 pub(super) fn is_public_ip(ip: IpAddr) -> bool {

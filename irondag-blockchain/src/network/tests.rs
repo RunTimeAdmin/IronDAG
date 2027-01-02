@@ -336,6 +336,31 @@ fn test_connections_per_ip_are_limited() {
     assert!(!ip_is_full(at("2001:db8::1", 40_000), v6));
 }
 
+/// Every inbound slot can be used: a new connection is recorded before the slots are
+/// counted, and must not count against itself. With one slot it did, so a node with
+/// a small `--max-peers` took no inbound peer at all.
+#[test]
+fn test_the_last_inbound_slot_can_be_used() {
+    let at = |n: u8| SocketAddr::from(([198, 51, 100, n], 30_480));
+    for max_peers in [1, 3, 10, 50] {
+        let slots = inbound_slots(max_peers);
+        let mut connections = HashMap::from([(at(200), ConnectionType::Outbound)]);
+        for n in 1..=slots as u8 {
+            connections.insert(at(n), ConnectionType::Inbound);
+            assert!(
+                !inbound_is_full(at(n), &connections, slots),
+                "peer {n} of {slots}"
+            );
+        }
+        let local = SocketAddr::from(([127, 0, 0, 1], 30_480));
+        for (addr, full) in [(at(100), true), (local, false)] {
+            connections.insert(addr, ConnectionType::Inbound);
+            assert_eq!(inbound_is_full(addr, &connections, slots), full);
+            connections.remove(&addr);
+        }
+    }
+}
+
 /// A peer list is read only as the answer to this node's own `RequestPeers`, and
 /// only once. One sent unasked used to be read in full: a peer could keep the
 /// dial queue full of addresses that never answer.
