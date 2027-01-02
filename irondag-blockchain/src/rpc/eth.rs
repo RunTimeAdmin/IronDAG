@@ -626,15 +626,11 @@ impl RpcServer {
             hex::encode(tx_hash)
         );
 
-        let blockchain = self.acquire_blockchain_read().await?;
-        let found_tx = blockchain
-            .get_transaction_by_hash(&tx_hash)
-            .map(|(block, tx, idx)| (tx, block.header.block_number, idx, block.hash));
-        drop(blockchain);
+        // One lock for the whole receipt: a block undone halfway would mix two states.
+        let blockchain_ref = self.acquire_blockchain_read().await?;
 
-        if let Some((tx, block_number, index, block_hash)) = found_tx {
-            // Re-acquire read lock to get receipt and cumulative gas from same snapshot
-            let blockchain_ref = self.acquire_blockchain_read().await?;
+        if let Some((block, tx, index)) = blockchain_ref.get_transaction_by_hash(&tx_hash) {
+            let (block_number, block_hash) = (block.header.block_number, block.hash);
 
             // Look up the persisted execution receipt (real gas_used, status, logs)
             let receipt = blockchain_ref.get_tx_receipt(&tx_hash);
@@ -671,11 +667,7 @@ impl RpcServer {
             };
 
             // This transaction's gas and that of the ones before it in the block.
-            let cumulative_gas_used = blockchain_ref
-                .get_block_by_hash(&block_hash)
-                .map_or(gas_used, |b| {
-                    blockchain_ref.gas_used_by_first(&b, index + 1)
-                });
+            let cumulative_gas_used = blockchain_ref.gas_used_by_first(&block, index + 1);
             drop(blockchain_ref);
 
             Ok(json!({
