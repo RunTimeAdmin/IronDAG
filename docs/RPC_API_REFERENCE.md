@@ -557,7 +557,7 @@ Disabled in every build. It returns error `-32601`: there is no faucet, and test
 |------|---------|-------------|
 | -32700 | Parse error | Invalid JSON received |
 | -32600 | Invalid Request | JSON is not a valid Request object |
-| -32601 | Method not found | Method does not exist |
+| -32601 | Method not found | Method does not exist. The message is the one Ethereum nodes give, "the method X does not exist/is not available" |
 | -32602 | Invalid params | Invalid method parameters |
 | -32603 | Internal error | Internal JSON-RPC error |
 
