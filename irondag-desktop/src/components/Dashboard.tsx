@@ -122,8 +122,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
         .filter(Boolean);
       await invoke<NodeProcessInfo>("start_node", {
         nodeId,
-        p2pPort: Number(p2pPort),
-        rpcPort: Number(rpcPort),
+        p2pPort,
+        rpcPort,
         dataDir: dataDir || null,
         enableMining,
         peers: peers.length > 0 ? peers : null,

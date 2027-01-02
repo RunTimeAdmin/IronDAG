@@ -1139,6 +1139,43 @@ fn list_nodes(manager: &Mutex<NodeProcessManager>) -> Result<Vec<NodeProcessInfo
     Ok(results)
 }
 
+/// A port from the node form. A blank field or 0 would let the system pick one, and the
+/// wallet would not know which.
+fn parse_port(name: &str, text: &str) -> Result<u16, String> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| format!("{} port must be a number from 1 to 65535, got '{}'", name, text))
+}
+
+/// Refuse a port or data folder that a node this app started is using. The new node would
+/// stop by itself moments later, with the wallet already switched over to it.
+fn check_unused(
+    manager: &mut NodeProcessManager,
+    p2p_port: u16,
+    rpc_port: u16,
+    data_dir: Option<&str>,
+) -> Result<(), String> {
+    // Windows and macOS ignore case in folder names
+    let folder = data_dir.map(str::to_ascii_lowercase);
+    for NodeProcessEntry { child, info, .. } in manager.processes.values_mut() {
+        let taken = if info.p2p_port == p2p_port {
+            format!("P2P port {}", p2p_port)
+        } else if info.rpc_port == rpc_port {
+            format!("RPC port {}", rpc_port)
+        } else if info.data_dir.as_deref().map(str::to_ascii_lowercase) == folder {
+            format!("data folder {}", data_dir.unwrap_or("data"))
+        } else {
+            continue;
+        };
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            return Err(format!("Node {} already uses {}. Choose another.", info.id, taken));
+        }
+    }
+    Ok(())
+}
+
 /// Command line for `irondagd`, run from the repository root. Every value follows its own
 /// flag: the node ignores bare port numbers, and refuses an absolute data directory. A
 /// mining node pays the loaded wallet's address; without one it would mine to the node's
@@ -1193,14 +1230,16 @@ fn start_node(
     rpc_config: State<'_, RpcConfig>,
     keystore: State<'_, Arc<Mutex<KeyStore>>>,
     node_id: String,
-    p2p_port: u16,
-    rpc_port: u16,
+    p2p_port: String,
+    rpc_port: String,
     data_dir: Option<String>,
     enable_mining: bool,
     peers: Option<Vec<String>>,
     log_streaming: bool,
     no_test_txs: Option<bool>,
 ) -> Result<NodeProcessInfo, String> {
+    let p2p_port = parse_port("P2P", &p2p_port)?;
+    let rpc_port = parse_port("RPC", &rpc_port)?;
     let home = node_home()?;
     let miner_address = keystore
         .lock()
@@ -1216,6 +1255,7 @@ fn start_node(
         }
         manager.processes.remove(&node_id);
     }
+    check_unused(&mut manager, p2p_port, rpc_port, data_dir.as_deref())?;
 
     let peer_list: Vec<String> = peers
         .unwrap_or_default()
@@ -2635,18 +2675,9 @@ mod node_compat_tests {
 mod input_tests {
     use super::*;
 
-    /// A running node keeps its files open: deleting them takes its chain away on Linux and
-    /// stops halfway on Windows.
-    #[test]
-    fn a_running_nodes_data_is_not_deleted() {
-        let root = std::env::temp_dir().join(format!("irondag-reset-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let file = root.join("data-node1").join("irondag.redb");
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, "blocks").unwrap();
-
-        // Any program that runs for a while stands in for the node
-        let mut command = if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") };
+    /// Any program that runs for a while stands in for a running node.
+    fn stand_in_node(data_dir: &str) -> NodeProcessEntry {
+        let mut command = Command::new(if cfg!(windows) { "ping" } else { "sleep" });
         if cfg!(windows) {
             command.args(["-n", "60", "127.0.0.1"]);
         } else {
@@ -2658,16 +2689,59 @@ mod input_tests {
             pid: child.id(),
             p2p_port: 8080,
             rpc_port: 8546,
-            data_dir: Some("data-node1".to_string()),
+            data_dir: Some(data_dir.to_string()),
             enable_mining: false,
             peers: vec![],
-            log_streaming: false,
+            log_streaming: true,
             exit_code: None,
             last_log: None,
         };
-        let log_buffer = Arc::new(Mutex::new(LogBuffer::new(false, 1)));
+        NodeProcessEntry { child, info, log_buffer: Arc::new(Mutex::new(LogBuffer::new(true, 2000))) }
+    }
+
+    /// A second node on the same port or folder stops by itself, and by then the wallet
+    /// has left the first one for it.
+    #[test]
+    fn a_running_nodes_ports_and_folder_are_not_given_to_another() {
+        let mut manager = NodeProcessManager::new();
+        manager.processes.insert("node1".to_string(), stand_in_node("data-node1"));
+
+        let same_p2p = check_unused(&mut manager, 8080, 8547, Some("data-node2"));
+        let same_rpc = check_unused(&mut manager, 8081, 8546, Some("data-node2"));
+        let same_folder = check_unused(&mut manager, 8081, 8547, Some("data-NODE1"));
+        let free = check_unused(&mut manager, 8081, 8547, Some("data-node2"));
+        let child = &mut manager.processes.get_mut("node1").unwrap().child;
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert!(same_p2p.unwrap_err().contains("P2P port 8080"));
+        assert!(same_rpc.unwrap_err().contains("RPC port 8546"));
+        assert!(same_folder.unwrap_err().contains("data folder"));
+        assert_eq!(free, Ok(()));
+        let after = check_unused(&mut manager, 8080, 8546, Some("data-node1"));
+        assert_eq!(after, Ok(()), "a stopped node holds nothing");
+    }
+
+    #[test]
+    fn a_port_is_a_number_the_node_can_listen_on() {
+        assert_eq!(parse_port("RPC", " 8546 "), Ok(8546));
+        for bad in ["", "0", "70000", "-1", "80.5", "abc"] {
+            assert!(parse_port("RPC", bad).unwrap_err().contains("1 to 65535"), "took {:?}", bad);
+        }
+    }
+
+    /// A running node keeps its files open: deleting them takes its chain away on Linux and
+    /// stops halfway on Windows.
+    #[test]
+    fn a_running_nodes_data_is_not_deleted() {
+        let root = std::env::temp_dir().join(format!("irondag-reset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let file = root.join("data-node1").join("irondag.redb");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "blocks").unwrap();
+
         let manager = Mutex::new(NodeProcessManager::new());
-        let entry = NodeProcessEntry { child, info, log_buffer };
+        let entry = stand_in_node("data-node1");
         manager.lock().unwrap().processes.insert("node1".to_string(), entry);
         let reset = |data_dir| remove_data_dir(&manager, &root, data_dir);
 
@@ -2693,31 +2767,12 @@ mod input_tests {
     /// says why it stopped.
     #[test]
     fn a_node_that_exits_leaves_its_log() {
-        let mut command = Command::new(if cfg!(windows) { "ping" } else { "sleep" });
-        if cfg!(windows) {
-            command.args(["-n", "60", "127.0.0.1"]);
-        } else {
-            command.arg("60");
-        }
-        let child = command.stdout(Stdio::null()).spawn().unwrap();
-        let info = NodeProcessInfo {
-            id: "node1".to_string(),
-            pid: child.id(),
-            p2p_port: 8080,
-            rpc_port: 8546,
-            data_dir: None,
-            enable_mining: false,
-            peers: vec![],
-            log_streaming: true,
-            exit_code: None,
-            last_log: None,
-        };
-        let mut log = LogBuffer::new(true, 2000);
+        let entry = stand_in_node("data-node1");
+        let mut log = entry.log_buffer.lock().unwrap();
         log.push_line("[stdout] starting".to_string());
         log.push_line("[stderr] port in use".to_string());
-        let log_buffer = Arc::new(Mutex::new(log));
+        drop(log);
         let manager = Mutex::new(NodeProcessManager::new());
-        let entry = NodeProcessEntry { child, info, log_buffer };
         manager.lock().unwrap().processes.insert("node1".to_string(), entry);
 
         let running = list_nodes(&manager).unwrap();
