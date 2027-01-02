@@ -142,8 +142,11 @@ impl BlockchainServiceV2Impl {
             0,
             0,
             call.data.clone(),
-            call.gas_limit
-                .clamp(1_000_000, crate::blockchain::MAX_BLOCK_GAS),
+            // Protobuf sends a field that was left out as 0.
+            match call.gas_limit {
+                0 => crate::blockchain::MAX_BLOCK_GAS,
+                gas => gas.clamp(1_000_000, crate::blockchain::MAX_BLOCK_GAS),
+            },
         ))
     }
 
@@ -590,7 +593,7 @@ impl BlockchainServiceV2 for BlockchainServiceV2Impl {
             _ => guess,
         };
         Ok(Response::new(EstimateGasResponse {
-            gas_estimate: gas_estimate + surcharge,
+            gas_estimate: (gas_estimate + surcharge).min(crate::blockchain::MAX_BLOCK_GAS),
         }))
     }
 
@@ -1241,6 +1244,31 @@ mod tests {
             gas(estimate(vec![0x44; 20], vec![1; 4]).await),
             21_000 + 64 + s
         );
+    }
+
+    /// A call that leaves its gas limit out may use a block's worth, as in `eth_call`.
+    #[tokio::test]
+    async fn a_call_without_gas_may_use_a_blocks_worth() {
+        let mut chain = Blockchain::new();
+        let executor = crate::evm::EvmTransactionExecutor::new();
+        // GAS, then return it as a 32-byte word.
+        let code = hex::decode("5a60005260206000f3").unwrap();
+        executor.state().store_contract(Address([7u8; 20]), code);
+        chain.evm_enabled = true;
+        chain.evm_executor = Some(executor);
+        let service = BlockchainServiceV2Impl::new(Arc::new(RwLock::new(chain)));
+        let call = TransactionCall {
+            to: vec![7u8; 20],
+            data: vec![1],
+            ..Default::default()
+        };
+        let tx = BlockchainServiceV2Impl::call_transaction(&call).unwrap();
+        let Ok(Ok(ran)) = service.simulate(&tx).await else {
+            panic!("the call failed");
+        };
+        let left = BlockchainServiceV2Impl::bytes_to_u128(&ran.output).unwrap();
+        let cap = u128::from(crate::blockchain::MAX_BLOCK_GAS);
+        assert!(left > cap - 100_000, "{left}");
     }
 
     /// The estimate covers gas that is refunded only when the call ends, as

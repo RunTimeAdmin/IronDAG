@@ -386,7 +386,7 @@ impl RpcServer {
         })?;
         let to = to.unwrap_or(Address::zero());
         let gas_limit = gas
-            .unwrap_or(10_000_000)
+            .unwrap_or(crate::blockchain::MAX_BLOCK_GAS)
             .min(crate::blockchain::MAX_BLOCK_GAS);
 
         let simulated = simulate_off_lock(
@@ -400,7 +400,10 @@ impl RpcServer {
         .await;
         match simulated {
             Ok(Ok(result)) => {
-                let estimate = gas_with_margin(&result).saturating_add(surcharge);
+                // The margin must not push the limit over what a transaction may declare.
+                let estimate = gas_with_margin(&result)
+                    .saturating_add(surcharge)
+                    .min(crate::blockchain::MAX_BLOCK_GAS);
                 return Ok(Value::String(format!("0x{:x}", estimate)));
             }
             Err(SimulateError::Busy) => {
@@ -462,7 +465,7 @@ impl RpcServer {
             data: None,
         })?;
         let gas_limit = gas
-            .unwrap_or(1_000_000)
+            .unwrap_or(crate::blockchain::MAX_BLOCK_GAS)
             .min(crate::blockchain::MAX_BLOCK_GAS);
 
         // The EVM is the source of truth for contract calls: no selector matching.
