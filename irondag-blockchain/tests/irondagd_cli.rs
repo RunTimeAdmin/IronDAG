@@ -234,6 +234,15 @@ fn a_node_with_a_configured_key_prints_no_other() {
     assert!(with.contains("\"result\""), "{with}");
 }
 
+/// The desktop wallet and log files show colour codes as junk characters.
+#[test]
+fn a_log_that_goes_to_a_program_has_no_colour_codes() {
+    let (lines, _) = start_and_ask(&[], "not-the-key");
+    assert!(lines.iter().any(|line| line.contains("INFO")), "{lines:?}");
+    let coloured = lines.iter().find(|line| line.contains('\x1b'));
+    assert_eq!(coloured, None);
+}
+
 #[test]
 fn a_node_without_a_configured_key_prints_the_one_it_made() {
     let (lines, [without, _]) = start_and_ask(&[], "not-the-key");
