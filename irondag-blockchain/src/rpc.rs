@@ -1832,6 +1832,7 @@ fn block_to_json(b: &Block, gas_used: u64, logs: &[crate::blockchain::BlockLog])
         "size": format!("0x{:x}", b.encoded_size()),
         "gasLimit": format!("0x{:x}", crate::blockchain::MAX_BLOCK_GAS),
         "gasUsed": format!("0x{:x}", gas_used),
+        "baseFeePerGas": format!("0x{:x}", b.header.base_fee_per_gas),
         "timestamp": format!("0x{:x}", b.header.timestamp),
         "transactions": b.transactions.iter().map(|tx| format!("0x{}", hex::encode(tx.hash))).collect::<Vec<_>>(),
         "uncles": [],

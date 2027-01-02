@@ -355,6 +355,7 @@ Returns a block by number, or `null` if it does not exist.
     "difficulty": "0x4d2",
     "totalDifficulty": "0x1e8f4a0",
     "cumulativeWork": "0x1e8f4a0",
+    "baseFeePerGas": "0x3b9aca00",
     "gasUsed": "0x5208",
     "timestamp": "0x...",
     "transactions": ["0x..."],
