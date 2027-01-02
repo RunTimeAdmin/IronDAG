@@ -1231,6 +1231,9 @@ async fn test_waiting_for_a_busy_gossip_stream_does_not_drop_it() {
 #[tokio::test]
 async fn test_nothing_follows_a_gossip_frame_that_timed_out() {
     let (streams, peer, accepted, _endpoints) = gossip_stream_to_a_silent_peer().await;
+    // Keeps the connection open, as the node does. Closed along with its last stream,
+    // it could reach the peer before the reset.
+    let _open = streams.lock().await[&peer].clone();
     let write = |data: Vec<u8>, timeout_ms: u64| {
         let streams = streams.clone();
         tokio::spawn(async move {
