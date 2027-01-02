@@ -1647,6 +1647,70 @@ async fn a_log_search_stops_at_the_reply_limit() {
     assert_eq!(reply.await.unwrap()["logsBloom"], bloom);
 }
 
+/// A receipt comes from one moment of the chain. Here a block is undone as soon as the
+/// reader lets go of the chain lock: the failed transaction must not turn into one that
+/// succeeded because its stored receipt is gone.
+#[tokio::test]
+async fn a_receipt_is_read_in_one_go() {
+    use crate::storage::{key_prefix, make_key};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(crate::storage::Database::open(dir.path().join("db")).unwrap());
+    let mut chain = Blockchain::with_storage(db.clone()).unwrap();
+    let genesis = create_test_block(0, vec![]);
+    chain.add_block_unchecked(genesis.clone()).await.unwrap();
+    let key = crate::pqc::PqAccount::new_dilithium3();
+    let fee = 100_000 * crate::mining::BASE_FEE_INITIAL;
+    let tx = Transaction::new(key.address(), Address([9u8; 20]), 1, fee, 0)
+        .with_chain_id(crate::types::DEFAULT_CHAIN_ID)
+        .sign_pq(&key)
+        .unwrap();
+    chain.set_balance(key.address(), 1 + fee).unwrap();
+    let mut block = create_test_block(1, vec![genesis.hash]);
+    block.header.cumulative_work = chain
+        .expected_cumulative_work(
+            &block.header.parent_hashes,
+            block.header.stream_type,
+            block.header.difficulty,
+        )
+        .unwrap();
+    let block = crate::blockchain::Block::new(block.header, vec![tx.clone()]);
+    let block_hash = block.hash;
+    chain.add_block_unchecked(block).await.unwrap();
+    let receipt = crate::blockchain::TxReceipt {
+        success: false,
+        gas_used: 21_000,
+        effective_gas_price: crate::mining::BASE_FEE_INITIAL,
+        logs: vec![],
+        contract_address: None,
+    };
+    db.insert_raw(
+        make_key(key_prefix::RECEIPT, &tx.hash.0),
+        bincode::serialize(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    let chain = Arc::new(RwLock::new(chain));
+    let server = RpcServer::without_auth(chain.clone());
+    let params = Some(json!([format!("0x{}", hex::encode(tx.hash))]));
+    // The lock is fair: first the reader waits for it, then the undo.
+    let held = chain.write().await;
+    let mut reader = Box::pin(server.eth_get_transaction_receipt(params.clone()));
+    assert!(futures::poll!(reader.as_mut()).is_pending());
+    let undo = tokio::spawn({
+        let chain = chain.clone();
+        async move { chain.write().await.undo_block(&block_hash).await }
+    });
+    tokio::task::yield_now().await;
+    drop(held);
+
+    let receipt = reader.await.unwrap();
+    assert_eq!(receipt["status"], "0x0");
+    assert_eq!(receipt["gasUsed"], "0x5208");
+    undo.await.unwrap().unwrap();
+    let gone = server.eth_get_transaction_receipt(params).await.unwrap();
+    assert_eq!(gone, Value::Null);
+}
+
 // =========================================================================
 // Snapshot methods stay inside the snapshots folder
 // =========================================================================
