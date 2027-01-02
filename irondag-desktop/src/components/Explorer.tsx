@@ -434,6 +434,12 @@ export const Explorer: React.FC<ExplorerProps> = ({ setError }) => {
                     </div>
                   </div>
                   <div>
+                    <div style={{ color: "#64748b", fontSize: "0.75rem", marginBottom: "0.25rem" }}>TIME</div>
+                    <div style={{ color: "#f8fafc" }}>
+                      {new Date(parseInt(selectedBlock.timestamp, 16) * 1000).toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
                     <div style={{ color: "#64748b", fontSize: "0.75rem", marginBottom: "0.25rem" }}>TRANSACTIONS</div>
                     <div style={{ color: "#10b981", fontWeight: "600" }}>
                       {selectedBlock.transactions.length}
