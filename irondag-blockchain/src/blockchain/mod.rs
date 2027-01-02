@@ -2711,9 +2711,13 @@ impl Blockchain {
                     block.header.stream_type,
                 ),
             );
-            return Err(crate::error::BlockchainError::Validation(
-                validation_err.to_string(),
-            ));
+            let text = validation_err.to_string();
+            return Err(match validation_err {
+                BlockValidationError::TimestampTooFarInFuture { .. } => {
+                    crate::error::BlockchainError::AheadOfClock(text)
+                }
+                _ => crate::error::BlockchainError::Validation(text),
+            });
         }
 
         // Check for duplicate block

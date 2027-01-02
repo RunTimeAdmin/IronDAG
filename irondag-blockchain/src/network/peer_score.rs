@@ -729,6 +729,18 @@ pub(super) fn block_penalty(error: &crate::error::BlockValidationError) -> Penal
     }
 }
 
+/// Count a block the chain refused against the peer that sent it, unless it is only
+/// ahead of this node's clock: the slow clock may be this node's.
+pub(super) fn penalize_refused_block(
+    peer_scores: &mut PeerScores,
+    addr: &SocketAddr,
+    error: &crate::error::BlockchainError,
+) {
+    if !matches!(error, crate::error::BlockchainError::AheadOfClock(_)) {
+        penalize_peer(peer_scores, addr, PenaltyReason::InvalidBlock);
+    }
+}
+
 /// Whether a block was refused because its sender runs other consensus rules. An
 /// outdated node sends such blocks in good faith, so the sender is disconnected and
 /// not banned: a ban is by IP address and would outlast its update.

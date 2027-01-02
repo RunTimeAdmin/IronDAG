@@ -1177,6 +1177,53 @@ async fn test_blocks_asked_for_and_their_orphans_are_relayed() {
     assert_eq!(ctx.local_tip_height.load(Ordering::Relaxed), 2);
 }
 
+/// Valid blocks stamped past this node's clock are refused for now, not held against
+/// the peer that passes them on: the slow clock may be this node's. They are
+/// forgotten as seen, so they are taken when they come again.
+#[tokio::test]
+async fn test_blocks_ahead_of_the_clock_do_not_ban_the_sender() {
+    let (chain, next) = peer_block_check_tests::chain_and_next_blocks(1).await;
+    let genesis = next[0].header.parent_hashes[0];
+    let ahead = unix_now_secs() + 120;
+    let blocks: Vec<Block> = (0..2 * MAX_INVALID_BLOCKS)
+        .map(|n| peer_block_check_tests::sealed_child(&chain, genesis, 1, ahead + n, 0))
+        .collect();
+    let chain = Arc::new(RwLock::new(chain));
+    let ctx = NetworkManager::new(chain.clone(), "127.0.0.1:0".parse().unwrap())
+        .ctx
+        .clone();
+    let (streams, peer, _accepted, _open) = gossip_stream_to_a_silent_peer().await;
+    let stream = streams.lock().await[&peer].clone();
+
+    let (announced, asked_for) = blocks.split_at(MAX_INVALID_BLOCKS as usize);
+    for block in announced {
+        let block = block.clone();
+        handle_from(&ctx, &stream, peer, NetworkMessage::NewBlock { block }).await;
+    }
+    let message = NetworkMessage::Blocks {
+        blocks: asked_for.to_vec(),
+    };
+    handle_from(&ctx, &stream, peer, message).await;
+
+    for block in &blocks {
+        assert!(!chain.read().await.has_block_hash(&block.hash));
+        assert!(!ctx.block_seen.read().await.contains_key(&block.hash));
+    }
+    let scores = ctx.peer_scores.read().await;
+    assert!(!scores.is_banned(&peer));
+    assert_eq!(scores.get(&peer).map_or(0, |s| s.invalid_blocks), 0);
+
+    // A block that is wrong whatever the time still counts.
+    drop(scores);
+    let chain_now = chain.read().await;
+    let wrong_work =
+        peer_block_check_tests::sealed_child(&chain_now, genesis, 1, unix_now_secs(), 1);
+    drop(chain_now);
+    let message = NetworkMessage::NewBlock { block: wrong_work };
+    handle_from(&ctx, &stream, peer, message).await;
+    assert_eq!(ctx.peer_scores.read().await[&peer].invalid_blocks, 1);
+}
+
 /// Once the block is here, nobody else is asked for it, and it is no longer tracked.
 #[tokio::test]
 async fn test_a_block_that_arrived_is_not_asked_for_again() {

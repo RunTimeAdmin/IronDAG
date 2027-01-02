@@ -337,7 +337,7 @@ pub(super) fn mined_block(miner: &crate::pqc::PqAccount, stream: StreamType, n: 
 /// A Stream A child of `parent` on `chain`, sealed as a miner would: the
 /// consensus difficulty and work, a nonce that meets it, and a signature.
 /// `extra_work` makes the committed work wrong, which only the chain can tell.
-fn sealed_child(
+pub(super) fn sealed_child(
     chain: &Blockchain,
     parent: Hash,
     number: u64,
