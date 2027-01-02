@@ -308,8 +308,6 @@ pub struct NetworkManager {
     peer_connect_tx: Option<mpsc::Sender<SocketAddr>>,
     /// Per-peer quality (last_seen, success/failure counts). Used to evict lowest-scoring peer when at max.
     peer_scores: Arc<RwLock<PeerScores>>,
-    /// Peers we've sent RequestPeers to recently (for deduplication)
-    recent_request_peers: Arc<RwLock<HashSet<SocketAddr>>>,
     /// Peer advertised listen addresses (from Handshake) - maps connection addr to advertised addr
     peer_advertised_addrs: Arc<RwLock<HashMap<SocketAddr, String>>>,
     /// Last time we processed RequestPeers from each peer (for rate limiting)
@@ -479,7 +477,6 @@ impl NetworkManager {
         let peer_gossip_streams = Arc::new(Mutex::new(HashMap::new()));
         let orphan_pool = Arc::new(sync::OrphanPool::new(1000));
         let peer_scores = Arc::new(RwLock::new(PeerScores::default()));
-        let recent_request_peers = Arc::new(RwLock::new(HashSet::new()));
         let peer_advertised_addrs = Arc::new(RwLock::new(HashMap::new()));
         let peer_request_peers_time = Arc::new(RwLock::new(HashMap::new()));
         let tx_seen = Arc::new(RwLock::new(HashMap::new()));
@@ -541,7 +538,6 @@ impl NetworkManager {
             max_peers: None,
             peer_connect_tx: None,
             peer_scores,
-            recent_request_peers,
             peer_advertised_addrs,
             peer_request_peers_time,
             tx_seen,
@@ -1130,11 +1126,12 @@ impl NetworkManager {
         let peers = self.peers.clone();
         let peer_gossip_streams = self.peer_gossip_streams.clone();
         let peer_scores = self.peer_scores.clone();
-        let recent_request_peers = self.recent_request_peers.clone();
         let peers_asked = self.ctx.peers_asked.clone();
         let is_running = self.is_running.clone();
 
         tokio::spawn(async move {
+            // Peers that had their turn to be asked for addresses
+            let mut asked = HashSet::new();
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(90));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1215,9 +1212,6 @@ impl NetworkManager {
                     }
                 }
 
-                // Clear the recent request peers set
-                recent_request_peers.write().await.clear();
-
                 // Get connected peers
                 let connected: Vec<SocketAddr> = peers.read().await.iter().copied().collect();
                 if connected.is_empty() {
@@ -1271,18 +1265,7 @@ impl NetworkManager {
                     );
                 }
 
-                // Pick a random connected peer that we haven't requested from recently
-                let mut target_peer = None;
-                let recent = recent_request_peers.read().await;
-                for peer in &connected {
-                    if !recent.contains(peer) {
-                        target_peer = Some(*peer);
-                        break;
-                    }
-                }
-                drop(recent);
-
-                if let Some(peer_addr) = target_peer {
+                if let Some(peer_addr) = next_peer_to_ask(&connected, &mut asked) {
                     // Send RequestPeers to the selected peer
                     note_peers_asked(&peers_asked, &peers, peer_addr).await;
                     let request = NetworkMessage::RequestPeers;
@@ -1299,7 +1282,6 @@ impl NetworkManager {
                         .await
                         {
                             debug!("Periodic peer exchange: sent RequestPeers to {}", peer_addr);
-                            recent_request_peers.write().await.insert(peer_addr);
                         }
                     }
                 }

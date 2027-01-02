@@ -123,6 +123,21 @@ pub(super) fn peer_exchange_allows(addr: &SocketAddr, via: &SocketAddr) -> bool 
     dialable && (is_public_ip(addr.ip()) || !is_public_ip(via.ip()))
 }
 
+/// The connected peer to ask for addresses this round. Each has one turn before any has
+/// a second, and `asked` holds those that had theirs.
+pub(super) fn next_peer_to_ask(
+    connected: &[SocketAddr],
+    asked: &mut HashSet<SocketAddr>,
+) -> Option<SocketAddr> {
+    asked.retain(|peer| connected.contains(peer));
+    if asked.len() == connected.len() {
+        asked.clear();
+    }
+    let next = connected.iter().find(|p| !asked.contains(p)).copied()?;
+    asked.insert(next);
+    Some(next)
+}
+
 /// The /16 subnet that more than half of the connected peers share, with its share
 /// in percent. None when no subnet holds more than half.
 pub(super) fn dominant_subnet(connected: &[SocketAddr]) -> Option<([u8; 2], f64)> {

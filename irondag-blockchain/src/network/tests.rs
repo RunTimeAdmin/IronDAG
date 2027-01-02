@@ -2297,6 +2297,27 @@ fn test_sybil_signal_detection() {
     assert_eq!(crowded(&[]), None);
 }
 
+/// Peers take turns at being asked for addresses. The first in the set used to be asked
+/// every round, and the others never.
+#[test]
+fn test_peers_take_turns_at_being_asked() {
+    let peer = |n: u8| SocketAddr::from(([10, 0, 0, n], 80));
+    let mut asked = HashSet::new();
+    let mut round = |connected: &[SocketAddr]| next_peer_to_ask(connected, &mut asked);
+    let three = [peer(1), peer(2), peer(3)];
+
+    for _ in 0..2 {
+        let turns: HashSet<_> = (0..3).filter_map(|_| round(&three)).collect();
+        assert_eq!(turns.len(), 3, "each peer has one turn in three rounds");
+    }
+
+    // One that leaves gives up its turn, and a new one gets one.
+    assert_eq!(round(&three), Some(peer(1)));
+    assert_eq!(round(&[peer(2), peer(4)]), Some(peer(2)));
+    assert_eq!(round(&[peer(2), peer(4)]), Some(peer(4)));
+    assert_eq!(round(&[]), None);
+}
+
 #[test]
 fn test_request_peers_diversity_selection() {
     use std::collections::HashMap;
