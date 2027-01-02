@@ -203,6 +203,28 @@ async fn a_call_reads_input_as_well_as_data() {
     }
 }
 
+/// A call that names no gas may use a block's worth, in `eth_call` and in the estimate.
+/// Client libraries leave it out, and a read or a deployment can need many millions.
+#[tokio::test]
+async fn a_call_without_gas_may_use_a_blocks_worth() {
+    // GAS, then return it as a 32-byte word.
+    let (server, to) = server_with_contract("5a60005260206000f3");
+    let params = json!([{ "to": to, "data": "0x00" }]);
+    let left = call(&server, "eth_call", params).await.result.unwrap();
+    let left = u64::from_str_radix(&left.as_str().unwrap()[2..], 16).unwrap();
+    assert!(left > crate::blockchain::MAX_BLOCK_GAS - 100_000, "{left}");
+
+    // One write at the 2.46 MB mark: the memory alone costs about 11.8 million gas.
+    let (server, to) = server_with_contract("6000622599005200");
+    let params = json!([{ "to": to, "data": "0x00" }]);
+    let gas = call(&server, "eth_estimateGas", params)
+        .await
+        .result
+        .unwrap();
+    let gas = u64::from_str_radix(&gas.as_str().unwrap()[2..], 16).unwrap();
+    assert!((11_800_000..14_000_000).contains(&gas), "{gas}");
+}
+
 /// A revert is error 3 with the bytes the contract returned in `data`, as Ethereum
 /// clients expect, from `eth_call` and from `eth_estimateGas`. Any other failure
 /// keeps -32000, and the estimate falls back to its guess.

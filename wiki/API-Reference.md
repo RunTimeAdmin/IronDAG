@@ -230,7 +230,7 @@ Returns the nonce of an address.
 Executes a read-only contract call against the latest state.
 
 **Parameters:**
-1. `transaction` - Call object (`from`, `to`, `value`, `data` or `input`; quantities as hex strings)
+1. `transaction` - Call object (`from`, `to`, `value`, `data` or `input`, `gas`; quantities as hex strings). Without `gas` the call may use 30,000,000, what a block allows
 2. `block` - Ignored
 
 **Request:**
