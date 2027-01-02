@@ -15,6 +15,7 @@ use irondag::node::NodeConfig;
 use irondag::types::Address;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::sync::Arc;
 use tokio::fs;
 use tokio::signal;
@@ -377,9 +378,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("╚═══════════════════════════════════════════════════════════╝\n");
 
     // Initialize tracing subscriber
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter(&std::env::var("RUST_LOG").unwrap_or_default()))
-        .init();
+    let mut log = tracing_subscriber::fmt()
+        .with_env_filter(log_filter(&std::env::var("RUST_LOG").unwrap_or_default()));
+    // Colour codes are for a terminal: a file or the desktop wallet shows them as junk.
+    if !std::io::stdout().is_terminal() {
+        log = log.with_ansi(false);
+    }
+    log.init();
 
     // Create node with default config
     let miner_address: Address = PLACEHOLDER_MINER;
