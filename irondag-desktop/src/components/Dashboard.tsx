@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { formatIdag } from "../format";
 import type { NodeStatus, MiningStatus, NodeProcessInfo } from "../types";
 import { useRpc } from "../hooks/useRpc";
 import type { ToastType } from "./common/Toast";
@@ -449,7 +450,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               }}>
                 <strong style={{ color: "#10b981" }}>Stream A</strong>:
                 <span style={{ color: "#94a3b8" }}> {miningStatus.streams.streamA.max_txs} tx / {miningStatus.streams.streamA.block_time_ms} ms</span>
-                <span style={{ color: "#fbbf24", marginLeft: "0.5rem" }}>💰 {miningStatus.streams.streamA.reward}</span>
+                <span style={{ color: "#fbbf24", marginLeft: "0.5rem" }}>💰 {formatIdag(BigInt(miningStatus.streams.streamA.reward))} IDAG</span>
               </li>
               <li style={{
                 marginBottom: "0.5rem",
@@ -460,7 +461,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               }}>
                 <strong style={{ color: "#8b5cf6" }}>Stream B</strong>:
                 <span style={{ color: "#94a3b8" }}> {miningStatus.streams.streamB.max_txs} tx / {miningStatus.streams.streamB.block_time_ms} ms</span>
-                <span style={{ color: "#fbbf24", marginLeft: "0.5rem" }}>💰 {miningStatus.streams.streamB.reward}</span>
+                <span style={{ color: "#fbbf24", marginLeft: "0.5rem" }}>💰 {formatIdag(BigInt(miningStatus.streams.streamB.reward))} IDAG</span>
               </li>
             </ul>
           </>
