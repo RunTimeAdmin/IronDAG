@@ -555,8 +555,8 @@ pub async fn connect_to_peer(
 /// It covers a secret exported from this TLS session, which differs on every
 /// connection. A man in the middle holds two TLS sessions with two different
 /// secrets, so a proof made for one is useless on the other. This holds while the
-/// attacker cannot break the TLS key exchange itself; hybrid post-quantum key
-/// exchange in TLS (D5-3) extends that to quantum attackers.
+/// attacker cannot break the TLS key exchange itself, which is ML-KEM-1024 so
+/// that it holds against quantum attackers too.
 fn auth_transcript(connection: &quinn::Connection, role: u8) -> Result<Hash, String> {
     let mut secret = [0u8; 32];
     connection

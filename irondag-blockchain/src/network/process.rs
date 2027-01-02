@@ -352,7 +352,6 @@ async fn relay_added_blocks(
     local_tip_height: &AtomicU64,
     peers: &Arc<RwLock<HashSet<SocketAddr>>>,
     gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
-    block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     mining_manager: Option<&Arc<crate::mining::MiningManager>>,
 ) {
     for (block, _) in added {
@@ -363,15 +362,7 @@ async fn relay_added_blocks(
         .saturating_sub(RELAY_DEPTH);
     for (block, from) in added {
         if block.header.block_number >= oldest {
-            relay_block_to_peers(
-                block,
-                *from,
-                peers,
-                gossip_streams,
-                block_seen,
-                mining_manager,
-            )
-            .await;
+            relay_block_to_peers(block, *from, peers, gossip_streams, mining_manager).await;
         }
     }
 }
@@ -667,7 +658,6 @@ pub(super) async fn process_message(
                             from_addr,
                             peers,
                             _gossip_streams,
-                            block_seen,
                             mining_manager,
                         )
                         .await;
@@ -680,7 +670,6 @@ pub(super) async fn process_message(
                             local_tip_height,
                             peers,
                             _gossip_streams,
-                            block_seen,
                             mining_manager,
                         )
                         .await;
@@ -856,21 +845,13 @@ pub(super) async fn process_message(
             if let Some(block) = reconstructed_block {
                 // Relay block to random subset of peers (fanout)
                 // Don't relay to the peer we received it from
-                relay_block_to_peers(
-                    &block,
-                    from_addr,
-                    peers,
-                    _gossip_streams,
-                    block_seen,
-                    mining_manager,
-                )
-                .await;
+                relay_block_to_peers(&block, from_addr, peers, _gossip_streams, mining_manager)
+                    .await;
                 relay_added_blocks(
                     &unblocked,
                     local_tip_height,
                     peers,
                     _gossip_streams,
-                    block_seen,
                     mining_manager,
                 )
                 .await;
@@ -1167,7 +1148,6 @@ pub(super) async fn process_message(
                     local_tip_height,
                     peers,
                     _gossip_streams,
-                    block_seen,
                     mining_manager,
                 )
                 .await;
@@ -1551,7 +1531,6 @@ pub(super) async fn relay_block_to_peers(
     source_peer: SocketAddr,
     peers: &Arc<RwLock<HashSet<SocketAddr>>>,
     gossip_streams: &Arc<Mutex<HashMap<SocketAddr, GossipStream>>>,
-    _block_seen: &Arc<RwLock<HashMap<Hash, Instant>>>,
     mining_manager: Option<&Arc<crate::mining::MiningManager>>,
 ) {
     let peers_guard = peers.read().await;

@@ -436,7 +436,6 @@ pub struct JsonRpcError {
     pub data: Option<Value>,
 }
 
-/// RPC server
 /// Why a batch reply was not sent.
 #[derive(Debug, PartialEq)]
 enum BatchTooLarge {
@@ -469,6 +468,7 @@ async fn serialize_batch(
     Ok(bytes)
 }
 
+/// RPC server
 pub struct RpcServer {
     blockchain: Arc<RwLock<Blockchain>>,
     network_manager: Option<Arc<crate::network::NetworkManager>>,

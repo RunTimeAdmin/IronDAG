@@ -5278,7 +5278,6 @@ impl Blockchain {
         self.database.clone()
     }
 
-    /// Retrieve a persisted transaction receipt from the database.
     /// Gas a transaction used: its receipt's figure. A block applied before receipts
     /// were stored has none, so then it is what a native transfer is charged, or the
     /// gas limit for a transaction with data.
@@ -5308,6 +5307,7 @@ impl Blockchain {
             .fold(0, |sum, tx| sum.saturating_add(self.tx_gas_used(tx)))
     }
 
+    /// Retrieve a persisted transaction receipt from the database.
     pub fn get_tx_receipt(&self, tx_hash: &crate::types::Hash) -> Option<TxReceipt> {
         let db = self.database.as_ref()?;
         let key = make_key(crate::storage::key_prefix::RECEIPT, &tx_hash.0);

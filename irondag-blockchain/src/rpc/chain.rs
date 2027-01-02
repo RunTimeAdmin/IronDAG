@@ -556,9 +556,6 @@ impl RpcServer {
         let tx_hash = parse_hash(tx_hash_str)?;
 
         let blockchain = self.acquire_blockchain_read().await?;
-        // This is a simplified check. In a real scenario, you'd need to retrieve the full transaction
-        // and then use `detect_pq_account_type_from_transaction`.
-        // For now, we'll simulate by checking if a transaction with this hash exists and has a PQ signature.
         if let Some((_, tx, _)) = blockchain.get_transaction_by_hash(&tx_hash) {
             if let Some(pq_sig) = &tx.pq_signature {
                 return Ok(Value::String(format!("{:?}", pq_sig.account_type)));
