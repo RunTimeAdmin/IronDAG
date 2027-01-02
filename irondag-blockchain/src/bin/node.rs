@@ -224,6 +224,26 @@ fn parse_peer(name: &str, value: &str) -> Result<String, String> {
     Ok(irondag::network::format_peer(addr, id))
 }
 
+/// What is left on the command line is neither a flag nor a flag's value (`used`). A
+/// peer's address there is the same as one given with `--peer`.
+fn add_bare_peers(args: &[String], used: &HashSet<usize>, config: &mut NodeConfig) {
+    for (idx, arg) in args.iter().enumerate().skip(1) {
+        if used.contains(&idx) {
+            continue;
+        }
+        match parse_peer("peer", arg) {
+            Ok(peer) => {
+                info!("Bootstrap peer: {}", arg);
+                config.bootstrap_peers.push(peer);
+            }
+            Err(_) => warn!(
+                "Unrecognized positional argument '{}', use --flag syntax instead",
+                arg
+            ),
+        }
+    }
+}
+
 /// The address other peers should dial.
 fn parse_advertise(name: &str, value: &str) -> Result<String, String> {
     let addr: std::net::SocketAddr = value.parse().map_err(|_| {
@@ -934,20 +954,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // What is left is neither a flag nor a flag's value. An IP:PORT is a peer to
-    // dial once the node is up.
-    let mut positional_peers = Vec::new();
-    for (idx, arg) in args.iter().enumerate().skip(1) {
-        if !arg.starts_with("--") && !skip_indices.contains(&idx) {
-            match arg.parse::<std::net::SocketAddr>() {
-                Ok(addr) => positional_peers.push(addr),
-                Err(_) => warn!(
-                    "Unrecognized positional argument '{}', use --flag syntax instead",
-                    arg
-                ),
-            }
-        }
-    }
+    add_bare_peers(&args, &skip_indices, &mut config);
 
     // Validate TLS config: both cert and key must be provided together
     let has_cert = config.tls_cert_path.is_some();
@@ -980,13 +987,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Start the node (this also starts mining if enabled). It dials --peer and
     // bootstrap peers in the background.
     node.start().await?;
-
-    for peer_addr in positional_peers {
-        info!("Connecting to peer: {}", peer_addr);
-        if let Err(e) = node.connect_peer(peer_addr).await {
-            warn!("Failed to connect to {}: {}", peer_addr, e);
-        }
-    }
 
     info!("Node is running!");
     if !config.enable_mining {
@@ -1099,6 +1099,18 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tracing::{enabled, Level};
+
+    /// An address without `--peer` is a configured peer too, so the node redials it
+    /// and waits for a first sync before it mines.
+    #[test]
+    fn a_bare_address_is_a_configured_peer() {
+        let pinned = format!("{}@192.0.2.2:30480", "ab".repeat(32));
+        let args = ["irondagd", "--port", "1", "192.0.2.1:30480", "x", &pinned].map(String::from);
+        let used = HashSet::from([1, 2]);
+        let mut config = NodeConfig::default();
+        add_bare_peers(&args, &used, &mut config);
+        assert_eq!(config.bootstrap_peers, ["192.0.2.1:30480", &pinned]);
+    }
 
     /// A config file's placeholder address stops a mining node, unless
     /// --miner-address replaced it or mining is off. The default address alone
