@@ -212,7 +212,7 @@ Estimates gas for a transaction.
 
 A transfer is 21,000; a call is simulated and gets the gas it used plus a tenth. Clearing storage earns a refund, but only when the call ends, so the estimate counts the gas before the refund and the receipt can show less. Every estimate then adds 6,000 for the signature check of ML-DSA-87, the desktop wallet's default scheme. ML-DSA-65 needs no surcharge, and gas is charged only as used, so the extra 6,000 costs nothing. An SLH-DSA-SHA2-192s sender must add another 48,000 and a SQIsign sender another 784,000, or the node refuses the transaction for too low a gas limit.
 
-A call that reverts gets the same error as from `eth_call` instead of an estimate, since the transaction would fail in a block and still pay its fee.
+A call or deployment that fails gets the same error as from `eth_call` instead of an estimate, since the transaction would fail in a block and still pay its fee.
 
 ### eth_gasPrice
 Returns the current gas price.

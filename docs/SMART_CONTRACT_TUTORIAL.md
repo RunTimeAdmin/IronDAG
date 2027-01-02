@@ -4,7 +4,7 @@ IronDAG runs Solidity contracts on an EVM with Shanghai opcodes. The chain accep
 
 | | Works? |
 |---|---|
-| Compile with `solc`, Hardhat or Foundry | Yes |
+| Compile with `solc`, Hardhat or Foundry | Yes, with the EVM version set to `shanghai` |
 | Read with ethers.js: balances, blocks, code, `eth_call` | Yes |
 | Deploy or send with MetaMask, ethers.js, Hardhat or Foundry | No. They sign with ECDSA, and the node answers `-32004` |
 | Deploy with the desktop wallet | No. It sends transfers only |
@@ -62,6 +62,8 @@ Compile it first. For a file called `Storage.sol`:
 ```bash
 npx solc@0.8.19 --bin --abi Storage.sol -o build/
 ```
+
+From version 0.8.25 on, `solc` targets newer Ethereum rules by default and can use instructions this EVM doesn't have. Such a contract fails to deploy or fails when called. Set `evmVersion: "shanghai"` in Hardhat's compiler settings, or `evm_version = "shanghai"` in `foundry.toml`.
 
 A deployment is a transaction with an empty `to` and the contract's init code as `data`. Sign it with a post-quantum key (ML-DSA-87, ML-DSA-65, SLH-DSA-SHA2-192s or SQIsign level III) and send it with [`irondag_sendRawTransaction`](RPC_API_REFERENCE.md#irondag_sendrawtransaction). There is no ready-made tool for this yet. The example to copy from is `irondag-blockchain/src/bin/tx_scenario.rs`: it uses the node crate's `Transaction` and `PqAccount` types, deploys a small counter contract in step 5 and then calls it.
 

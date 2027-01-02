@@ -484,7 +484,7 @@ Finds contract events by block range, contract address and topics, at most 10,00
 
 ### eth_estimateGas
 
-Estimates gas for a transaction. A plain transfer gets `0x6978` (27,000): 21,000 plus 6,000 for checking an ML-DSA-87 signature. With `data` (or `input`) the node simulates the call in the EVM, and a call that reverts gets the same error as from `eth_call`.
+Estimates gas for a transaction. A plain transfer gets `0x6978` (27,000): 21,000 plus 6,000 for checking an ML-DSA-87 signature. With `data` (or `input`) the node simulates the call in the EVM, and a call that fails gets the same error as from `eth_call`.
 
 **Parameters:**
 1. `transaction` - Transaction object
