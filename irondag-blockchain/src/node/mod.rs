@@ -1357,6 +1357,25 @@ async fn send_reply<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S, reply: &[u
     }
 }
 
+/// Refuse a request whose body has not been read. Closing with bytes unread resets
+/// the connection, and the client can lose the reply. So only the sending side closes
+/// first, and what still arrives is thrown away for as long as a body may take.
+async fn refuse<S>(stream: &mut S, reply: &[u8])
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    send_reply(stream, reply).await;
+    let discard = async {
+        let mut chunk = [0u8; 8192];
+        if stream.shutdown().await.is_ok() {
+            while matches!(stream.read(&mut chunk).await, Ok(1..)) {}
+        }
+    };
+    let limit = std::time::Duration::from_secs(RPC_PUBLIC_BODY_DEADLINE_SECS);
+    let _ = tokio::time::timeout(limit, discard).await;
+}
+
 /// Connect to a peer and ask the sync task to check its tip soon (D3b-5).
 /// Dialled peers are redialled when their connection drops.
 async fn dial_peer(
@@ -1877,7 +1896,7 @@ async fn start_rpc_server(
                 };
                 if name.trim().eq_ignore_ascii_case("transfer-encoding") {
                     warn!("Transfer-Encoding header from {}", peer_addr);
-                    send_reply(&mut stream, b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    refuse(&mut stream, b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
                 }
                 if !name.eq_ignore_ascii_case("content-length") {
@@ -1885,13 +1904,13 @@ async fn start_rpc_server(
                 }
                 let Ok(parsed) = value.trim().parse::<usize>() else {
                     warn!("Invalid Content-Length header from {}", peer_addr);
-                    send_reply(&mut stream, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    refuse(&mut stream, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
                 };
                 match content_length {
                     Some(existing) if existing != parsed => {
                         warn!("Conflicting Content-Length headers from {}", peer_addr);
-                        send_reply(&mut stream, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        refuse(&mut stream, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         return;
                     }
                     Some(_) => {}
@@ -1906,7 +1925,7 @@ async fn start_rpc_server(
             // is refused; a client that sends no Host at all is not a browser.
             if loopback_only && !header_values(&header_str, "host").all(is_loopback_host) {
                 warn!("RPC request from {} names another host", peer_addr);
-                send_reply(
+                refuse(
                     &mut stream,
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
@@ -1920,11 +1939,11 @@ async fn start_rpc_server(
             if method == "POST"
                 && !header_values(&header_str, "content-type").any(is_json_content_type)
             {
-                send_reply(&mut stream, b"HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                refuse(&mut stream, b"HTTP/1.1 415 Unsupported Media Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                 return;
             }
             if !matches!(method, "POST" | "GET" | "OPTIONS") {
-                send_reply(&mut stream, b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, GET, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                refuse(&mut stream, b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, GET, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                 return;
             }
 
@@ -1994,7 +2013,7 @@ async fn start_rpc_server(
                 &[]
             } else if let Some(len) = content_length {
                 if len > max_body && key_check.is_none() {
-                    send_reply(&mut stream, TOO_MANY_REQUESTS).await;
+                    refuse(&mut stream, TOO_MANY_REQUESTS).await;
                     return;
                 }
                 if len > max_body {
@@ -2002,7 +2021,7 @@ async fn start_rpc_server(
                         "Content-Length {} exceeds limit {} from {}",
                         len, max_body, peer_addr
                     );
-                    send_reply(&mut stream, b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    refuse(&mut stream, b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     return;
                 }
 
@@ -2879,6 +2898,22 @@ mod rpc_exposure_tests {
         }
     }
 
+    /// A refusal sent before the body is read still reaches a client that sends the
+    /// whole body first. Closing at once reset the connection, and the reply was lost.
+    #[tokio::test]
+    async fn a_refusal_reaches_a_client_that_is_still_sending() {
+        let port = serve(&[], None).await;
+        let body = "x".repeat(4 * RPC_MAX_BODY_BYTES);
+        for (content_type, status) in [("text/plain", "415"), ("application/json", "413")] {
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let reply = exchange(port, request.as_bytes()).await;
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status}")), "{reply}");
+        }
+    }
+
     /// A request without the API key gets the smaller body limit; with the key, the
     /// full one.
     #[tokio::test]
@@ -2889,7 +2924,7 @@ mod rpc_exposure_tests {
         let pad = "x".repeat(RPC_PUBLIC_MAX_BODY_BYTES);
         let body = format!(r#"{{"jsonrpc":"2.0","method":"eth_chainId","id":7,"pad":"{pad}"}}"#);
         // The limit is decided from Content-Length, so the refused requests send only
-        // their headers: closing on an unread body resets the connection on Windows.
+        // their headers.
         let headers = |key: &str| {
             format!(
                 "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{key}Content-Length: {}\r\n\r\n",
