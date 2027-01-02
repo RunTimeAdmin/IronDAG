@@ -1845,6 +1845,18 @@ async fn latest_is_the_tip_not_the_block_count() {
     assert_eq!(block.result.unwrap()["hash"], json!(heavy.hash.to_string()));
 }
 
+/// An unknown method is refused in the words Ethereum nodes use. ethers.js looks for them:
+/// without `eth_newFilter` it then polls `eth_getLogs` for a contract's events.
+#[tokio::test]
+async fn an_unknown_method_is_refused_in_ethereums_words() {
+    let server = RpcServer::without_auth(create_test_blockchain());
+    let reply = call(&server, "eth_newFilter", json!([{}])).await;
+    let error = reply.error.expect("unknown method");
+    assert_eq!(error.code, RPC_METHOD_NOT_FOUND);
+    let words = "the method eth_newFilter does not exist/is not available";
+    assert_eq!(error.message, words);
+}
+
 /// The dashboard counts a stream's blocks in the sample, and as mined only the blocks
 /// that pay this node's address. The rate comes from the time the sample spans, and
 /// the block times are the mining constants.

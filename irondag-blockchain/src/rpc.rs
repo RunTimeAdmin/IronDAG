@@ -1292,7 +1292,11 @@ impl RpcServer {
             "irondag_faucet" => self.irondag_faucet(request.params).await,
             _ => Err(JsonRpcError {
                 code: -32601,
-                message: format!("Method not found: {}", request.method),
+                // Geth's words: ethers.js goes by them to do without a method.
+                message: format!(
+                    "the method {} does not exist/is not available",
+                    request.method
+                ),
                 data: None,
             }),
         };
