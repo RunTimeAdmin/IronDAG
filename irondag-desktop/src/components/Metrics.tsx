@@ -12,10 +12,10 @@ export const Metrics: React.FC<MetricsProps> = ({ setError }) => {
 
   const refreshMetrics = async () => {
     setLoading(true);
-    setError(null);
     try {
       // The DAG statistics are on the Explorer tab; this tab shows the rate only.
       setTps(await invoke<any>("get_tps"));
+      setError(null);
     } catch (e: any) {
       setError(e?.toString?.() ?? "Failed to fetch metrics");
     } finally {

@@ -78,6 +78,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const handleStartMining = async () => {
     setLoading(true);
+    setError(null);
     try {
       await startMining();
       const status = await invoke<MiningStatus>("get_mining_status");
@@ -92,6 +93,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const handleStopMining = async () => {
     setLoading(true);
+    setError(null);
     try {
       await stopMining();
       const status = await invoke<MiningStatus>("get_mining_status");
@@ -106,6 +108,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const handleStartNode = async () => {
     setLoading(true);
+    setError(null);
     try {
       const peers = peerList
         .split(",")
@@ -135,6 +138,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const handleStopNode = async (id: string) => {
     setLoading(true);
+    setError(null);
     try {
       await invoke("stop_node", { nodeId: id });
       await loadNodeProcesses();
@@ -148,6 +152,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const handleStopAllNodes = async () => {
     setLoading(true);
+    setError(null);
     try {
       await invoke("stop_all_nodes");
       await loadNodeProcesses();
@@ -160,6 +165,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const handleResetDataDir = async () => {
     setResettingDataDir(true);
+    setError(null);
     try {
       await invoke("reset_data_dir", { dataDir });
       await loadNodeProcesses();
