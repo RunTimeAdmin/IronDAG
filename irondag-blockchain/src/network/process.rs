@@ -1339,24 +1339,14 @@ pub(super) async fn process_message(
             };
 
             // Detect Sybil signal: >50% of addresses from same /16 subnet
-            if !received_peers.is_empty() {
-                let mut response_subnets: HashMap<[u8; 2], usize> = HashMap::new();
-                for addr in &received_peers {
-                    if let Some(prefix) = subnet_prefix_16(addr) {
-                        *response_subnets.entry(prefix).or_insert(0) += 1;
-                    }
-                }
-                for (prefix, count) in &response_subnets {
-                    if *count > received_peers.len() / 2 {
-                        warn!(
-                            "Sybil signal: peer {} sent {}% of addresses from subnet {}.{}.0.0/16",
-                            from_addr,
-                            count * 100 / received_peers.len(),
-                            prefix[0],
-                            prefix[1]
-                        );
-                    }
-                }
+            if let Some((prefix, count)) = crowded_subnet(&received_peers) {
+                warn!(
+                    "Sybil signal: peer {} sent {}% of addresses from subnet {}.{}.0.0/16",
+                    from_addr,
+                    count * 100 / received_peers.len(),
+                    prefix[0],
+                    prefix[1]
+                );
             }
 
             // Jaccard similarity Sybil detection
@@ -1371,6 +1361,9 @@ pub(super) async fn process_message(
                 for (other_addr, other_set) in lists.iter() {
                     if other_addr == &from_addr {
                         continue; // Skip self-comparison
+                    }
+                    if peer_set.len().min(other_set.len()) < MIN_SYBIL_SAMPLE {
+                        continue;
                     }
 
                     // Only compare peers from DIFFERENT /16 subnets
