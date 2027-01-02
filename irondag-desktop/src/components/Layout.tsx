@@ -26,7 +26,10 @@ export const Layout: React.FC = () => {
   const [activeTab, setActiveTabState] = useState<TabType>("dashboard");
   const [nodeStatus, setNodeStatus] = useState<NodeStatus | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  // What went wrong with something the user did. It stays until they close it or try again.
   const [error, setError] = useState<string | null>(null);
+  // What went wrong with a check that repeats by itself. The next one that works clears it.
+  const [pollError, setPollError] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
@@ -119,7 +122,7 @@ export const Layout: React.FC = () => {
     try {
       const node = await invoke<NodeStatus>("get_node_status");
       setNodeStatus(node);
-      setError(null);
+      setPollError(null);
       
       // Handle connection state changes
       if (showReconnectBanner && node) {
@@ -142,7 +145,7 @@ export const Layout: React.FC = () => {
       prevNodeStatus.current = node;
     } catch (e: any) {
       if (nodeStatus !== null) {
-        setError("Node connection lost");
+        setPollError("Node connection lost");
         setConnectionState("disconnected");
         setShowReconnectBanner(true);
       }
@@ -186,9 +189,9 @@ export const Layout: React.FC = () => {
       case "history":
         return <TransactionHistory setError={setError} />;
       case "explorer":
-        return <Explorer setError={setError} />;
+        return <Explorer setError={setPollError} />;
       case "metrics":
-        return <Metrics setError={setError} />;
+        return <Metrics setError={setPollError} />;
       case "settings":
         return <Settings setError={setError} />;
       default:
@@ -402,11 +405,15 @@ export const Layout: React.FC = () => {
         </div>
 
         {/* Error Display */}
-        {error && (
+        {[pollError, error].map((message, i) => message && (
           <div
+            key={i}
             role="alert"
             aria-live="assertive"
             style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "0.5rem",
               background: "rgba(239, 68, 68, 0.1)",
               border: "1px solid rgba(239, 68, 68, 0.3)",
               padding: "1rem 1.25rem",
@@ -416,10 +423,26 @@ export const Layout: React.FC = () => {
               boxShadow: "0 4px 12px rgba(239, 68, 68, 0.1)"
             }}
           >
-            <strong style={{ color: "#fca5a5" }}>Error:</strong>{" "}
-            <span style={{ color: "#fecaca" }}>{error}</span>
+            <strong style={{ color: "#fca5a5" }}>Error:</strong>
+            <span style={{ color: "#fecaca", flex: 1 }}>{message}</span>
+            {i === 1 && (
+              <button
+                onClick={() => setError(null)}
+                aria-label="Close this error"
+                style={{
+                  background: "transparent",
+                  border: "none",
+                  color: "#fecaca",
+                  cursor: "pointer",
+                  fontSize: "1rem",
+                  padding: "0.25rem 0.5rem",
+                }}
+              >
+                ✕
+              </button>
+            )}
           </div>
-        )}
+        ))}
 
         {/* Tab Content */}
         <main

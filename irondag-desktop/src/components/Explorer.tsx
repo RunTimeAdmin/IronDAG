@@ -18,7 +18,6 @@ export const Explorer: React.FC<ExplorerProps> = ({ setError }) => {
 
   const refreshExplorer = async () => {
     setLoading(true);
-    setError(null);
     try {
       const [blocksData, statsData] = await Promise.all([
         invoke<any>("get_latest_blocks", { count: 10 }),
@@ -26,6 +25,7 @@ export const Explorer: React.FC<ExplorerProps> = ({ setError }) => {
       ]);
       setBlocks(blocksData);
       setDagStats(statsData);
+      setError(null);
     } catch (e: any) {
       setError(e?.toString?.() ?? "Failed to fetch explorer data");
     } finally {
