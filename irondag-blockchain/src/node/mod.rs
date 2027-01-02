@@ -265,6 +265,15 @@ impl Node {
             info!("Fork 7 rules apply from block {}", height);
         }
 
+        // The fork heights follow the chain ID, so with the wrong one the blocks of the
+        // stored chain would look like blocks made under other rules and be removed.
+        if let (None, Some(db)) = (&storage_error, &reopen_db) {
+            if let Err(e) = db.has_chain_id(config.chain_id) {
+                error!("{}", e);
+                storage_error = Some(e);
+            }
+        }
+
         // Blocks this node stored under other rules, if it was updated after a fork
         // began. The chain is opened again without them.
         if storage_error.is_none() {

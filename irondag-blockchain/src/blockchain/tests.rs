@@ -3890,6 +3890,41 @@ mod tests {
             assert_eq!(chain.applied_blocks(), &[genesis.hash, blocks[1].hash]);
         }
 
+        /// A node started with another `--chain-id` refuses the data directory and
+        /// removes nothing from it, though that chain's blocks follow rules the other
+        /// chain ID has no fork for.
+        #[test]
+        fn test_the_blocks_of_another_chain_are_not_removed_at_startup() {
+            use crate::consensus::forks::ForkSchedule;
+            let dir = tempfile::tempdir().unwrap();
+            let genesis = genesis_block();
+            let forks = ForkSchedule::for_chain(424_242, Some(1), None, None).unwrap();
+            let block1 = ruled_block(forks, vec![genesis.hash], 1, Hash::zero(), COINBASE, vec![]);
+            {
+                let mut chain = forked_chain(Some(dir.path()), &genesis, forks);
+                block_on(chain.add_block_unchecked(block1.clone())).unwrap();
+                let db = chain.database().unwrap();
+                assert!(db.check_chain_id(424_242).unwrap());
+            }
+            drop(reopen(dir.path()));
+
+            let started = tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let node = crate::node::Node::new(crate::node::NodeConfig {
+                    data_dir: dir.path().join("db").to_str().unwrap().to_string(),
+                    chain_id: 424_243,
+                    enable_mining: false,
+                    ..Default::default()
+                })
+                .await;
+                node.start().await
+            });
+            let err = started.expect_err("refuses the data of another chain");
+            assert!(err.contains("holds chain 424242"), "{}", err);
+            let db = reopen(dir.path());
+            let kept = BlockStore::new(&db).get(&block1.hash).unwrap();
+            assert!(kept.is_some(), "the other chain's block is gone");
+        }
+
         /// A genesis block `add_block` takes, and a chain on a new database in `dir`.
         fn genesis_and_empty_chain(dir: &std::path::Path) -> (Block, Blockchain) {
             let mut header = BlockHeader::new(vec![], 0, StreamType::StreamA, 4, BASE_FEE);

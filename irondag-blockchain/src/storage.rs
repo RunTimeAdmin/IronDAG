@@ -1095,10 +1095,9 @@ pub struct Database {
 }
 
 impl Database {
-    /// Stamp the database with `chain_id`, or refuse it if it is stamped with
-    /// another: its blocks and state belong to that chain. A database written
-    /// before the stamp existed takes `chain_id` now. Returns whether it stamped.
-    pub fn check_chain_id(&self, chain_id: u64) -> Result<bool, String> {
+    /// Whether the database is stamped with `chain_id`. One stamped with another is
+    /// refused: its blocks and state belong to that chain. Writes nothing.
+    pub fn has_chain_id(&self, chain_id: u64) -> Result<bool, String> {
         let read =
             |e: crate::error::BlockchainError| format!("Cannot read the chain ID stamp: {}", e);
         match self.get_raw(CHAIN_ID_KEY).map_err(read)? {
@@ -1113,18 +1112,25 @@ impl Database {
                         found, chain_id, chain_id
                     ));
                 }
-                Ok(false)
-            }
-            None => {
-                let write = |e: crate::error::BlockchainError| {
-                    format!("Cannot write the chain ID stamp: {}", e)
-                };
-                self.insert_raw(CHAIN_ID_KEY.to_vec(), chain_id.to_le_bytes().to_vec())
-                    .map_err(write)?;
-                self.flush().map_err(write)?;
                 Ok(true)
             }
+            None => Ok(false),
         }
+    }
+
+    /// Stamp the database with `chain_id`, or refuse it if it is stamped with
+    /// another (`has_chain_id`). A database written before the stamp existed takes
+    /// `chain_id` now. Returns whether it stamped.
+    pub fn check_chain_id(&self, chain_id: u64) -> Result<bool, String> {
+        if self.has_chain_id(chain_id)? {
+            return Ok(false);
+        }
+        let write =
+            |e: crate::error::BlockchainError| format!("Cannot write the chain ID stamp: {}", e);
+        self.insert_raw(CHAIN_ID_KEY.to_vec(), chain_id.to_le_bytes().to_vec())
+            .map_err(write)?;
+        self.flush().map_err(write)?;
+        Ok(true)
     }
 
     /// Open database at the given path with default configuration.
