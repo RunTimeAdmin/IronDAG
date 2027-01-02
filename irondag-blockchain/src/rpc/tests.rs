@@ -688,6 +688,16 @@ fn test_explorer_reads_are_public() {
     }
 }
 
+/// Ethereum libraries ask for the node's name to see whether it is there, web3.py's
+/// `is_connected` for one, so the answer needs no key.
+#[tokio::test]
+async fn the_client_version_needs_no_key() {
+    let server = RpcServer::with_auth(create_test_blockchain(), "test_key".to_string());
+    let reply = call(&server, "web3_clientVersion", json!([])).await;
+    let version = concat!("irondag/v", env!("CARGO_PKG_VERSION"));
+    assert_eq!(reply.result, Some(json!(version)));
+}
+
 #[test]
 fn test_is_public_method_private() {
     assert!(!is_public_method("eth_sendRawTransaction"));

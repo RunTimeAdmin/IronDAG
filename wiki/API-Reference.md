@@ -76,6 +76,7 @@ These methods are public and never need a key:
 - `eth_syncing`
 - `net_version`
 - `net_peerCount`
+- `web3_clientVersion`
 - `eth_getBlockByNumber`
 - `eth_getBlockByHash`
 - `eth_getTransactionByHash`
@@ -538,7 +539,7 @@ Returns the latest block's base fee plus a fixed 0.1 Gwei priority fee. At the i
 
 ---
 
-### Other eth_ Methods
+### Other Standard Methods
 
 | Method | Behavior |
 |--------|----------|
@@ -546,6 +547,7 @@ Returns the latest block's base fee plus a fixed 0.1 Gwei priority fee. At the i
 | `eth_maxPriorityFeePerGas` | Always returns `0x5f5e100` (0.1 Gwei) |
 | `eth_feeHistory` | Base fees and gas-used ratios for the last 10 blocks. Parameters are ignored |
 | `eth_getBlockTransactionCountByNumber` | Number of transactions in a block |
+| `web3_clientVersion` | The node's name and version, `irondag/v1.0.0`. web3.py's `is_connected()` calls it |
 
 ---
 

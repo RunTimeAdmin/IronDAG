@@ -18,6 +18,7 @@ const PUBLIC_METHODS: &[&str] = &[
     "net_version",
     "net_peerCount",
     "eth_chainId",
+    "web3_clientVersion",
     "eth_syncing",
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
