@@ -78,7 +78,6 @@ export const Layout: React.FC = () => {
       clearTimeout(timeout);
     };
   }, []);
-  const mainContentRef = useRef<HTMLElement>(null);
   const tablistRef = useRef<HTMLDivElement>(null);
 
   // Handle keyboard navigation for tabs
@@ -113,18 +112,6 @@ export const Layout: React.FC = () => {
     }
   };
 
-  // Focus first focusable element when tab changes
-  useEffect(() => {
-    if (mainContentRef.current) {
-      const focusable = mainContentRef.current.querySelector<HTMLElement>(
-        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-      );
-      if (focusable) {
-        focusable.focus();
-      }
-    }
-  }, [activeTab]);
-
   // Refresh node status
   const refresh = useCallback(async () => {
     if (isRefreshing) return;
@@ -135,7 +122,12 @@ export const Layout: React.FC = () => {
       setError(null);
       
       // Handle connection state changes
-      if (prevNodeStatus.current === null && node) {
+      if (showReconnectBanner && node) {
+        // Reconnected
+        setConnectionState("connected");
+        setShowReconnectBanner(false);
+        addToast("Node reconnected", "success");
+      } else if (prevNodeStatus.current === null && node) {
         // Initial connection
         setConnectionState("connected");
         addToast("Connected to node", "success");
@@ -146,11 +138,6 @@ export const Layout: React.FC = () => {
       } else if (prevNodeStatus.current === null && !node) {
         // Still no connection
         setConnectionState("disconnected");
-      } else if (showReconnectBanner && node) {
-        // Reconnected
-        setConnectionState("connected");
-        setShowReconnectBanner(false);
-        addToast("Node reconnected", "success");
       }
       prevNodeStatus.current = node;
     } catch (e: any) {
@@ -438,7 +425,6 @@ export const Layout: React.FC = () => {
         <main
           id="main-content"
           role="tabpanel"
-          ref={mainContentRef}
           aria-label={`${tabs.find(t => t.id === activeTab)?.label || 'Current'} tab content`}
         >
           <ErrorBoundary key={activeTab}>
