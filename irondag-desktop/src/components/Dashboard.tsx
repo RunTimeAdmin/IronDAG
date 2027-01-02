@@ -24,6 +24,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
 }) => {
   const [miningStatus, setMiningStatus] = useState<MiningStatus | null>(null);
   const [nodeProcesses, setNodeProcesses] = useState<NodeProcessInfo[]>([]);
+  // The end of the log of the last node that exited by itself
+  const [exitedLog, setExitedLog] = useState<string[] | null>(null);
   const [nodeId, setNodeId] = useState<string>("node1");
   const [p2pPort, setP2pPort] = useState<string>("8080");
   const [rpcPort, setRpcPort] = useState<string>("8546");
@@ -57,12 +59,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const loadNodeProcesses = async () => {
     try {
       const processes = await invoke<NodeProcessInfo[]>("get_node_processes");
-      setNodeProcesses(processes);
-      const failed = processes.filter((p) => p.exit_code !== null);
-      if (failed.length > 0) {
-        const first = failed[0];
+      setNodeProcesses(processes.filter((p) => !p.last_log));
+      const first = processes.find((p) => p.last_log);
+      if (first) {
+        setExitedLog(first.last_log);
         setError(
-          `Node ${first.id} exited (code ${first.exit_code ?? "unknown"}). Check logs; if genesis mismatch, click Reset Data Dir.`
+          `Node ${first.id} exited (code ${first.exit_code ?? "unknown"}). Its log is below; if genesis mismatch, click Reset Data Dir.`
         );
       }
     } catch (e: any) {
@@ -74,6 +76,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
     loadNodeProcesses();
     // Load current RPC URL
     invoke<string>("get_rpc_url").then(setRpcUrl).catch(() => {});
+    // A node can exit by itself at any time
+    const interval = setInterval(loadNodeProcesses, 5000);
+    return () => clearInterval(interval);
   }, []);
 
   const handleStartMining = async () => {
@@ -735,7 +740,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </section>
 
-      <NodeLogs nodeProcesses={nodeProcesses} setError={setError} />
+      <NodeLogs nodeProcesses={nodeProcesses} exitedLog={exitedLog} setError={setError} />
     </>
   );
 };
