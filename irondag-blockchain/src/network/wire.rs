@@ -30,14 +30,14 @@ pub(super) const MAX_HANDSHAKE_SIZE: usize = 4 * 1024;
 // v1 peers (without framing) will fail to connect - this is intentional
 // as we're pre-mainnet and can break wire format
 
-/// Frame byte for messages. Encryption is the QUIC TLS session (hybrid key
-/// exchange, D5-3); 0x01, the frame of the removed ML-KEM layer, is refused.
+/// Frame byte for messages. Encryption is the QUIC TLS session (ML-KEM-1024
+/// key exchange); 0x01, the frame of the removed ML-KEM layer, is refused.
 pub(super) const MSG_FRAME_PLAINTEXT: u8 = 0x00;
 
 /// A network message with the sender's clock time.
 ///
 /// Carries no signature: the QUIC connection it arrives on is the authentication
-/// (TLS 1.3 with hybrid ML-KEM key exchange, then the peer's ML-DSA-87 identity
+/// (TLS 1.3 with ML-KEM-1024 key exchange, then the peer's ML-DSA-87 identity
 /// proof, D5-2). The timestamp feeds the receiver's clock-drift scoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimestampedMessage {

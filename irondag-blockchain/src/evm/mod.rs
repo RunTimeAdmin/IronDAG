@@ -1080,7 +1080,7 @@ impl EvmTransactionExecutor {
 
         // Simple transfer (no data, non-zero value)
         if tx.value > 0 {
-            // TODO: Implement native transfer logic
+            // The chain moves the value itself; only the gas is reported here.
             return Ok(ExecutionResult {
                 success: true,
                 gas_used: 21000,
@@ -1440,9 +1440,6 @@ mod tests {
     use crate::storage::Database;
     use tempfile::TempDir;
 
-    /// BLOCKHASH(n) is the selected-chain block numbered n, for the 256 numbers
-    /// below the executing block's; zero for a number with no block on the chain,
-    /// the block's own number or later, and anything older than the window.
     /// eth_call follows the next block's rules: before Fork 5 a call to an address
     /// without code is refused, as the block would skip it; under Fork 5 a plain
     /// account returns nothing and a precompile its output.
@@ -1544,6 +1541,9 @@ mod tests {
         assert!(debug.len() < 20_000, "{} bytes logged", debug.len());
     }
 
+    /// BLOCKHASH(n) is the selected-chain block numbered n, for the 256 numbers
+    /// below the executing block's; zero for a number with no block on the chain,
+    /// the block's own number or later, and anything older than the window.
     #[test]
     fn test_blockhash_window_and_gaps() {
         let hashes: Vec<(u64, [u8; 32])> = [5u64, 2, 1, 0]

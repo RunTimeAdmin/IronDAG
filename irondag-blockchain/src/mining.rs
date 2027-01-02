@@ -2636,7 +2636,7 @@ impl MiningManager {
                     sleep(Duration::from_millis(100)).await;
                 }
                 Ok(None) => {
-                    // 8 000-nonce batch found no solution. Retry with a fresh template
+                    // This batch of nonces held no solution. Retry with a fresh template
                     // (new parents and timestamp, so the required difficulty is recomputed).
                     debug!(
                         "Stream B: no solution in this batch for block #{} (difficulty {})",
@@ -3344,8 +3344,6 @@ mod block_processor_tests {
         assert_eq!(hashes, [paying.hash]);
     }
 
-    /// A mined block reaches the metrics, with its real size, though the handle is
-    /// set after the block processor started.
     /// The pool checks a transaction's signature without holding the chain lock, so
     /// a block can take the write lock while a check runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3383,6 +3381,8 @@ mod block_processor_tests {
         assert!(manager.pool_tx_hashes.read().await.contains(&tx_hash));
     }
 
+    /// A mined block reaches the metrics, with its real size, though the handle is
+    /// set after the block processor started.
     #[tokio::test]
     async fn test_mined_block_is_recorded_in_the_metrics() {
         let (blockchain, genesis) = funded_chain(&[]).await;
