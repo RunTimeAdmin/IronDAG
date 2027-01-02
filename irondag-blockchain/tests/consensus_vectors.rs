@@ -337,6 +337,53 @@ fn spec_rules_name_existing_tests() {
     assert!(rules >= 50, "SPEC.md lists only {rules} rules");
 }
 
+/// The code each rule in SPEC.md points at (`*Code:* ... *Test:*`) exists: a `.rs` path
+/// is a file under `src`, and any other name is a word in the sources.
+#[test]
+fn spec_rules_name_existing_code() {
+    fn walk(dir: &Path, words: &mut std::collections::HashSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, words);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                words.extend(
+                    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .map(str::to_string),
+                );
+            }
+        }
+    }
+    let src = crate_dir().join("src");
+    let mut words = std::collections::HashSet::new();
+    walk(&src, &mut words);
+
+    let mut missing = Vec::new();
+    for line in spec().lines().filter(|l| l.starts_with("- **")) {
+        let Some((_, rest)) = line.split_once("*Code:*") else {
+            continue;
+        };
+        let code = rest.split("*Test:*").next().unwrap();
+        for name in code.split('`').skip(1).step_by(2) {
+            let found = if name.ends_with(".rs") {
+                src.join(name).is_file()
+            } else {
+                name.split("::").all(|part| words.contains(part))
+            };
+            if !found {
+                let id = line.trim_start_matches("- **").split(".**").next().unwrap();
+                missing.push(format!("{id} names `{name}`"));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "not in the crate's sources: {}",
+        missing.join(", ")
+    );
+}
+
 /// SPEC.md states the era and chain ID the code runs (VER-1).
 #[test]
 fn spec_states_the_era_the_code_runs() {
