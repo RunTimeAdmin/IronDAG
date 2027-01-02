@@ -566,13 +566,13 @@ Disabled in every build. It returns error `-32601`: there is no faucet, and test
 | Code | Message | Description |
 |------|---------|-------------|
 | 3 | execution reverted | From `eth_call` and `eth_estimateGas`: the contract reverted, and `data` holds what it returned |
+| -32000 | Server error | Any failure without a code of its own, such as a wrong nonce, too low a balance, a failed contract call, a timeout, a reply over 10 MiB, or a node that is starting or busy. The message says which |
 | -32001 | Unauthorized: Invalid or missing API key | Auth is on and `X-API-Key` is missing or wrong |
-| -32002 | Transaction not found | Requested transaction does not exist |
-| -32003 | Invalid address format | Address format is invalid |
-| -32004 | Invalid transaction | Transaction validation failed |
+| -32003 | Address must be 20 bytes | An address of the wrong length |
+| -32004 | IronDAG accepts only post-quantum signatures | From `eth_sendRawTransaction` and `eth_sendTransaction`, which cannot be used here |
 | -32005 | Rate limit exceeded | Too many requests |
-| -32006 | Resource unavailable | Lock timeout, node busy |
-| -32007 | Block not found | From `eth_getLogs`; elsewhere a missing block is a `null` result |
+| -32006 | The node's database failed | The node is stopping, so it gives no answers from that database |
+| -32007 | Block not found | From `eth_getLogs`; elsewhere a missing block is a `null` result, as is a missing transaction |
 
 ### Rate Limit Response
 
