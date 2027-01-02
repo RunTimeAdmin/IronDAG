@@ -664,7 +664,7 @@ pub(super) async fn process_gossip_handshake(
 
     // Send our handshake response
     let handshake = NetworkMessage::Handshake {
-        listen_addr: ctx.listen_addr.to_string(),
+        listen_addr: ctx.advertised_address(),
         capabilities: local_capabilities(&ctx.forks),
     };
 

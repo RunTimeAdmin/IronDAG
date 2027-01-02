@@ -216,8 +216,12 @@ pub struct NetworkContext {
     pub peers: Arc<RwLock<HashSet<SocketAddr>>>,
     /// Atomic peer counter for non-blocking peer_count() RPC
     pub peer_count_atomic: Arc<AtomicUsize>,
-    /// Listen address for advertising to peers
+    /// The address this node listens on
     pub listen_addr: SocketAddr,
+    /// The address to give peers (`--advertise`)
+    advertise_addr: Option<String>,
+    /// This machine's public IP (`--public-ip`)
+    public_ip: Option<std::net::IpAddr>,
     /// Running state flag
     pub is_running: Arc<RwLock<bool>>,
     /// Gossip streams for each peer
@@ -271,6 +275,38 @@ pub struct NetworkContext {
     pub forks: ForkSchedule,
 }
 
+impl NetworkContext {
+    /// The address this node gives peers in its handshake, for them to pass on: the
+    /// configured one, else the public IP, else the one this machine seems to have.
+    fn advertised_address(&self) -> String {
+        if let Some(config_advertise) = &self.advertise_addr {
+            // Use explicitly configured advertise address
+            debug!("Using configured advertise address: {}", config_advertise);
+            config_advertise.clone()
+        } else if let Some(public_ip) = self.public_ip {
+            // Use explicitly configured public IP
+            let addr = format!("{}:{}", public_ip, self.listen_addr.port());
+            debug!("Using configured public IP: {}", addr);
+            addr
+        } else if self.listen_addr.ip().is_unspecified() {
+            // Try auto-detection for 0.0.0.0 bind
+            if let Some(detected_ip) = detect_public_ip() {
+                let detected_addr = format!("{}:{}", detected_ip, self.listen_addr.port());
+                debug!("Auto-detected advertise address: {}", detected_addr);
+                detected_addr
+            } else {
+                // Fallback to localhost
+                let fallback = format!("127.0.0.1:{}", self.listen_addr.port());
+                warn!("Could not detect public IP; advertising as {}. Use --advertise or --public-ip to set manually.", fallback);
+                fallback
+            }
+        } else {
+            // Use listen_addr directly if it's a specific IP
+            self.listen_addr.to_string()
+        }
+    }
+}
+
 /// Network manager for P2P communication.
 ///
 /// Peers and connections are keyed by **actual remote SocketAddr** only.
@@ -284,8 +320,6 @@ pub struct NetworkManager {
     /// Atomic peer counter for non-blocking peer_count() RPC
     peer_count_atomic: Arc<AtomicUsize>,
     listen_addr: SocketAddr,
-    /// Override for handshake (e.g. public IP:port). If set, used instead of listen_addr for advertising.
-    advertise_addr: Option<String>,
     is_running: Arc<RwLock<bool>>,
     /// QUIC endpoint for P2P connections (set up during start())
     quic_endpoint: Arc<RwLock<Option<quinn::Endpoint>>>,
@@ -344,8 +378,6 @@ pub struct NetworkManager {
     cached_fanout_peers: Arc<RwLock<Option<(Instant, Vec<SocketAddr>)>>>,
     /// Peers to sync from soon (D3b-5), shared with the message handlers.
     sync_wanted: Arc<Mutex<HashSet<SocketAddr>>>,
-    /// Explicitly configured public IP (skips UDP discovery)
-    public_ip: Option<std::net::IpAddr>,
     /// Shared network context for handle_peer/process_message (bundled Arc state)
     ctx: Arc<NetworkContext>,
 }
@@ -494,6 +526,8 @@ impl NetworkManager {
             peers: peers.clone(),
             peer_count_atomic: peer_count_atomic.clone(),
             listen_addr,
+            advertise_addr: None,
+            public_ip: None,
             is_running: is_running.clone(),
             gossip_streams: peer_gossip_streams.clone(),
             orphan_pool: orphan_pool.clone(),
@@ -526,7 +560,6 @@ impl NetworkManager {
             peers,
             peer_count_atomic,
             listen_addr,
-            advertise_addr: None,
             is_running,
             quic_endpoint: Arc::new(RwLock::new(None)),
             peer_quic_connections,
@@ -554,7 +587,6 @@ impl NetworkManager {
             quic_idle_timeout_secs: 30, // Default 30 seconds
             cached_fanout_peers,
             sync_wanted,
-            public_ip: None,
             ctx,
         }
     }
@@ -607,7 +639,7 @@ impl NetworkManager {
 
     /// Sets the public IP for P2P handshake (skips UDP discovery).
     pub fn set_public_ip(&mut self, ip: std::net::IpAddr) {
-        self.public_ip = Some(ip);
+        Arc::make_mut(&mut self.ctx).public_ip = Some(ip);
     }
 
     /// Evicts the lowest-scoring peer when at max_peers limit.
@@ -643,7 +675,7 @@ impl NetworkManager {
 
     /// Sets the advertise address for P2P handshake (used when binding to 0.0.0.0).
     pub fn set_advertise_addr(&mut self, addr: String) {
-        self.advertise_addr = Some(addr);
+        Arc::make_mut(&mut self.ctx).advertise_addr = Some(addr);
     }
 
     /// Returns the listen address (bind address).
@@ -839,7 +871,8 @@ impl NetworkManager {
         let peer_count_atomic = self.peer_count_atomic.clone();
         let local_tip_height = self.local_tip_height.clone();
         // Advertise address for handshake
-        let _advertise_addr = self.advertise_addr.clone();
+        let advertise_addr = self.ctx.advertise_addr.clone();
+        let public_ip = self.ctx.public_ip;
         // Peer identities for TOFU tracking
         let peer_identities = self.peer_identities.clone();
         // Peer exchange fields
@@ -1048,6 +1081,8 @@ impl NetworkManager {
                                     peers: peers.clone(),
                                     peer_count_atomic: peer_count_atomic.clone(),
                                     listen_addr,
+                                    advertise_addr: advertise_addr.clone(),
+                                    public_ip,
                                     is_running: is_running.clone(),
                                     gossip_streams: gossip_streams.clone(),
                                     orphan_pool: orphan_pool.clone(),
@@ -1306,9 +1341,14 @@ impl NetworkManager {
         // A dial that reaches this node any other way is refused once it proves this
         // node's ID (`try_connect_peer`).
         let own_public = self
+            .ctx
             .public_ip
             .map(|ip| SocketAddr::new(ip, self.listen_addr.port()));
-        let own_advertised = self.advertise_addr.as_deref().and_then(|a| a.parse().ok());
+        let own_advertised = self
+            .ctx
+            .advertise_addr
+            .as_deref()
+            .and_then(|a| a.parse().ok());
         if own_public == Some(addr) || own_advertised == Some(addr) {
             return Err(crate::error::BlockchainError::Network(format!(
                 "Not dialling {}: it is this node's own address",
@@ -1648,34 +1688,8 @@ impl NetworkManager {
         }
 
         // Send handshake immediately after connection.
-        // Determine advertise address with priority: config > public_ip > auto-detect > localhost fallback
-        let advertise_addr = if let Some(config_advertise) = &self.advertise_addr {
-            // Use explicitly configured advertise address
-            debug!("Using configured advertise address: {}", config_advertise);
-            config_advertise.clone()
-        } else if let Some(public_ip) = self.public_ip {
-            // Use explicitly configured public IP
-            let addr = format!("{}:{}", public_ip, self.listen_addr.port());
-            debug!("Using configured public IP: {}", addr);
-            addr
-        } else if self.listen_addr.ip().is_unspecified() {
-            // Try auto-detection for 0.0.0.0 bind
-            if let Some(detected_ip) = detect_public_ip() {
-                let detected_addr = format!("{}:{}", detected_ip, self.listen_addr.port());
-                debug!("Auto-detected advertise address: {}", detected_addr);
-                detected_addr
-            } else {
-                // Fallback to localhost
-                let fallback = format!("127.0.0.1:{}", self.listen_addr.port());
-                warn!("Could not detect public IP; advertising as {}. Use --advertise or --public-ip to set manually.", fallback);
-                fallback
-            }
-        } else {
-            // Use listen_addr directly if it's a specific IP
-            self.listen_addr.to_string()
-        };
         let handshake = NetworkMessage::Handshake {
-            listen_addr: advertise_addr,
+            listen_addr: self.ctx.advertised_address(),
             capabilities: local_capabilities(&self.ctx.forks),
         };
 

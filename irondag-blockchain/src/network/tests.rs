@@ -480,6 +480,49 @@ async fn test_start_does_not_wait_for_saved_peers() {
     network.stop().await;
 }
 
+/// Both ends of a connection learn the address the other advertises, whichever one
+/// dialled. The dialled node answered with the address it listens on, usually
+/// 0.0.0.0, which no node passes on: the peers of a node that dialled it never heard
+/// of it.
+#[tokio::test]
+async fn test_both_ends_learn_the_advertised_address() {
+    let node = |advertise: &str| {
+        let chain = Arc::new(RwLock::new(Blockchain::new()));
+        let mut network = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap());
+        network.set_advertise_addr(advertise.to_string());
+        network
+    };
+    let (dialler, dialled) = (node("203.0.113.8:30481"), node("203.0.113.9:30481"));
+    dialler.start().await.unwrap();
+    dialled.start().await.unwrap();
+    let port = |network: &NetworkManager| {
+        let endpoint = network.quic_endpoint.try_read().unwrap();
+        endpoint.as_ref().unwrap().local_addr().unwrap().port()
+    };
+    let at = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+    let (dialler_at, dialled_at) = (at(port(&dialler)), at(port(&dialled)));
+    dialler.connect_peer(dialled_at).await.unwrap();
+
+    for (network, peer, expected) in [
+        (&dialled, dialler_at, "203.0.113.8:30481"),
+        (&dialler, dialled_at, "203.0.113.9:30481"),
+    ] {
+        let learned = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(a) = network.ctx.peer_advertised_addrs.read().await.get(&peer) {
+                    return a.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a handshake arrives");
+        assert_eq!(learned, expected);
+    }
+    dialler.shutdown().await;
+    dialled.shutdown().await;
+}
+
 /// A banned address is not dialled, so peer exchange cannot bring it straight back.
 #[tokio::test]
 async fn test_a_banned_address_is_not_dialled() {
