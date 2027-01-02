@@ -227,7 +227,7 @@ async fn a_call_without_gas_may_use_a_blocks_worth() {
 
 /// A revert is error 3 with the bytes the contract returned in `data`, as Ethereum
 /// clients expect, from `eth_call` and from `eth_estimateGas`. Any other failure
-/// keeps -32000, and the estimate falls back to its guess.
+/// is -32000 from both.
 #[tokio::test]
 async fn a_revert_returns_the_contracts_data() {
     // PUSH1 0xab, MSTORE8 at 0, REVERT with that one byte.
@@ -241,11 +241,16 @@ async fn a_revert_returns_the_contracts_data() {
     }
 
     let (server, to) = server_with_contract("fe"); // INVALID
-    let params = json!([{ "to": to, "data": "0x01" }]);
-    let error = call(&server, "eth_call", params.clone()).await.error;
-    assert_eq!(error.unwrap().code, -32000);
-    let estimate = call(&server, "eth_estimateGas", params).await;
-    assert!(estimate.result.is_some());
+    for method in ["eth_call", "eth_estimateGas"] {
+        let params = json!([{ "to": to, "data": "0x01" }]);
+        let error = call(&server, method, params).await.error.expect(method);
+        assert_eq!(error.code, -32000, "{method}");
+    }
+
+    // A deployment whose code uses MCOPY, which Shanghai doesn't have.
+    let params = json!([{ "data": "0x6001600060005e00" }]);
+    let error = call(&server, "eth_estimateGas", params).await.error;
+    assert_eq!(error.expect("MCOPY").code, -32000);
 }
 
 /// `irondag_getAddressTransactions` returns at most `MAX_ADDRESS_TRANSACTIONS`,

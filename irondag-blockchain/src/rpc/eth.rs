@@ -414,12 +414,18 @@ impl RpcServer {
                 })
             }
             // The transaction would fail in a block too, and still pay its fee.
-            Ok(Err(failure)) if failure.revert.is_some() => return Err(call_failed(failure)),
-            // No EVM, another failure, or a state that kept moving: the heuristic.
-            _ => {}
+            Ok(Err(failure)) => return Err(call_failed(failure)),
+            Err(SimulateError::StateMoved) => {
+                return Err(JsonRpcError {
+                    code: -32000,
+                    message: "The chain state changed while the call ran, please retry".to_string(),
+                    data: None,
+                })
+            }
+            Err(SimulateError::NoEvm) => {}
         }
 
-        // Heuristic fallback (EVM unavailable or simulation failed)
+        // A node without the EVM can only guess from the size of the data.
         let gas_estimate = 50_000u64
             .saturating_add((data.len() as u64).saturating_mul(68))
             .min(2_000_000)
