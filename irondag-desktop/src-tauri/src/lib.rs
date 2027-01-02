@@ -788,6 +788,14 @@ struct JsonRpcError {
     data: Option<Value>,
 }
 
+/// The reply to a batch: one for each call, or a single error for all of them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BatchReply {
+    Each(Vec<JsonRpcResponse>),
+    Whole(JsonRpcResponse),
+}
+
 /// Why an RPC call failed.
 struct RpcFailure {
     message: String,
@@ -822,6 +830,27 @@ fn http_client(url: &str) -> Result<&'static reqwest::Client, String> {
 /// Plain http is only accepted for this machine, so it never goes through a proxy.
 fn skips_proxy(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "http")
+}
+
+/// Read the JSON in a reply. A web server in front of the node can answer for it with a page
+/// of its own, and then the HTTP status is the reason. A call refused with a 4xx was not carried
+/// out. After a 5xx the node may still have acted on it.
+async fn read_reply<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, RpcFailure> {
+    let status = resp.status();
+    let no_answer = |message: String| RpcFailure { message, maybe_done: true };
+    let body = resp.bytes().await.map_err(|e| no_answer(e.to_string()))?;
+    serde_json::from_slice(&body).map_err(|e| {
+        if status.is_client_error() || status.is_server_error() {
+            RpcFailure {
+                message: format!("The server refused the call: {}", status),
+                maybe_done: status.is_server_error(),
+            }
+        } else {
+            no_answer(format!("Cannot read the node's reply: {}", e))
+        }
+    })
 }
 
 async fn call_rpc(
@@ -873,7 +902,7 @@ async fn post_rpc(
             no_answer(e.to_string())
         }
     })?;
-    let body: JsonRpcResponse = resp.json().await.map_err(|e| no_answer(e.to_string()))?;
+    let body: JsonRpcResponse = read_reply(resp).await?;
 
     if let Some(err) = body.error {
         return Err(not_sent(format!("RPC error {}: {}", err.code, err.message)));
@@ -906,7 +935,13 @@ async fn post_rpc_batch(
             e.to_string()
         }
     })?;
-    resp.json().await.map_err(|e| e.to_string())
+    match read_reply(resp).await.map_err(|e| e.message)? {
+        BatchReply::Each(replies) => Ok(replies),
+        BatchReply::Whole(JsonRpcResponse { error: Some(err), .. }) => {
+            Err(format!("RPC error {}: {}", err.code, err.message))
+        }
+        BatchReply::Whole(_) => Err("The node sent one reply for several calls".to_string()),
+    }
 }
 
 /// The blocks in a batch of `eth_getBlockByNumber` replies (each call's id is its block
@@ -2745,6 +2780,49 @@ mod input_tests {
         };
         let result = tauri::async_runtime::block_on(post_rpc(&config, "m", None, 5));
         assert!(!result.err().unwrap().maybe_done);
+    }
+
+    /// A web server in front of a node refuses with a page of its own, and a node refuses a
+    /// batch with one error. Both name the reason, and a refused call was not carried out.
+    #[test]
+    fn a_refusal_says_why() {
+        use std::io::{Read, Write};
+
+        let config_for = |status: &'static str, body: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = local_rpc_url(listener.local_addr().unwrap().port());
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let head = "Connection: close\r\nContent-Length:";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {}\r\n{} {}\r\n\r\n{}",
+                    status, head, body.len(), body
+                );
+            });
+            let endpoint = Mutex::new(RpcEndpoint { url, api_key: None });
+            RpcConfig { endpoint, node_key: String::new() }
+        };
+        let call = |status, body| {
+            let config = config_for(status, body);
+            tauri::async_runtime::block_on(post_rpc(&config, "m", None, 5)).err().unwrap()
+        };
+        let batch = |status, body| {
+            let config = config_for(status, body);
+            tauri::async_runtime::block_on(post_rpc_batch(&config, &[], 5)).err().unwrap()
+        };
+
+        let busy = call("429 Too Many Requests", "<html>429</html>");
+        assert!(busy.message.contains("429 Too Many Requests"), "{}", busy.message);
+        assert!(!busy.maybe_done, "a refused send did not go out");
+        let gateway = call("504 Gateway Timeout", "<html>504</html>");
+        assert!(gateway.message.contains("504 Gateway Timeout"), "{}", gateway.message);
+        assert!(gateway.maybe_done, "the node behind it may have had the call");
+
+        assert!(batch("429 Too Many Requests", "<html>429</html>").contains("429 Too Many"));
+        let refused = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"slow down"}}"#;
+        assert!(batch("200 OK", refused).contains("slow down"));
     }
 
     /// Two transfers with one nonce can't both go through, and a node drops the first for a
