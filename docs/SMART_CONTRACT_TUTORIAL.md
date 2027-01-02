@@ -51,7 +51,7 @@ const latest = await provider.getBlockNumber();
 const events = await contract.queryFilter('ValueSet', Math.max(0, latest - 9_999), latest);
 ```
 
-To follow new events, search the last 400 or so block numbers again each time. A block merged late can add events at a number you have already searched ([details](RPC_API_REFERENCE.md#eth_getlogs)).
+To follow new events, search the last 400 or so block numbers again each time. A block merged late can add events at a number you have already searched ([details](RPC_API_REFERENCE.md#eth_getlogs)). `contract.on(...)` works for a quick look, but it only searches above the last event it found, so it can miss one from a late block. It can also report the same event twice.
 
 ## Deploy a contract
 
