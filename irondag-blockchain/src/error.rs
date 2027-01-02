@@ -43,6 +43,12 @@ pub enum BlockchainError {
     #[error("Branch switch refused: {0}")]
     ReorgRefused(String),
 
+    /// A block stamped further past this node's clock than a block may be. It can be
+    /// taken later, and the slow clock may be this node's, so it says nothing bad
+    /// about the peer that sent it.
+    #[error("Validation error: {0}")]
+    AheadOfClock(String),
+
     /// A block whose header commits a cumulative work other than the work of its
     /// past under the Fork 1 rule (`Blockchain::expected_cumulative_work`). Every
     /// node computes the same value, so the block is invalid for all of them.

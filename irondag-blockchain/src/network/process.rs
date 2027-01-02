@@ -326,11 +326,7 @@ pub(super) async fn resolve_orphans(
                 Err(e) => {
                     warn!("Orphan #{} from {} refused: {}", number, peer, e);
                     block_seen.write().await.remove(&hash);
-                    penalize_peer(
-                        &mut *peer_scores.write().await,
-                        &peer,
-                        PenaltyReason::InvalidBlock,
-                    );
+                    penalize_refused_block(&mut *peer_scores.write().await, &peer, &e);
                 }
             }
             tokio::task::yield_now().await;
@@ -691,7 +687,7 @@ pub(super) async fn process_message(
                         block_seen.write().await.remove(&block.hash);
                         // Penalize peer for sending invalid block
                         let mut scores = peer_scores.write().await;
-                        penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidBlock);
+                        penalize_refused_block(&mut scores, &from_addr, &e);
                     }
                 }
             }
@@ -834,7 +830,7 @@ pub(super) async fn process_message(
                                 // penalize the sender.
                                 block_seen.write().await.remove(&block.hash);
                                 let mut scores = peer_scores.write().await;
-                                penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidBlock);
+                                penalize_refused_block(&mut scores, &from_addr, &e);
                             }
                         }
                     }
@@ -1110,7 +1106,7 @@ pub(super) async fn process_message(
                         // penalize the sender.
                         block_seen.write().await.remove(&block.hash);
                         let mut scores = peer_scores.write().await;
-                        penalize_peer(&mut scores, &from_addr, PenaltyReason::InvalidBlock);
+                        penalize_refused_block(&mut scores, &from_addr, &e);
                         if is_peer_banned(&scores, &from_addr) {
                             break;
                         }

@@ -58,7 +58,7 @@ A sync with a peer that has no QUIC connection yet is skipped; the next round, 1
 
 ### 4. Clock skew
 
-A node refuses the handshake of a peer whose clock is more than **5 minutes** off in either direction (`Message timestamp out of acceptable range`), and it ignores a peer's gossip outside the same window. Sync replies carry no time of their own. Keep NTP enabled on all nodes.
+A node refuses the handshake of a peer whose clock is more than **5 minutes** off in either direction (`Message timestamp out of acceptable range`), and it ignores a peer's gossip outside the same window. Sync replies carry no time of their own. A block stamped more than 15 seconds past the node's own clock is refused until the clock catches up, with no penalty for the peer that sent it. Keep NTP enabled on all nodes.
 
 ### 5. Inbound sync handler
 
