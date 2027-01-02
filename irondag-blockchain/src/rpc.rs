@@ -676,7 +676,7 @@ impl RpcServer {
 
     /// Take the client's address from `X-Real-IP` on connections from this proxy.
     pub fn set_trusted_proxy(&mut self, proxy: Option<std::net::IpAddr>) {
-        self.trusted_proxy = proxy;
+        self.trusted_proxy = proxy.map(|ip| ip.to_canonical());
     }
 
     /// The proxy `set_trusted_proxy` named.
@@ -685,12 +685,14 @@ impl RpcServer {
     }
 
     /// The address a request counts against: the one the trusted proxy names, or
-    /// else the connection's own.
+    /// else the connection's own. An IPv4 address mapped into IPv6, as a node
+    /// listening on `::` sees IPv4 clients, is the IPv4 address.
     pub fn client_ip(
         &self,
         connection: std::net::IpAddr,
         x_real_ip: Option<&str>,
     ) -> std::net::IpAddr {
+        let connection = connection.to_canonical();
         if self.trusted_proxy != Some(connection) {
             return connection;
         }

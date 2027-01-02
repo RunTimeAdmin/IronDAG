@@ -16,6 +16,19 @@ async fn client_address_comes_from_the_trusted_proxy_only() {
     assert_eq!(server.client_ip(proxy, None), proxy);
     let direct = ip("198.51.100.4");
     assert_eq!(server.client_ip(direct, Some("203.0.113.9")), direct);
+
+    // A node listening on `::` sees an IPv4 proxy at its address mapped into IPv6.
+    let mapped = ip("::ffff:127.0.0.1");
+    for named in [proxy, mapped] {
+        server.set_trusted_proxy(Some(named));
+        for seen in [proxy, mapped] {
+            assert_eq!(
+                server.client_ip(seen, Some("203.0.113.9")),
+                ip("203.0.113.9"),
+                "proxy given as {named}, seen as {seen}"
+            );
+        }
+    }
 }
 
 /// An account whose balance can't be read is not an empty one: once the database
