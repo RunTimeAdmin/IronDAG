@@ -2,7 +2,7 @@
 
 **Describes era 4**: the public testnet since 12 December 2026 06:05 UTC. `NETWORK_ERA` = 4, chain ID 11569, genesis block hash `0x71279f33ab3a423b3e5bc71dcf943219d148098c0a0cb3678af724e742993069`. The code at the commit holding this file is the reference. Where this document and the code differ, the code decides and the difference is a bug in one of them; open an issue.
 
-Every rule has an ID, the code that enforces it and at least one test. `irondag-blockchain/tests/consensus_vectors.rs` fails if a rule names a test that does not exist, or if the era, chain ID or genesis hash above stop matching the code. Byte-level encodings have known-answer vectors in [`irondag-blockchain/tests/vectors/consensus/era4.json`](irondag-blockchain/tests/vectors/consensus/era4.json); an independent implementation can check itself against them.
+Every rule has an ID, the code that enforces it and at least one test. `irondag-blockchain/tests/consensus_vectors.rs` fails if a rule names a test or code that does not exist, or if the era, chain ID or genesis hash above stop matching the code. Byte-level encodings have known-answer vectors in [`irondag-blockchain/tests/vectors/consensus/era4.json`](irondag-blockchain/tests/vectors/consensus/era4.json); an independent implementation can check itself against them.
 
 Code paths are relative to `irondag-blockchain/src/`. "Keccak" is Keccak-256 (the Ethereum variant, not SHA3-256). `‖` is concatenation. Integers are unsigned and little-endian unless a rule says otherwise.
 
@@ -52,7 +52,7 @@ Design rationale is in the [post-quantum threat model](docs/POST_QUANTUM_THREAT_
 
 ## 6. Timestamps
 
-- **TIME-1.** A block's timestamp is at most 15 seconds ahead of the receiving node's clock. *Code:* `blockchain/mod.rs` `MAX_FUTURE_BLOCK_TIME`. *Test:* `test_block_with_future_timestamp_rejected`.
+- **TIME-1.** A block's timestamp is at most 15 seconds ahead of the receiving node's clock. *Code:* `blockchain/mod.rs` `MAX_TIMESTAMP_DRIFT`. *Test:* `test_block_with_future_timestamp_rejected`.
 - **TIME-2.** A block's timestamp is at least 1,577,836,800 (2020-01-01). *Code:* `blockchain/mod.rs`. *Test:* `test_block_with_old_timestamp_rejected`.
 - **TIME-3.** A block's timestamp is at least the median time past: walk its past newest first by timestamp, take the 11 newest blocks, sort their timestamps and take element `count / 2`. A block whose past is not fully known is refused until it is. There is no other rule against a timestamp below a parent's. *Code:* `blockchain/mod.rs` median time past. *Test:* `test_median_time_past_follows_ancestry`.
 
@@ -73,7 +73,7 @@ Design rationale is in the [post-quantum threat model](docs/POST_QUANTUM_THREAT_
 
 - **LIM-1.** A block's bincode size is at most 4 MiB. From Fork 7 on (VER-3), the size leaves out the `public_key` bytes of the header's and every transaction's `pq_signature`, but not the 8-byte length before them. A key counts in full if it or its signature doesn't have the length its account type fixes (SIG-1). Each key left out comes with a longer signature that counts, so a block in full stays under 6.3 MiB. *Code:* `blockchain/mod.rs` `MAX_BLOCK_SIZE`, `blockchain/block.rs` `Block::limited_size`. *Test:* `test_block_size_limit_uses_the_serialized_size`, `test_public_keys_do_not_count_toward_the_block_size_from_fork7`, `test_a_full_block_holds_more_transfers_from_fork7`.
 - **LIM-2.** A block holds at most 10,000 transactions, on any stream. Per-stream figures in the code (`STREAM_B_MAX_TXS` and stream gas limits) are miner settings, not consensus. *Code:* `blockchain/mod.rs`. *Test:* `test_block_exceeding_max_transactions_rejected`.
-- **LIM-3.** The declared gas limits of a block's transactions add up to at most 30,000,000. *Code:* `blockchain/mod.rs` `BLOCK_GAS_LIMIT`. *Test:* `test_block_gas_limit`.
+- **LIM-3.** The declared gas limits of a block's transactions add up to at most 30,000,000. *Code:* `blockchain/mod.rs` `MAX_BLOCK_GAS`. *Test:* `test_block_gas_limit`.
 
 ## 9. Fees
 
@@ -112,7 +112,7 @@ Design rationale is in the [post-quantum threat model](docs/POST_QUANTUM_THREAT_
 
 - **SIG-1.** Account types and sizes in bytes (public key, stored signature): ML-DSA-65 (1,952, 3,309 + 32), ML-DSA-87 (2,592, 4,627 + 32), SLH-DSA-SHA2-192s (48, 16,224), SQIsign-III (129, 306). The ML-DSA and SLH-DSA schemes follow FIPS 204 and FIPS 205. *Code:* `pqc/accounts.rs` `signature_size`, `public_key_size`. *Test:* `test_ml_dsa_parameter_sets_do_not_mix`, `ml_dsa_65_verification_matches_nist`, `ml_dsa_87_verification_matches_nist`, `slh_dsa_sha2_192s_verification_matches_nist`, `test_sqisign3_reference_known_answers`.
 - **SIG-2.** An ML-DSA signature is stored with the 32-byte message hash it signs attached, and the attached hash must be the hash being verified. *Code:* `pqc/accounts.rs` `verify_signature`. *Test:* `test_ml_dsa_parameter_sets_do_not_mix`.
-- **SIG-3.** Each use signs under its own context string: transactions `IronDAG-tx-v1`, block headers `IronDAG-block-v1`, node identities `IronDAG-peer-v1`, genesis allocations `IronDAG-genesis-v1`. SQIsign, which has no context input, signs `length ‖ context ‖ hash`. *Code:* `pqc/accounts.rs` `SignaturePurpose`. *Test:* `test_purpose_contexts_are_distinct_and_non_empty`, `test_signature_verifies_only_for_its_purpose`.
+- **SIG-3.** Each use signs under its own context string: transactions `IronDAG-tx-v1`, block headers `IronDAG-block-v1` (`IronDAG-block-v2` from Fork 6 on, HDR-4), node identities `IronDAG-peer-v1`, genesis allocations `IronDAG-genesis-v1`. SQIsign, which has no context input, signs `length ‖ context ‖ hash`. *Code:* `pqc/accounts.rs` `SignaturePurpose`. *Test:* `test_purpose_contexts_are_distinct_and_non_empty`, `test_signature_verifies_only_for_its_purpose`.
 - **SIG-4.** ML-DSA keys come from a 32-byte seed by FIPS 204 key generation. *Code:* `pqc/accounts.rs` `from_ml_dsa_87_seed`. *Test:* `ml_dsa_87_key_generation_matches_nist`, `vectors_pq_addresses`.
 - **SIG-5.** An address is the last 20 bytes of `Keccak(tag ‖ public key)`, with the tag `ML-DSA-65`, `ML-DSA-87`, `SLH-DSA-SHA2-192s` or `SQIsign-III`, so one key cannot control addresses under two schemes. *Code:* `pqc/accounts.rs` `derive_address`. *Test:* `vectors_pq_addresses`, `test_sqisign3_account`.
 
