@@ -1004,6 +1004,13 @@ fn parse_idag(amount: &str) -> Result<u128, String> {
         .map_err(|_| format!("Amount '{}' is too large", amount))
 }
 
+/// An amount in base units as exact IDAG, the reverse of `parse_idag`.
+fn format_idag(units: u128) -> String {
+    let one = 10u128.pow(18);
+    let text = format!("{}.{:018}", units / one, units % one);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// A peer as the node reads it: `IP:PORT`, or `<node ID, 64 hex digits>@IP:PORT`.
 fn validate_peer(peer: &str) -> Result<(), String> {
     let (id, addr) = match peer.split_once('@') {
@@ -2039,6 +2046,14 @@ async fn next_nonce(rpc: &RpcConfig, from: [u8; 20]) -> Result<u64, String> {
     parse_hex_quantity(nonce.as_str().ok_or("Unexpected nonce format")?, "nonce")
 }
 
+/// What `address` holds on the node, in base units.
+async fn balance_of(rpc: &RpcConfig, address: [u8; 20]) -> Result<u128, String> {
+    let params = serde_json::json!([format!("0x{}", hex::encode(address)), "latest"]);
+    let balance = call_rpc(rpc, "eth_getBalance", Some(params)).await?;
+    let digits = balance.as_str().ok_or("Unexpected balance format")?.trim_start_matches("0x");
+    u128::from_str_radix(digits, 16).map_err(|e| format!("Invalid balance from node: {}", e))
+}
+
 /// The loaded key's last transfer, if no block has taken it yet.
 #[tauri::command]
 async fn waiting_transfer(
@@ -2168,7 +2183,18 @@ async fn send_transfer(
     let confirmed = match post_rpc(rpc, "irondag_sendRawTransaction", params, 30).await {
         Ok(_) => true,
         Err(e) if e.maybe_done => false,
-        Err(e) => return Err(e.message),
+        Err(e) => {
+            let needed = value.saturating_add(fee);
+            return Err(match balance_of(rpc, from).await {
+                Ok(held) if held < needed => format!(
+                    "Insufficient balance: this address holds {} IDAG, and the transfer needs \
+                     {} IDAG with its fee",
+                    format_idag(held),
+                    format_idag(needed)
+                ),
+                _ => e.message,
+            });
+        }
     };
     let to = format!("0x{}", hex::encode(to));
     let sent = SentTransfer { hash: hash.clone(), to, value: value.to_string(), nonce };
@@ -2719,6 +2745,7 @@ mod input_tests {
             ("0", 0),
         ] {
             assert_eq!(parse_idag(text), Ok(units), "{}", text);
+            assert_eq!(format_idag(units), text.trim());
         }
         for bad in [
             "", ".", ".5", "-1", "+1", "1.5abc", "Infinity", "NaN", "1e3", "0x10", "1,5",
@@ -2880,26 +2907,13 @@ mod input_tests {
         assert!(batch("200 OK", refused).contains("slow down"));
     }
 
-    /// Two transfers with one nonce can't both go through, and a node drops the first for a
-    /// second that pays more. So the wallet sends no second one unless the user agreed to
-    /// replace the first, and no replacement for one that a block has taken.
-    #[test]
-    fn a_second_transfer_never_replaces_the_first_unasked() {
+    /// A node that replies to each call with what `answer` gives for its method: an object
+    /// with a `result` or an `error`.
+    fn node_that(answer: impl Fn(&str) -> Value + Send + 'static) -> RpcConfig {
         use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let config = RpcConfig {
-            endpoint: Mutex::new(RpcEndpoint {
-                url: local_rpc_url(listener.local_addr().unwrap().port()),
-                api_key: None,
-            }),
-            node_key: String::new(),
-        };
-        // The sender's nonce on the node, and how many transfers reached it
-        let nonce = Arc::new(AtomicU64::new(0));
-        let received = Arc::new(AtomicUsize::new(0));
-        let (node_nonce, node_received) = (nonce.clone(), received.clone());
+        let url = local_rpc_url(listener.local_addr().unwrap().port());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -2919,23 +2933,71 @@ mod input_tests {
                     }
                 };
                 let call: Value = serde_json::from_str(&text).unwrap();
-                let result = match call["method"].as_str().unwrap() {
-                    "eth_getTransactionCount" => {
-                        format!("0x{:x}", node_nonce.load(Ordering::SeqCst))
-                    }
-                    "eth_chainId" => "0x2d31".to_string(),
-                    "eth_getCode" => "0x".to_string(),
-                    "irondag_sendRawTransaction" => {
-                        node_received.fetch_add(1, Ordering::SeqCst);
-                        String::new()
-                    }
-                    other => panic!("unexpected call {}", other),
-                };
-                let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": result });
-                let body = body.to_string();
+                let mut reply = answer(call["method"].as_str().unwrap());
+                reply["jsonrpc"] = "2.0".into();
+                reply["id"] = 1.into();
+                let body = reply.to_string();
                 let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
                 write!(stream, "{} {}\r\n\r\n{}", head, body.len(), body).unwrap();
             }
+        });
+        RpcConfig {
+            endpoint: Mutex::new(RpcEndpoint { url, api_key: None }),
+            node_key: String::new(),
+        }
+    }
+
+    /// The node gives its figures in base units, which no one can read.
+    #[test]
+    fn a_transfer_over_the_balance_says_so_in_idag() {
+        let idag = 10u128.pow(18);
+        let config = node_that(move |method| {
+            serde_json::json!({ "result": match method {
+                "eth_getTransactionCount" => "0x0".to_string(),
+                "eth_chainId" => "0x2d31".to_string(),
+                "eth_getCode" => "0x".to_string(),
+                "eth_getBalance" => format!("0x{:x}", 875 * idag),
+                "irondag_sendRawTransaction" => return serde_json::json!({
+                    "error": { "code": -32000, "message": "refused" }
+                }),
+                other => panic!("unexpected call {}", other),
+            }})
+        });
+        let last_sent = LastSent::default();
+        let send = |value| {
+            let key = WalletKey::from_secret(Scheme::MlDsa87, &[42u8; 32]).unwrap();
+            let send = send_transfer(&config, &last_sent, key, [2; 20], value, idag / 100, None);
+            tauri::async_runtime::block_on(send).map(|sent| sent.hash).unwrap_err()
+        };
+
+        let too_much = send(900 * idag);
+        assert!(too_much.contains("875 IDAG"), "{}", too_much);
+        assert!(too_much.contains("900.01 IDAG"), "{}", too_much);
+        assert!(send(idag).contains("refused"), "another reason is passed on");
+    }
+
+    /// Two transfers with one nonce can't both go through, and a node drops the first for a
+    /// second that pays more. So the wallet sends no second one unless the user agreed to
+    /// replace the first, and no replacement for one that a block has taken.
+    #[test]
+    fn a_second_transfer_never_replaces_the_first_unasked() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        // The sender's nonce on the node, and how many transfers reached it
+        let nonce = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicUsize::new(0));
+        let (node_nonce, node_received) = (nonce.clone(), received.clone());
+        let config = node_that(move |method| {
+            serde_json::json!({ "result": match method {
+                "eth_getTransactionCount" => format!("0x{:x}", node_nonce.load(Ordering::SeqCst)),
+                "eth_chainId" => "0x2d31".to_string(),
+                "eth_getCode" => "0x".to_string(),
+                "irondag_sendRawTransaction" => {
+                    node_received.fetch_add(1, Ordering::SeqCst);
+                    String::new()
+                }
+                other => panic!("unexpected call {}", other),
+            }})
         });
 
         let last_sent = LastSent::default();
