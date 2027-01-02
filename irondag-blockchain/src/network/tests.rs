@@ -1371,8 +1371,8 @@ async fn test_a_saved_peer_that_cannot_be_dialled_is_forgotten() {
 }
 
 /// A peer that stops reading must not hold up gossip to the others: the healthy
-/// peer after it in the list gets the whole frame before the stalled write
-/// gives up. Written one peer after another, it waited out that timeout first.
+/// peer after it in the list gets the whole frame while the stalled write is still
+/// waiting. Written one peer after another, it would wait for that write to give up.
 #[tokio::test]
 async fn test_gossip_to_all_does_not_wait_for_a_stalled_peer() {
     crate::quic_transport::init_crypto_provider();
@@ -1414,30 +1414,32 @@ async fn test_gossip_to_all_does_not_wait_for_a_stalled_peer() {
         ),
     ]));
 
-    let timeout = std::time::Duration::from_secs(3);
-    let started = Instant::now();
-    let reader = tokio::spawn(async move {
+    // Both limits are far above what the transfer takes, also on a busy machine: a
+    // passing test waits for neither.
+    let peers = [stalled, healthy];
+    let write = write_gossip_to_all_within(
+        &streams,
+        &peers,
+        MSG_FRAME_PLAINTEXT,
+        &payload,
+        std::time::Duration::from_secs(60),
+    );
+    tokio::pin!(write);
+    let read = tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let (_send, mut recv) = healthy_accepted.accept_bi().await.unwrap();
         let mut frame = vec![0u8; 4 + 1 + 4 * 1024 * 1024];
         recv.read_exact(&mut frame).await.unwrap();
-        started.elapsed()
     });
-    let results = write_gossip_to_all_within(
-        &streams,
-        &[stalled, healthy],
-        MSG_FRAME_PLAINTEXT,
-        &payload,
-        timeout,
-    )
-    .await;
-    let healthy_got_it_after = reader.await.unwrap();
+    tokio::select! {
+        results = &mut write => panic!("the stalled write ended first: {results:?}"),
+        read = read => read.expect("the healthy peer waited for the stalled one"),
+    }
 
-    assert!(
-        healthy_got_it_after < timeout,
-        "the healthy peer waited {healthy_got_it_after:?}, past the stalled write's {timeout:?}"
-    );
+    // The stalled write ends with its connection.
+    stalled_conn.close(0u32.into(), b"");
+    let results = write.await;
     assert_eq!(results[0].0, stalled);
-    assert!(results[0].1.as_ref().unwrap_err().contains("timed out"));
+    assert!(results[0].1.is_err(), "{results:?}");
     assert_eq!(results[1], (healthy, Ok(true)));
 }
 
