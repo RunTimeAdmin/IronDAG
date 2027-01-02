@@ -814,7 +814,7 @@ Returns a node summary.
 
 ### More Methods
 
-All of these need the API key. Parameters and results are in the [RPC API reference](../docs/RPC_API_REFERENCE.md).
+All of these need the API key except `irondag_getAddressTransactions`. Parameters and results are in the [RPC API reference](../docs/RPC_API_REFERENCE.md).
 
 | Method | What it does |
 |--------|--------------|
@@ -859,7 +859,11 @@ These methods still exist but always return error `-32601`:
 | 3 | execution reverted | A contract reverted in `eth_call` or `eth_estimateGas`; `data` holds what it returned |
 | -32000 | Server error | Invalid nonce, insufficient balance, failed contract call, node still initializing, or "Node busy (mining in progress), please retry" |
 | -32001 | Unauthorized: Invalid or missing API key | Auth is on and `X-API-Key` is missing or wrong |
+| -32003 | Address must be 20 bytes | An address of the wrong length |
+| -32004 | IronDAG accepts only post-quantum signatures | From `eth_sendRawTransaction` and `eth_sendTransaction` |
 | -32005 | Rate limit exceeded | Per-IP rate limit hit |
+| -32006 | The node's database failed | The node is stopping |
+| -32007 | Block not found | From `eth_getLogs`; elsewhere a missing block or transaction is a `null` result |
 
 ---
 
