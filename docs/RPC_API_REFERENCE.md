@@ -21,7 +21,7 @@ curl -X POST http://localhost:8546 \
 ```
 
 Public methods (no auth required). They are reads served from an index or the account map, enough for a block explorer; the per-IP rate limit still applies:
-- `eth_blockNumber`, `eth_chainId`, `eth_syncing`, `net_version`, `net_peerCount`
+- `eth_blockNumber`, `eth_chainId`, `eth_syncing`, `net_version`, `net_peerCount`, `web3_clientVersion`
 - `eth_getBlockByNumber`, `eth_getBlockByHash`
 - `eth_getTransactionByHash`, `eth_getTransactionReceipt`
 - `eth_getBalance`, `eth_getTransactionCount`
@@ -286,6 +286,13 @@ Returns the network version (chain ID as string).
 **Parameters**: None
 
 **Returns**: `String` - Chain ID
+
+### web3_clientVersion
+Returns the node's name and version. web3.py's `is_connected()` calls it.
+
+**Parameters**: None
+
+**Returns**: `String` - `irondag/v1.0.0`. The number doesn't change with each testnet release; `forks` in `irondag_getNetworkHealth` shows which forks a node knows
 
 ### net_peerCount
 Returns the number of connected peers.

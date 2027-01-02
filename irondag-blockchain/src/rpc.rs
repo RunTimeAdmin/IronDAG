@@ -121,6 +121,7 @@ fn is_public_method(method: &str) -> bool {
             | "net_version"
             | "net_peerCount"
             | "eth_chainId"
+            | "web3_clientVersion"
             | "eth_syncing"
             | "eth_getBlockByNumber"
             | "eth_getBlockByHash"
@@ -1217,6 +1218,7 @@ impl RpcServer {
             "net_peerCount" => self.net_peer_count().await,
             "net_version" => Ok(Value::String(self.chain_id.to_string())), // Network version (chain ID as string)
             "eth_chainId" => Ok(Value::String(format!("0x{:x}", self.chain_id))), // Chain ID in hex
+            "web3_clientVersion" => Ok(json!(concat!("irondag/v", env!("CARGO_PKG_VERSION")))),
             "eth_gasPrice" => self.eth_gas_price().await,
             "eth_syncing" => Ok(self.eth_syncing()),
             "eth_feeHistory" => self.eth_fee_history(request.params).await,
