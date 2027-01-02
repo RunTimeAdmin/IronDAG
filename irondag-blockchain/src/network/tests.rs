@@ -1121,6 +1121,62 @@ async fn test_a_block_is_asked_from_the_other_peers_when_the_first_is_silent() {
     assert_eq!(asked, (true, true), "the block must not depend on one peer");
 }
 
+/// A block that came whole, after this node asked for it, goes on to the other peers
+/// like one that was announced, and so does an orphan that was waiting for it. A peer
+/// connected only through this node has no other way to get them soon.
+#[tokio::test]
+async fn test_blocks_asked_for_and_their_orphans_are_relayed() {
+    let (chain, blocks) = peer_block_check_tests::chain_and_next_blocks(2).await;
+    let [parent, orphan] = <[Block; 2]>::try_from(blocks).unwrap();
+    let chain = Arc::new(RwLock::new(chain));
+    let ctx = NetworkManager::new(chain, "127.0.0.1:0".parse().unwrap())
+        .ctx
+        .clone();
+    let (sender_streams, sender, _sender_side, _open) = gossip_stream_to_a_silent_peer().await;
+    let (other_streams, other, other_side, _open2) = gossip_stream_to_a_silent_peer().await;
+    let sender_stream = sender_streams.lock().await[&sender].clone();
+    for (peer, stream) in [
+        (sender, sender_stream.clone()),
+        (other, other_streams.lock().await[&other].clone()),
+    ] {
+        ctx.peers.write().await.insert(peer);
+        ctx.gossip_streams.lock().await.insert(peer, stream);
+    }
+
+    let message = NetworkMessage::NewBlock {
+        block: orphan.clone(),
+    };
+    handle_from(&ctx, &sender_stream, sender, message).await;
+    assert!(ctx.orphan_pool.is_orphan(&orphan.hash).await);
+    let message = NetworkMessage::Blocks {
+        blocks: vec![parent.clone()],
+    };
+    handle_from(&ctx, &sender_stream, sender, message).await;
+
+    let relayed = async {
+        let (_send, mut recv) = other_side.accept_bi().await.unwrap();
+        let mut hashes = Vec::new();
+        while hashes.len() < 2 {
+            let mut length = [0u8; 4];
+            recv.read_exact(&mut length).await.unwrap();
+            // The frame byte, then the message.
+            let mut frame = vec![0u8; u32::from_be_bytes(length) as usize];
+            recv.read_exact(&mut frame).await.unwrap();
+            let sent: TimestampedMessage = bincode::deserialize(&frame[1..]).unwrap();
+            let NetworkMessage::NewBlock { block } = sent.message else {
+                panic!("not a block: {:?}", sent.message);
+            };
+            hashes.push(block.hash);
+        }
+        hashes
+    };
+    let relayed = tokio::time::timeout(std::time::Duration::from_secs(10), relayed)
+        .await
+        .expect("the blocks must go on to the other peer");
+    assert_eq!(relayed, [parent.hash, orphan.hash]);
+    assert_eq!(ctx.local_tip_height.load(Ordering::Relaxed), 2);
+}
+
 /// Once the block is here, nobody else is asked for it, and it is no longer tracked.
 #[tokio::test]
 async fn test_a_block_that_arrived_is_not_asked_for_again() {

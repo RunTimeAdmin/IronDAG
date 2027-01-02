@@ -464,7 +464,7 @@ async fn blocks_on(genesis: &Block, count: u64) -> Vec<Block> {
 }
 
 /// A chain holding a genesis block, and `count` blocks on it that it lacks.
-async fn chain_and_next_blocks(count: u64) -> (Blockchain, Vec<Block>) {
+pub(super) async fn chain_and_next_blocks(count: u64) -> (Blockchain, Vec<Block>) {
     let (chain, genesis) = chain_with_genesis(count).await;
     let blocks = blocks_on(&genesis, count).await;
     (chain, blocks)
@@ -639,7 +639,9 @@ async fn orphans_resolve_in_chains_and_the_rest_wait() {
 
     // Nothing is ready before b1.
     assert_eq!(
-        resolve_orphans(&blockchain, &pool, &block_seen, &peer_scores).await,
+        resolve_orphans(&blockchain, &pool, &block_seen, &peer_scores)
+            .await
+            .len(),
         0
     );
     assert_eq!(pool.orphan_count().await, 4);
@@ -652,7 +654,9 @@ async fn orphans_resolve_in_chains_and_the_rest_wait() {
         .await
         .unwrap());
     assert_eq!(
-        resolve_orphans(&blockchain, &pool, &block_seen, &peer_scores).await,
+        resolve_orphans(&blockchain, &pool, &block_seen, &peer_scores)
+            .await
+            .len(),
         2
     );
 
